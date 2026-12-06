@@ -61,6 +61,20 @@ pub struct PdbWords {
 }
 
 impl PdbWords {
+    /// Maxwell (`_nv040836rm`): version-1 tables, 64 KiB big pages (bit 11, as
+    /// the GM200 spaces proven on the M40); a system-memory directory is
+    /// coherent and volatile.
+    pub fn maxwell(directory: &PageDir) -> Self {
+        let mut lo = (directory.address as u32 & !0xfff) | PDB_BIG_PAGE_64K;
+        if directory.sysmem {
+            lo |= PDB_TARGET_SYS_COHERENT | PDB_VOLATILE;
+        }
+        Self {
+            lo,
+            hi: (directory.address >> 32) as u32,
+        }
+    }
+
     /// `kgmmuInstBlkPageDirBaseGet_GV100`: version-2 page tables with 64 KiB big pages;
     /// the fault-replay bits when the space takes replayable faults. A directory in
     /// system memory is taken as coherent and volatile (the original derives both from

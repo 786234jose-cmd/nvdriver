@@ -116,6 +116,12 @@ const GM200_RTOS_LAYOUT: pmu_init::Layout = pmu_init::Layout {
 const PMC_ENABLE: u32 = 0x200;
 /// PMC_ENABLE bit of PGRAPH.
 const PMC_GR: u32 = 1 << 12;
+/// PFIFO (`NV_PMC_ENABLE_PFIFO`, nouveau gk104 fifo reset mask 0x100). Reset with
+/// GR on every open: a GR context load that never finished (CUDA on the M40,
+/// 2026-12-05) left the host scheduler waiting on a stale TSG across module
+/// reloads, so no channel was scheduled again (declared deviation; 580 resets
+/// PFIFO in its own init).
+const PMC_FIFO: u32 = 1 << 8;
 const FECS_CPUCTL: u32 = 0x409100;
 const FECS_CPUCTL_ALIAS: u32 = 0x409130;
 const FECS_DMACTL: u32 = 0x40910c;
@@ -558,11 +564,11 @@ pub(crate) fn recover_falcons(
     if pmc == u32::MAX || pmc & PMC_GR == 0 {
         return fail(pci, 0x19, pmc);
     }
-    if guard.write(PMC_ENABLE, pmc & !PMC_GR).is_err() {
+    if guard.write(PMC_ENABLE, pmc & !(PMC_GR | PMC_FIFO)).is_err() {
         return fail(pci, 0x1a, 0);
     }
     let off = guard.read(PMC_ENABLE).unwrap_or(u32::MAX);
-    if guard.write(PMC_ENABLE, pmc).is_err() {
+    if guard.write(PMC_ENABLE, pmc | PMC_FIFO).is_err() {
         return fail(pci, 0x1a, 1);
     }
     let on = guard.read(PMC_ENABLE).unwrap_or(u32::MAX);
@@ -595,6 +601,45 @@ pub(crate) fn recover_falcons(
     // 1: INIT found in DMEM, 2: rebuilt from GM200_RTOS_LAYOUT.
     mark(pci, ST_RECOVERED, 1 + rebuilt);
     Ok(())
+}
+
+/// Cold first open (no ACR yet this boot): GR through reset, then the netlist
+/// non-context list, before the ACR loads FECS/GPCCS, as `recover_falcons` does
+/// on later opens. Without it FECS failed every context load after a VM reset
+/// (M40 2026-12-05: 0x409c18 = 1, mailbox6 = 1, test channel step 2).
+/// Marks as `recover_falcons` (0x5e = 0xa.., 0xc.., 0xb..).
+#[inline(never)]
+pub(crate) fn cold_gr_load(guard: &mut LockedGpuRegisters, list: &[u8]) {
+    let pci = guard.pci_token();
+    let pmc = guard.read(PMC_ENABLE).unwrap_or(u32::MAX);
+    if pmc == u32::MAX {
+        return;
+    }
+    let _ = guard.write(PMC_ENABLE, pmc & !(PMC_GR | PMC_FIFO));
+    let off = guard.read(PMC_ENABLE).unwrap_or(u32::MAX);
+    let _ = guard.write(PMC_ENABLE, pmc | PMC_GR | PMC_FIFO);
+    let on = guard.read(PMC_ENABLE).unwrap_or(u32::MAX);
+    mark(pci, ST_RECOVER, 0xa000_0000 | (off >> 12 & 1) << 1 | (on >> 12 & 1));
+    let load = golden_run_gm200::gr_load(&mut GrIo { guard }, list);
+    let entries = (list.len() / 8) as u32 & 0xfff;
+    let first = load.first_busy.unwrap_or(0xfff) & 0xfff;
+    mark(
+        pci,
+        ST_RECOVER,
+        0xc000_0000
+            | u32::from(load.zcull) << 28
+            | (load.fbps & 0xf) << 24
+            | (load.fifo_access & 0x00ff_ffff),
+    );
+    mark(
+        pci,
+        ST_RECOVER,
+        0xb000_0000
+            | u32::from(load.busy_after_enable) << 25
+            | u32::from(load.idle) << 24
+            | first << 12
+            | entries,
+    );
 }
 
 /// The message tail lies in the message queue of `GM200_RTOS_LAYOUT`.

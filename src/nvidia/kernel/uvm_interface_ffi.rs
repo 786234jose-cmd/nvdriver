@@ -1279,7 +1279,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
             }
             if n > 0 {
                 if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
-                    if gpu_id != 0 && pde3 != 0 {
+                    if gpu_id != 0 && pde3 != 0 && !crate::rmapi_node::gpu_uses_mmu_v1(gpu_id) {
                         crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
                     }
                 }

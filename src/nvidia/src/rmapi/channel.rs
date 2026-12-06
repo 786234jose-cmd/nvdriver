@@ -370,6 +370,14 @@ pub trait Engine {
     /// engine (REA notes Q3.2). Never skipped for framebuffer USERD on a GV100. Level 4.
     fn userd_clear(&mut self, gpu: u32, address: u64, bytes: u32) -> NvStatus;
 
+    /// `kfifoPreAllocUserD_GM107`: base of the RM-owned, contiguous video-memory USERD
+    /// block (`channels` * 512 bytes, zeroed, allocated once) that Maxwell/Pascal
+    /// channels without a client `hUserdMemory` use. The default (0) keeps USERD as a
+    /// bare slot offset, for engines without a video-memory heap.
+    fn userd_prealloc(&mut self, _gpu: u32, _channels: u32) -> Result<u64, NvStatus> {
+        Ok(0)
+    }
+
     /// `kfifoChannelBind` slot OBJFIFO+0x360 (`_nv027684rm`): W `0x800000 + 8 * channel`
     /// = `word` (`fifo::ccsr_binding`: `0x80000000 | target << 28 | instance >> 12`).
     /// Level 6.
@@ -544,6 +552,11 @@ pub trait Engine {
         status::OK
     }
     fn gr_object_alloc(&mut self, gpu: u32, object: &GrObject) -> NvStatus;
+
+    /// The GPU takes Maxwell version-1 page tables (instance block directory words).
+    fn mmu_v1(&mut self, _gpu: u32) -> bool {
+        false
+    }
 
     /// `kgrobjDestruct`: object count and, for the last object of the group, the context
     /// buffers' release. Precondition: FECS.
@@ -2107,7 +2120,16 @@ impl<A: RmAlloc> Table<A> {
                         }
                     }
                 } else {
-                    (slot_off, slot_off)
+                    // Maxwell: USERD slots live in the engine's preallocated VRAM block.
+                    let prealloc = match engine.userd_prealloc(request.gpu, kernel.channels) {
+                        Ok(base) => base,
+                        Err(status) => {
+                            cleanup_rm_group(self, engine);
+                            return status;
+                        }
+                    };
+                    let slot = prealloc + slot_off;
+                    (slot, slot)
                 };
                 (base, userd, Aperture::Video, 0, 0, None)
             } else {
@@ -2368,7 +2390,18 @@ impl<A: RmAlloc> Table<A> {
     ) -> NvStatus {
         let gpu = physical.gpu;
         let instance = physical.instance;
-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
+        let maxwell = physical.legacy && engine.mmu_v1(gpu);
+        let base = if maxwell {
+            PdbWords::maxwell(&physical.directory)
+        } else {
+            PdbWords::new(&physical.directory, physical.space.space.fault_capable)
+        };
+        // Maxwell MMU v1 translates 40 bits.
+        let limit = if maxwell {
+            physical.space.space.limit.min(0xff_ffff_ffff)
+        } else {
+            physical.space.space.limit
+        };
         // `_nv019335rm` -> `_nv040832rm`.
         let result = engine.instance_begin(gpu, instance, Phase::Directory);
         if result != status::OK {
@@ -2397,9 +2430,8 @@ impl<A: RmAlloc> Table<A> {
             let space = resolver.space(physical.client, share.space).ok()?;
             Some(PdbWords::new(&space.directory?, space.space.fault_capable))
         };
-        let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
-            apply(engine, gpu, instance, op)
-        });
+        let mut result =
+            image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
         if result == status::OK {
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -2429,7 +2461,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if maxwell {
+                ramfc_gm200(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4753,6 +4789,38 @@ fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> 
         return status::INVALID_ARGUMENT;
     }
     image::ramfc_words(&memory, parameters, sink)
+}
+
+/// GM200 RAMFC: the `_nv028300rm` slot sequence with the GM200 bodies of its
+/// KernelChannel slots (see `gpu::test_channel_gm200`): `_nv028000rm` writes
+/// FORMATS 0x9c = 0x100 (full method headers; without it every header raises
+/// PBDMA PBENTRY), `_nv028016rm` leaves 0xfc clear (no VEID), and the 0x218
+/// VEID, 0xf4 CONFIG, method buffer (0x220/0x224) and 0xac slots are empty.
+fn ramfc_gm200(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
+    // The shared sequence, filtered to the GM200 slots: drop the Volta-only words and
+    // add FORMATS after SIGNATURE.
+    ramfc(parameters, &mut |op| match op {
+        Op::Write(words) => {
+            for &(offset, value) in words {
+                if matches!(offset, 0xac | 0xf4 | 0xfc | 0x218 | 0x220 | 0x224) {
+                    continue;
+                }
+                let result = sink(Op::Write(&[(offset, value)]));
+                if result != status::OK {
+                    return result;
+                }
+                if offset == 0x10 {
+                    let result = sink(Op::Write(&[(0x9c, 0x100)]));
+                    if result != status::OK {
+                        return result;
+                    }
+                }
+            }
+            status::OK
+        }
+        Op::Modify { .. } => status::OK,
+        other => sink(other),
+    })
 }
 
 impl<A: RmAlloc> RunlistOwner for Table<A> {

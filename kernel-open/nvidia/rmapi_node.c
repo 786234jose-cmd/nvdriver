@@ -4,6 +4,7 @@
  * (src/nvidia/src/rmapi). */
 #include <linux/atomic.h>
 #include <linux/bitops.h>
+#include <linux/sched.h>
 #include <linux/cache.h>
 #include <linux/capability.h>
 #include <linux/cdev.h>

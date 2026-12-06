@@ -258,7 +258,7 @@ impl<E: Vram> Io for PatchList<'_, E> {
 /// buffer at `patch`, with the sizes and geometry the golden run used.
 /// Returns the entry count (0 when the topology check refuses).
 #[inline(never)]
-fn write_patch<E: Io + Vram>(e: &mut E, patch: u64, buffers: &Buffers) -> u32 {
+pub fn write_patch<E: Io + Vram>(e: &mut E, patch: u64, buffers: &Buffers) -> u32 {
     let Ok(topo) = checked_topology(e) else {
         return 0;
     };

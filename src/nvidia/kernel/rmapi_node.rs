@@ -1672,6 +1672,66 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     }
 }
 
+/// The GPU uses Maxwell 2-level MMU v1 page tables (UVM page tree format).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_uses_mmu_v1(gpu_id: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|eng| eng.uses_mmu_v1())
+    }
+}
+
+/// Maxwell UVM page tables: zeroed VRAM from the engine's internal arena.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_vram_alloc_zeroed(gpu_id: u32, bytes: u64) -> Option<u64> {
+    unsafe {
+        let eng = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)?;
+        eng.alloc_vram_zeroed(bytes)
+    }
+}
+
+/// Maxwell UVM page tables: one 64-bit entry written through PRAMIN.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_vram_write64(gpu_id: u32, phys: u64, value: u64) {
+    unsafe {
+        if let Some(eng) = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) {
+            eng.vram_write64(phys, value);
+        }
+    }
+}
+
+/// Maxwell: no sysmem flush page programmed yet (`0x100c10` = 0).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_needs_flush_page(gpu_id: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|eng| eng.uses_mmu_v1() && eng.rd32(0x10_0c10) == 0)
+    }
+}
+
+/// Maxwell: programs the sysmem flush page bus address.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_set_flush_page(gpu_id: u32, bus: u64) {
+    unsafe {
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            eng.wr32(0x10_0c10, (bus >> 8) as u32);
+            eng.note(0x4d58_0030, (bus >> 8) as u32);
+        }
+    }
+}
+
+/// Maxwell: the shared GR patch list page `(va, phys)` mapped into each UVM space.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_patch_page(gpu_id: u32) -> Option<(u64, u64)> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|eng| eng.legacy_patch_page())
+    }
+}
+
 /// Resolves the GPU id of a channel object without mutating its context-bound state.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {

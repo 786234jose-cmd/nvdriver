@@ -2676,6 +2676,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 }
                                 None
                             } else {
+                                // GM200 cold open: load GR (netlist non-context list)
+                                // before the ACR starts FECS (declared deviation, as
+                                // `recover_falcons` on later opens).
+                                if unsafe { nv_rs_maxwell_wpr() } == 2
+                                    && profile.id
+                                        == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+                                {
+                                    let netlist = gm200_netlist(&pack);
+                                    if let Some(list) = netlist.as_ref().and_then(|n| {
+                                        nv_rs_core::gpu::golden_run_gm200::non_ctx_load(n.as_slice())
+                                    }) {
+                                        crate::maxwell_pmu::cold_gr_load(&mut guard, list);
+                                    }
+                                }
                                 // maxwell_wpr=2: the 580 image with the PMU LS RTOS.
                                 let rtos = (unsafe { nv_rs_maxwell_wpr() } == 2)
                                     .then(|| guard.read(0x0010_a108).unwrap_or(0));
@@ -3517,6 +3531,12 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
     }
+}
+
+/// The EDU guest build has no GM200 firmware: no netlist.
+#[cfg(nv_rs_edu_guest)]
+fn gm200_netlist<T>(_pack: &T) -> Option<crate::devinit_bringup::HeapBuf> {
+    None
 }
 
 /// The decoded GM200 GR netlist in a heap buffer of its exact size.

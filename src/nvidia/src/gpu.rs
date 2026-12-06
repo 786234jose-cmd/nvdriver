@@ -180,6 +180,7 @@ pub mod pmu_unload;
 pub mod pmu_vaspace_v1;
 pub mod pmu_volt;
 pub mod pmu_wait;
+pub mod ptop_legacy;
 pub mod rc_recovery;
 pub mod rc_watchdog;
 pub mod rom;

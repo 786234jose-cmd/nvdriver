@@ -156,6 +156,7 @@ fn v100_facts() -> GpuFacts {
     // first framebuffer region of the memory oracle's world (the registers of
     // `0000:b3:00.0`; the eight boards are the same model with 32 GiB).
     facts.video = Some(VideoRegion {
+        huge_pages: true,
         base: 0,
         last: 0x7_eef5_ffff,
     });

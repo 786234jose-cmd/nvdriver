@@ -4443,6 +4443,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         let mut g = v100(0);
         let mut facts = GpuFacts::new(boot0, 0x25a2_10de, 0x10de_25a2, 0xa1);
         facts.video = Some(memory::VideoRegion {
+            huge_pages: true,
             base: 0x0100_0000,
             last: 0x0fff_ffff,
         });
@@ -5665,6 +5666,7 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     f.video = Some(VideoRegion {
         base: 0,
         last: usable_video_bytes - 1,
+        huge_pages: true,
     });
     assert_eq!(node.gpus.add(gpu), Ok(0));
     node.gpus.open(0).unwrap();
@@ -5785,6 +5787,7 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     f2.video = Some(VideoRegion {
         base: 0,
         last: small_heap - 1,
+        huge_pages: true,
     });
     let mut fb_small = std::vec![0u8; 1028];
     fb_small[0..4].copy_from_slice(&3u32.to_le_bytes());
@@ -6890,6 +6893,7 @@ fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
             facts.video = Some(super::memory::VideoRegion {
                 base: 0x0080_0000,
                 last: 0x2_dff0_0000,
+                huge_pages: true,
             });
         }
         node.gpus.add(gpu).unwrap();
@@ -7070,6 +7074,7 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
         facts.video = Some(super::memory::VideoRegion {
             base: 0x0080_0000,
             last: 0x2_dff0_0000,
+            huge_pages: true,
         });
     }
     node.gpus.add(gpu).unwrap();
@@ -7450,6 +7455,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         facts.video = Some(super::memory::VideoRegion {
             base: 0x0080_0000,
             last: 0x2_dff0_0000,
+            huge_pages: true,
         });
     }
     node.gpus.add(gpu).unwrap();
@@ -9062,6 +9068,7 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
         facts.video = Some(super::memory::VideoRegion {
             base: 0x0080_0000,
             last: 0x2_dff0_0000,
+            huge_pages: true,
         });
     }
     node.gpus.add(g).unwrap();
@@ -9648,6 +9655,7 @@ fn gv100_get_pids_and_get_pid_info_report_processes_and_vram() {
     let mut gpu = v100(0);
     let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     facts.video = Some(crate::rmapi::memory::VideoRegion {
+        huge_pages: true,
         base: 0,
         last: (32u64 << 30) - 1,
     });
@@ -12124,6 +12132,7 @@ mod pr10_tests {
         facts.video = Some(VideoRegion {
             base: 0x1000_0000,
             last: 0x1_0fff_ffff,
+            huge_pages: true,
         });
         facts.vram_total_bytes = 0x3_0000_0000;
         g.facts = Some(facts);
@@ -13822,6 +13831,7 @@ mod pr10_tests {
         g.facts.as_mut().unwrap().video = Some(VideoRegion {
             base: 0x1000_0000,
             last: 0x1002_ffff,
+            huge_pages: true,
         });
         node.gpus.add(g).unwrap();
         node.gpu_open(0).unwrap();
@@ -14733,6 +14743,7 @@ mod pr10_tests {
         vg.facts.as_mut().unwrap().video = Some(VideoRegion {
             base: 0x1000_0000,
             last: 0x1_0fff_ffff,
+            huge_pages: true,
         });
         v_node.gpus.add(vg).unwrap();
         v_node.gpu_open(0).unwrap();
@@ -16035,6 +16046,7 @@ mod pr10_tests {
         g.facts.as_mut().unwrap().video = Some(VideoRegion {
             base: 0x1000_0000,
             last: 0x1004_ffff,
+            huge_pages: true,
         });
         node.gpus.add(g).unwrap();
         node.gpu_open(0).unwrap();

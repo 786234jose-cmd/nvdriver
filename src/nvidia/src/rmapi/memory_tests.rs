@@ -281,6 +281,7 @@ fn video_region(line: &str) -> VideoRegion {
     let fields: Vec<&str> = line.split(' ').nth(1).unwrap().split(':').collect();
     assert_eq!((fields[3], &fields[5][6..8]), ("0", "00"));
     VideoRegion {
+        huge_pages: true,
         base: number(fields[0]),
         last: number(fields[1]),
     }

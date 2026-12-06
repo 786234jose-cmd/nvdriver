@@ -91,6 +91,8 @@ struct PtPage {
     children: *mut u32,
     level: u8,
     coherent: bool,
+    /// Size of the table: 4 KiB, or a Maxwell directory/table (`V1_*_BYTES`).
+    bytes: u32,
 }
 
 /// Maxwell MMU v1 with 64 KiB big pages (`uvm_maxwell_mmu.c`
@@ -185,6 +187,7 @@ impl SysmemPageTree {
             children,
             level,
             coherent,
+            bytes: 0x1000,
         }) else {
             unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent) };
             free_children(children);
@@ -196,7 +199,7 @@ impl SysmemPageTree {
     /// Maxwell: a zeroed table of `bytes` at `level` (0 directory, 1 page table). 580
     /// `page_tree_set_location`: UVM page tables default to video memory
     /// (UVM_APERTURE_VID). Zeroed VRAM from the engine's internal arena, written through
-    /// PRAMIN (cpu stays null). Not returned on destroy (bump arena).
+    /// PRAMIN (cpu stays null); returned to the arena on destroy.
     fn alloc_v1(&mut self, level: u8, bytes: u32) -> Option<usize> {
         if self.pages.len() >= u32::MAX as usize {
             return None;
@@ -225,6 +228,7 @@ impl SysmemPageTree {
             level,
             // VRAM written through PRAMIN: no CPU mapping to sync
             coherent: true,
+            bytes,
         }) else {
             free_children(children);
             return None;
@@ -353,7 +357,17 @@ impl SysmemPageTree {
     fn destroy(&mut self) {
         let dev = self.dev;
         for page in self.pages.iter() {
-            if !page.cpu.is_null() {
+            if page.cpu.is_null() {
+                if self.v1 && page.phys != 0 {
+                    unsafe {
+                        rmapi_node::legacy_vram_free(
+                            self.gpu_id_hint,
+                            page.phys,
+                            u64::from(page.bytes),
+                        )
+                    };
+                }
+            } else {
                 unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
             }
             free_children(page.children);

@@ -802,6 +802,7 @@ fn compare_original_channel() {
             "regions" => {
                 let parts: Vec<&str> = fields[1].split(':').collect();
                 node.gpus.facts_mut(0xb300).unwrap().video = Some(VideoRegion {
+                    huge_pages: true,
                     base: number(parts[0]),
                     last: number(parts[1]),
                 });

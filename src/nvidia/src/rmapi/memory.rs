@@ -246,20 +246,31 @@ pub enum Space {
     Virtual,
 }
 
-/// `memmgrDeterminePageSize` for an RM API client on a GV100 (2 MiB pages supported, big
-/// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
-pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
+/// `memmgrDeterminePageSize` for an RM API client (big page 64 KiB), with its write-back
+/// into the attributes. 0 means no usable page size. `huge` is
+/// `kgmmuIsHugePageSupported`: true from Pascal (GMMU v2) on, false on a GMMU v1 GPU
+/// (Maxwell), where a DEFAULT framebuffer request gets the big page and a HUGE one is
+/// refused.
+pub fn page_size(
+    space: Space,
+    size: u64,
+    format: u32,
+    attr: &mut u32,
+    attr2: &mut u32,
+    huge: bool,
+) -> u64 {
     let _ = format;
     let page = match *attr >> 23 & 3 {
         1 => PAGE_4K,
         2 => PAGE_64K,
+        3 if !huge => return 0,
         3 => match *attr2 >> 20 & 3 {
             0 | 1 => PAGE_2M,
             _ => return 0,
         },
         _ => match space {
             Space::System => PAGE_4K,
-            _ if size >= PAGE_2M => PAGE_2M,
+            _ if huge && size >= PAGE_2M => PAGE_2M,
             _ => PAGE_64K,
         },
     };
@@ -323,6 +334,7 @@ fn resources_for_arch(
     space: Space,
     turing_plus: bool,
     backing_is_system: bool,
+    huge: bool,
 ) -> Result<(u64, u64), NvStatus> {
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
     // (`NVOS32_ATTR_DEPTH` in 1..=6, rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
@@ -346,6 +358,7 @@ fn resources_for_arch(
         params.format,
         &mut params.attr,
         &mut params.attr2,
+        huge,
     );
     if page == 0 {
         return Err(status::INVALID_STATE);
@@ -1216,6 +1229,8 @@ pub fn heap_fit(
 pub struct VideoRegion {
     pub base: u64,
     pub last: u64,
+    /// 2 MiB GMMU pages exist (Pascal and later); false on a GMMU v1 GPU (Maxwell).
+    pub huge_pages: bool,
 }
 
 /// What a video memory request was granted.
@@ -1316,6 +1331,7 @@ fn video_request<A: RmAlloc>(
         params.format,
         &mut attr,
         &mut attr2,
+        region.huge_pages,
     );
     if page == 0 {
         return Err(status::INVALID_STATE);
@@ -1525,7 +1541,13 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, false)?;
+        let (page, _) = resources_for_arch(
+            params,
+            Space::Framebuffer,
+            turing_plus,
+            false,
+            region.huge_pages,
+        )?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -1666,7 +1688,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     } else {
         Space::System
     };
-    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true)?;
+    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true, true)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -1796,7 +1818,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false)?;
+    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false, true)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -4389,7 +4411,7 @@ pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
         1 => PAGE_4K,
         2 => PAGE_64K,
         3 => PAGE_2M,
-        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false) {
+        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false, true) {
             Ok((PAGE_2M, _)) => PAGE_2M,
             _ => PAGE_64K,
         },
@@ -4890,6 +4912,7 @@ mod tests {
         put_quad(&mut block, 64, 0x28_0000);
         put_quad(&mut block, 72, 0x20_0000);
         let region = VideoRegion {
+            huge_pages: true,
             base: 0,
             last: 0x7_eef5_ffff,
         };
@@ -4925,6 +4948,7 @@ mod tests {
         put_quad(&mut block, 72, 0x20_0000);
         put_quad(&mut block, 80, 0x42_0000);
         let region = VideoRegion {
+            huge_pages: true,
             base: 0,
             last: 0x7_eef5_ffff,
         };
@@ -5083,6 +5107,7 @@ mod tests {
         // 16 MiB VRAM region split by a 4 MiB blocker at [4 MiB, 8 MiB):
         // Hole 0: [0, 4 MiB) (4 MiB), Hole 1: [8 MiB, 16 MiB) (8 MiB).
         let region = VideoRegion {
+            huge_pages: true,
             base: 0,
             last: 0x00ff_ffff,
         };
@@ -5246,6 +5271,7 @@ mod tests {
     #[test]
     fn explicit_noncontiguous_and_reverse_and_post_alloc_failure_cleanup() {
         let region = VideoRegion {
+            huge_pages: true,
             base: 0,
             last: 0x00bf_ffff, // 12 MiB
         };
@@ -5351,6 +5377,7 @@ mod tests {
     #[test]
     fn scatter_chains_are_deduplicated_across_aliases_and_export_pins() {
         let region = VideoRegion {
+            huge_pages: true,
             base: 0,
             last: 0x00ff_ffff, // 16 MiB
         };
@@ -5450,6 +5477,7 @@ mod tests {
         let region = VideoRegion {
             base: 0,
             last: 0x00ff_ffff,
+            huge_pages: true,
         };
         let mut table: Table = Table::new();
         table
@@ -5589,6 +5617,7 @@ mod tests {
         put(&mut block, 24, 0x1100_0000); // VIDMEM + 64K + contiguous
         put_quad(&mut block, 64, 0x0010_0000);
         let region = VideoRegion {
+            huge_pages: true,
             base: 0,
             last: 0x004f_ffff,
         };
@@ -5709,6 +5738,7 @@ mod tests {
         let region16 = VideoRegion {
             base: 0,
             last: 0x00ff_ffff,
+            huge_pages: true,
         };
         let nested = [
             Extent {
@@ -5789,7 +5819,7 @@ mod tests {
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
-        let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
+        let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false, true).unwrap();
         assert_eq!((virt_params.attr >> 12) & 3, 2);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);
@@ -5800,6 +5830,7 @@ mod tests {
         let region = VideoRegion {
             base: 0,
             last: 0x03ff_ffff, // 64 MiB
+            huge_pages: true,
         };
         let mut table: Table = Table::new();
         // Blocker at [4 MiB, 8 MiB) leaves a small 4 MiB hole at [0, 4 MiB) and a
@@ -6049,5 +6080,36 @@ mod tests {
         check(&mut table, 1, 0x10);
         table.drop_orphans(1, 0x10);
         check(&mut table, 1, 0x10);
+    }
+
+    /// GMMU v1 (Maxwell) has no 2 MiB pages: a DEFAULT framebuffer request of any size
+    /// gets the 64 KiB big page, so its size is rounded to 64 KiB (what libcuda reserves in
+    /// its VA heap), and a HUGE request is refused.
+    #[test]
+    fn page_size_without_huge_pages() {
+        let (mut attr, mut attr2) = (0u32, 0u32);
+        let page = page_size(
+            Space::Framebuffer,
+            0x3_55f9_0380,
+            0,
+            &mut attr,
+            &mut attr2,
+            false,
+        );
+        assert_eq!(page, PAGE_64K);
+        assert_eq!(attr >> 23 & 3, 2);
+        let mut size = 0x3_55f9_0380u64;
+        alignment(&mut size, PAGE_4K, 0, attr).unwrap();
+        assert_eq!(size, 0x3_55fa_0000);
+        let (mut attr, mut attr2) = (3u32 << 23, 0u32);
+        assert_eq!(
+            page_size(Space::Framebuffer, 1 << 30, 0, &mut attr, &mut attr2, false),
+            0
+        );
+        let (mut attr, mut attr2) = (0u32, 0u32);
+        assert_eq!(
+            page_size(Space::Framebuffer, 1 << 30, 0, &mut attr, &mut attr2, true),
+            PAGE_2M
+        );
     }
 }

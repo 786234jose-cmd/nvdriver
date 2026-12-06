@@ -463,6 +463,9 @@ pub struct LiveEngine {
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     pub vram_floor: u64,
+    /// Freed blocks of the internal arena `(phys, bytes)`, `bytes == 0` empty. Reused
+    /// best-fit before the cursor moves; a block at the cursor goes back to it.
+    pub vram_free: [(u64, u64); VRAM_FREE_SLOTS],
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -561,6 +564,7 @@ impl LiveEngine {
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
+            vram_free: [(0, 0); VRAM_FREE_SLOTS],
             dummy_page: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
@@ -989,12 +993,79 @@ impl LiveEngine {
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
-        let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
+        let need = bytes.checked_add(0xfff)? & !0xfff;
+        // Best fit among freed blocks with a suitable start.
+        let mut best: Option<usize> = None;
+        for (i, &(phys, size)) in self.vram_free.iter().enumerate() {
+            if size >= need
+                && phys & (align - 1) == 0
+                && best.is_none_or(|b| size < self.vram_free[b].1)
+            {
+                best = Some(i);
+            }
+        }
+        if let Some(i) = best {
+            let (phys, size) = self.vram_free[i];
+            self.vram_free[i] = if size == need { (0, 0) } else { (phys + need, size - need) };
+            return Some(phys);
+        }
+        let next = self.vram_cursor.checked_sub(need)? & !(align - 1);
         if next < self.vram_floor {
             return None;
         }
         self.vram_cursor = next;
         Some(next)
+    }
+
+    /// Empties the arena free list without a memset (kernel gate: no GOT memset).
+    fn clear_vram_free(&mut self) {
+        let mut i = 0usize;
+        while i < VRAM_FREE_SLOTS {
+            self.vram_free[i] = core::hint::black_box((0, 0));
+            i += 1;
+        }
+    }
+
+    /// Returns a block of the internal arena. At the cursor it goes straight back (with
+    /// any freed blocks it then touches); otherwise it is merged with a neighbour or
+    /// kept in `vram_free` (dropped, i.e. leaked as before, when the table is full).
+    pub fn free_vram(&mut self, phys: u64, bytes: u64) {
+        let Some(size) = bytes.checked_add(0xfff).map(|b| b & !0xfff) else {
+            return;
+        };
+        if size == 0 || phys < self.vram_floor {
+            return;
+        }
+        let (mut phys, mut size) = (phys, size);
+        // Merge with neighbours already in the table.
+        loop {
+            let mut merged = false;
+            for slot in self.vram_free.iter_mut() {
+                if slot.1 == 0 {
+                    continue;
+                }
+                if slot.0 + slot.1 == phys {
+                    phys = slot.0;
+                    size += slot.1;
+                    *slot = (0, 0);
+                    merged = true;
+                } else if phys + size == slot.0 {
+                    size += slot.1;
+                    *slot = (0, 0);
+                    merged = true;
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+        if phys == self.vram_cursor {
+            self.vram_cursor += size;
+            return;
+        }
+        if let Some(slot) = self.vram_free.iter_mut().find(|s| s.1 == 0) {
+            *slot = (phys, size);
+        }
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
@@ -2125,6 +2196,7 @@ impl LiveEngine {
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.clear_vram_free();
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -3811,6 +3883,7 @@ impl LiveEngine {
                 }
             }
         }
+        self.clear_vram_free();
         // GM20x with maxwell_wpr: allocate below the WPR region and the PMU memory.
         if let Some(ceiling) = crate::maxwell_wpr::vram_ceiling() {
             self.vram_cursor = self.vram_cursor.min(ceiling);
@@ -5473,6 +5546,9 @@ impl Engine for LiveEngine {
         }
     }
 }
+
+/// Freed-block slots of the internal VRAM arena (`LiveEngine::vram_free`).
+pub const VRAM_FREE_SLOTS: usize = 512;
 
 /// Maximum number of concurrently active live GPUs supported by `LiveEnginePool`.
 pub const MAX_LIVE_GPUS: usize = 8;

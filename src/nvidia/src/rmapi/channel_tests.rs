@@ -611,6 +611,7 @@ fn v100() -> Gpu {
     let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
     facts.video = Some(VideoRegion {
+        huge_pages: true,
         base: 0,
         last: 0x7_eef5_ffff,
     });
@@ -4919,6 +4920,7 @@ fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
 fn gv11b() -> Gpu {
     let mut facts = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
     facts.video = Some(VideoRegion {
+        huge_pages: true,
         base: 0,
         last: 0x7_ffff_ffff,
     });

@@ -174,7 +174,11 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
             return;
         }
         if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+                base,
+                last,
+                huge_pages: true,
+            });
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
@@ -1691,6 +1695,16 @@ pub(crate) unsafe fn legacy_vram_alloc_zeroed(gpu_id: u32, bytes: u64) -> Option
     }
 }
 
+/// Maxwell UVM page tables: returns pages from `legacy_vram_alloc_zeroed`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_vram_free(gpu_id: u32, phys: u64, bytes: u64) {
+    unsafe {
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            eng.free_vram(phys, bytes);
+        }
+    }
+}
+
 /// Maxwell UVM page tables: one 64-bit entry written through PRAMIN.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_vram_write64(gpu_id: u32, phys: u64, value: u64) {
@@ -1944,6 +1958,7 @@ pub(crate) unsafe fn activate_runtime(
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: video_last,
+                huge_pages: true,
             });
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
@@ -2258,6 +2273,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: legacy_video_last,
+                huge_pages: matches!(
+                    profile.mmu_version,
+                    nv_rs_core::gpu::legacy_hal::chip::MmuVersion::V2
+                ),
             });
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
@@ -3733,6 +3752,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
         let region = nv_rs_core::rmapi::memory::VideoRegion {
             base: heap_base,
             last: region_last,
+            huge_pages: true,
         };
         let block = &mut *ptr::addr_of_mut!(MODESET_VRAM_BLOCK);
         let mut i = 0usize;

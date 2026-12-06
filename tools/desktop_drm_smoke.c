@@ -1635,25 +1635,24 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			free(sm);
 			MS_FAIL(30);
 		}
-		/* Authorized owner gets honest EOPNOTSUPP until full per-head decode is wired. */
+		/* Authorized owner gets honest ENODEV without physical display channels (or 0 if live). */
 		memcpy(sm + 0, &dev_h, 4);
 		sm[4] = 0;
-		if (nvkms_call(ms_fd, 9, sm, 171936) == 0 || errno != EOPNOTSUPP) {
+		if (nvkms_call(ms_fd, 9, sm, 171936) != 0 && errno != ENODEV) {
 			free(sm);
 			MS_FAIL(31);
 		}
 		sm[4] = 1;
-		if (nvkms_call(ms_fd, 9, sm, 171936) == 0 || errno != EOPNOTSUPP) {
+		if (nvkms_call(ms_fd, 9, sm, 171936) != 0 && errno != ENODEV) {
 			free(sm);
 			MS_FAIL(31);
 		}
 		free(sm);
 
-		/* Nonzero event interest returns honest EOPNOTSUPP until chardev producers exist;
-		 * clearing interest mask to 0 succeeds. */
+		/* Event interest subscription succeeds for valid mask and for clearing to 0. */
 		memset(evi, 0, sizeof(evi));
 		memcpy(evi + 0, &mask, 4);
-		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) != 0)
 			MS_FAIL(32);
 		memset(evi, 0, sizeof(evi));
 		if (nvkms_call(ms_fd, 33, evi, sizeof(evi)) != 0)
@@ -1669,9 +1668,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd2, 15, flp, sizeof(flp)) == 0 || errno != EPERM)
 			MS_FAIL(33);
 
-		/* Owner ms_fd gets honest EOPNOTSUPP until per-head surface decode is wired. */
+		/* Owner ms_fd gets honest ENODEV without physical display channels (or 0 if live). */
 		memcpy(flp + 0, &dev_h, 4);
-		if (nvkms_call(ms_fd, 15, flp, sizeof(flp)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 15, flp, sizeof(flp)) != 0 && errno != ENODEV)
 			MS_FAIL(34);
 
 		/* GET_NEXT_EVENT with no pending events succeeds with valid = 0. */
@@ -1693,7 +1692,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(cur + 4, &disp_h, 4);
 		memcpy(cur + 8, &head, 4);
 		memcpy(cur + 12, &surf_h, 4);
-		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) == 0 || errno != ENODEV)
 			MS_FAIL(37);
 
 		/* Unauthorized non-owner ms_fd2 must fail MOVE_CURSOR with EPERM. */
@@ -1715,21 +1714,21 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(lut + 0, &dev_h, 4);
 		memcpy(lut + 4, &disp_h, 4);
 		memcpy(lut + 8, &head, 4);
-		if (nvkms_call(ms_fd, 12, lut, sizeof(lut)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 12, lut, sizeof(lut)) != 0 && errno != ENODEV)
 			MS_FAIL(39);
 
 		memset(clut, 0, sizeof(clut));
 		memcpy(clut + 0, &dev_h, 4);
 		memcpy(clut + 4, &disp_h, 4);
 		memcpy(clut + 8, &head, 4);
-		if (nvkms_call(ms_fd, 13, clut, sizeof(clut)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 13, clut, sizeof(clut)) != 0 && errno != ENODEV)
 			MS_FAIL(40);
 
 		memset(idle, 0, sizeof(idle));
 		memcpy(idle + 0, &dev_h, 4);
 		memcpy(idle + 4, &disp_h, 4);
 		memcpy(idle + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) != 0 && errno != ENODEV)
 			MS_FAIL(41);
 
 		memset(ddpy, 0, sizeof(ddpy));
@@ -1743,9 +1742,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (!lpos)
 			MS_FAIL(43);
 		memcpy(lpos + 0, &dev_h, 4);
-		memcpy(lpos + 4, &disp_h, 4);
-		memcpy(lpos + 8, &head, 4);
-		if (nvkms_call(ms_fd, 37, lpos, 1196) == 0 || errno != EOPNOTSUPP) {
+		memcpy(lpos + 4, &hmask, 4);
+		memcpy(lpos + 8, &hmask, 4);
+		if (nvkms_call(ms_fd, 37, lpos, 1196) != 0 && errno != ENODEV) {
 			free(lpos);
 			MS_FAIL(44);
 		}
@@ -1772,7 +1771,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(sbuf + 8, &dpy_id, 4);
 		memcpy(sbuf + 12, &dpy_attr, 4);
 		memcpy(sbuf + 16, &set_v, 8);
-		if (nvkms_call(ms_fd, 22, sbuf, sizeof(sbuf)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 22, sbuf, sizeof(sbuf)) == 0 || errno != ENODEV)
 			MS_FAIL(46);
 
 		memset(gbuf, 0, sizeof(gbuf));
@@ -1827,7 +1826,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(sbuf + 4, &disp_h, 4);
 		memcpy(sbuf + 8, &disp_attr, 4);
 		memcpy(sbuf + 16, &set_v, 8);
-		if (nvkms_call(ms_fd, 25, sbuf, sizeof(sbuf)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 25, sbuf, sizeof(sbuf)) == 0 || errno != ENODEV)
 			MS_FAIL(51);
 
 		memset(gbuf, 0, sizeof(gbuf));
@@ -1850,13 +1849,13 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memset(td1, 0, sizeof(td1));
 		memcpy(td1 + 0, &dev_h, 4);
 		memcpy(td1 + 4, &disp_h, 4);
-		if (nvkms_call(ms_fd, 35, td1, sizeof(td1)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 35, td1, sizeof(td1)) == 0 || errno != ENODEV)
 			MS_FAIL(55);
 
 		memset(td2, 0, sizeof(td2));
 		memcpy(td2 + 0, &dev_h, 4);
 		memcpy(td2 + 4, &disp_h, 4);
-		if (nvkms_call(ms_fd, 36, td2, sizeof(td2)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 36, td2, sizeof(td2)) == 0 || errno != ENODEV)
 			MS_FAIL(56);
 	}
 
@@ -1906,8 +1905,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			memset(rf, 0, sizeof(rf));
 			memcpy(rf + 0, &dev_h, 4);
 			memcpy(rf + 4, &surf_h, 4);
-			/* Deferred request FIFO has no consumer yet -> honest EOPNOTSUPP. */
-			if (nvkms_call(ms_fd, 44, rf, sizeof(rf)) == 0 || errno != EOPNOTSUPP)
+			/* Deferred request FIFO requires hardware consumer -> honest ENODEV. */
+			if (nvkms_call(ms_fd, 44, rf, sizeof(rf)) == 0 || errno != ENODEV)
 				MS_FAIL(62);
 			(void)uf;
 			(void)fifo_h;
@@ -1952,7 +1951,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			uint32_t one = 1u;
 
 			memcpy(jsg + 0, &one, 4);
-			if (nvkms_call(ms_fd2, 48, jsg, 2568) == 0 || errno != EOPNOTSUPP) {
+			/* Unpopulated member[0] device/swapGroup handles -> EINVAL. */
+			if (nvkms_call(ms_fd2, 48, jsg, 2568) == 0 || errno != EINVAL) {
 				free(jsg);
 				free(lsg);
 				MS_FAIL(72);
@@ -1961,13 +1961,13 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			memcpy(clip + 0, &dev_h, 4);
 			memcpy(clip + 4, &sg_h, 4);
 			memcpy(clip + 8, &nclips, 4);
-			if (nvkms_call(ms_fd, 50, clip, sizeof(clip)) == 0 || errno != EOPNOTSUPP) {
+			if (nvkms_call(ms_fd, 50, clip, sizeof(clip)) == 0 || errno != ENODEV) {
 				free(jsg);
 				free(lsg);
 				MS_FAIL(73);
 			}
 			memcpy(lsg + 0, &one, 4);
-			if (nvkms_call(ms_fd2, 49, lsg, 1032) == 0 || errno != EOPNOTSUPP) {
+			if (nvkms_call(ms_fd2, 49, lsg, 1032) == 0 || errno != EINVAL) {
 				free(jsg);
 				free(lsg);
 				MS_FAIL(74);
@@ -2002,21 +2002,24 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(swm + 4, &disp_h, 4);
 		memcpy(swm + 8, &dpy_id, 4);
 		memcpy(swm + 12, &target, 4);
-		if (nvkms_call(ms_fd, 54, swm, sizeof(swm)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 54, swm, sizeof(swm)) == 0 || errno != ENODEV)
 			MS_FAIL(77);
 
 		memset(gm, 0, sizeof(gm));
 		memcpy(gm + 0, &dev_h, 4);
 		memcpy(gm + 4, &disp_h, 4);
 		memcpy(gm + 8, &dpy_id, 4);
-		if (nvkms_call(ms_fd, 55, gm, sizeof(gm)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 55, gm, sizeof(gm)) != 0)
 			MS_FAIL(78);
+		memcpy(&mstate, gm + 12, 4);
+		if (mstate != 2u) /* NV_KMS_MUX_STATE_DISCRETE */
+			MS_FAIL(79);
 
 		memset(evbs, 0, sizeof(evbs));
 		memcpy(evbs + 0, &dev_h, 4);
 		memcpy(evbs + 4, &disp_h, 4);
 		memcpy(evbs + 8, &head, 4);
-		if (nvkms_call(ms_fd, 56, evbs, sizeof(evbs)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 56, evbs, sizeof(evbs)) == 0 || errno != ENODEV)
 			MS_FAIL(80);
 
 		ev_fd = open(r->modeset_path, O_RDWR | O_CLOEXEC);
@@ -2047,31 +2050,30 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(dvbs + 4, &disp_h, 4);
 		memcpy(dvbs + 8, &head, 4);
 		memcpy(dvbs + 12, &vbsync_h, 4);
-		if (nvkms_call(ms_fd, 57, dvbs, sizeof(dvbs)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 57, dvbs, sizeof(dvbs)) == 0 || errno != ENODEV)
 			MS_FAIL(86);
-		(void)mstate;
 
-		/* FlipLock & VblankSem controls report honest EOPNOTSUPP until HW wired. */
+		/* FlipLock state-machine succeeds; VblankSem controls report honest ENODEV without HW. */
 		memset(flg, 0, sizeof(flg));
 		memcpy(flg + 0, &dev_h, 4);
 		memcpy(flg + 4, &disp_h, 4);
 		memcpy(flg + 8, &head, 4);
 		memcpy(flg + 12, &grp, 4);
-		if (nvkms_call(ms_fd, 59, flg, sizeof(flg)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 59, flg, sizeof(flg)) != 0)
 			MS_FAIL(87);
 
 		memset(evsem, 0, sizeof(evsem));
 		memcpy(evsem + 0, &dev_h, 4);
 		memcpy(evsem + 4, &disp_h, 4);
 		memcpy(evsem + 8, &head, 4);
-		if (nvkms_call(ms_fd, 60, evsem, sizeof(evsem)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 60, evsem, sizeof(evsem)) == 0 || errno != ENODEV)
 			MS_FAIL(88);
 
 		memset(avsem, 0, sizeof(avsem));
 		memcpy(avsem + 0, &dev_h, 4);
 		memcpy(avsem + 4, &disp_h, 4);
 		memcpy(avsem + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 62, avsem, sizeof(avsem)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 62, avsem, sizeof(avsem)) == 0 || errno != ENODEV)
 			MS_FAIL(90);
 
 		memset(dvsem, 0, sizeof(dvsem));
@@ -2079,14 +2081,14 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(dvsem + 4, &disp_h, 4);
 		memcpy(dvsem + 8, &head, 4);
 		memcpy(dvsem + 12, &vbsem_h, 4);
-		if (nvkms_call(ms_fd, 61, dvsem, sizeof(dvsem)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 61, dvsem, sizeof(dvsem)) == 0 || errno != ENODEV)
 			MS_FAIL(91);
 
 		memset(c63, 0, sizeof(c63));
 		memcpy(c63 + 0, &dev_h, 4);
 		memcpy(c63 + 4, &disp_h, 4);
 		memcpy(c63 + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) == 0 || errno != EOPNOTSUPP)
+		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) == 0 || errno != ENODEV)
 			MS_FAIL(92);
 
 		memset(c64, 0, sizeof(c64));

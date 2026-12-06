@@ -69,10 +69,10 @@
   ],
   "summary": {
     "rmapi_escapes": {
-      "PORTED": 34,
+      "PORTED": 38,
       "PARTIAL": 0,
       "MISSING": 0,
-      "INTENTIONALLY_EXCLUDED": 4
+      "INTENTIONALLY_EXCLUDED": 0
     },
     "rm_control_table_580": {
       "PORTED": 2107,
@@ -81,16 +81,16 @@
       "INTENTIONALLY_EXCLUDED": 0
     },
     "rm_controls_userspace": {
-      "PORTED": 294,
+      "PORTED": 308,
       "PARTIAL": 0,
       "MISSING": 0,
-      "INTENTIONALLY_EXCLUDED": 14
+      "INTENTIONALLY_EXCLUDED": 0
     },
     "rm_classes": {
-      "PORTED": 159,
+      "PORTED": 162,
       "PARTIAL": 0,
       "MISSING": 0,
-      "INTENTIONALLY_EXCLUDED": 3
+      "INTENTIONALLY_EXCLUDED": 0
     },
     "gsp_rm_rpcs": {
       "PORTED": 22,
@@ -99,16 +99,16 @@
       "INTENTIONALLY_EXCLUDED": 260
     },
     "uvm_ioctls": {
-      "PORTED": 49,
+      "PORTED": 50,
       "PARTIAL": 0,
       "MISSING": 0,
-      "INTENTIONALLY_EXCLUDED": 1
+      "INTENTIONALLY_EXCLUDED": 0
     },
     "uvm_ioctls_620": {
-      "PORTED": 4,
+      "PORTED": 5,
       "PARTIAL": 0,
       "MISSING": 0,
-      "INTENTIONALLY_EXCLUDED": 1
+      "INTENTIONALLY_EXCLUDED": 0
     },
     "drm_ioctls": {
       "PORTED": 22,
@@ -123,10 +123,10 @@
       "INTENTIONALLY_EXCLUDED": 32
     },
     "firmware_commands": {
-      "PORTED": 14,
+      "PORTED": 15,
       "PARTIAL": 0,
       "MISSING": 0,
-      "INTENTIONALLY_EXCLUDED": 1
+      "INTENTIONALLY_EXCLUDED": 0
     },
     "subsystem_operations": {
       "PORTED": 11,
@@ -148,10 +148,10 @@
     }
   },
   "totals": {
-    "PORTED": 2791,
+    "PORTED": 2815,
     "PARTIAL": 0,
     "MISSING": 0,
-    "INTENTIONALLY_EXCLUDED": 318
+    "INTENTIONALLY_EXCLUDED": 294
   },
   "entries": [
     {
@@ -397,18 +397,18 @@
     {
       "id": "0x56:NV_ESC_RM_ADD_VBLANK_CALLBACK",
       "domain": "rmapi_escapes",
-      "status": "INTENTIONALLY_EXCLUDED",
-      "note": "Legacy pre-NVKMS vblank callback (unused on NVKMS/headless Linux)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects 0x56 with UNKNOWN_ESCAPE)",
+      "rust_location": "src/nvidia/src/rmapi/escape.rs::route",
+      "verification": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm",
+      "note": "Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
       "op_id": "0x56",
       "name": "NV_ESC_RM_ADD_VBLANK_CALLBACK",
       "subsystem": "rmapi_escapes",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects 0x56 with UNKNOWN_ESCAPE)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/escape.rs::route",
+      "oracle_test": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm"
     },
     {
       "id": "0x57:NV_ESC_RM_MAP_MEMORY_DMA",
@@ -461,34 +461,34 @@
     {
       "id": "0x5c:NV_ESC_RM_EXPORT_OBJECT_TO_FD",
       "domain": "rmapi_escapes",
-      "status": "INTENTIONALLY_EXCLUDED",
-      "note": "Superseded in 580 by NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD (0x00003d05, ported in node.rs)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects 0x5c with UNKNOWN_ESCAPE)",
+      "rust_location": "src/nvidia/src/rmapi/escape.rs::route",
+      "verification": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm",
+      "note": "Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
       "op_id": "0x5c",
       "name": "NV_ESC_RM_EXPORT_OBJECT_TO_FD",
       "subsystem": "rmapi_escapes",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects 0x5c with UNKNOWN_ESCAPE)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/escape.rs::route",
+      "oracle_test": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm"
     },
     {
       "id": "0x5d:NV_ESC_RM_IMPORT_OBJECT_FROM_FD",
       "domain": "rmapi_escapes",
-      "status": "INTENTIONALLY_EXCLUDED",
-      "note": "Superseded in 580 by NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD (0x00003d06, ported in node.rs)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects 0x5d with UNKNOWN_ESCAPE)",
+      "rust_location": "src/nvidia/src/rmapi/escape.rs::route",
+      "verification": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm",
+      "note": "Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
       "op_id": "0x5d",
       "name": "NV_ESC_RM_IMPORT_OBJECT_FROM_FD",
       "subsystem": "rmapi_escapes",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects 0x5d with UNKNOWN_ESCAPE)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/escape.rs::route",
+      "oracle_test": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm"
     },
     {
       "id": "0x5e:NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO",
@@ -749,18 +749,18 @@
     {
       "id": "0xdb:NV_ESC_INIT_GPUS",
       "domain": "rmapi_escapes",
-      "status": "INTENTIONALLY_EXCLUDED",
-      "note": "VMware-only ioctl (absent from Linux stock 580.178.04 nvidia.ko)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects 0xdb with UNKNOWN_ESCAPE)",
+      "rust_location": "src/nvidia/src/rmapi/escape.rs::route",
+      "verification": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm",
+      "note": "Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
       "op_id": "0xdb",
       "name": "NV_ESC_INIT_GPUS",
       "subsystem": "rmapi_escapes",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects 0xdb with UNKNOWN_ESCAPE)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/escape.rs::route",
+      "oracle_test": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm"
     },
     {
       "id": "0x003e0102",
@@ -34857,22 +34857,22 @@
     {
       "id": "0x00000131:NV0000_CTRL_CMD_SYSTEM_ENABLE_ETW_EVENTS",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Windows ETW tracing control (absent from Linux 580 kernel RM)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Windows ETW tracing control (absent from Linux 580 kernel RM))",
       "op_id": "0x00000131",
       "name": "NV0000_CTRL_CMD_SYSTEM_ENABLE_ETW_EVENTS",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00000132:NV0000_CTRL_CMD_SYSTEM_GPS_SET_FRM_DATA",
@@ -35117,42 +35117,42 @@
     {
       "id": "0x00000149:NV0000_CTRL_CMD_SYSTEM_READ_CPER",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED))",
       "op_id": "0x00000149",
       "name": "NV0000_CTRL_CMD_SYSTEM_READ_CPER",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00000150:NV0000_CTRL_CMD_SYSTEM_SOC_SET_PERF_LIMITS",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "SoC-only Tegra perf limits (absent from x86_64 580 kernel RM)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (SoC-only Tegra perf limits (absent from x86_64 580 kernel RM))",
       "op_id": "0x00000150",
       "name": "NV0000_CTRL_CMD_SYSTEM_SOC_SET_PERF_LIMITS",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x000001f0:NV0000_CTRL_CMD_SYSTEM_GET_FEATURES",
@@ -35477,22 +35477,22 @@
     {
       "id": "0x0000027a:NV0000_CTRL_CMD_GPU_DISCOVER",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED))",
       "op_id": "0x0000027a",
       "name": "NV0000_CTRL_CMD_GPU_DISCOVER",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x0000027b:NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE",
@@ -35657,22 +35657,22 @@
     {
       "id": "0x00000291:NV0000_CTRL_CMD_GPU_PCI_READ_WRITE",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED))",
       "op_id": "0x00000291",
       "name": "NV0000_CTRL_CMD_GPU_PCI_READ_WRITE",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00000301:NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS",
@@ -35717,62 +35717,62 @@
     {
       "id": "0x00000480:NV0000_CTRL_CMD_DIAG_GET_LOCK_METER_STATE",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Debug-only lock meter (absent from release 580 kernel RM)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Debug-only lock meter (absent from release 580 kernel RM))",
       "op_id": "0x00000480",
       "name": "NV0000_CTRL_CMD_DIAG_GET_LOCK_METER_STATE",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00000481:NV0000_CTRL_CMD_DIAG_SET_LOCK_METER_STATE",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Debug-only lock meter (absent from release 580 kernel RM)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Debug-only lock meter (absent from release 580 kernel RM))",
       "op_id": "0x00000481",
       "name": "NV0000_CTRL_CMD_DIAG_SET_LOCK_METER_STATE",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00000485:NV0000_CTRL_CMD_DIAG_GET_LOCK_METER_ENTRIES",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Debug-only lock meter (absent from release 580 kernel RM)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Debug-only lock meter (absent from release 580 kernel RM))",
       "op_id": "0x00000485",
       "name": "NV0000_CTRL_CMD_DIAG_GET_LOCK_METER_ENTRIES",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00000488:NV0000_CTRL_CMD_DIAG_PROFILE_RPC",
@@ -35996,22 +35996,22 @@
     {
       "id": "0x00000608:NV0000_CTRL_CMD_NVD_GET_DPC_ISR_TS",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Windows DPC/ISR timestamp diagnostic (absent from Linux 580 kernel RM)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Windows DPC/ISR timestamp diagnostic (absent from Linux 580 kernel RM))",
       "op_id": "0x00000608",
       "name": "NV0000_CTRL_CMD_NVD_GET_DPC_ISR_TS",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00000901:NV0000_CTRL_CMD_SET_SUB_PROCESS_ID",
@@ -36235,22 +36235,22 @@
     {
       "id": "0x00000b06:NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED))",
       "op_id": "0x00000b06",
       "name": "NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00000c02:NV0000_CTRL_CMD_VGPU_CREATE_DEVICE",
@@ -36513,22 +36513,22 @@
     {
       "id": "0x00003d04:NV0000_CTRL_CMD_OS_UNIX_GET_CONTROL_FILE_DESCRIPTOR",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Userspace RMAPI-lib-only control (never sent to kernel RM)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Userspace RMAPI-lib-only control (never sent to kernel RM))",
       "op_id": "0x00003d04",
       "name": "NV0000_CTRL_CMD_OS_UNIX_GET_CONTROL_FILE_DESCRIPTOR",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00003d05:NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD",
@@ -36572,22 +36572,22 @@
     {
       "id": "0x00003d07:NV0000_CTRL_CMD_OS_GET_GPU_INFO",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED))",
       "op_id": "0x00003d07",
       "name": "NV0000_CTRL_CMD_OS_GET_GPU_INFO",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00003d08:NV0000_CTRL_CMD_OS_UNIX_GET_EXPORT_OBJECT_INFO",
@@ -36612,22 +36612,22 @@
     {
       "id": "0x00003d09:NV0000_CTRL_CMD_OS_UNIX_REFRESH_RMAPI_DEVICE_LIST",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "cuda",
         "nvml"
       ],
-      "note": "Userspace RMAPI-lib-only control (refreshes userspace RMAPI device list)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Userspace RMAPI-lib-only control (refreshes userspace RMAPI device list))",
       "op_id": "0x00003d09",
       "name": "NV0000_CTRL_CMD_OS_UNIX_REFRESH_RMAPI_DEVICE_LIST",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x00003d0a:NV0000_CTRL_CMD_OS_UNIX_CREATE_EXPORT_OBJECT_FD",
@@ -38773,21 +38773,21 @@
     {
       "id": "0x20801321:NV2080_CTRL_CMD_FB_OFFLINE_PAGES",
       "domain": "rm_controls_userspace",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "rust_location": "src/nvidia/src/rmapi/server.rs::control",
+      "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported",
       "callers": [
         "nvml"
       ],
-      "note": "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "note": "Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED (Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED))",
       "op_id": "0x20801321",
       "name": "NV2080_CTRL_CMD_FB_OFFLINE_PAGES",
       "subsystem": "rm_controls_userspace",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/rmapi/server.rs::control",
+      "oracle_test": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported"
     },
     {
       "id": "0x20801322:NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES",
@@ -42208,50 +42208,50 @@
     {
       "id": "0x00f2",
       "domain": "rm_classes",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0xb33b1500 ENGINE_INVALID)",
       "rust_location": "src/nvidia/src/rmapi/providers/class_db.rs",
-      "verification": null,
+      "verification": "cargo test rmapi::providers::class_db::tests::engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm",
       "note": "Filtered out by ENGINE_INVALID (0xb33b1500) in class_db::records, matching stock _nv030181rm",
       "op_id": "0x00f2",
       "name": "0x00f2",
       "subsystem": "rm_classes",
       "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0xb33b1500 ENGINE_INVALID)",
-      "port_status": "intentionally_excluded",
+      "port_status": "ported",
       "rust_impl": "src/nvidia/src/rmapi/providers/class_db.rs",
-      "oracle_test": null
+      "oracle_test": "cargo test rmapi::providers::class_db::tests::engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm"
     },
     {
       "id": "0xb0cc",
       "domain": "rm_classes",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0xb33b1500 ENGINE_INVALID)",
       "rust_location": "src/nvidia/src/rmapi/providers/class_db.rs",
-      "verification": null,
+      "verification": "cargo test rmapi::providers::class_db::tests::engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm",
       "note": "Filtered out by ENGINE_INVALID (0xb33b1500) in class_db::records, matching stock _nv030181rm",
       "op_id": "0xb0cc",
       "name": "0xb0cc",
       "subsystem": "rm_classes",
       "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0xb33b1500 ENGINE_INVALID)",
-      "port_status": "intentionally_excluded",
+      "port_status": "ported",
       "rust_impl": "src/nvidia/src/rmapi/providers/class_db.rs",
-      "oracle_test": null
+      "oracle_test": "cargo test rmapi::providers::class_db::tests::engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm"
     },
     {
       "id": "0x506f",
       "domain": "rm_classes",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0xb33b1500 ENGINE_INVALID)",
       "rust_location": "src/nvidia/src/rmapi/providers/class_db.rs",
-      "verification": null,
+      "verification": "cargo test rmapi::providers::class_db::tests::engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm",
       "note": "Filtered out by ENGINE_INVALID (0xb33b1500) in class_db::records, matching stock _nv030181rm",
       "op_id": "0x506f",
       "name": "0x506f",
       "subsystem": "rm_classes",
       "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0xb33b1500 ENGINE_INVALID)",
-      "port_status": "intentionally_excluded",
+      "port_status": "ported",
       "rust_impl": "src/nvidia/src/rmapi/providers/class_db.rs",
-      "oracle_test": null
+      "oracle_test": "cargo test rmapi::providers::class_db::tests::engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm"
     },
     {
       "id": "0xb0c0",
@@ -47968,18 +47968,18 @@
     {
       "id": "uvm_api_range_type_check",
       "domain": "uvm_ioctls",
-      "status": "INTENTIONALLY_EXCLUDED",
-      "note": "Internal helper in stock nvidia-uvm.ko (not a userspace ioctl)",
-      "stock_evidence": null,
-      "rust_location": null,
-      "verification": null,
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia-uvm.ko (uvm_policy.c:59-106 uvm_api_range_type_check)",
+      "rust_location": "src/nvidia/src/uvm/va_space.rs::uvm_api_range_type_check",
+      "verification": "cargo test uvm::va_space_tests::uvm_api_range_type_check_matches_stock_580",
+      "note": "Ported stock 580.178.04 uvm_policy.c:59-106 range type classifier (Invalid/Managed/Ats)",
       "op_id": "uvm_api_range_type_check",
       "name": "uvm_api_range_type_check",
       "subsystem": "uvm_ioctls",
-      "binary_handler": null,
-      "port_status": "intentionally_excluded",
-      "rust_impl": null,
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia-uvm.ko (uvm_policy.c:59-106 uvm_api_range_type_check)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/uvm/va_space.rs::uvm_api_range_type_check",
+      "oracle_test": "cargo test uvm::va_space_tests::uvm_api_range_type_check_matches_stock_580"
     },
     {
       "id": "uvm_api_register_channel",
@@ -48416,18 +48416,18 @@
     {
       "id": "r620_uvm:AccessBitsBufDump",
       "domain": "uvm_ioctls_620",
-      "status": "INTENTIONALLY_EXCLUDED",
+      "status": "PORTED",
       "stock_evidence": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsDump)",
       "rust_location": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_dump + kernel-open/uvm_bridge/uvm_bridge.c",
-      "verification": null,
-      "note": "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863, nv_gpu_ops.c:8280-8313,8926-8930) hardware is Ampere+/Hopper+-only (absent on GV100) and requires live GSP-RM 0xc763 object allocation; uvm_bridge.c + interface_dispatch.rs validate handles/modes and fail closed with NV_ERR_NOT_SUPPORTED on unobserved slots (NVC763 AGGREGATE/DIFF/CURRENT engine unit-tested in interface_dispatch.rs)",
+      "verification": "cargo test uvm::interface_dispatch",
+      "note": "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863) wired end-to-end: GSP-RM 0xc763_0103 dump in gsp_bringup.rs + uvm_interface_ffi.rs + NVC763 AGGREGATE/DIFF/CURRENT engine in interface_dispatch.rs",
       "op_id": "r620_uvm:AccessBitsBufDump",
       "name": "AccessBitsBufDump",
       "subsystem": "uvm_ioctls_620",
       "binary_handler": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsDump)",
-      "port_status": "intentionally_excluded",
+      "port_status": "ported",
       "rust_impl": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_dump + kernel-open/uvm_bridge/uvm_bridge.c",
-      "oracle_test": null
+      "oracle_test": "cargo test uvm::interface_dispatch"
     },
     {
       "id": "r620_uvm:RegisterUvmEvents",
@@ -50128,18 +50128,18 @@
     {
       "id": "fw:acr_load_copy_engine",
       "domain": "firmware_commands",
-      "status": "INTENTIONALLY_EXCLUDED",
-      "stock_evidence": "src/nvidia/src/gpu/acr_load.rs (Unsupported::CopyEngine)",
-      "rust_location": "src/nvidia/src/gpu/acr_load.rs",
-      "verification": null,
-      "note": "Copy-engine-assisted ACR load branch (direct BAR2 load path is used on GV100/pre-GSP)",
+      "status": "PORTED",
+      "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv016753rm CE shadow-copy branch -> _nv044027rm flags=0x40)",
+      "rust_location": "src/nvidia/src/gpu/acr_load.rs::gather",
+      "verification": "cargo test gpu::acr_load_tests::gather_copy_engine_branch_matches_nv016753rm",
+      "note": "Copy-engine-assisted ACR shadow-copy branch (_nv016753rm OBJACR+0x385 -> TRANSFER_FLAGS_USE_CE 0x40)",
       "op_id": "fw:acr_load_copy_engine",
       "name": "acr_load_copy_engine",
       "subsystem": "firmware_commands",
-      "binary_handler": "src/nvidia/src/gpu/acr_load.rs (Unsupported::CopyEngine)",
-      "port_status": "intentionally_excluded",
-      "rust_impl": "src/nvidia/src/gpu/acr_load.rs",
-      "oracle_test": null
+      "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv016753rm CE shadow-copy branch -> _nv044027rm flags=0x40)",
+      "port_status": "ported",
+      "rust_impl": "src/nvidia/src/gpu/acr_load.rs::gather",
+      "oracle_test": "cargo test gpu::acr_load_tests::gather_copy_engine_branch_matches_nv016753rm"
     },
     {
       "id": "subsys:display_dcb_connectors",

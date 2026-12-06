@@ -3068,37 +3068,50 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
         if handle_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
-        let _guard = LockGuard::acquire();
-        let iface = iface_mut();
-        match iface.access_bits_buf_alloc(device) {
-            Ok(h) => {
-                *handle_out = h;
-                if !dirty_out.is_null() || !granularity_out.is_null() || !enabled_mask_out.is_null()
-                {
-                    let mut dirty = false;
-                    let mut gran = 0u32;
-                    if !enabled_mask_out.is_null() {
-                        let mask_ref =
-                            &mut *(enabled_mask_out as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]);
-                        let _ = iface.access_bits_buf_get_info(
-                            device,
-                            h,
-                            &mut dirty,
-                            &mut gran,
-                            mask_ref,
-                        );
-                    }
-                    if !dirty_out.is_null() {
-                        *dirty_out = u8::from(dirty);
-                    }
-                    if !granularity_out.is_null() {
-                        *granularity_out = gran;
-                    }
+        let (h, gpu_id) = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            let h = match iface.access_bits_buf_alloc(device) {
+                Ok(h) => h,
+                Err(st) => return st.0,
+            };
+            let gpu_id = iface.device_hw_ids(device).map(|(id, _)| id).unwrap_or(0);
+            *handle_out = h;
+            if !dirty_out.is_null() || !granularity_out.is_null() || !enabled_mask_out.is_null() {
+                let mut dirty = false;
+                let mut gran = 0u32;
+                if !enabled_mask_out.is_null() {
+                    let mask_ref = &mut *(enabled_mask_out
+                        as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]);
+                    let _ = iface.access_bits_buf_get_info(
+                        device,
+                        h,
+                        &mut dirty,
+                        &mut gran,
+                        mask_ref,
+                    );
                 }
-                NvStatus::OK.0
+                if !dirty_out.is_null() {
+                    *dirty_out = u8::from(dirty);
+                }
+                if !granularity_out.is_null() {
+                    *granularity_out = gran;
+                }
             }
-            Err(st) => st.0,
+            (h, gpu_id)
+        };
+        // LockGuard dropped before acquiring nv_rs_rmapi_node_lock inside gsp_bringup.
+        if gpu_id != 0 && crate::gsp_bringup::has_session_for(gpu_id) {
+            if let Err(st) = crate::gsp_bringup::access_bits_buf_alloc(gpu_id, h as u32) {
+                if st != NvStatus::NOT_SUPPORTED {
+                    let _guard = LockGuard::acquire();
+                    let _ = iface_mut().access_bits_buf_free(device, h);
+                    *handle_out = 0;
+                    return st.0;
+                }
+            }
         }
+        NvStatus::OK.0
     }
 }
 
@@ -3106,8 +3119,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handle: u64) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
-        iface_mut().access_bits_buf_free(device, handle).0
+        let (st, gpu_id) = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            let gpu_id = iface.device_hw_ids(device).map(|(id, _)| id).unwrap_or(0);
+            let st = iface.access_bits_buf_free(device, handle);
+            (st, gpu_id)
+        };
+        if st == NvStatus::OK && gpu_id != 0 && crate::gsp_bringup::has_session_for(gpu_id) {
+            let _ = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle as u32);
+        }
+        st.0
     }
 }
 
@@ -3121,7 +3143,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
     count_out: *mut u32,
 ) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
         let out_opt = if current_bits_out.is_null() {
             None
         } else {
@@ -3130,14 +3151,45 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
                     as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
             )
         };
-        match iface_mut().access_bits_buf_dump(device, handle, mode, out_opt) {
-            Ok(n) => {
-                if !count_out.is_null() {
-                    *count_out = n;
-                }
-                NvStatus::OK.0
+        let gpu_id_opt = {
+            let _guard = LockGuard::acquire();
+            let iface = iface_mut();
+            if handle == 0
+                || mode > nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_DUMP_MODE_CURRENT
+            {
+                return NvStatus::INVALID_ARGUMENT.0;
             }
-            Err(st) => st.0,
+            let chk = iface.access_bits_buf_has_slot(device, handle);
+            if chk != NvStatus::OK {
+                return chk.0;
+            }
+            let gpu_id = iface.device_hw_ids(device).map(|(id, _)| id).unwrap_or(0);
+            if gpu_id != 0 && crate::gsp_bringup::has_session_for(gpu_id) {
+                Some(gpu_id)
+            } else {
+                match iface.access_bits_buf_dump(device, handle, mode, out_opt) {
+                    Ok(n) => {
+                        if !count_out.is_null() {
+                            *count_out = n;
+                        }
+                        return NvStatus::OK.0;
+                    }
+                    Err(st) => return st.0,
+                }
+            }
+        };
+        if let Some(gpu_id) = gpu_id_opt {
+            match crate::gsp_bringup::access_bits_buf_dump(gpu_id, handle as u32, mode, out_opt) {
+                Ok(n) => {
+                    if !count_out.is_null() {
+                        *count_out = n;
+                    }
+                    NvStatus::OK.0
+                }
+                Err(st) => st.0,
+            }
+        } else {
+            NvStatus::NOT_SUPPORTED.0
         }
     }
 }

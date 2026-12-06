@@ -4683,3 +4683,82 @@ fn ranges_stay_sorted_through_a_managed_split_and_vma_close() {
         [(0x3000_0000, 0x3000_0fff), (0x4010_0000, 0x4010_0fff)]
     );
 }
+
+#[test]
+fn uvm_api_range_type_check_matches_stock_580() {
+    let (mut file, mut mock) = ready();
+    // Misaligned / empty / overflow -> Invalid.
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .uvm_api_range_type_check(0x1000_0001, 0x1000, false),
+        ApiRangeType::Invalid
+    );
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .uvm_api_range_type_check(0x1000_0000, 0, false),
+        ApiRangeType::Invalid
+    );
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .uvm_api_range_type_check(u64::MAX - 0xfff, 0x2000, false),
+        ApiRangeType::Invalid
+    );
+
+    // Unmapped span: Invalid without ATS, Ats when ats_enabled=true.
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .uvm_api_range_type_check(0x5000_0000, 0x2000, false),
+        ApiRangeType::Invalid
+    );
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .uvm_api_range_type_check(0x5000_0000, 0x2000, true),
+        ApiRangeType::Ats
+    );
+
+    // Managed range -> Managed.
+    let vma = Vma {
+        start: 0x5000_0000,
+        end: 0x5000_2000,
+        offset: 0x5000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .uvm_api_range_type_check(0x5000_0000, 0x2000, false),
+        ApiRangeType::Managed
+    );
+    // Extending past the managed range into a gap -> Invalid (even with ATS enabled).
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .uvm_api_range_type_check(0x5000_0000, 0x3000, true),
+        ApiRangeType::Invalid
+    );
+
+    // External range -> Invalid (never Managed or Ats).
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x6000_0000,
+            0x2000
+        ),
+        0
+    );
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .uvm_api_range_type_check(0x6000_0000, 0x2000, true),
+        ApiRangeType::Invalid
+    );
+}

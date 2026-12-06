@@ -223,4 +223,20 @@ mod tests {
         }
         assert!(RULES.iter().all(|rule| rule.escape != RM_ALLOC));
     }
+
+    #[test]
+    fn legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm() {
+        // Stock 580.178.04 Linux `_nv000800rm` rejects 0x56 (ADD_VBLANK_CALLBACK),
+        // 0x5c (EXPORT_OBJECT_TO_FD, superseded by 0x00003d05), 0x5d (IMPORT_OBJECT_FROM_FD,
+        // superseded by 0x00003d06), and 0xdb (VMware-only INIT_GPUS) with UNKNOWN_ESCAPE.
+        for esc in [0x56u32, 0x5c, 0x5d, 0xdb] {
+            for control in [false, true] {
+                assert_eq!(
+                    route(esc, 0x20, control, 0),
+                    Route::Fail(status::UNKNOWN_ESCAPE),
+                    "escape {esc:#x} (control={control}) must match stock _nv000800rm"
+                );
+            }
+        }
+    }
 }

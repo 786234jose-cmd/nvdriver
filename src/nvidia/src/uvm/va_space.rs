@@ -525,6 +525,17 @@ pub enum RangeKind {
     },
 }
 
+/// `uvm_api_range_type_t` (`uvm_policy.h` / `uvm_policy.c:59-106`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiRangeType {
+    /// Range is misaligned, overflows, contains gaps, or overlaps a non-managed UVM range.
+    Invalid,
+    /// Range is completely covered by contiguous `RangeKind::Managed` VA ranges.
+    Managed,
+    /// Valid page-aligned span with no overlapping UVM ranges on an ATS-enabled VA space.
+    Ats,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
     pub start: u64,
@@ -2138,13 +2149,39 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(status::OK)
     }
 
-    /// `uvm_api_range_type_check` (`uvm_policy.c:66-109`): true iff `[base, base + length - 1]`
-    /// is valid, page-aligned, and completely covered by contiguous `RangeKind::Managed` ranges.
-    fn is_managed_range(&self, base: u64, length: u64) -> bool {
+    /// `uvm_api_range_type_check` (`uvm_policy.c:59-106`): classifies `[base, base + length - 1]`
+    /// as `Invalid`, `Managed` (completely covered by contiguous `RangeKind::Managed` ranges),
+    /// or `Ats` (valid page-aligned span with no overlapping UVM VA ranges when ATS is enabled).
+    pub fn uvm_api_range_type_check(
+        &self,
+        base: u64,
+        length: u64,
+        ats_enabled: bool,
+    ) -> ApiRangeType {
         if range_invalid(base, length, 0x1000) {
-            return false;
+            return ApiRangeType::Invalid;
         }
-        self.is_managed_byte_range(base, length)
+        if self.is_managed_byte_range(base, length) {
+            return ApiRangeType::Managed;
+        }
+        let Some(last) = base.checked_add(length - 1) else {
+            return ApiRangeType::Invalid;
+        };
+        let has_overlap = self.ranges[..self.range_count]
+            .iter()
+            .flatten()
+            .any(|r| r.start <= last && base <= r.end);
+        if !has_overlap && ats_enabled {
+            ApiRangeType::Ats
+        } else {
+            ApiRangeType::Invalid
+        }
+    }
+
+    /// True iff `[base, base + length - 1]` is valid, page-aligned, and completely covered
+    /// by contiguous `RangeKind::Managed` ranges.
+    fn is_managed_range(&self, base: u64, length: u64) -> bool {
+        self.uvm_api_range_type_check(base, length, false) == ApiRangeType::Managed
     }
 
     /// True iff `[base, base + length - 1]` (non-empty, no overflow) is completely covered

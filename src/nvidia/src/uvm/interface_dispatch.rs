@@ -2380,6 +2380,25 @@ impl UvmInterfaceRegistry {
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
 
+    /// Validates that `(device, handle)` refers to an active allocated access-bits buffer slot.
+    pub fn access_bits_buf_has_slot(&self, device: u64, handle: u64) -> NvStatus {
+        if handle == 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if let Err(st) = self.device_gpu(device) {
+            return st;
+        }
+        if self
+            .access_bits_bufs
+            .iter()
+            .any(|slot| slot.in_use && slot.handle == handle && slot.device_handle == device)
+        {
+            NvStatus::OK
+        } else {
+            NV_ERR_INVALID_OBJECT_HANDLE
+        }
+    }
+
     /// Reads the allocation metadata (`dirty_bits`, `granularity`, `enabled_mask`) for an
     /// allocated access-bits buffer slot, matching `nvGpuOpsAccessBitsBufAlloc` output fields.
     pub fn access_bits_buf_get_info(

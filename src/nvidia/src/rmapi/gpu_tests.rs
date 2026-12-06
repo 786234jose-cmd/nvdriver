@@ -9073,3 +9073,63 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
     }
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
 }
+
+#[test]
+fn userspace_and_non_linux_controls_match_stock_580_not_supported() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, object: u32, cmd: u32| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&object.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut empty = std::vec![];
+        let (rc, top) = escape_call(node, &call, &req, &mut empty);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // Stock 580.178.04 Linux nv-kernel.o_binary does not export these 14
+    // Windows/SoC/debug/userspace-only controls and returns NOT_SUPPORTED (0x56).
+    let root_cmds = [
+        0x0000_0131u32,
+        0x0000_0149,
+        0x0000_0150,
+        0x0000_027a,
+        0x0000_0291,
+        0x0000_0480,
+        0x0000_0481,
+        0x0000_0485,
+        0x0000_0608,
+        0x0000_0b06,
+        0x0000_3d04,
+        0x0000_3d07,
+        0x0000_3d09,
+    ];
+    for cmd in root_cmds {
+        assert_eq!(
+            run_ctrl(&mut node, client, cmd),
+            status::NOT_SUPPORTED.0,
+            "root control {cmd:#010x} must return NOT_SUPPORTED like stock 580"
+        );
+    }
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_1321),
+        status::NOT_SUPPORTED.0,
+        "subdevice control 0x20801321 must return NOT_SUPPORTED like stock 580"
+    );
+}

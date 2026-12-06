@@ -85,6 +85,8 @@ pub const SPACE_SYSTEM: u32 = 1;
 pub const SPACE_FRAMEBUFFER: u32 = 2;
 /// Flags of the image writer's mapping (_nv044028rm, _nv044029rm).
 pub const TRANSFER_FLAGS: u32 = 0x16;
+/// `_nv016753rm` CE shadow-copy flag passed to `_nv044027rm` (`memmgrMemCopy`).
+pub const TRANSFER_FLAGS_USE_CE: u32 = 0x40;
 /// Flags of the unmap that removes the mapping (_nv043773rm).
 pub const UNMAP_RELEASE: u32 = 0x10;
 /// Falcon address space of _nv028420rm: class 0x90f1 from 0x1000 to
@@ -283,6 +285,19 @@ pub trait Services: flcn::Io {
     fn pmu_slot_2f8_status(&mut self, status: NvStatus) -> Result<(), NvStatus>;
     /// _nv031156rm(gpu, 0, 0), called by OBJACR+150.
     fn gpu_check(&mut self) -> Result<NvStatus, NvStatus>;
+    /// `_nv016753rm` copy-engine-assisted WPR primary-to-shadow copy (`OBJACR+0x385` /
+    /// `RMAcrUseCeForShadowCopy`): `_nv019039rm` acquire CE context -> `_nv019032rm` setup ->
+    /// `_nv044027rm` `memmgrMemCopy(dst, src, bytes, TRANSFER_FLAGS_USE_CE)` ->
+    /// `_nv019035rm` release CE context.
+    fn copy_region_ce(
+        &mut self,
+        _dst: Self::Descriptor,
+        _src: Self::Descriptor,
+        _bytes: u64,
+        _flags: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::NOT_SUPPORTED)
+    }
 }
 
 /// The one request OBJLSFM registers (_nv016949rm): id 1, the image size,
@@ -707,24 +722,31 @@ fn gather<S: Services>(
         };
         put(descriptor, 0x38, (address >> 8) as u32);
         let bytes = u64::from(regions.bytes);
-        if !io.copy_buffer(bytes)? {
-            return Ok(NO_MEMORY);
-        }
-        let buffer = buffer.get_mut(..bytes as usize).ok_or(Error::Buffer)?;
-        io.gpu_section(true)?;
-        for (index, descriptor) in [primary, shadow].into_iter().enumerate() {
-            if !io.map(descriptor, 0)? {
-                io.gpu_section(false)?;
+        if properties.copy_engine {
+            let ce_status = io.copy_region_ce(shadow, primary, bytes, TRANSFER_FLAGS_USE_CE)?;
+            if ce_status != NvStatus::OK {
+                return Ok(ce_status);
+            }
+        } else {
+            if !io.copy_buffer(bytes)? {
                 return Ok(NO_MEMORY);
             }
-            if index == 0 {
-                io.copy_from(descriptor, 0, buffer)?;
-            } else {
-                io.copy_to(descriptor, 0, buffer)?;
+            let buffer = buffer.get_mut(..bytes as usize).ok_or(Error::Buffer)?;
+            io.gpu_section(true)?;
+            for (index, descriptor) in [primary, shadow].into_iter().enumerate() {
+                if !io.map(descriptor, 0)? {
+                    io.gpu_section(false)?;
+                    return Ok(NO_MEMORY);
+                }
+                if index == 0 {
+                    io.copy_from(descriptor, 0, buffer)?;
+                } else {
+                    io.copy_to(descriptor, 0, buffer)?;
+                }
+                io.unmap(descriptor, UNMAP_RELEASE)?;
             }
-            io.unmap(descriptor, UNMAP_RELEASE)?;
+            io.gpu_section(false)?;
         }
-        io.gpu_section(false)?;
     }
     // OBJACR+368 (_nv016963rm) is a constant zero; _nv016932rm then looks
     // the request with id 1 up.
@@ -1173,9 +1195,6 @@ pub fn run_hs<S: Services>(
     state: &mut Sec2State,
     inputs: &RunInputs,
 ) -> Result<NvStatus, Error> {
-    if inputs.properties.copy_engine {
-        return Err(Error::Unsupported(Unsupported::CopyEngine));
-    }
     let loader = flcn::tagged(pack, BUNDLE_BOOT_LOADER, 0x23)
         .ok_or(Error::Layout)?
         .header

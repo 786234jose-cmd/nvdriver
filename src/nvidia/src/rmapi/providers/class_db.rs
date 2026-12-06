@@ -384,4 +384,27 @@ mod tests {
         assert!(gv100_classes.contains(&0xc3b0));
         assert!(gv100_classes.contains(&0xc3b7));
     }
+
+    #[test]
+    fn engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm() {
+        for cls in [0x00f2u32, 0xb0cc, 0x506f] {
+            assert!(
+                DESCRIPTORS
+                    .iter()
+                    .any(|&(c, e)| c == cls && e == ENGINE_INVALID),
+                "expected {cls:#x} in DESCRIPTORS with ENGINE_INVALID"
+            );
+        }
+        let mut list = [0u8; 800];
+        let count = class_list(Stage::Constructed, 200, &mut list).unwrap();
+        let classes: Vec<u32> = (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        for cls in [0x00f2u32, 0xb0cc, 0x506f] {
+            assert!(
+                !classes.contains(&cls),
+                "stock _nv030181rm excludes ENGINE_INVALID class {cls:#x}"
+            );
+        }
+    }
 }

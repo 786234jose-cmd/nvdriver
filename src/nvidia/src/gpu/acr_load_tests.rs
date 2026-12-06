@@ -40,6 +40,10 @@ pub(crate) struct Model {
     requests: Vec<Option<DescriptorRequest>>,
     /// The status Load logged for the PMU function at +2f8.
     pub(crate) pmu_status: Option<u32>,
+    /// Recorded CE shadow-copy invocations (`_nv016753rm` -> `copy_region_ce`).
+    pub(crate) ce_calls: Vec<(usize, usize, u64, u32)>,
+    /// Optional status override for `copy_region_ce`.
+    pub(crate) ce_status: Option<NvStatus>,
 }
 
 impl Model {
@@ -468,6 +472,16 @@ impl Services for Model {
         let status = self.n("g6");
         self.trace.push(format!("g6:{status:x}"));
         Ok(NvStatus(status))
+    }
+    fn copy_region_ce(
+        &mut self,
+        dst: usize,
+        src: usize,
+        bytes: u64,
+        flags: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        self.ce_calls.push((dst, src, bytes, flags));
+        Ok(self.ce_status.unwrap_or(NvStatus::OK))
     }
 }
 
@@ -1085,4 +1099,35 @@ fn stopping_sec2_clears_its_enable_bit_before_anything_else_is_read() {
     let mut io = model("fail= ia=0 ix=10 ba=0 bx=e", "200=1fec9ff1", "", &[]);
     assert_eq!(stop_sec2(&mut io, &mut falcon, &stop_inputs()), Ok(()));
     assert!(io.trace.iter().all(|event| !event.starts_with("w:")));
+}
+
+#[test]
+fn gather_copy_engine_branch_matches_nv016753rm() {
+    let mut io = Model::default();
+    let regions = traced_regions(&mut io);
+    let props = Properties {
+        copy_engine: true,
+        shadow: true,
+        system_primary: false,
+        backup: false,
+    };
+    let mut desc = [0u8; 0x78];
+    let mut shadow_buf = vec![0u8; 16];
+    let st = gather(&mut io, &regions, props, &mut desc, &mut shadow_buf).unwrap();
+    assert_eq!(st, NvStatus::OK);
+    assert_eq!(
+        io.ce_calls,
+        vec![(
+            regions.shadow.unwrap().0,
+            regions.primary.0,
+            u64::from(regions.bytes),
+            TRANSFER_FLAGS_USE_CE,
+        )]
+    );
+    assert_eq!(u32::from_le_bytes(desc[0x10..0x14].try_into().unwrap()), 1);
+
+    // Error propagation from `_nv044027rm` / CE setup returns the exact status.
+    io.ce_status = Some(NvStatus(0x56));
+    let st_err = gather(&mut io, &regions, props, &mut desc, &mut shadow_buf).unwrap();
+    assert_eq!(st_err, NvStatus(0x56));
 }

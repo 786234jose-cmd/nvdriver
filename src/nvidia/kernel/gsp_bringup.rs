@@ -1424,10 +1424,64 @@ impl GspRpcEngine {
         )?;
         if rx_len >= RM_CONTROL_HEADER_BYTES {
             if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
-                copy_bytes_novec(params, out_params);
+                let n = out_params.len().min(params.len());
+                copy_bytes_novec(&mut params[..n], &out_params[..n]);
             }
         }
         Ok(st)
+    }
+
+    /// `_nv054869rm`: `rpcRmApiControl` (`GSP_RM_CONTROL` `0x4c`) returning `(rm_status, copied_back)`
+    /// so callers can verify that GSP-RM returned the full parameter block before reading output words.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rm_control_with_copyback<H: SequencerHost>(
+        &mut self,
+        host: &mut H,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<(NvStatus, usize), NvStatus> {
+        let total = RM_CONTROL_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > tx_buf.len() || total > rx_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        zero_bytes_novec(&mut tx_buf[..RM_CONTROL_HEADER_BYTES]);
+        wr_u32_le(tx_buf, 0x00, client);
+        wr_u32_le(tx_buf, 0x04, object);
+        wr_u32_le(tx_buf, 0x08, cmd);
+        wr_u32_le(tx_buf, 0x0c, 0);
+        wr_u32_le(tx_buf, 0x10, params.len() as u32);
+        copy_bytes_novec(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
+        let (st, rx_len) = self
+            .rpc_call_with_abi_staged(
+                host,
+                cmdq,
+                msgq,
+                scratch,
+                func::GSP_RM_CONTROL,
+                &tx_buf[..total],
+                rx_buf,
+                total,
+                gsp_abi(),
+            )
+            .map_err(|(s, _)| s)?;
+        let mut copied_back = 0usize;
+        if st == NvStatus::OK && rx_len >= RM_CONTROL_HEADER_BYTES {
+            if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
+                copied_back = out_params.len().min(params.len());
+                copy_bytes_novec(&mut params[..copied_back], &out_params[..copied_back]);
+            }
+        }
+        Ok((st, copied_back))
     }
 
     /// `_nv054869rm`: `rpcRmApiControl` (`GSP_RM_CONTROL` `0x4c`).
@@ -2035,6 +2089,236 @@ pub fn has_active_session(gpu_id: u32) -> bool {
 /// second time for a GPU that already owns one.
 pub fn has_session_for(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
+}
+
+/// R620 `MMU_VIDMEM_ACCESS_BIT_BUFFER` class ID for Ampere/Ada (`0xc763`) and
+/// Hopper/Blackwell/Rubin (`0xc863`). Returns `None` on pre-Ampere architectures.
+#[inline]
+const fn access_bits_buf_class(family: ArchFamily) -> Option<u32> {
+    match family {
+        ArchFamily::Ampere | ArchFamily::Ada => Some(0xc763),
+        ArchFamily::Hopper
+        | ArchFamily::Blackwell1
+        | ArchFamily::Blackwell2
+        | ArchFamily::Rubin => Some(0xc863),
+        _ => None,
+    }
+}
+
+/// `NV_ERR_INVALID_STATE` (`0x40`).
+const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
+
+/// `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` (`ctrlc763.h`): 536-byte parameter block.
+const CMD_NVC763_ACCESS_BIT_DUMP: u32 = 0xc763_0103;
+const NVC763_ACCESS_BIT_DUMP_BYTES: usize = 536;
+
+/// Lock-guarded scratch buffer for `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` so the
+/// kernel call frame stays well under the 1,024-byte stack gate.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+static mut ACCESS_BITS_DUMP_SCRATCH: [u8; NVC763_ACCESS_BIT_DUMP_BYTES] =
+    [0u8; NVC763_ACCESS_BIT_DUMP_BYTES];
+
+/// Allocates a real GSP-RM `0xc763`/`0xc863` `MMU_VIDMEM_ACCESS_BIT_BUFFER` object under
+/// the live GSP session for `gpu_id`. Caller must NOT hold `nv_rs_uvm_lock`.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[inline(never)]
+pub(crate) fn access_bits_buf_alloc(gpu_id: u32, handle: u32) -> Result<(), NvStatus> {
+    let _guard = NodeLockGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(session) = pool.by_gpu_mut(gpu_id) else {
+        return Err(NvStatus::NOT_SUPPORTED);
+    };
+    let Some(class_id) = access_bits_buf_class(session.family) else {
+        return Err(NvStatus::NOT_SUPPORTED);
+    };
+    if session.pci.is_null() || session.workspace.is_null() {
+        return Err(NV_ERR_INVALID_STATE);
+    }
+    let Some(&(client, subdev)) = session.subdevices.iter().find(|&&(c, h)| c != 0 && h != 0)
+    else {
+        return Err(NvStatus::NOT_SUPPORTED);
+    };
+    let queue = match (
+        session.dma.as_mut(),
+        session.cmdq_dma.as_ref(),
+        session.msgq_dma.as_ref(),
+    ) {
+        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
+        _ => None,
+    };
+    let mut host = GspPciHost {
+        pci: session.pci,
+        reg_save_area: [0; 8],
+        queue,
+    };
+    let ws = unsafe { &mut *session.workspace };
+    let st = session.engine.rm_alloc(
+        &mut host,
+        &mut ws.cmdq,
+        &mut ws.msgq,
+        &mut ws.scratch,
+        &mut ws.tx_payload,
+        &mut ws.rx_payload,
+        client,
+        subdev,
+        handle,
+        class_id,
+        &mut [],
+    )?;
+    if st == NvStatus::OK {
+        Ok(())
+    } else {
+        Err(st)
+    }
+}
+
+#[cfg(any(test, nv_rs_edu_guest))]
+pub(crate) fn access_bits_buf_alloc(_gpu_id: u32, _handle: u32) -> Result<(), NvStatus> {
+    Err(NvStatus::NOT_SUPPORTED)
+}
+
+/// Frees a GSP-RM `0xc763`/`0xc863` object previously allocated by [`access_bits_buf_alloc`].
+/// Caller must NOT hold `nv_rs_uvm_lock`.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[inline(never)]
+pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
+    let _guard = NodeLockGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(session) = pool.by_gpu_mut(gpu_id) else {
+        return NvStatus::OK;
+    };
+    if session.pci.is_null() || session.workspace.is_null() {
+        return NvStatus::OK;
+    }
+    let Some(&(client, _)) = session.subdevices.iter().find(|&&(c, h)| c != 0 && h != 0) else {
+        return NvStatus::OK;
+    };
+    let queue = match (
+        session.dma.as_mut(),
+        session.cmdq_dma.as_ref(),
+        session.msgq_dma.as_ref(),
+    ) {
+        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
+        _ => None,
+    };
+    let mut host = GspPciHost {
+        pci: session.pci,
+        reg_save_area: [0; 8],
+        queue,
+    };
+    let ws = unsafe { &mut *session.workspace };
+    match session.engine.rm_free_staged(
+        &mut host,
+        &mut ws.cmdq,
+        &mut ws.msgq,
+        &mut ws.scratch,
+        &mut ws.tx_payload,
+        &mut ws.rx_payload,
+        client,
+        handle,
+    ) {
+        Ok(st) => st,
+        Err((st, _)) => st,
+    }
+}
+
+#[cfg(any(test, nv_rs_edu_guest))]
+pub(crate) fn access_bits_buf_free(_gpu_id: u32, _handle: u32) -> NvStatus {
+    NvStatus::OK
+}
+
+/// Executes `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` (`0xc7630103`) against the live GSP-RM
+/// `0xc763`/`0xc863` object for `gpu_id`, verifying full 536-byte copyback and propagating
+/// GSP-RM errors without double-applying `mode`. Caller must NOT hold `nv_rs_uvm_lock`.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[inline(never)]
+pub(crate) fn access_bits_buf_dump(
+    gpu_id: u32,
+    handle: u32,
+    mode: u32,
+    mut out_bits: Option<&mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]>,
+) -> Result<u32, NvStatus> {
+    let _guard = NodeLockGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(session) = pool.by_gpu_mut(gpu_id) else {
+        return Err(NvStatus::NOT_SUPPORTED);
+    };
+    if access_bits_buf_class(session.family).is_none() {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    if session.pci.is_null() || session.workspace.is_null() {
+        return Err(NV_ERR_INVALID_STATE);
+    }
+    let Some(&(client, _)) = session.subdevices.iter().find(|&&(c, h)| c != 0 && h != 0) else {
+        return Err(NvStatus::NOT_SUPPORTED);
+    };
+    let queue = match (
+        session.dma.as_mut(),
+        session.cmdq_dma.as_ref(),
+        session.msgq_dma.as_ref(),
+    ) {
+        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
+        _ => None,
+    };
+    let mut host = GspPciHost {
+        pci: session.pci,
+        reg_save_area: [0; 8],
+        queue,
+    };
+    let ws = unsafe { &mut *session.workspace };
+    let params = unsafe { &mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH) };
+    zero_bytes_novec(params);
+    wr_u32_le(params, 0x00, mode);
+    let (st, copied_back) = session.engine.rm_control_with_copyback(
+        &mut host,
+        &mut ws.cmdq,
+        &mut ws.msgq,
+        &mut ws.scratch,
+        &mut ws.tx_payload,
+        &mut ws.rx_payload,
+        client,
+        handle,
+        CMD_NVC763_ACCESS_BIT_DUMP,
+        params,
+    )?;
+    if st != NvStatus::OK {
+        return Err(st);
+    }
+    if copied_back < NVC763_ACCESS_BIT_DUMP_BYTES {
+        return Err(NV_ERR_INVALID_STATE);
+    }
+    let mut total_set_bits: u32 = 0;
+    for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
+        let off = 8 + i * 8;
+        let lo = u32::from_le_bytes([
+            params[off],
+            params[off + 1],
+            params[off + 2],
+            params[off + 3],
+        ]);
+        let hi = u32::from_le_bytes([
+            params[off + 4],
+            params[off + 5],
+            params[off + 6],
+            params[off + 7],
+        ]);
+        let word = u64::from(lo) | (u64::from(hi) << 32);
+        if let Some(ref mut out) = out_bits {
+            out[i] = core::hint::black_box(word);
+        }
+        total_set_bits = total_set_bits.saturating_add(word.count_ones());
+    }
+    Ok(total_set_bits)
+}
+
+#[cfg(any(test, nv_rs_edu_guest))]
+pub(crate) fn access_bits_buf_dump(
+    _gpu_id: u32,
+    _handle: u32,
+    _mode: u32,
+    _out_bits: Option<&mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]>,
+) -> Result<u32, NvStatus> {
+    Err(NvStatus::NOT_SUPPORTED)
 }
 
 /// Returns the first `0x2080` subdevice handle tracked on an active legacy GSP session for

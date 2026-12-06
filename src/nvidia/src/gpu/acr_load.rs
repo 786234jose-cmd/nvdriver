@@ -296,7 +296,7 @@ pub trait Services: flcn::Io {
         _bytes: u64,
         _flags: u32,
     ) -> Result<NvStatus, NvStatus> {
-        Ok(NvStatus::NOT_SUPPORTED)
+        Err(NvStatus::NOT_SUPPORTED)
     }
 }
 

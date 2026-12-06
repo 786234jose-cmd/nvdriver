@@ -2380,6 +2380,51 @@ impl UvmInterfaceRegistry {
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
 
+    /// Collects `(gpu_id, handle_u32)` pairs for all active access-bits buffer slots owned by `device`.
+    pub fn collect_access_bits_bufs_for_device(
+        &self,
+        device: u64,
+        out: &mut [core::mem::MaybeUninit<(u32, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
+    ) -> usize {
+        let Some((gpu_id, _)) = self.device_hw_ids(device) else {
+            return 0;
+        };
+        let mut n = 0usize;
+        for slot in self.access_bits_bufs.iter() {
+            if slot.in_use && slot.device_handle == device && n < out.len() {
+                out[n].write((gpu_id, slot.handle as u32));
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Collects `(gpu_id, handle_u32)` pairs for all active access-bits buffer slots owned by `session`.
+    pub fn collect_access_bits_bufs_for_session(
+        &self,
+        session: u64,
+        out: &mut [core::mem::MaybeUninit<(u32, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
+    ) -> usize {
+        let mut n = 0usize;
+        for slot in self.access_bits_bufs.iter() {
+            if !slot.in_use || n >= out.len() {
+                continue;
+            }
+            let dev_in_session = self
+                .devices
+                .iter()
+                .flatten()
+                .any(|d| d.handle == slot.device_handle && d.session_handle == session);
+            if dev_in_session {
+                if let Some((gpu_id, _)) = self.device_hw_ids(slot.device_handle) {
+                    out[n].write((gpu_id, slot.handle as u32));
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// Validates that `(device, handle)` refers to an active allocated access-bits buffer slot.
     pub fn access_bits_buf_has_slot(&self, device: u64, handle: u64) -> NvStatus {
         if handle == 0 {

@@ -1736,6 +1736,10 @@ struct LiveGspSession {
     /// Tracked `(client, 0x2080 subdevice)` allocations forwarded through `forward_escape`.
     #[cfg(not(nv_rs_edu_guest))]
     subdevices: [(u32, u32); 32],
+    /// Tracked `(handle, client)` owners for GSP-RM `0xc763`/`0xc863` access-bit buffers so
+    /// `access_bits_buf_dump` and `access_bits_buf_free` always use the exact allocating client.
+    #[cfg(not(nv_rs_edu_guest))]
+    access_bits_owners: [(u32, u32); 32],
 }
 
 impl LiveGspSession {
@@ -1758,6 +1762,8 @@ impl LiveGspSession {
             bootloader_dma: None,
             #[cfg(not(nv_rs_edu_guest))]
             subdevices: [(0, 0); 32],
+            #[cfg(not(nv_rs_edu_guest))]
+            access_bits_owners: [(0, 0); 32],
         }
     }
 
@@ -2109,20 +2115,36 @@ const fn access_bits_buf_class(family: ArchFamily) -> Option<u32> {
 const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
 
 /// `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` (`ctrlc763.h`): 536-byte parameter block.
+/// Layout: `+0x00 bMetadata (u8 + 3 pad)`, `+0x04 op_enum (u32)`, `+0x08 accessBits[64] (512 B)`,
+/// `+0x208 gpcDisable (u64)`, `+0x210 hubDisable (u32)`, `+0x214 hsceDisable (u16)`, `+0x216 linkDisable (u8)`.
 const CMD_NVC763_ACCESS_BIT_DUMP: u32 = 0xc763_0103;
 const NVC763_ACCESS_BIT_DUMP_BYTES: usize = 536;
+/// `NV_VIDMEM_ACCESS_BIT_ALLOCATION_PARAMS` (`nvos.h:3312-3325`): 528-byte parameter block.
+/// Layout: `+0x00 bDirtyTracking (u8 + 3 pad)`, `+0x04 granularity (u32)`,
+/// `+0x08 accessBitMask[64] (512 B)`, `+0x208 noOfEntries (u32)`, `+0x20c addrSpace (u32)`.
+const NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES: usize = 528;
 
-/// Lock-guarded scratch buffer for `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` so the
-/// kernel call frame stays well under the 1,024-byte stack gate.
+/// Lock-guarded scratch buffer for `NVC763` alloc/dump so the kernel call frame stays
+/// well under the 1,024-byte stack gate.
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 static mut ACCESS_BITS_DUMP_SCRATCH: [u8; NVC763_ACCESS_BIT_DUMP_BYTES] =
     [0u8; NVC763_ACCESS_BIT_DUMP_BYTES];
 
 /// Allocates a real GSP-RM `0xc763`/`0xc863` `MMU_VIDMEM_ACCESS_BIT_BUFFER` object under
-/// the live GSP session for `gpu_id`. Caller must NOT hold `nv_rs_uvm_lock`.
+/// the live GSP session for `gpu_id`, passing `NV_VIDMEM_ACCESS_BIT_ALLOCATION_PARAMS` (528 B)
+/// and returning its `(dirty_tracking, granularity, access_bit_mask)` metadata.
+/// Preserves the allocating `(handle, client)` pair on `LiveGspSession` so subsequent
+/// dumps and frees always use the exact same RM client.
+/// Caller must NOT hold `nv_rs_uvm_lock`.
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 #[inline(never)]
-pub(crate) fn access_bits_buf_alloc(gpu_id: u32, handle: u32) -> Result<(), NvStatus> {
+pub(crate) fn access_bits_buf_alloc(
+    gpu_id: u32,
+    handle: u32,
+    dirty_out: Option<&mut bool>,
+    granularity_out: Option<&mut u32>,
+    mask_out: Option<&mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]>,
+) -> Result<(), NvStatus> {
     let _guard = NodeLockGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
@@ -2138,6 +2160,9 @@ pub(crate) fn access_bits_buf_alloc(gpu_id: u32, handle: u32) -> Result<(), NvSt
     else {
         return Err(NvStatus::NOT_SUPPORTED);
     };
+    let Some(owner_slot) = session.access_bits_owners.iter().position(|&(h, _)| h == 0) else {
+        return Err(NvStatus(0x1a));
+    };
     let queue = match (
         session.dma.as_mut(),
         session.cmdq_dma.as_ref(),
@@ -2152,7 +2177,13 @@ pub(crate) fn access_bits_buf_alloc(gpu_id: u32, handle: u32) -> Result<(), NvSt
         queue,
     };
     let ws = unsafe { &mut *session.workspace };
-    let st = session.engine.rm_alloc(
+    let alloc_params =
+        unsafe { &mut (&mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH))[..NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES] };
+    zero_bytes_novec(alloc_params);
+    // Record owner before RPC so even a timeout leaves a cleanup record if needed;
+    // clear it on definitive pre-publication or RM error.
+    session.access_bits_owners[owner_slot] = (handle, client);
+    let st = match session.engine.rm_alloc(
         &mut host,
         &mut ws.cmdq,
         &mut ws.msgq,
@@ -2163,21 +2194,65 @@ pub(crate) fn access_bits_buf_alloc(gpu_id: u32, handle: u32) -> Result<(), NvSt
         subdev,
         handle,
         class_id,
-        &mut [],
-    )?;
-    if st == NvStatus::OK {
-        Ok(())
-    } else {
-        Err(st)
+        alloc_params,
+    ) {
+        Ok(st) => st,
+        Err(st) => {
+            if st != NvStatus(0x65) {
+                session.access_bits_owners[owner_slot] = (0, 0);
+            }
+            return Err(st);
+        }
+    };
+    if st != NvStatus::OK {
+        session.access_bits_owners[owner_slot] = (0, 0);
+        return Err(st);
     }
+    if let Some(d) = dirty_out {
+        *d = alloc_params[0] != 0;
+    }
+    if let Some(g) = granularity_out {
+        *g = u32::from_le_bytes([
+            alloc_params[4],
+            alloc_params[5],
+            alloc_params[6],
+            alloc_params[7],
+        ]);
+    }
+    if let Some(mask) = mask_out {
+        for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
+            let off = 8 + i * 8;
+            let lo = u32::from_le_bytes([
+                alloc_params[off],
+                alloc_params[off + 1],
+                alloc_params[off + 2],
+                alloc_params[off + 3],
+            ]);
+            let hi = u32::from_le_bytes([
+                alloc_params[off + 4],
+                alloc_params[off + 5],
+                alloc_params[off + 6],
+                alloc_params[off + 7],
+            ]);
+            mask[i] = core::hint::black_box(u64::from(lo) | (u64::from(hi) << 32));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(test, nv_rs_edu_guest))]
-pub(crate) fn access_bits_buf_alloc(_gpu_id: u32, _handle: u32) -> Result<(), NvStatus> {
+pub(crate) fn access_bits_buf_alloc(
+    _gpu_id: u32,
+    _handle: u32,
+    _dirty_out: Option<&mut bool>,
+    _granularity_out: Option<&mut u32>,
+    _mask_out: Option<&mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]>,
+) -> Result<(), NvStatus> {
     Err(NvStatus::NOT_SUPPORTED)
 }
 
-/// Frees a GSP-RM `0xc763`/`0xc863` object previously allocated by [`access_bits_buf_alloc`].
+/// Frees a GSP-RM `0xc763`/`0xc863` object previously allocated by [`access_bits_buf_alloc`],
+/// using the exact RM client recorded at allocation time.
 /// Caller must NOT hold `nv_rs_uvm_lock`.
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 #[inline(never)]
@@ -2190,9 +2265,14 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
     if session.pci.is_null() || session.workspace.is_null() {
         return NvStatus::OK;
     }
-    let Some(&(client, _)) = session.subdevices.iter().find(|&&(c, h)| c != 0 && h != 0) else {
+    let Some(idx) = session
+        .access_bits_owners
+        .iter()
+        .position(|&(h, c)| h == handle && c != 0)
+    else {
         return NvStatus::OK;
     };
+    let client = session.access_bits_owners[idx].1;
     let queue = match (
         session.dma.as_mut(),
         session.cmdq_dma.as_ref(),
@@ -2207,7 +2287,7 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
         queue,
     };
     let ws = unsafe { &mut *session.workspace };
-    match session.engine.rm_free_staged(
+    let st = match session.engine.rm_free_staged(
         &mut host,
         &mut ws.cmdq,
         &mut ws.msgq,
@@ -2219,7 +2299,11 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
     ) {
         Ok(st) => st,
         Err((st, _)) => st,
+    };
+    if st == NvStatus::OK {
+        session.access_bits_owners[idx] = (0, 0);
     }
+    st
 }
 
 #[cfg(any(test, nv_rs_edu_guest))]
@@ -2228,8 +2312,9 @@ pub(crate) fn access_bits_buf_free(_gpu_id: u32, _handle: u32) -> NvStatus {
 }
 
 /// Executes `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` (`0xc7630103`) against the live GSP-RM
-/// `0xc763`/`0xc863` object for `gpu_id`, verifying full 536-byte copyback and propagating
-/// GSP-RM errors without double-applying `mode`. Caller must NOT hold `nv_rs_uvm_lock`.
+/// `0xc763`/`0xc863` object for `gpu_id`, writing `mode` to `op_enum` at `+0x04` (leaving
+/// `+0x00 bMetadata = 0`), verifying full 536-byte copyback, and propagating GSP-RM errors
+/// without double-applying `mode`. Caller must NOT hold `nv_rs_uvm_lock`.
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 #[inline(never)]
 pub(crate) fn access_bits_buf_dump(
@@ -2249,8 +2334,12 @@ pub(crate) fn access_bits_buf_dump(
     if session.pci.is_null() || session.workspace.is_null() {
         return Err(NV_ERR_INVALID_STATE);
     }
-    let Some(&(client, _)) = session.subdevices.iter().find(|&&(c, h)| c != 0 && h != 0) else {
-        return Err(NvStatus::NOT_SUPPORTED);
+    let Some(&(_, client)) = session
+        .access_bits_owners
+        .iter()
+        .find(|&&(h, c)| h == handle && c != 0)
+    else {
+        return Err(NvStatus(0x3a)); // NV_ERR_INVALID_OBJECT_HANDLE
     };
     let queue = match (
         session.dma.as_mut(),
@@ -2268,7 +2357,8 @@ pub(crate) fn access_bits_buf_dump(
     let ws = unsafe { &mut *session.workspace };
     let params = unsafe { &mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH) };
     zero_bytes_novec(params);
-    wr_u32_le(params, 0x00, mode);
+    // `ctrlc763.h`: +0x00 bMetadata (0), +0x04 op_enum (mode).
+    wr_u32_le(params, 0x04, mode);
     let (st, copied_back) = session.engine.rm_control_with_copyback(
         &mut host,
         &mut ws.cmdq,

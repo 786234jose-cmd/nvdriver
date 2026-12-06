@@ -3145,6 +3145,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
                     mask_opt,
                 ) {
                     Ok(()) => {
+                        {
+                            let _guard = LockGuard::acquire();
+                            iface_mut().access_bits_buf_set_gsp_backed(device, h, true);
+                        }
                         if !dirty_out.is_null() {
                             *dirty_out = u8::from(dirty);
                         }
@@ -3169,22 +3173,27 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handle: u64) -> u32 {
     unsafe {
-        let gpu_id_opt = {
+        let (gpu_id_opt, gsp_backed) = {
             let _guard = LockGuard::acquire();
             let iface = iface_mut();
             let chk = iface.access_bits_buf_has_slot(device, handle);
             if chk != NvStatus::OK {
                 return chk.0;
             }
-            iface.device_hw_ids(device).map(|(id, _)| id)
+            (
+                iface.device_hw_ids(device).map(|(id, _)| id),
+                iface.access_bits_buf_is_gsp_backed(device, handle),
+            )
         };
         // Free hardware GSP-RM object BEFORE removing registry slot so a failed
         // transport free preserves the slot for retry/cleanup.
-        if let Some(gpu_id) = gpu_id_opt {
-            if crate::gsp_bringup::has_session_for(gpu_id) {
-                let gsp_st = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle as u32);
-                if gsp_st != NvStatus::OK {
-                    return gsp_st.0;
+        if gsp_backed {
+            if let Some(gpu_id) = gpu_id_opt {
+                if crate::gsp_bringup::has_session_for(gpu_id) {
+                    let gsp_st = crate::gsp_bringup::access_bits_buf_free(gpu_id, handle as u32);
+                    if gsp_st != NvStatus::OK {
+                        return gsp_st.0;
+                    }
                 }
             }
         }
@@ -3223,20 +3232,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
             if chk != NvStatus::OK {
                 return chk.0;
             }
+            let gsp_backed = iface.access_bits_buf_is_gsp_backed(device, handle);
             let gpu_id_opt = iface.device_hw_ids(device).map(|(id, _)| id);
-            if let Some(gpu_id) = gpu_id_opt {
-                if crate::gsp_bringup::has_session_for(gpu_id) {
-                    Some(gpu_id)
-                } else {
-                    match iface.access_bits_buf_dump(device, handle, mode, out_opt) {
-                        Ok(n) => {
-                            if !count_out.is_null() {
-                                *count_out = n;
-                            }
-                            return NvStatus::OK.0;
-                        }
-                        Err(st) => return st.0,
+            if gsp_backed {
+                if let Some(gpu_id) = gpu_id_opt {
+                    if crate::gsp_bringup::has_session_for(gpu_id) {
+                        Some(gpu_id)
+                    } else {
+                        return NvStatus::NOT_SUPPORTED.0;
                     }
+                } else {
+                    return NvStatus::NOT_SUPPORTED.0;
                 }
             } else {
                 match iface.access_bits_buf_dump(device, handle, mode, out_opt) {

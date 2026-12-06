@@ -1506,6 +1506,58 @@ impl GspRpcEngine {
         .map_err(|(st, _)| st)
     }
 
+    /// `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`) returning `(rm_status, copied_back)`
+    /// so callers can verify the reply parameter length before reading output metadata.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rm_alloc_with_copyback<H: SequencerHost>(
+        &mut self,
+        host: &mut H,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<(NvStatus, usize), NvStatus> {
+        let total = RM_ALLOC_HEADER_BYTES
+            .checked_add(params.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > tx_buf.len() || total > rx_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        zero_bytes_novec(&mut tx_buf[..RM_ALLOC_HEADER_BYTES]);
+        wr_u32_le(tx_buf, 0x00, client);
+        wr_u32_le(tx_buf, 0x04, parent);
+        wr_u32_le(tx_buf, 0x08, object);
+        wr_u32_le(tx_buf, 0x0c, class);
+        wr_u32_le(tx_buf, 0x10, 0);
+        wr_u32_le(tx_buf, 0x14, params.len() as u32);
+        copy_bytes_novec(&mut tx_buf[RM_ALLOC_HEADER_BYTES..total], params);
+        let (st, rx_len) = self.rpc_call(
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            func::GSP_RM_ALLOC,
+            &tx_buf[..total],
+            rx_buf,
+            total,
+        )?;
+        let mut copied_back = 0usize;
+        if st == NvStatus::OK && rx_len >= RM_ALLOC_HEADER_BYTES {
+            if let Ok((_out_hdr, out_params)) = RmAllocHeader::decode(&rx_buf[..rx_len]) {
+                copied_back = out_params.len().min(params.len());
+                copy_bytes_novec(&mut params[..copied_back], &out_params[..copied_back]);
+            }
+        }
+        Ok((st, copied_back))
+    }
+
     /// `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -1773,6 +1825,10 @@ impl LiveGspSession {
             slot.0 = core::hint::black_box(0);
             slot.1 = core::hint::black_box(0);
         }
+        for owner in self.access_bits_owners.iter_mut() {
+            owner.0 = core::hint::black_box(0);
+            owner.1 = core::hint::black_box(0);
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -1814,6 +1870,11 @@ impl LiveGspSession {
         for slot in self.subdevices.iter_mut() {
             if slot.0 == client {
                 *slot = (0, 0);
+            }
+        }
+        for owner in self.access_bits_owners.iter_mut() {
+            if owner.1 == client {
+                *owner = (0, 0);
             }
         }
     }
@@ -2180,10 +2241,8 @@ pub(crate) fn access_bits_buf_alloc(
     let alloc_params =
         unsafe { &mut (&mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH))[..NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES] };
     zero_bytes_novec(alloc_params);
-    // Record owner before RPC so even a timeout leaves a cleanup record if needed;
-    // clear it on definitive pre-publication or RM error.
     session.access_bits_owners[owner_slot] = (handle, client);
-    let st = match session.engine.rm_alloc(
+    let (st, copied_back) = match session.engine.rm_alloc_with_copyback(
         &mut host,
         &mut ws.cmdq,
         &mut ws.msgq,
@@ -2196,17 +2255,43 @@ pub(crate) fn access_bits_buf_alloc(
         class_id,
         alloc_params,
     ) {
-        Ok(st) => st,
+        Ok(res) => res,
         Err(st) => {
-            if st != NvStatus(0x65) {
-                session.access_bits_owners[owner_slot] = (0, 0);
+            if st == NvStatus(0x65) {
+                // Best-effort cleanup of a timed-out post-publication allocation so the
+                // GSP-RM object and owner slot are not leaked.
+                let _ = session.engine.rm_free_staged(
+                    &mut host,
+                    &mut ws.cmdq,
+                    &mut ws.msgq,
+                    &mut ws.scratch,
+                    &mut ws.tx_payload,
+                    &mut ws.rx_payload,
+                    client,
+                    handle,
+                );
             }
+            session.access_bits_owners[owner_slot] = (0, 0);
             return Err(st);
         }
     };
     if st != NvStatus::OK {
         session.access_bits_owners[owner_slot] = (0, 0);
         return Err(st);
+    }
+    if copied_back < NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES {
+        let _ = session.engine.rm_free_staged(
+            &mut host,
+            &mut ws.cmdq,
+            &mut ws.msgq,
+            &mut ws.scratch,
+            &mut ws.tx_payload,
+            &mut ws.rx_payload,
+            client,
+            handle,
+        );
+        session.access_bits_owners[owner_slot] = (0, 0);
+        return Err(NV_ERR_INVALID_STATE);
     }
     if let Some(d) = dirty_out {
         *d = alloc_params[0] != 0;

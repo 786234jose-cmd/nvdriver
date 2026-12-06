@@ -102,8 +102,13 @@ struct PtPage {
 /// 16); with 128 KiB tables the MMU reported PDE faults (2026-12-05).
 const V1_PD_BYTES: u32 = 8 << 14;
 const V1_PT_BYTES: u32 = 8 << 14;
-/// Child slots of the Maxwell directory: one per directory entry.
-const V1_PD_SLOTS: usize = 1 << 14;
+/// Maxwell big (64 KiB) page table of one 64 MiB directory slot: 2^10 PTEs (VA bits 25:16).
+const V1_BIG_PT_BYTES: u32 = 8 << 10;
+/// Child slot of a directory entry's big page table (its 4K table uses the bare index).
+const V1_BIG_SLOT: u16 = 0x4000;
+/// Child slots of the Maxwell directory: the 4K table and the big table of each entry.
+const V1_PD_SLOTS: usize = 2 << 14;
+const PAGE_64K: u64 = mmu_v1::PAGE_64K;
 
 /// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
 fn free_children(children: *mut u32) {
@@ -241,8 +246,66 @@ impl SysmemPageTree {
         (((va >> 26) & 0x3fff) as u16, ((va >> 12) & 0x3fff) as u32)
     }
 
+    /// Maxwell: rewrites the dual PDE of directory slot `pdi` from the tables it has
+    /// (big half, small half or both), so adding one half never drops the other.
+    fn write_pde_v1(&self, pdi: u16) -> u64 {
+        let slice = self.pages.as_slice();
+        let big = self.find_child(0, pdi | V1_BIG_SLOT).map(|i| (slice[i].phys, true));
+        let small = self.find_child(0, pdi).map(|i| (slice[i].phys, true));
+        let pde = mmu_v1::make_pde(big, small);
+        let at = slice[0].phys + u64::from(pdi) * 8;
+        unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, pde) };
+        pde
+    }
+
+    /// Maxwell: writes a 64 KiB big-page PTE, adding the big page table of its 64 MiB
+    /// directory slot on first use. A new big table is zeroed: an all-zero big PTE makes the
+    /// MMU use the 4K PTEs of that 64 KiB, so existing 4K mappings keep working. (PRIVILEGE
+    /// set on an invalid big PTE, `unmapped_pte_maxwell`, makes the MMU *ignore* the 4K
+    /// PTEs instead, so it is not used here.)
+    /// The 4K PTEs under the big page are cleared so a later big unmap cannot expose them.
+    fn write_pte_64k_v1(&mut self, va: u64, pte: u64) -> bool {
+        let (pdi, _) = Self::v1_indices(va);
+        let bpi = (va >> 16) & 0x3ff;
+        let bt = match self.find_child(0, pdi | V1_BIG_SLOT) {
+            Some(bt) => bt,
+            None => {
+                let Some(bt) = self.alloc_v1(1, V1_BIG_PT_BYTES) else {
+                    return false;
+                };
+                if !mmu_v2::set_dir_child(self.children_mut(0), pdi | V1_BIG_SLOT, bt) {
+                    return false;
+                }
+                self.write_pde_v1(pdi);
+                bt
+            }
+        };
+        if let Some(pt) = self.find_child(0, pdi) {
+            let small = self.pages.as_slice()[pt].phys;
+            let first = (va >> 12) & 0x3ff0;
+            let mut i = 0u64;
+            while i < 16 {
+                unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, small + (first + i) * 8, 0) };
+                i += 1;
+            }
+        }
+        let at = self.pages.as_slice()[bt].phys + bpi * 8;
+        unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, pte) };
+        true
+    }
+
+    /// Maxwell: clears the big PTE at 64 KiB-aligned `va` (if its slot has a big table); the
+    /// MMU then falls back to the (cleared) 4K PTEs, and later 4K maps there still work.
+    fn unmap_page_64k_v1(&self, va: u64) {
+        let (pdi, _) = Self::v1_indices(va);
+        if let Some(bt) = self.find_child(0, pdi | V1_BIG_SLOT) {
+            let at = self.pages.as_slice()[bt].phys + ((va >> 16) & 0x3ff) * 8;
+            unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, 0) };
+        }
+    }
+
     /// Maxwell: writes a 4K PTE, adding the small page table of its 64 MiB
-    /// directory slot on first use (dual PDE, small half only).
+    /// directory slot on first use (dual PDE; the big half is kept if present).
     fn write_pte_4k_v1(&mut self, va: u64, pte: u64) -> bool {
         let (pdi, pti) = Self::v1_indices(va);
         let pt = match self.find_child(0, pdi) {
@@ -254,10 +317,7 @@ impl SysmemPageTree {
                 if !mmu_v2::set_dir_child(self.children_mut(0), pdi, pt) {
                     return false;
                 }
-                let slice = self.pages.as_slice();
-                let pde = mmu_v1::make_pde(None, Some((slice[pt].phys, true)));
-                let at = slice[0].phys + u64::from(pdi) * 8;
-                unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, pde) };
+                self.write_pde_v1(pdi);
                 pt
             }
         };
@@ -594,8 +654,19 @@ impl SysmemPageTree {
         if self.v1 {
             let mut cur = 0u64;
             while cur < length {
-                self.unmap_page_4k(base + cur);
-                cur += PAGE_4K;
+                let va = base + cur;
+                if (va & (PAGE_64K - 1)) == 0 && (length - cur) >= PAGE_64K {
+                    self.unmap_page_64k_v1(va);
+                    let mut j = 0u64;
+                    while j < PAGE_64K {
+                        self.unmap_page_4k(va + j);
+                        j += PAGE_4K;
+                    }
+                    cur += PAGE_64K;
+                } else {
+                    self.unmap_page_4k(va);
+                    cur += PAGE_4K;
+                }
             }
             return;
         }
@@ -1247,6 +1318,27 @@ impl Backend for KernelUvmBackend {
                         while seg_off < seg_len {
                             let va = base + cur + seg_off;
                             let phys = seg_phys + seg_off;
+                            if tree.v1
+                                && !is_peer_vram
+                                && (va & (PAGE_64K - 1)) == 0
+                                && (phys & (PAGE_64K - 1)) == 0
+                                && (seg_len - seg_off) >= PAGE_64K
+                            {
+                                // Maxwell 64 KiB big page (the 580 maps vidmem with big pages;
+                                // 4K-only PTEs held the M40 at 27 GB/s on TLB misses).
+                                let pte = mmu_v1::make_pte(
+                                    mmu_v1::Aperture::Video,
+                                    phys,
+                                    prot,
+                                    cached,
+                                );
+                                if !tree.write_pte_64k_v1(va, pte) {
+                                    return Err(status::NO_MEMORY);
+                                }
+                                seg_off += PAGE_64K;
+                                mapped_bytes = mapped_bytes.saturating_add(PAGE_64K);
+                                continue;
+                            }
                             if (va & (PAGE_2M - 1)) == 0
                                 && (phys & (PAGE_2M - 1)) == 0
                                 && (seg_len - seg_off) >= PAGE_2M

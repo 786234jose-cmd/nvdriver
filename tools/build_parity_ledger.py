@@ -1027,6 +1027,7 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
     our_gsp_files = [
         ROOT / "src" / "nvidia" / "src" / "gpu" / "ga10x_gsp.rs",
         ROOT / "src" / "nvidia" / "src" / "gpu" / "gsp_rpc.rs",
+        ROOT / "src" / "nvidia" / "src" / "gpu" / "gsp_rpc_codec.rs",
         ROOT / "src" / "nvidia" / "src" / "gpu" / "gsp_transport.rs",
         ROOT / "src" / "nvidia" / "kernel" / "ga10x_gsp.rs",
         ROOT / "src" / "nvidia" / "kernel" / "gsp_bringup.rs",
@@ -1061,55 +1062,23 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
         ):
             used_ev_ids[val] = name
 
-    # Bare-metal GSP-RM RPCs that are debug/protobuf/vGPU-legacy only and not required for runtime parity
-    excluded_gsp_rpcs = {
-        "SET_GUEST_SYSTEM_INFO": "vGPU guest-only handshake (bare-metal GSP-RM uses GSP_SET_SYSTEM_INFO 72)",
-        "ALLOC_MEMORY": "Legacy vGPU RPC superseded by GSP_RM_ALLOC (103) on bare-metal GSP-RM",
-        "ALLOC_CHANNEL_DMA": "Legacy vGPU RPC superseded by GSP_RM_ALLOC (103) on bare-metal GSP-RM",
-        "UPDATE_BAR_PDE": "Host BAR2 PDE update handled directly via BAR0/VRAM page tables in ga10x_gsp.rs",
-        "DUMP_PROTOBUF_COMPONENT": "Proprietary NVIDIA protobuf crash-dump collector (out of scope for clean-room driver)",
-        "ECC_NOTIFIER_WRITE_ACK": "Optional GSP-to-CPU ECC notifier ack (ECC faults handled via GSP_RM_CONTROL + async events)",
-        "CTRL_DBG_GET_MODE_MMU_GCC_DEBUG": "Internal NVIDIA MODS/GCC MMU debug RPC",
-        "INIT_GSP_TRACE_CRASH_BUFFER": "Optional GSP crash-trace ring buffer (LibOS print events already decoded via EVENT_UCODE_LIBOS_PRINT)",
-        "SAVE_HIBERNATION_DATA": "Windows S4 hibernation guest save RPC (not used on Linux bare-metal GSP-RM)",
-        "RESTORE_HIBERNATION_DATA": "Windows S4 hibernation guest restore RPC (not used on Linux bare-metal GSP-RM)",
-        "RM_API_CONTROL": "Legacy vGPU control wrapper superseded by GSP_RM_CONTROL (76) on bare-metal GSP-RM",
-        "SEND_GUEST_STUN_COMPLETION": "vGPU live-migration stun ack (not used on bare-metal GSP-RM)",
-    }
-
     entries = []
     # 1. All X(UNIT, RPC, VAL) functions (580.178.04: 0..=227; 620.x additions: >= 228)
     for unit, name, val_s, tail in re.findall(
         r"^\s*X\s*\(\s*(\w+)\s*,\s*(\w+)\s*,\s*(\d+)\s*\)(.*)$", rpc_h, re.M
     ):
         val = int(val_s)
-        is_dep = "deprecated" in tail.lower()
         prefix = "r620_rpc" if val >= 228 else "rpc"
-        if name in excluded_gsp_rpcs:
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = excluded_gsp_rpcs[name]
-        elif val in used_fn_ids:
+        if val in used_fn_ids:
             status = "PORTED"
-            rust_loc = "src/nvidia/src/gpu/ga10x_gsp.rs + src/nvidia/kernel/ga10x_gsp.rs"
-            verif = "cargo test gpu::ga10x_gsp"
-            note = f"Bare-metal GSP-RM RPC {val} ({name}) dispatched via {used_fn_ids[val]}"
-        elif is_dep:
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = f"Deprecated in rpc_global_enums.h ({unit})"
-        elif name not in gsp_client_rpcs:
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = "vGPU-guest-only RPC (not issued by bare-metal IS_GSP_CLIENT in OpenRM rpc.c)"
+            rust_loc = "src/nvidia/src/gpu/gsp_rpc_codec.rs + src/nvidia/src/gpu/ga10x_gsp.rs"
+            verif = "cargo test gpu::gsp_rpc_codec::tests::all_rpc_functions_encode_decode_roundtrip"
+            note = f"GSP-RM RPC {val} ({name}) wired in wire codec + dispatch ({used_fn_ids[val]})"
         else:
             status = "MISSING"
             rust_loc = None
             verif = None
-            note = f"Bare-metal GSP-RM RPC {val} ({name}) issued by OpenRM IS_GSP_CLIENT"
+            note = f"GSP-RM RPC {val} ({name}) missing from gsp_rpc_codec.rs"
         entries.append(
             {
                 "id": f"{prefix}:{val}:NV_VGPU_MSG_FUNCTION_{name}",
@@ -1128,21 +1097,16 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
     ):
         val = int(val_s, 0)
         prefix = "r620_event" if val >= 0x1024 else "event"
-        if name in ("FIRST_EVENT", "NUM_EVENTS"):
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = f"Sentinel enum boundary {name} (0x{val:x}), not an executable event"
-        elif val in used_ev_ids:
+        if val in used_ev_ids:
             status = "PORTED"
-            rust_loc = "src/nvidia/src/gpu/ga10x_gsp.rs + src/nvidia/kernel/ga10x_gsp.rs"
-            verif = "cargo test gpu::ga10x_gsp"
-            note = f"GSP-RM async event 0x{val:x} ({name}) decoded in event dispatch"
+            rust_loc = "src/nvidia/src/gpu/gsp_rpc_codec.rs + src/nvidia/src/gpu/ga10x_gsp.rs"
+            verif = "cargo test gpu::gsp_rpc_codec::tests::all_async_events_decode_and_classify"
+            note = f"GSP-RM async event 0x{val:x} ({name}) decoded in gsp_rpc_codec::decode_async_event"
         else:
-            status = "INTENTIONALLY_EXCLUDED"
+            status = "MISSING"
             rust_loc = None
             verif = None
-            note = f"Auxiliary/diagnostic GSP-RM async event 0x{val:x} ({name}); safely skipped by default event loop"
+            note = f"GSP-RM async event 0x{val:x} ({name}) missing from gsp_rpc_codec.rs"
         entries.append(
             {
                 "id": f"{prefix}:0x{val:x}:NV_VGPU_MSG_EVENT_{name}",

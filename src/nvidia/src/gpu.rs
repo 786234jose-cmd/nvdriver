@@ -95,6 +95,7 @@ pub mod gsp_image;
 pub mod gsp_live;
 pub mod gsp_pointer_controls;
 pub mod gsp_rpc;
+pub mod gsp_rpc_codec;
 pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;

@@ -4,21 +4,22 @@
 //! and all 47 `NV_VGPU_MSG_EVENT_*` async event IDs (`0x1000..=0x102e`) defined in OpenRM
 //! `src/nvidia/inc/kernel/vgpu/rpc_global_enums.h`.
 //!
-//! Wire header layout (`rpc_message_header_v`, 28 bytes, little-endian):
+//! Wire header layout (`rpc_message_header_v`, 32 bytes, little-endian, matching `gsp_rpc.rs`):
 //! - `+0x00`: `header_version` (`u32`, `0x03000000`)
 //! - `+0x04`: `signature` (`u32`, `0x43505256` = `"VRPC"`)
-//! - `+0x08`: `length` (`u32`, total message bytes including 28-byte header)
+//! - `+0x08`: `length` (`u32`, total message bytes including 32-byte header)
 //! - `+0x0c`: `function` (`u32`, `NV_VGPU_MSG_FUNCTION_*` or `NV_VGPU_MSG_EVENT_*`)
 //! - `+0x10`: `rpc_result` (`u32`, `NV_STATUS`)
 //! - `+0x14`: `rpc_result_private` (`u32`)
 //! - `+0x18`: `sequence` (`u32`)
+//! - `+0x1c`: `spare` / `cpuRmGfid` (`u32`)
 
 /// `NV_VGPU_MSG_HEADER_VERSION_MAJOR_3` (`0x03000000`).
 pub const RPC_HEADER_VERSION: u32 = 0x0300_0000;
 /// `NV_VGPU_MSG_SIGNATURE_VALID` (`0x43505256` = ASCII `"VRPC"`).
 pub const RPC_SIGNATURE: u32 = 0x4350_5256;
-/// Size in bytes of `rpc_message_header_v`.
-pub const RPC_HEADER_BYTES: usize = 28;
+/// Size in bytes of `rpc_message_header_v` (32 bytes, matching `gsp_rpc::RPC_HEADER_BYTES`).
+pub const RPC_HEADER_BYTES: usize = 32;
 
 /// All `NV_VGPU_MSG_FUNCTION_*` RPC function IDs (R580 `0..=227` + R620 `228..=233`).
 pub mod function {
@@ -338,7 +339,7 @@ pub struct EventDescriptor {
     pub r620_addition: bool,
 }
 
-/// Decoded 28-byte `rpc_message_header_v`.
+/// Decoded 32-byte `rpc_message_header_v`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RpcWireHeader {
     pub header_version: u32,
@@ -348,26 +349,30 @@ pub struct RpcWireHeader {
     pub rpc_result: u32,
     pub rpc_result_private: u32,
     pub sequence: u32,
+    pub spare: u32,
 }
 
 /// Wire-codec validation errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodecError {
     BufferTooSmall,
+    BadVersion,
     BadSignature,
     BadLength,
     UnknownFunction,
     UnknownEvent,
+    SentinelId,
+    TruncatedPayload,
 }
 
 /// Decoded GSP-RM async event payload classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodedAsyncEvent<'a> {
-    /// `0x1000` `GSP_INIT_DONE`
+    /// `event::GSP_INIT_DONE`
     GspInitDone { payload: &'a [u8] },
-    /// `0x1001` `GSP_RUN_CPU_SEQUENCER`
+    /// `event::GSP_RUN_CPU_SEQUENCER`
     RunCpuSequencer { payload: &'a [u8] },
-    /// `0x1002` `POST_EVENT` (client, object, notify_index, info32)
+    /// `event::POST_EVENT` (client, object, notify_index, info32)
     PostEvent {
         client: u32,
         object: u32,
@@ -375,29 +380,29 @@ pub enum DecodedAsyncEvent<'a> {
         info32: u32,
         payload: &'a [u8],
     },
-    /// `0x1003` `RC_TRIGGERED` (nv2080_engine_type, chid, except_type)
+    /// `event::RC_TRIGGERED` (`rpc_rc_triggered_v17_02`: engine_type@0, chid@4, except_type@16)
     RcTriggered {
         engine_type: u32,
         chid: u32,
         except_type: u32,
         payload: &'a [u8],
     },
-    /// `0x1004` `MMU_FAULT_QUEUED`
+    /// `event::MMU_FAULT_QUEUED`
     MmuFaultQueued { payload: &'a [u8] },
-    /// `0x1005` `OS_ERROR_LOG` (except_type, runlist_id, chid)
+    /// `event::OS_ERROR_LOG` (`rpc_os_error_log_v17_00`: except_type@0, runlist_id@8, chid@12)
     OsErrorLog {
         except_type: u32,
         runlist_id: u32,
         chid: u32,
         payload: &'a [u8],
     },
-    /// `0x1009` `UCODE_LIBOS_PRINT`
+    /// `event::UCODE_LIBOS_PRINT`
     UcodeLibosPrint { payload: &'a [u8] },
-    /// `0x1011` `DISPLAY_MODESET`
+    /// `event::DISPLAY_MODESET`
     DisplayModeset { payload: &'a [u8] },
-    /// `0x1029` `PMU_HALTED`
+    /// `event::PMU_HALTED`
     PmuHalted { payload: &'a [u8] },
-    /// `0x102a` `ECC_POSSIBLE_ERR_FAST_PATH`
+    /// `event::ECC_POSSIBLE_ERR_FAST_PATH`
     EccPossibleErrFastPath { payload: &'a [u8] },
     /// All other registered `NV_VGPU_MSG_EVENT_*` async events.
     Registered {
@@ -2373,17 +2378,23 @@ fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-/// Encodes any registered `NV_VGPU_MSG_FUNCTION_*` RPC into `out` using the 28-byte
-/// `rpc_message_header_v` wire format. Returns total encoded bytes.
+/// Encodes any registered `NV_VGPU_MSG_FUNCTION_*` RPC into `out` using the 32-byte
+/// `rpc_message_header_v` wire format. Preserves `rpc_result_private` and `spare`/`cpuRmGfid`.
+/// Returns total encoded bytes.
 pub fn encode_rpc_message(
     function_id: u32,
     sequence: u32,
     rpc_result: u32,
+    rpc_result_private: u32,
+    spare: u32,
     payload: &[u8],
     out: &mut [u8],
 ) -> Result<usize, CodecError> {
     if lookup_rpc(function_id).is_none() {
         return Err(CodecError::UnknownFunction);
+    }
+    if function_id == function::NUM_FUNCTIONS {
+        return Err(CodecError::SentinelId);
     }
     let total = RPC_HEADER_BYTES
         .checked_add(payload.len())
@@ -2396,8 +2407,9 @@ pub fn encode_rpc_message(
     wr_u32_le(out, 0x08, total as u32);
     wr_u32_le(out, 0x0c, function_id);
     wr_u32_le(out, 0x10, rpc_result);
-    wr_u32_le(out, 0x14, 0);
+    wr_u32_le(out, 0x14, rpc_result_private);
     wr_u32_le(out, 0x18, sequence);
+    wr_u32_le(out, 0x1c, spare);
     let mut i = 0;
     while i < payload.len() {
         out[RPC_HEADER_BYTES + i] = core::hint::black_box(payload[i]);
@@ -2406,8 +2418,8 @@ pub fn encode_rpc_message(
     Ok(total)
 }
 
-/// Decodes a 28-byte `rpc_message_header_v` + payload slice from `msg`, validating
-/// signature, declared length, and function/event registry membership.
+/// Decodes a 32-byte `rpc_message_header_v` + payload slice from `msg`, validating
+/// header version, signature, declared length, and non-sentinel function/event membership.
 pub fn decode_rpc_message(msg: &[u8]) -> Result<(RpcWireHeader, &[u8]), CodecError> {
     if msg.len() < RPC_HEADER_BYTES {
         return Err(CodecError::BufferTooSmall);
@@ -2419,6 +2431,10 @@ pub fn decode_rpc_message(msg: &[u8]) -> Result<(RpcWireHeader, &[u8]), CodecErr
     let rpc_result = rd_u32_le(msg, 0x10);
     let rpc_result_private = rd_u32_le(msg, 0x14);
     let sequence = rd_u32_le(msg, 0x18);
+    let spare = rd_u32_le(msg, 0x1c);
+    if header_version != RPC_HEADER_VERSION {
+        return Err(CodecError::BadVersion);
+    }
     if signature != RPC_SIGNATURE {
         return Err(CodecError::BadSignature);
     }
@@ -2426,7 +2442,14 @@ pub fn decode_rpc_message(msg: &[u8]) -> Result<(RpcWireHeader, &[u8]), CodecErr
     if len_usize < RPC_HEADER_BYTES || len_usize > msg.len() {
         return Err(CodecError::BadLength);
     }
-    if lookup_rpc(function).is_none() && lookup_event(function).is_none() {
+    if function == function::NUM_FUNCTIONS {
+        return Err(CodecError::SentinelId);
+    }
+    if let Some(ev) = lookup_event(function) {
+        if ev.sentinel {
+            return Err(CodecError::SentinelId);
+        }
+    } else if lookup_rpc(function).is_none() {
         return Err(CodecError::UnknownFunction);
     }
     let hdr = RpcWireHeader {
@@ -2437,11 +2460,12 @@ pub fn decode_rpc_message(msg: &[u8]) -> Result<(RpcWireHeader, &[u8]), CodecErr
         rpc_result,
         rpc_result_private,
         sequence,
+        spare,
     };
     Ok((hdr, &msg[RPC_HEADER_BYTES..len_usize]))
 }
 
-/// Decodes and classifies any registered `NV_VGPU_MSG_EVENT_*` async event from GSP-RM.
+/// Decodes and classifies any non-sentinel `NV_VGPU_MSG_EVENT_*` async event from GSP-RM.
 pub fn decode_async_event(
     event_id: u32,
     payload: &[u8],
@@ -2449,29 +2473,51 @@ pub fn decode_async_event(
     let Some(desc) = lookup_event(event_id) else {
         return Err(CodecError::UnknownEvent);
     };
+    if desc.sentinel {
+        return Err(CodecError::SentinelId);
+    }
     let decoded = match event_id {
         event::GSP_INIT_DONE => DecodedAsyncEvent::GspInitDone { payload },
         event::GSP_RUN_CPU_SEQUENCER => DecodedAsyncEvent::RunCpuSequencer { payload },
-        event::POST_EVENT => DecodedAsyncEvent::PostEvent {
-            client: rd_u32_le(payload, 0),
-            object: rd_u32_le(payload, 4),
-            notify_index: rd_u32_le(payload, 8),
-            info32: rd_u32_le(payload, 12),
-            payload,
-        },
-        event::RC_TRIGGERED => DecodedAsyncEvent::RcTriggered {
-            engine_type: rd_u32_le(payload, 0),
-            chid: rd_u32_le(payload, 4),
-            except_type: rd_u32_le(payload, 8),
-            payload,
-        },
+        event::POST_EVENT => {
+            if payload.len() < 16 {
+                return Err(CodecError::TruncatedPayload);
+            }
+            DecodedAsyncEvent::PostEvent {
+                client: rd_u32_le(payload, 0),
+                object: rd_u32_le(payload, 4),
+                notify_index: rd_u32_le(payload, 8),
+                info32: rd_u32_le(payload, 12),
+                payload,
+            }
+        }
+        event::RC_TRIGGERED => {
+            if payload.len() < 20 {
+                return Err(CodecError::TruncatedPayload);
+            }
+            // OpenRM 580.178.04 `rpc_rc_triggered_v17_02`:
+            // +0x00 nv2080EngineType, +0x04 chid, +0x08 gfid, +0x0c exceptLevel, +0x10 exceptType.
+            DecodedAsyncEvent::RcTriggered {
+                engine_type: rd_u32_le(payload, 0),
+                chid: rd_u32_le(payload, 4),
+                except_type: rd_u32_le(payload, 16),
+                payload,
+            }
+        }
         event::MMU_FAULT_QUEUED => DecodedAsyncEvent::MmuFaultQueued { payload },
-        event::OS_ERROR_LOG => DecodedAsyncEvent::OsErrorLog {
-            except_type: rd_u32_le(payload, 0),
-            runlist_id: rd_u32_le(payload, 4),
-            chid: rd_u32_le(payload, 8),
-            payload,
-        },
+        event::OS_ERROR_LOG => {
+            if payload.len() < 16 {
+                return Err(CodecError::TruncatedPayload);
+            }
+            // OpenRM 580.178.04 `rpc_os_error_log_v17_00`:
+            // +0x00 exceptType, +0x04 preemptiveRemovalPreviousXid, +0x08 runlistId, +0x0c chid.
+            DecodedAsyncEvent::OsErrorLog {
+                except_type: rd_u32_le(payload, 0),
+                runlist_id: rd_u32_le(payload, 8),
+                chid: rd_u32_le(payload, 12),
+                payload,
+            }
+        }
         event::UCODE_LIBOS_PRINT => DecodedAsyncEvent::UcodeLibosPrint { payload },
         event::DISPLAY_MODESET => DecodedAsyncEvent::DisplayModeset { payload },
         event::PMU_HALTED => DecodedAsyncEvent::PmuHalted { payload },
@@ -2492,28 +2538,57 @@ mod tests {
         for (idx, desc) in RPC_DESCRIPTORS.iter().enumerate() {
             assert_eq!(lookup_rpc(desc.id), Some(desc));
             let payload = [idx as u8, (desc.id & 0xff) as u8, 0xaa, 0x55];
-            let n = encode_rpc_message(desc.id, idx as u32, 0, &payload, &mut buf)
-                .expect("encode registered RPC");
+            if desc.id == function::NUM_FUNCTIONS {
+                assert_eq!(
+                    encode_rpc_message(
+                        desc.id,
+                        idx as u32,
+                        0xffff_ffff,
+                        0xffff_ffff,
+                        0,
+                        &payload,
+                        &mut buf
+                    ),
+                    Err(CodecError::SentinelId)
+                );
+                continue;
+            }
+            let n = encode_rpc_message(
+                desc.id,
+                idx as u32,
+                0xffff_ffff,
+                0xffff_ffff,
+                7,
+                &payload,
+                &mut buf,
+            )
+            .expect("encode registered RPC");
             assert_eq!(n, RPC_HEADER_BYTES + payload.len());
             let (hdr, out_payload) = decode_rpc_message(&buf[..n]).expect("decode registered RPC");
             assert_eq!(hdr.header_version, RPC_HEADER_VERSION);
             assert_eq!(hdr.signature, RPC_SIGNATURE);
             assert_eq!(hdr.function, desc.id);
+            assert_eq!(hdr.rpc_result, 0xffff_ffff);
+            assert_eq!(hdr.rpc_result_private, 0xffff_ffff);
             assert_eq!(hdr.sequence, idx as u32);
+            assert_eq!(hdr.spare, 7);
             assert_eq!(out_payload, &payload);
         }
-        // Unknown function & corrupt signature / truncated length fail closed.
+        // Unknown function, bad version, corrupt signature, and truncated buffer fail closed.
         assert_eq!(
-            encode_rpc_message(0xffff, 0, 0, &[], &mut buf),
+            encode_rpc_message(0xffff, 0, 0, 0, 0, &[], &mut buf),
             Err(CodecError::UnknownFunction)
         );
         assert_eq!(
             decode_rpc_message(&buf[..12]),
             Err(CodecError::BufferTooSmall)
         );
+        buf[0] ^= 0xff;
+        assert_eq!(decode_rpc_message(&buf[..36]), Err(CodecError::BadVersion));
+        buf[0] ^= 0xff;
         buf[4] ^= 0xff;
         assert_eq!(
-            decode_rpc_message(&buf[..32]),
+            decode_rpc_message(&buf[..36]),
             Err(CodecError::BadSignature)
         );
     }
@@ -2522,11 +2597,21 @@ mod tests {
     fn all_async_events_decode_and_classify() {
         assert_eq!(EVENT_DESCRIPTORS.len(), 47);
         let payload = [
-            0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00,
-            0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00, // +0x00
+            0x02, 0x00, 0x00, 0x00, // +0x04
+            0x03, 0x00, 0x00, 0x00, // +0x08
+            0x04, 0x00, 0x00, 0x00, // +0x0c
+            0x05, 0x00, 0x00, 0x00, // +0x10
         ];
         for desc in EVENT_DESCRIPTORS {
             assert_eq!(lookup_event(desc.id), Some(desc));
+            if desc.sentinel {
+                assert_eq!(
+                    decode_async_event(desc.id, &payload),
+                    Err(CodecError::SentinelId)
+                );
+                continue;
+            }
             let ev = decode_async_event(desc.id, &payload).expect("decode registered event");
             match desc.id {
                 event::POST_EVENT => assert_eq!(
@@ -2544,7 +2629,16 @@ mod tests {
                     DecodedAsyncEvent::RcTriggered {
                         engine_type: 1,
                         chid: 2,
-                        except_type: 3,
+                        except_type: 5,
+                        payload: &payload,
+                    }
+                ),
+                event::OS_ERROR_LOG => assert_eq!(
+                    ev,
+                    DecodedAsyncEvent::OsErrorLog {
+                        except_type: 1,
+                        runlist_id: 3,
+                        chid: 4,
                         payload: &payload,
                     }
                 ),
@@ -2554,6 +2648,19 @@ mod tests {
                 _ => {}
             }
         }
+        // Truncated typed event payloads fail closed.
+        assert_eq!(
+            decode_async_event(event::POST_EVENT, &payload[..12]),
+            Err(CodecError::TruncatedPayload)
+        );
+        assert_eq!(
+            decode_async_event(event::RC_TRIGGERED, &payload[..16]),
+            Err(CodecError::TruncatedPayload)
+        );
+        assert_eq!(
+            decode_async_event(event::OS_ERROR_LOG, &payload[..12]),
+            Err(CodecError::TruncatedPayload)
+        );
         assert_eq!(
             decode_async_event(0x9999, &payload),
             Err(CodecError::UnknownEvent)

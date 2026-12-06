@@ -1057,13 +1057,15 @@ impl SwapGroupRegistry {
         Ok(())
     }
 
-    pub fn join(
+    /// Joins a member to a swap group, returning `Ok(true)` if newly inserted or
+    /// `Ok(false)` if the exact membership already existed prior to this call.
+    pub fn join_is_new(
         &mut self,
         file_id: u64,
         device_handle: u32,
         handle: u32,
         member_id: u32,
-    ) -> Result<(), i32> {
+    ) -> Result<bool, i32> {
         let gid = self
             .find_group_id(file_id, device_handle, handle)
             .ok_or(EINVAL)?;
@@ -1076,7 +1078,7 @@ impl SwapGroupRegistry {
                 && m.handle == handle
                 && m.member_id == member_id
             {
-                return Ok(());
+                return Ok(false);
             }
             if !m.in_use && free_idx.is_none() {
                 free_idx = Some(idx);
@@ -1091,7 +1093,18 @@ impl SwapGroupRegistry {
             handle,
             member_id,
         };
-        Ok(())
+        Ok(true)
+    }
+
+    pub fn join(
+        &mut self,
+        file_id: u64,
+        device_handle: u32,
+        handle: u32,
+        member_id: u32,
+    ) -> Result<(), i32> {
+        self.join_is_new(file_id, device_handle, handle, member_id)
+            .map(|_| ())
     }
 
     pub fn leave(

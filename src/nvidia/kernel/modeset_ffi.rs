@@ -2961,8 +2961,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_join(
     member_id: u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    match reg.join(file_id, device_handle, handle, member_id) {
-        Ok(()) => 0,
+    match reg.join_is_new(file_id, device_handle, handle, member_id) {
+        Ok(true) => 0,
+        Ok(false) => 1,
         Err(e) => e,
     }
 }

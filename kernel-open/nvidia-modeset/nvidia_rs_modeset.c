@@ -5435,12 +5435,14 @@ static long nv_rs_modeset_join_swap_group(struct nv_rs_modeset_file *f,
 	/* Stock 580 NvKmsJoinSwapGroupRequest: +0x00 u32 numMembers,
 	 * +0x04 member[128], each 20 B: deviceHandle, swapGroupHandle, fifoHandle, fd, specified. */
 	u8 *buf;
+	u8 newly_added[128];
 	u32 num_members = 0, i, j;
 	u32 zero = 0;
 	int rc = 0;
 
 	if (!p->address || p->size != 2568u)
 		return -EINVAL;
+	memset(newly_added, 0, sizeof(newly_added));
 	buf = kzalloc(2564u, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
@@ -5476,11 +5478,13 @@ static long nv_rs_modeset_join_swap_group(struct nv_rs_modeset_file *f,
 		memcpy(&m_sg, mp + 4u, 4u);
 		memcpy(&m_fifo, mp + 8u, 4u);
 		rc = nv_rs_nvkms_sg_join((u64)(uintptr_t)f, m_dev, m_sg, m_fifo);
-		if (rc) {
+		if (rc < 0) {
 			for (j = 0; j < i; j++) {
 				u32 r_dev = 0, r_sg = 0, r_fifo = 0;
 				const u8 *rp = buf + 4u + j * 20u;
 
+				if (!newly_added[j])
+					continue;
 				memcpy(&r_dev, rp + 0u, 4u);
 				memcpy(&r_sg, rp + 4u, 4u);
 				memcpy(&r_fifo, rp + 8u, 4u);
@@ -5488,6 +5492,8 @@ static long nv_rs_modeset_join_swap_group(struct nv_rs_modeset_file *f,
 			}
 			break;
 		}
+		newly_added[i] = (rc == 0) ? 1u : 0u;
+		rc = 0;
 	}
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	kfree(buf);
@@ -6518,8 +6524,9 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			return -EINVAL;
 	}
 	if (req.attr == 29u) {
-		/* NV_KMS_DPY_ATTRIBUTE_DPMS (29): require display-control authority before
-		 * issuing live GSP monitor power control, then record committed value on success. */
+		/* NV_KMS_DPY_ATTRIBUTE_DPMS (29): hold owner_lock across authorization,
+		 * hardware power control, and readable-state update (lock order:
+		 * nv_rs_modeset_owner_lock -> f->lock -> nv_rs_kms_lock). */
 		struct nv_rs_kms_device *kms_dev = NULL;
 		struct nv_rs_kms_device_slot *dev_slot;
 		bool authorized = false;
@@ -6530,24 +6537,28 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 		if (dev_slot &&
 		    (nv_rs_modeset_is_owner_locked(f, dev_slot) ||
 		     nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 2u) ||
-		     nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 3u)))
+		     nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 3u))) {
 			authorized = true;
-		mutex_unlock(&f->lock);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (!authorized)
+			kms_dev = dev_slot->kms_dev;
+		}
+		if (!authorized) {
+			mutex_unlock(&f->lock);
+			mutex_unlock(&nv_rs_modeset_owner_lock);
 			return -EPERM;
-
-		if (!nv_rs_modeset_get_device_info(f, req.device_handle, NULL, NULL, NULL,
-						   &kms_dev) ||
-		    !kms_dev)
+		}
+		if (!kms_dev) {
+			mutex_unlock(&f->lock);
+			mutex_unlock(&nv_rs_modeset_owner_lock);
 			return -ENODEV;
+		}
 		mutex_lock(&nv_rs_kms_lock);
 		rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
 		mutex_unlock(&nv_rs_kms_lock);
-		kms_close_device(kms_dev);
-		if (rc)
+		mutex_unlock(&f->lock);
+		if (rc) {
+			mutex_unlock(&nv_rs_modeset_owner_lock);
 			return rc;
-		mutex_lock(&nv_rs_modeset_owner_lock);
+		}
 		(void)nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, 29u, req.value);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &zero, sizeof(zero)))

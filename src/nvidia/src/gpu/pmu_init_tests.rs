@@ -150,3 +150,151 @@ fn compare_original_pmu_init_descriptors() {
     }
     assert_eq!(count, 36);
 }
+
+/// DMEM with an INIT frame at the start of its message queue and later traffic.
+struct Dmem {
+    bytes: Vec<u8>,
+    tail: u32,
+    published: bool,
+}
+
+impl DmemInitIo for Dmem {
+    fn read_tail(&mut self) -> Result<u32, NvStatus> {
+        Ok(self.tail)
+    }
+    fn read_dmem(&mut self, offset: u32, output: &mut [u8]) -> Result<(), NvStatus> {
+        let start = offset as usize;
+        output.copy_from_slice(&self.bytes[start..start + output.len()]);
+        Ok(())
+    }
+    fn publish_tail(&mut self, _tail: u32) -> Result<(), NvStatus> {
+        self.published = true;
+        Ok(())
+    }
+}
+
+/// INIT frame (41 bytes) naming queues from `base`: 32, 48 and 0x100 bytes.
+fn init_frame(base: u16) -> Vec<u8> {
+    let mut frame = vec![0; 41];
+    frame[0] = 0xf;
+    frame[1] = 41;
+    for (offset, value) in [
+        (0x10, 32u16),
+        (0x12, 48),
+        (0x14, 0x100),
+        (0x18, base),
+        (0x1c, 0x400),
+        (0x1e, 128),
+    ] {
+        frame[HEADER + offset..HEADER + offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    frame
+}
+
+fn consumed_dmem() -> Dmem {
+    let base = 0x2eb0u16;
+    let messages = usize::from(base) + 32 + 48;
+    let mut bytes = vec![0u8; 0x4000];
+    let frame = init_frame(base);
+    bytes[messages..messages + frame.len()].copy_from_slice(&frame);
+    // Three later replies (unit 0x0a) after the INIT frame.
+    let mut at = messages + 44;
+    for _ in 0..3 {
+        bytes[at] = 0x0a;
+        bytes[at + 1] = 0x14;
+        at += 0x14;
+    }
+    Dmem {
+        bytes,
+        tail: at as u32,
+        published: false,
+    }
+}
+
+#[test]
+fn locates_a_consumed_init_without_writing_the_tail() {
+    let mut io = consumed_dmem();
+    let mut scratch = [0; MAX_FRAME];
+    let init = locate_consumed(&mut io, 0x4000, 0x200, &mut scratch).unwrap();
+    assert_eq!(init.queues[0].offset, 0x2eb0);
+    assert_eq!(init.queues[1].offset, 0x2eb0 + 32);
+    assert_eq!(init.queues[2].offset, 0x2f00);
+    assert_eq!(init.queues[2].bytes, 0x100);
+    assert!(!io.published);
+}
+
+#[test]
+fn ignores_init_frames_that_do_not_name_their_own_position() {
+    let mut io = consumed_dmem();
+    // A stray INIT-looking frame between the replies, naming another queue start.
+    let stray = init_frame(0x1000);
+    let at = 0x2f00 + 44 + 0x14;
+    io.bytes[at..at + 4].copy_from_slice(&stray[..4]);
+    let mut scratch = [0; MAX_FRAME];
+    let init = locate_consumed(&mut io, 0x4000, 0x200, &mut scratch).unwrap();
+    assert_eq!(init.queues[2].offset, 0x2f00);
+}
+
+#[test]
+fn reports_no_init_when_absent() {
+    let mut io = consumed_dmem();
+    let mut scratch = [0; MAX_FRAME];
+    // Outside the window, the whole-DMEM search still finds the frame.
+    assert_eq!(
+        locate_consumed(&mut io, 0x4000, 0x20, &mut scratch)
+            .unwrap()
+            .queues[2]
+            .offset,
+        0x2f00
+    );
+    io.bytes[0x2f00] = 0;
+    assert_eq!(
+        locate_consumed(&mut io, 0x4000, 0x200, &mut scratch).err(),
+        Some(Error::InvalidFrame)
+    );
+    assert!(!io.published);
+}
+
+#[test]
+fn finds_an_init_copy_outside_a_wrapped_queue() {
+    let mut io = consumed_dmem();
+    // Wrapped: replies overwrote the frame at the queue start, tail moved back.
+    for b in &mut io.bytes[0x2f00..0x2f30] {
+        *b = 0x0a;
+    }
+    io.tail = 0x2f30;
+    let mut scratch = [0; MAX_FRAME];
+    assert_eq!(
+        locate_consumed(&mut io, 0x4000, 0x200, &mut scratch).err(),
+        Some(Error::InvalidFrame)
+    );
+    let copy = init_frame(0x2eb0);
+    io.bytes[0x1000..0x1000 + copy.len()].copy_from_slice(&copy);
+    let init = locate_consumed(&mut io, 0x4000, 0x200, &mut scratch).unwrap();
+    assert_eq!(init.queues[2].offset, 0x2f00);
+    assert!(!io.published);
+}
+
+#[test]
+fn rebuilds_a_known_layout() {
+    let layout = Layout {
+        base: 0x9600,
+        queue_bytes: [0x80, 0x80, 0x100],
+        pool_offset: 0x9800,
+        pool_bytes: 0x800,
+    };
+    let init = rebuild(layout, 0x10000).unwrap();
+    assert_eq!(init.queues[1].offset, 0x9680);
+    assert_eq!(init.queues[2].offset, 0x9700);
+    assert_eq!(init.queues[2].bytes, 0x100);
+    assert_eq!(init.command_memory.largest_free_bytes(), 0x800);
+    assert_eq!(init.timer_config, None);
+    let overlapping = Layout {
+        pool_offset: 0x9700,
+        ..layout
+    };
+    assert_eq!(
+        rebuild(overlapping, 0x10000).err(),
+        Some(Error::InvalidDmem)
+    );
+}

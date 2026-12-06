@@ -7819,7 +7819,7 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
         atomic_inc(&node->runtime_start_users);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (owner && nv_rs_runtime_engines()) {
+    if (owner && (nv_rs_runtime_engines() || nv_rs_bringup_level())) {
         result = nv_rs_gpu_owner_runtime_start(owner);
         if (atomic_dec_and_test(&node->runtime_start_users))
             wake_up_all(&nv_rs_rmapi_owner_wq);
@@ -9523,7 +9523,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (minor < 0)
         return minor;
-    if (owner && nv_rs_runtime_engines()) {
+    if (owner && (nv_rs_runtime_engines() || nv_rs_bringup_level())) {
         result = nv_rs_gpu_owner_runtime_start(owner);
         if (atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
             wake_up_all(&nv_rs_rmapi_owner_wq);

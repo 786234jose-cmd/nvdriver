@@ -9,6 +9,7 @@
 //! `nv-kernel.o_binary` (580.178.04) and physical GV100 transcript lines
 //! 169469-177468.
 use crate::mmu::ramin::Aperture;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use nv_rs_abi::NvStatus;
 
 pub const GR_STATUS: u32 = 0x40_0700;
@@ -499,10 +500,16 @@ fn wait_fe_bundle_ready<I: Io>(io: &mut I) -> NvStatus {
     TIMEOUT
 }
 
-fn replay_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
+pub(crate) fn replay_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
+    replay_bundle_list_at(io, list).0
+}
+
+/// `replay_bundle_list` that also returns the index of the bundle whose wait
+/// failed (the list length when every bundle went through).
+pub(crate) fn replay_bundle_list_at<I: Io>(io: &mut I, list: &[u8]) -> (NvStatus, u32) {
     let mut last_data = 0u32;
     let mut first = true;
-    for chunk in list.as_chunks::<8>().0 {
+    for (index, chunk) in list.as_chunks::<8>().0.iter().enumerate() {
         let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         if first || data != last_data {
@@ -517,10 +524,71 @@ fn replay_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
             wait_fe_bundle_ready(io)
         };
         if st != NvStatus::OK {
-            return st;
+            return (st, index as u32);
         }
     }
-    NvStatus::OK
+    (NvStatus::OK, (list.len() / 8) as u32)
+}
+
+/// GR still busy (0x40060c bit 0) after 2000 polls 1 us apart.
+fn stays_busy<I: Io>(io: &mut I) -> bool {
+    for _ in 0..2000 {
+        if io.read32(GR_ACTIVITY_PENDING) & 1 == 0 {
+            return false;
+        }
+        io.delay_us(1);
+    }
+    true
+}
+
+/// The first bundle index after whose write GR stayed busy (u32::MAX: never),
+/// then ACTIVITY0..4, STATUS and GPC0 activity read at that moment.
+pub static FIRST_BUSY: [AtomicU32; 8] = [const { AtomicU32::new(u32::MAX) }; 8];
+
+/// `replay_bundle_list` that goes on past GO_IDLE timeouts (a GR unit that
+/// never reports idle) instead of stopping. Returns the first failure that is
+/// not a GO_IDLE wait, the GO_IDLE timeout count and the first such index.
+pub(crate) fn replay_bundle_list_lenient<I: Io>(io: &mut I, list: &[u8]) -> (NvStatus, u32, u32) {
+    let mut last_data = 0u32;
+    let mut first = true;
+    let mut misses = 0u32;
+    let mut first_miss = u32::MAX;
+    for (index, chunk) in list.as_chunks::<8>().0.iter().enumerate() {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if first || data != last_data {
+            io.write32(FE_BUNDLE_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        io.write32(FE_BUNDLE_ADDR, addr);
+        if FIRST_BUSY[0].load(Relaxed) == u32::MAX && stays_busy(io) {
+            FIRST_BUSY[0].store(index as u32, Relaxed);
+            for (slot, reg) in FIRST_BUSY[1..].iter().zip([
+                0x40_0380u32,
+                0x40_0384,
+                0x40_0388,
+                0x40_038c,
+                0x40_0390,
+                0x40_0700,
+                0x50_2c80,
+            ]) {
+                slot.store(io.read32(reg), Relaxed);
+            }
+        }
+        if (addr as i16) == -0x1f00 {
+            if wait_gr_idle(io) != NvStatus::OK {
+                misses += 1;
+                first_miss = first_miss.min(index as u32);
+            }
+        } else {
+            let st = wait_fe_bundle_ready(io);
+            if st != NvStatus::OK {
+                return (st, misses, index as u32);
+            }
+        }
+    }
+    (NvStatus::OK, misses, first_miss)
 }
 
 /// `_nv033228rm` (slot +0x1148) + `_nv033739rm` (slot +0x1150):
@@ -555,6 +623,26 @@ fn replay_veid_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
         }
     }
     NvStatus::OK
+}
+
+/// `sw_method_init` (netlist region 7): 8-byte (addr, data) pairs, skipping
+/// classes `_nv041172rm` does not know.
+pub(crate) fn replay_method_init<I: Io>(io: &mut I, list: &[u8]) {
+    let mut last_data = 0u32;
+    let mut first = true;
+    for chunk in list.as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if method_class_kind(addr as u16) == 4 {
+            continue;
+        }
+        if first || data != last_data {
+            io.write32(FE_METHOD_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        io.write32(FE_METHOD_ADDR, addr | 0x8000_0000);
+    }
 }
 
 /// `_nv033275rm`: replays `sw_ctx_load`, global CBs, `sw_bundle_init`,
@@ -637,22 +725,7 @@ pub fn replay_init_lists<I: Io>(
     io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
     io.write32(FE_CTXSW_HALT_REG, saved_404154);
 
-    // sw_method_init (netlist region 7): 8-byte (addr, data) pairs.
-    let mut last_data = 0u32;
-    let mut first = true;
-    for chunk in regions.sw_method_init.as_chunks::<8>().0 {
-        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        if method_class_kind(addr as u16) == 4 {
-            continue;
-        }
-        if first || data != last_data {
-            io.write32(FE_METHOD_DATA, data);
-            last_data = data;
-            first = false;
-        }
-        io.write32(FE_METHOD_ADDR, addr | 0x8000_0000);
-    }
+    replay_method_init(io, regions.sw_method_init);
 
     // Slot +0x1008 (_nv031591rm) post-init enables observed in GV100 transcript.
     let r = io.read32(0x41_8800);

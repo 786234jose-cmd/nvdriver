@@ -40,6 +40,7 @@ unsigned int nv_rs_gpu_owner_retries(void);
 unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 /* Opt-in persistent runtime bring-up lifecycle (`runtime_engines=1`). */
 bool nv_rs_runtime_engines(void);
+u32 nv_rs_bringup_level(void);
 /* Opt-in storm-guarded PGRAPH-only PCI IRQ arming (`live_pci_irq=1`). */
 bool nv_rs_live_pci_irq(void);
 bool nv_rs_unlock_ada_tensor(void);
@@ -67,6 +68,8 @@ u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);
 u32 nv_rs_pascal_tlb_ack(void);
 u32 nv_rs_vram_limit_mb(void);
+u32 nv_rs_maxwell_devinit(void);
+u32 nv_rs_maxwell_wpr(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
 void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz);
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,

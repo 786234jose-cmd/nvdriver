@@ -494,6 +494,15 @@ size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap)
         out[i] = (u8)vram_limit_mb_map[i];
     return n;
 }
+
+static unsigned int maxwell_devinit = 0;
+module_param(maxwell_devinit, uint, 0444);
+MODULE_PARM_DESC(maxwell_devinit, "Opt-in GM20x cold POST at first open, nouveau-derived (0=off default, 1=dry run: parse PROM and log, 2=run VBIOS DEVINIT on PMU if not posted, 3=also start PRE_OS)");
+u32 nv_rs_maxwell_devinit(void) { return maxwell_devinit; }
+static unsigned int maxwell_wpr = 0;
+module_param(maxwell_wpr, uint, 0444);
+MODULE_PARM_DESC(maxwell_wpr, "Opt-in GM200 WPR for the PMU ACR: compose FECS/GPCCS LS images from gm20x.fw, write them near the top of VRAM and patch the ACR descriptor (0=off default, 1=on: ACR bootstraps FECS/GPCCS, 2=580 image with the PMU LS RTOS, which then bootstraps FECS/GPCCS)");
+u32 nv_rs_maxwell_wpr(void) { return maxwell_wpr; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
@@ -893,7 +902,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
-    if (!owner || !runtime_engines)
+    if (!owner || (!runtime_engines && !bringup))
         return 0;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
@@ -1136,6 +1145,13 @@ void nv_rs_open_trace(const char *where)
     if (!READ_ONCE(open_trace))
         return;
     pr_info("nvidia_rs: open-trace: %s\n", where);
+}
+
+void nv_rs_stage_mark(struct nv_rs_pci *pci, u32 stage, u32 detail)
+{
+    if (!pci)
+        return;
+    dev_alert(nv_rs_pci_device(pci), "MAXWELL-STAGE %u detail=%08x\n", stage, detail);
 }
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {

@@ -16,6 +16,9 @@ mod codegen_audit;
 mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
+mod maxwell_devinit;
+mod maxwell_pmu;
+mod maxwell_wpr;
 #[allow(dead_code)]
 mod dma;
 #[allow(dead_code)]

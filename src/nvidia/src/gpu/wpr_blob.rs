@@ -700,6 +700,299 @@ fn gv100_last<'a>(
     )
 }
 
+/// GM200 (HAL chip `0x1a`) records in `gm20x.fw`; see `legacy_hal::pre_gsp_boot::gm200_gr_ls`.
+pub mod gm200 {
+    pub use crate::gpu::legacy_hal::pre_gsp_boot::gm200_gr_ls::*;
+    pub use crate::gpu::legacy_hal::pre_gsp_boot::gm200_pmu_ls::{
+        DESCRIPTOR as PMU_DESCRIPTOR, IMAGE as PMU_IMAGE, SIGNATURE as PMU_SIGNATURE,
+    };
+    /// Bytes of the PMU argument block at the top of DMEM: `_nv052149rm` returns 0x30 for a
+    /// Falcon core (0xa8 for RISC-V), independent of the chip.
+    pub const PMU_ARGUMENT_BYTES: u32 = 0x30;
+    /// The netlist slot the graphics engine selects on GM200 (`_nv005889rm` slot `0x12b0`).
+    pub const NETLIST_SLOT: u32 = 2;
+}
+
+/// Scratch bytes `compose_gm200_into` needs: the decoded netlist and both bootloaders.
+/// `compose_gm200_rtos_into` also decodes the PMU descriptor there.
+pub fn gm200_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
+    let mut total = 0usize;
+    for descriptor in [
+        gm200::NETLIST,
+        gm200::FECS_BOOT_LOADER,
+        gm200::GPCCS_BOOT_LOADER,
+    ] {
+        total += record(pack, descriptor)?.header.decoded_size as usize;
+    }
+    if let Some(pmu) = pack.descriptor(gm200::PMU_DESCRIPTOR) {
+        total += pmu.header.decoded_size as usize;
+    }
+    Ok(total)
+}
+
+/// No PMU RTOS runs on this path, so nothing is lazy: the HS ACR on the PMU bootstraps FECS
+/// and GPCCS itself. Bootstrap owner word 0 is the PMU. Not REA-derived: the 580 driver also
+/// places its PMU LS RTOS in the WPR and lets it bootstrap GR lazily. This follows nouveau
+/// `gm200_acr_wpr_build` (`bootstrap_owner = PMU`, `lazy_bootstrap = rtos && id != rtos`).
+const GM200_DIRECT: Policy = Policy {
+    bootstrap_owner: BootstrapOwner::None,
+    falcon_3a2: false,
+    owner_513: false,
+};
+
+/// The 580 policy on GM200 with its PMU RTOS: bootstrap owner word 0 (the PMU; the OBJACR
+/// property initializer `_nv005809rm` clears +0x37f and +0x388 for HAL chips 0x1a..0x1c) and
+/// every client but the PMU lazy (interface byte +0x13 from `_nv003365rm`, cleared by the PMU
+/// constructor), so the ACR bootstraps the PMU and the PMU loads FECS and GPCCS on request.
+const GM200_LAZY: Policy = Policy {
+    bootstrap_owner: BootstrapOwner::None,
+    falcon_3a2: true,
+    owner_513: false,
+};
+
+/// The GM200 image with the two clients GPCCS and FECS (no RTOS).
+///
+/// `region_base` is the framebuffer address the image is written to (it enters the boot
+/// descriptors). `debug_mode` is bit 20 of the PMU register `0x10ac08`.
+#[inline(never)]
+pub fn compose_gm200_into(
+    pack: &Pack<'_>,
+    region_base: u64,
+    debug_mode: bool,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    compose_gm200_with(
+        pack,
+        region_base,
+        debug_mode,
+        None,
+        workspace,
+        scratch,
+        output,
+        composed,
+    )
+}
+
+/// The 580 GM200 image: GPCCS and FECS (lazy) and the PMU LS RTOS, in the order of
+/// `_nv043236rm` (the PMU at the head of the list, then the registered Falcons, each at the
+/// head: FECS, GPCCS registered in that order). `pmu_hwcfg` is register `0x10a108`; the
+/// argument block sits at the top of the DMEM it describes.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn compose_gm200_rtos_into(
+    pack: &Pack<'_>,
+    region_base: u64,
+    debug_mode: bool,
+    pmu_hwcfg: u32,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    compose_gm200_with(
+        pack,
+        region_base,
+        debug_mode,
+        Some(pmu_hwcfg),
+        workspace,
+        scratch,
+        output,
+        composed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn compose_gm200_with(
+    pack: &Pack<'_>,
+    region_base: u64,
+    debug_mode: bool,
+    pmu_hwcfg: Option<u32>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    if scratch.len() < gm200_scratch_bytes(pack)? {
+        return Err(Error::Scratch);
+    }
+    let netlist_record = record(pack, gm200::NETLIST)?;
+    let fecs_record = record(pack, gm200::FECS_BOOT_LOADER)?;
+    let gpccs_record = record(pack, gm200::GPCCS_BOOT_LOADER)?;
+    let (netlist_bytes, rest) = scratch.split_at_mut(netlist_record.header.decoded_size as usize);
+    let (fecs_bootloader, rest) = rest.split_at_mut(fecs_record.header.decoded_size as usize);
+    let (gpccs_bootloader, rest) = rest.split_at_mut(gpccs_record.header.decoded_size as usize);
+    // The PMU descriptor is decoded first and only its words are kept (`Loader`).
+    let pmu = match pmu_hwcfg {
+        Some(hwcfg) => Some((gm200_pmu_loader(pack, rest, workspace)?, hwcfg)),
+        None => None,
+    };
+    decode(&netlist_record, netlist_bytes, workspace)?;
+    decode(&fecs_record, fecs_bootloader, workspace)?;
+    decode(&gpccs_record, gpccs_bootloader, workspace)?;
+    let netlist = Netlist::parse(
+        netlist_bytes,
+        gr_netlist::Limits {
+            max_bytes: netlist_bytes.len(),
+            max_regions: 4096,
+        },
+    )
+    .map_err(Error::Netlist)?;
+    let images = Images::from_selected(&netlist, gm200::NETLIST_SLOT, Architecture::Falcon)
+        .map_err(Error::Images)?;
+    let fecs = Plan::selected_gm200(
+        &images,
+        Kind::Fecs,
+        Assets {
+            bootloader: fecs_bootloader,
+            metadata: stored(pack, gm200::FECS_METADATA, 24)?,
+            signature: stored(pack, gm200::FECS_SIGNATURE, 192)?,
+        },
+    )
+    .map_err(Error::Image)?;
+    let gpccs = Plan::selected_gm200(
+        &images,
+        Kind::Gpccs,
+        Assets {
+            bootloader: gpccs_bootloader,
+            metadata: stored(pack, gm200::GPCCS_METADATA, 24)?,
+            signature: stored(pack, gm200::GPCCS_SIGNATURE, 192)?,
+        },
+    )
+    .map_err(Error::Image)?;
+    match pmu {
+        Some((loader, hwcfg)) => gm200_rtos_clients(
+            pack,
+            &fecs,
+            &gpccs,
+            loader,
+            hwcfg,
+            region_base,
+            debug_mode,
+            workspace,
+            output,
+            composed,
+        ),
+        None => gm200_clients(
+            &fecs,
+            &gpccs,
+            region_base,
+            debug_mode,
+            workspace,
+            output,
+            composed,
+        ),
+    }
+}
+
+/// The PMU descriptor words, decoded in a frame of their own (kernel stack gate).
+#[inline(never)]
+fn gm200_pmu_loader(
+    pack: &Pack<'_>,
+    scratch: &mut [u8],
+    workspace: &mut Workspace,
+) -> Result<Loader, Error> {
+    Ok(Loader::parse(small(
+        pack,
+        gm200::PMU_DESCRIPTOR,
+        scratch,
+        workspace,
+    )?)?)
+}
+
+/// The client stage of `compose_gm200_rtos_into`, in its own frame (kernel stack gate).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn gm200_rtos_clients(
+    pack: &Pack<'_>,
+    fecs: &Plan<'_>,
+    gpccs: &Plan<'_>,
+    pmu_loader: Loader,
+    pmu_hwcfg: u32,
+    region_base: u64,
+    debug_mode: bool,
+    workspace: &mut Workspace,
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    let pmu_image = record(pack, gm200::PMU_IMAGE)?;
+    let mut pmu = Client {
+        entry: Entry::from_loader(
+            signature(pack, gm200::PMU_SIGNATURE, FALCON_PMU)?,
+            pmu_loader,
+            pmu_image.header.decoded_size,
+            Policy {
+                falcon_3a2: false,
+                ..GM200_LAZY
+            },
+        ),
+        image: Image::Packed(pmu_image),
+        dma_context: 0,
+        arguments: Some(dmem_bytes(pmu_hwcfg).wrapping_sub(gm200::PMU_ARGUMENT_BYTES)),
+        required: true,
+    };
+    let mut gpccs_client = Client {
+        entry: Entry::from_plan(gpccs, GM200_LAZY),
+        image: Image::Assembled(gpccs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    let mut fecs_client = Client {
+        entry: Entry::from_plan(fecs, GM200_LAZY),
+        image: Image::Assembled(fecs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    compose_into(
+        &mut [&mut gpccs_client, &mut fecs_client, &mut pmu],
+        region_base,
+        debug_mode,
+        workspace,
+        output,
+        composed,
+    )
+}
+
+/// The client stage of `compose_gm200_into`, in its own frame (kernel stack gate).
+#[inline(never)]
+fn gm200_clients(
+    fecs: &Plan<'_>,
+    gpccs: &Plan<'_>,
+    region_base: u64,
+    debug_mode: bool,
+    workspace: &mut Workspace,
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    let mut gpccs_client = Client {
+        entry: Entry::from_plan(gpccs, GM200_DIRECT),
+        image: Image::Assembled(gpccs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    let mut fecs_client = Client {
+        entry: Entry::from_plan(fecs, GM200_DIRECT),
+        image: Image::Assembled(fecs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    compose_into(
+        &mut [&mut gpccs_client, &mut fecs_client],
+        region_base,
+        debug_mode,
+        workspace,
+        output,
+        composed,
+    )
+}
+
 #[cfg(test)]
 #[path = "wpr_blob_tests.rs"]
 pub(crate) mod tests;

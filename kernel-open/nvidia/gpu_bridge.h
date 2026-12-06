@@ -18,6 +18,7 @@ u32 nv_rs_bringup_level(void);
 bool nv_rs_bringup_bar1(void);
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value);
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status);
+void nv_rs_stage_mark(struct nv_rs_pci *pci, u32 stage, u32 detail);
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value);
 void nv_rs_hardware_inventory_firmware(struct nv_rs_pci *pci, int error, u32 records, u32 bytes);
 int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **data,

@@ -274,6 +274,8 @@ const NOTE_GOLDEN: u32 = 0x474f_0001;
 const NOTE_GOLDEN_STEP: u32 = 0x474f_0002;
 const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
 const NOTE_GOLDEN_STAT: u32 = 0x474f_0004;
+/// GM200 test channel notes start here (`run_test_channel_gm200`).
+const NOTE_TEST_CHANNEL: u32 = 0x4348_0001;
 const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
@@ -3684,6 +3686,7 @@ impl LiveEngine {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        golden: LegacyGolden<'_>,
     ) -> Result<(), i32> {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -3709,6 +3712,10 @@ impl LiveEngine {
                     return Err(error);
                 }
             }
+        }
+        // GM20x with maxwell_wpr: allocate below the WPR region and the PMU memory.
+        if let Some(ceiling) = crate::maxwell_wpr::vram_ceiling() {
+            self.vram_cursor = self.vram_cursor.min(ceiling);
         }
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
@@ -3741,12 +3748,122 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+        let ctx_vram = self.alloc_vram(main_sz, 0x1000);
+        if let Some(ctx_vram) = ctx_vram {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
-        self.active = true;
+        self.active = match golden {
+            LegacyGolden::NotApplicable => true,
+            // Fail closed: GM200 is exposed only with a FECS-saved golden image.
+            LegacyGolden::Gm200(lists) => self.create_golden_gm200(ctx_vram, main_sz, lists),
+        };
         Ok(())
+    }
+
+    /// `golden_run_gm200::run` with the outcome in the bring-up notes (step 0 when a
+    /// check refused before GR was touched, status 0x56 without netlist or context).
+    #[inline(never)]
+    fn create_golden_gm200(
+        &mut self,
+        ctx_vram: Option<u64>,
+        ctx_bytes: u64,
+        lists: Option<nv_rs_core::gpu::golden_run_gm200::Lists<'_>>,
+    ) -> bool {
+        let pci = self.pci;
+        let mut memory = nv_rs_core::gpu::golden_channel_gm200::Backings::default();
+        let out = match (ctx_vram, lists) {
+            (Some(ctx), Some(lists)) => {
+                nv_rs_core::gpu::golden_run_gm200::run(self, ctx, ctx_bytes, &lists, &mut memory)
+            }
+            _ => nv_rs_core::gpu::gr_golden::GoldenOutcome {
+                status: NvStatus::NOT_SUPPORTED,
+                step: nv_rs_core::gpu::golden_run_gm200::STEP_PREPARE,
+                fecs_mailbox0: 0,
+                gr_status: 0,
+            },
+        };
+        self.flush_bus();
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
+            nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
+            nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
+            nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
+            // GR intr, exception status, FE/class error code, activity pending,
+            // FECS host intr after the creation (0x474f0005..9).
+            for (i, reg) in [0x40_0100u32, 0x40_0108, 0x40_0110, 0x40_060c, 0x40_9c18]
+                .into_iter()
+                .enumerate()
+            {
+                let value = nv_rs_core::gpu::gr_golden::Io::read32(self, reg);
+                nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT + 1 + i as u32, value);
+            }
+            nv_rs_bringup_note(
+                pci,
+                0x474f_000a,
+                nv_rs_core::gpu::golden_create_gm200::GO_IDLE_MISS
+                    .load(core::sync::atomic::Ordering::Relaxed),
+            );
+            // First busy bundle and activity then (0x474f0040..47).
+            for (i, slot) in nv_rs_core::gpu::gr_golden::FIRST_BUSY.iter().enumerate() {
+                nv_rs_bringup_note(
+                    pci,
+                    0x474f_0040 + i as u32,
+                    slot.load(core::sync::atomic::Ordering::Relaxed),
+                );
+            }
+            // GR activity before (0x474f0020..2f) and after (0x474f0030..3f) the bundles.
+            for (row, base) in [0x474f_0020u32, 0x474f_0030].into_iter().enumerate() {
+                for (i, slot) in nv_rs_core::gpu::golden_create_gm200::SNAPSHOT[row]
+                    .iter()
+                    .enumerate()
+                {
+                    nv_rs_bringup_note(
+                        pci,
+                        base + i as u32,
+                        slot.load(core::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+            }
+        }
+        let ok = out.status == NvStatus::OK;
+        if ok {
+            self.run_test_channel_gm200(&memory);
+        }
+        ok
+    }
+
+    /// `test_channel_gm200::run` on the last channel ID, reported in notes 0x4348_0001..8
+    /// (status, step, GR semaphore, host semaphore, CCSR, PFIFO intr, GR intr, GR status),
+    /// then 0x4348_0009..11 (`FIFO_REGS` values and the CCSR instance word),
+    /// then 0x4348_0012..14 (0x1704 and 0x2254 before the run, GP_PUT read back),
+    /// and through `Report` 0x4348_0015 + index: `ERR_REGS` 0x15..0x26, golden header
+    /// words before the rewrite 0x27..0x2f, `ENTRY_REGS` at entry 0x30..0x33.
+    /// Diagnostic only: it does not change whether the engine is active.
+    #[inline(never)]
+    fn run_test_channel_gm200(&mut self, golden: &nv_rs_core::gpu::golden_channel_gm200::Backings) {
+        let pci = self.pci;
+        let chid = self.num_channels.saturating_sub(1).min(0xfff);
+        let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
+        self.flush_bus();
+        let words = [
+            out.status.0,
+            out.step,
+            out.gr_sem,
+            out.host_sem,
+            out.ccsr,
+            out.pfifo_intr,
+            out.gr_intr,
+            out.gr_status,
+        ];
+        for (i, &w) in words
+            .iter()
+            .chain(out.fifo.iter())
+            .chain(out.bar1.iter())
+            .enumerate()
+        {
+            unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + i as u32, w) };
+        }
     }
 
     /// Configures MIG hardware capability based on GPU architecture family:
@@ -4171,6 +4288,58 @@ impl LiveEngine {
                 self.wr32(0x40_0500, ctl | 1);
             }
         }
+    }
+}
+
+impl nv_rs_core::gpu::golden_run_gm200::Vram for LiveEngine {
+    fn alloc(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        self.alloc_vram(bytes, align)
+    }
+    fn zero(&mut self, phys: u64, bytes: u64) {
+        self.pramin_zero(phys, bytes);
+    }
+    fn write32(&mut self, phys: u64, value: u32) {
+        self.pramin_write32(phys, value);
+    }
+    fn read32(&mut self, phys: u64) -> u32 {
+        self.pramin_read32(phys)
+    }
+    fn copy(&mut self, dst: u64, src: u64, bytes: u64) {
+        self.pramin_copy(dst, src, bytes);
+        self.flush_bus();
+    }
+    fn flush(&mut self) {
+        self.flush_bus();
+    }
+}
+
+/// Golden context creation for a legacy (Maxwell/Pascal) activation.
+#[derive(Clone, Copy)]
+pub enum LegacyGolden<'a> {
+    /// Not built for this chip or mode: the engine activates without a golden image.
+    NotApplicable,
+    /// GM200 with the PMU RTOS (maxwell_wpr=2): required, with the netlist lists when
+    /// they could be loaded. The engine stays inactive when this fails.
+    Gm200(Option<nv_rs_core::gpu::golden_run_gm200::Lists<'a>>),
+}
+
+/// GM200 test channel diagnostics as bring-up notes 0x4348_0015 + index.
+impl nv_rs_core::gpu::test_channel_gm200::Report for LiveEngine {
+    fn report(&mut self, index: usize, value: u32) {
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_TEST_CHANNEL + 0x14 + index as u32, value) };
+    }
+}
+
+/// PCI BAR1 for the GM200 test channel USERD (`test_channel_gm200::Bar1`).
+impl nv_rs_core::gpu::test_channel_gm200::Bar1 for LiveEngine {
+    fn bar1_map(&mut self, offset: u64, bytes: u64) -> bool {
+        unsafe { nv_rs_pci_bar1_map(self.pci, offset, bytes) == 0 }
+    }
+    fn bar1_write32(&mut self, offset: u64, value: u32) -> bool {
+        unsafe { nv_rs_pci_bar1_write32(self.pci, offset, value) == 0 }
+    }
+    fn bar1_unmap(&mut self) {
+        unsafe { nv_rs_pci_bar1_unmap(self.pci) };
     }
 }
 
@@ -5251,6 +5420,7 @@ impl LiveEnginePool {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
+        golden: LegacyGolden<'_>,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
@@ -5278,7 +5448,7 @@ impl LiveEnginePool {
             .iter_mut()
             .find(|e| !e.active && !e.has_pascal_userd_bar1())
             .ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed, golden)
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.

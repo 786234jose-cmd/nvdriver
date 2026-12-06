@@ -573,7 +573,31 @@ pub fn pmu_boot_words(
     scratch: &mut [u8],
     workspace: &mut Workspace,
 ) -> Option<BootWords> {
-    let record = pack.descriptor(wpr_blob::gv100::PMU_LOADER)?;
+    descriptor_boot_words(pack, wpr_blob::gv100::PMU_LOADER, scratch, workspace)
+}
+
+/// The boot words of the GM200 PMU LS RTOS: the descriptor record
+/// `legacy_hal::pre_gsp_boot::gm200_pmu_ls::DESCRIPTOR` (version 4, 0x290 layout).
+pub fn gm200_pmu_boot_words(
+    pack: &Pack<'_>,
+    scratch: &mut [u8],
+    workspace: &mut Workspace,
+) -> Option<BootWords> {
+    descriptor_boot_words(
+        pack,
+        super::legacy_hal::pre_gsp_boot::gm200_pmu_ls::DESCRIPTOR,
+        scratch,
+        workspace,
+    )
+}
+
+fn descriptor_boot_words(
+    pack: &Pack<'_>,
+    descriptor: u32,
+    scratch: &mut [u8],
+    workspace: &mut Workspace,
+) -> Option<BootWords> {
+    let record = pack.descriptor(descriptor)?;
     let bytes = record.header.decoded_size as usize;
     let output = scratch.get_mut(..bytes)?;
     firmware_unpack::unpack(

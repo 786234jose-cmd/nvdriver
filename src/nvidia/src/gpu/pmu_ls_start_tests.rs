@@ -524,3 +524,86 @@ fn second_surface_is_mapped_between_the_transfer_indices_and_the_boot() {
         3
     );
 }
+
+/// The GM200 Load on an M40-like PMU (HWCFG 0x400d40c0): PMC bit 13 instead of
+/// 0x10a3c0/0x10a3c4, the 0x10a200/0x10a20c bind wait at line 0x18b, no context-switch
+/// interrupt clear, and the argument block at the top of the 40 KiB DMEM.
+#[test]
+fn gm200_load_uses_the_gm200_slots() {
+    let mut model = Model {
+        settings: pairs("vbios=0 fs13=0 fs7=0 clk=0 freq=c3500 fuse=56 fusev=0"),
+        ..Model::default()
+    };
+    for (offset, value) in [
+        (0x200u32, 0x2000u32),
+        (CPUCTL, 0x10),
+        (MAILBOX0, 0),
+        (DMACTL, 0),
+        (IDLESTATE, 0),
+        (BOOT0, 0x1203_d0a1),
+        (ITFEN, 0),
+        (DEBUG1, 0),
+        (pmu_gm200::BIND_STATUS, 0x2002),
+        (HWCFG, 0x400d_40c0),
+        (DMEM_BOUNDARY, 0x100),
+        (CPUCTL_ALIAS, 0),
+    ] {
+        model.reads.insert(offset, std::vec![value]);
+    }
+    let mut inputs = Inputs::traced_v100();
+    inputs.instance_address = 0x5_9900_0000;
+    inputs.surface_address = 0x5_9a00_0000;
+    inputs.surface_bytes = 0x7_9500;
+    inputs.buffer = false;
+    inputs.lpwr_gating = false;
+    model.inputs = Some(inputs);
+    let outcome = load_gm200(&mut model, &inputs).unwrap();
+    assert_eq!(outcome.status, NvStatus::OK);
+    assert_eq!(outcome.state, 2);
+    let trace = model.trace.join(" ");
+    for absent in [
+        "10a3c0",
+        "10a3c4",
+        "1221fc",
+        "10ac0c",
+        "10a0dc",
+        "w:10a004:8",
+    ] {
+        assert!(!trace.contains(absent), "{absent} in {trace}");
+    }
+    for present in [
+        "r:200:2000 w:200:2000 r:200:2000",
+        "w:10a480:40599000",
+        "w:10a200:30e r:10a20c:2002 w:10a058:1 tc:18b:0",
+        "w:10a1c0:1009fd0",
+        "w:10ae00:4 w:10ae04:0 w:10ae08:4 w:10ae0c:5 w:10ae10:6",
+    ] {
+        assert!(trace.contains(present), "{present} not in {trace}");
+    }
+    // 800 MHz PMU clock, the surface at 0x4000000, transfer index 1.
+    let words: Vec<u32> = outcome
+        .arguments
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect();
+    assert_eq!(words[0], 800_000_000);
+    assert_eq!(words[7], 0x400_0000);
+    assert_eq!(words[9], 0x2007_9500);
+    // The GV100 Load still reads 0x10a3c0 first.
+    let mut gv100 = Model::default();
+    gv100.reads.insert(CPUCTL, std::vec![0x10]);
+    gv100.reads.insert(ENGINE_RESET, std::vec![1]);
+    gv100.reads.insert(REG_1221FC, std::vec![0]);
+    gv100.reads.insert(ENGINE_RESET_STATUS, std::vec![0]);
+    gv100.reads.insert(IDLESTATE, std::vec![0]);
+    gv100.settings = pairs("vbios=0");
+    gv100.inputs = Some(Inputs::traced_v100());
+    let outcome = load(&mut gv100, &Inputs::traced_v100()).unwrap();
+    assert_eq!(outcome.status, RESET_NOT_READY);
+    assert!(gv100
+        .trace
+        .join(" ")
+        .starts_with("v8:0 r:10a100:10 r:10a3c0:1"));
+}

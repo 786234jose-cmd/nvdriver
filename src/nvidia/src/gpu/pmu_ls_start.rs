@@ -24,6 +24,28 @@
 //!
 //! The outer `Err` is a provider failure; `Outcome::status` is the status the
 //! original returns.
+//!
+//! [`load_gm200`] is the same Load for a GM200 (HAL chips 0x1a..0x1c): the
+//! class body and every function above are shared, and only these PMU and
+//! Falcon slots resolve differently (`pmu_gm200`):
+//!
+//! * PMU+68 `_nv052222rm` and PMU+70 `_nv052193rm`: the engine state is PMC
+//!   0x200 bit 13, so the reset reads 0x200 instead of 0x10a3c0 and enables
+//!   the engine by setting the bit (no 0x10a3c4 readiness check, no write of
+//!   0x10a3c0). `_nv052193rm` first calls the GPU function at +7c0 with 1;
+//!   on the traced GV100 that is the 0x1221fc read, on a GM200 it was not
+//!   resolved and is left out;
+//! * PMU+60 `_nv052282rm`: the bind wait requests 0x30e at 0x10a200 and
+//!   polls 0x10a20c (no 0x10ac0c pre-check), timeout line 0x18b;
+//! * the object `_nv052288rm` reads at +650 is 0 on chip 0x1a
+//!   (`_nv005833rm`), so the context-switch interrupt is not cleared after
+//!   the bind.
+//!
+//! PMU+88, +a8 and +48 are the same instructions under other names, the
+//! gating byte PMU+f8 is set on both chips (`_nv005854rm`), the transfer
+//! index registers 0x10ae00 are hard-coded in `_nv051924rm` (the GM200 PMU
+//! FBIF block is at +0xe00) and the instance word is the same.
+use super::pmu_gm200;
 use nv_rs_abi::NvStatus;
 
 pub const PMU_BASE: u32 = 0x10_a000;
@@ -79,6 +101,23 @@ pub const FEATURE_SECOND: u32 = 7;
 pub const SCRUB_CHECK_LINE: u32 = 0x56;
 pub const IDLE_CHECK_LINE: u32 = 0x16b;
 pub const BIND_CHECK_LINE: u32 = 0x72;
+/// `_nv052282rm`.
+pub const GM200_BIND_CHECK_LINE: u32 = 0x18b;
+
+/// The chip whose PMU slots the Load resolves.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Chip {
+    Gv100,
+    Gm200,
+}
+
+/// PMU+68: the engine is enabled.
+fn engine_enabled<S: Io>(io: &mut S, chip: Chip) -> Result<bool, NvStatus> {
+    Ok(match chip {
+        Chip::Gv100 => io.read32(ENGINE_RESET)? & 1 == 0,
+        Chip::Gm200 => io.read32(pmu_gm200::PMC_ENABLE)? & pmu_gm200::PMC_PMU != 0,
+    })
+}
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const RESET_NOT_READY: NvStatus = NvStatus(0x1b);
 pub const INVALID_STATE: NvStatus = NvStatus(0x40);
@@ -234,8 +273,8 @@ impl Arguments {
 }
 
 /// _nv052192rm(gpu, object, false) for a light-secure Falcon.
-fn reset_release<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
-    if !io.read32(ENGINE_RESET)? & 1 != 0 {
+fn reset_release<S: Io>(io: &mut S, chip: Chip) -> Result<NvStatus, NvStatus> {
+    if engine_enabled(io, chip)? {
         io.write32(IRQMCLR, IRQMCLR_ALL)?;
     }
     Ok(NvStatus::OK)
@@ -298,14 +337,24 @@ fn idle_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
 }
 
 /// _nv052192rm(gpu, object, true).
-fn reset_engine<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
-    io.read32(REG_1221FC)?;
-    if io.read32(ENGINE_RESET_STATUS)? >> 4 & 1 == 0 {
-        return Ok(RESET_NOT_READY);
-    }
-    io.write32(ENGINE_RESET, 0)?;
-    for _ in 0..10 {
-        io.read32(ENGINE_RESET)?;
+fn reset_engine<S: Io>(io: &mut S, chip: Chip) -> Result<NvStatus, NvStatus> {
+    match chip {
+        Chip::Gv100 => {
+            io.read32(REG_1221FC)?;
+            if io.read32(ENGINE_RESET_STATUS)? >> 4 & 1 == 0 {
+                return Ok(RESET_NOT_READY);
+            }
+            io.write32(ENGINE_RESET, 0)?;
+            for _ in 0..10 {
+                io.read32(ENGINE_RESET)?;
+            }
+        }
+        Chip::Gm200 => {
+            // _nv052193rm(gpu, pmu, true).
+            let value = io.read32(pmu_gm200::PMC_ENABLE)?;
+            io.write32(pmu_gm200::PMC_ENABLE, value | pmu_gm200::PMC_PMU)?;
+            io.read32(pmu_gm200::PMC_ENABLE)?;
+        }
     }
     let status = scrub_wait(io)?;
     if status != NvStatus::OK {
@@ -359,14 +408,39 @@ fn bind_wait<S: Io>(io: &mut S, falcon_3af: bool, mode: u32) -> Result<NvStatus,
     Ok(status)
 }
 
+/// _nv052282rm, the GM200 body at PMU+60, as _nv052288rm calls it with
+/// +650 = 0.
+fn bind_wait_gm200<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
+    let mut timeout = io.timeout_start()?;
+    loop {
+        io.write32(pmu_gm200::BIND_REQUEST, pmu_gm200::BIND_REQUEST_VALUE)?;
+        let value = io.read32(pmu_gm200::BIND_STATUS)?;
+        match value >> 12 & 7 {
+            2 => io.write32(pmu_gm200::BIND_ACK, 1)?,
+            5 => io.write32(pmu_gm200::BIND_ACK, 2)?,
+            _ => {}
+        }
+        let status = io.timeout_check(&mut timeout, GM200_BIND_CHECK_LINE)?;
+        if status == TIMEOUT {
+            return Ok(TIMEOUT);
+        }
+        if value & 2 != 0 {
+            return Ok(NvStatus::OK);
+        }
+    }
+}
+
 /// _nv052272rm with _nv052277rm, _nv052288rm and _nv052284rm.
-fn bind<S: Io>(io: &mut S, inputs: &Inputs) -> Result<NvStatus, NvStatus> {
+fn bind<S: Io>(io: &mut S, inputs: &Inputs, chip: Chip) -> Result<NvStatus, NvStatus> {
     let value = io.read32(ITFEN)?;
     io.write32(ITFEN, value | 1)?;
     let value = io.read32(DEBUG1)?;
     io.write32(DEBUG1, value | 0x1_0000)?;
     io.write32(INSTANCE, instance_word(inputs.instance_address))?;
-    bind_wait(io, false, 1)
+    match chip {
+        Chip::Gv100 => bind_wait(io, false, 1),
+        Chip::Gm200 => bind_wait_gm200(io),
+    }
 }
 
 /// What the unbind reads besides registers.
@@ -441,10 +515,15 @@ struct Run {
     surface_va: u64,
 }
 
-fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, NvStatus> {
+fn boot<S: Io>(
+    io: &mut S,
+    inputs: &Inputs,
+    run: &mut Run,
+    chip: Chip,
+) -> Result<NvStatus, NvStatus> {
     io.read32(HWCFG)?;
     run.state = 1;
-    let status = bind(io, inputs)?;
+    let status = bind(io, inputs, chip)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -498,7 +577,12 @@ fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     Ok(NvStatus::OK)
 }
 
-fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, NvStatus> {
+fn body<S: Io>(
+    io: &mut S,
+    inputs: &Inputs,
+    run: &mut Run,
+    chip: Chip,
+) -> Result<NvStatus, NvStatus> {
     if inputs.gcx {
         // PMU+2f8 (_nv052412rm): scratch register 6, then CPUCTL. A halted
         // PMU returns at once whatever the scratch word holds. The branch
@@ -511,15 +595,15 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
             return Err(NOT_SUPPORTED);
         }
     }
-    reset_release(io)?;
-    reset_engine(io)?;
+    reset_release(io, chip)?;
+    reset_engine(io, chip)?;
     // _nv052253rm.
     idle_wait(io)?;
-    let status = reset_release(io)?;
+    let status = reset_release(io, chip)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
-    let status = reset_engine(io)?;
+    let status = reset_engine(io, chip)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -544,7 +628,7 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
         return Ok(status);
     }
     io.bus_flush()?;
-    let status = bind(io, inputs)?;
+    let status = bind(io, inputs, chip)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -570,7 +654,7 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
             return Ok(status);
         }
     }
-    let status = boot(io, inputs, run)?;
+    let status = boot(io, inputs, run, chip)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -582,6 +666,15 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
 
 /// The Load body for the supported configuration.
 pub fn load<S: Io>(io: &mut S, inputs: &Inputs) -> Result<Outcome, NvStatus> {
+    load_for(io, inputs, Chip::Gv100)
+}
+
+/// The Load body on a GM200 (see the module notes for what differs).
+pub fn load_gm200<S: Io>(io: &mut S, inputs: &Inputs) -> Result<Outcome, NvStatus> {
+    load_for(io, inputs, Chip::Gm200)
+}
+
+fn load_for<S: Io>(io: &mut S, inputs: &Inputs, chip: Chip) -> Result<Outcome, NvStatus> {
     if inputs.surface_bytes >= 0x2000_0000 || inputs.instance_address & 0xfff != 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -590,7 +683,7 @@ pub fn load<S: Io>(io: &mut S, inputs: &Inputs) -> Result<Outcome, NvStatus> {
         state: 0,
         surface_va: 0,
     };
-    let status = body(io, inputs, &mut run)?;
+    let status = body(io, inputs, &mut run, chip)?;
     Ok(Outcome {
         status,
         arguments: run.arguments,

@@ -11,6 +11,8 @@ use crate::{
     thread_state, timeout_runtime,
 };
 use nv_rs_abi::NvStatus;
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::gpu::firmware_pack as firmware_pack_core;
 use nv_rs_core::gpu::{
     bringup::ExecutedStatus,
     bus_stage, mc_load, mc_reset,
@@ -38,6 +40,9 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_stage_mark(pci: *mut core::ffi::c_void, stage: u32, detail: u32);
+    fn nv_rs_maxwell_devinit() -> u32;
+    fn nv_rs_maxwell_wpr() -> u32;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
@@ -1776,14 +1781,34 @@ struct LegacyAcrScratch {
 
 /// Loads and runs the REA-verified Maxwell/Pascal ACR HS Falcon binary from the packed
 /// `gm20x.fw` / `gp100.fw` / `gp10x.fw` container onto `falcon_base` (`0x10a000` PMU or
-/// `0x087000` SEC2), returning `MAILBOX0` after Falcon halt.
+/// `0x087000` SEC2), returning the mailboxes and `CPUCTL` after the poll, or `None` when the
+/// chip has no ACR bundle.
+///
+/// Callers must treat `!halted` (timeout) and `mailbox0 != 0` as failure: nouveau
+/// `gm200_flcn_fw_boot` with `gm200_acr_load_fwif` (`boot_mbox0 = 0`) returns `-EIO` for any
+/// other mailbox0.
+#[derive(Clone, Copy)]
+struct LegacyAcrResult {
+    mailbox0: u32,
+    mailbox1: u32,
+    cpuctl: u32,
+    halted: bool,
+}
+
+impl LegacyAcrResult {
+    fn ok(&self) -> bool {
+        self.halted && self.mailbox0 == 0
+    }
+}
+
 #[inline(never)]
 fn run_legacy_acr_hs_falcon(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     falcon_base: u32,
-) -> Result<u32, i32> {
+    wpr: Option<nv_rs_core::gpu::gp106_acr::WprRegion>,
+) -> Result<Option<LegacyAcrResult>, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
     unsafe extern "C" {
@@ -1791,7 +1816,7 @@ fn run_legacy_acr_hs_falcon(
     }
 
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
-        return Ok(0);
+        return Ok(None);
     };
 
     let img_rec = pack.tagged(acr_bundle, 0x23).ok_or(-2)?;
@@ -1857,8 +1882,15 @@ fn run_legacy_acr_hs_falcon(
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
         if loc_rec.stored.len() >= 4 {
             let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
-            let is_debug = (scp_ctl & (1 << 20)) != 0;
+            // Debug-fuse register: PMU +0xc08 (nouveau `gm200_pmu` `.debug`, and the
+            // `0x10ac08` the 580 LSFM reads on GV100). +0x1008 is not decoded on the GM200
+            // PMU (reads 0xbadf1100, whose bit 20 is set) and selected the debug HS
+            // signature on a production M40, failing HS entry at PC 0x100. SEC2 keeps the
+            // previous offset here (nouveau gp102 SEC2 uses +0x408; not verified on hardware).
+            let debug_reg = if falcon_base == 0x0010_a000 { 0xc08 } else { 0x1008 };
+            let scp_ctl = guard.read(falcon_base + debug_reg).unwrap_or(0);
+            let is_debug = scp_ctl != u32::MAX && (scp_ctl & 0xfff0_0000) != 0xbad0_0000
+                && (scp_ctl & (1 << 20)) != 0;
             let sig_rec = if is_debug {
                 pack.tagged(sig_bundle, 0x39)
                     .or_else(|| pack.tagged(sig_bundle, 0x3d))
@@ -1876,6 +1908,49 @@ fn run_legacy_acr_hs_falcon(
         }
     }
 
+    // Opt-in GM200 WPR (`maxwell_wpr`): fill the 580 ACR descriptor at data+0x200
+    // (`_nv016753rm` layout, shared with GP106/GV100; `gp106_acr::patch_wpr`).
+    if let Some(region) = wpr {
+        let layout = nv_rs_core::gpu::nvdec_hs_run::Layout([
+            os_code_off as u32,
+            os_code_sz as u32,
+            os_data_off as u32,
+            os_data_sz as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        nv_rs_core::gpu::gp106_acr::patch_wpr(&mut scratch.image[..img_len], layout, region)
+            .map_err(|_| -22)?;
+    }
+
+    // Opt-in GM200 WPR mode: reset the PMU Falcon first, as nouveau `gm200_flcn_fw_reset`
+    // does before every HS load. Without it a PMU left halted (devinit app, or an earlier HS
+    // attempt) keeps its secure state and the new image never runs.
+    if wpr.is_some() && falcon_base == 0x0010_a000 {
+        struct ResetIo<'a>(&'a mut LockedGpuRegisters);
+        impl nv_rs_core::gpu::registers::RegisterIo for ResetIo<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                self.0.read(offset).map_err(|_| nv_rs_abi::NvStatus(0xffff))
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                self.0.write(offset, value).map_err(|_| nv_rs_abi::NvStatus(0xffff))
+            }
+        }
+        let reset = nv_rs_core::gpu::gm200_devinit::pmu_falcon_reset(
+            &mut ResetIo(guard),
+            &mut |us| unsafe { nv_rs_os_busy_us(us) },
+        );
+        let pci = guard.pci_token();
+        let sctl = guard.read(falcon_base + 0x240).unwrap_or(u32::MAX);
+        unsafe { nv_rs_stage_mark(pci, 0x3e, if reset.is_ok() { sctl } else { 0x8000_0000 | sctl }) };
+        if reset.is_err() {
+            return Err(-5);
+        }
+    }
+
     // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
     for _ in 0..10_000 {
         let dma = guard.read(falcon_base + 0x10c)?;
@@ -1883,6 +1958,32 @@ fn run_legacy_acr_hs_falcon(
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
+    }
+
+    if wpr.is_some() {
+        // Physical DMA without a context, as nouveau `gm200_flcn_fw_load` does when the
+        // Falcon has no instance block: FBIF_CTL allow-physical-no-ctx, DMACTL = 0.
+        // The GM200 PMU's FBIF block is at +0xe00, not +0x600 (nouveau
+        // `gm200_pmu_flcn_bind_inst`; +0x624 reads 0xbadf5040 on the M40). Its DMA index map
+        // is set as nouveau sets it: 0 ucode -> phys vid (4), 1 virt (0), 2 phys vid (4),
+        // 3 phys sys coherent (5), 4 phys sys non-coherent (6).
+        let fbif = if falcon_base == 0x0010_a000 { 0xe00 } else { 0x600 };
+        if falcon_base == 0x0010_a000 {
+            for (index, value) in [4u32, 0, 4, 5, 6].into_iter().enumerate() {
+                guard.write(falcon_base + fbif + 4 * index as u32, value)?;
+            }
+        }
+        let fbif_ctl = guard.read(falcon_base + fbif + 0x24)?;
+        guard.write(falcon_base + fbif + 0x24, fbif_ctl | 0x80)?;
+        guard.write(falcon_base + 0x10c, 0)?;
+        // Stage 0x3f: FBIF_CTL (low 16) | TRANSCFG[0] << 16 | DMACTL << 24, read back.
+        let ctl = guard.read(falcon_base + fbif + 0x24).unwrap_or(u32::MAX);
+        let t0 = guard.read(falcon_base + fbif).unwrap_or(u32::MAX);
+        let dmactl = guard.read(falcon_base + 0x10c).unwrap_or(u32::MAX);
+        let pci = guard.pci_token();
+        unsafe {
+            nv_rs_stage_mark(pci, 0x3f, (ctl & 0xffff) | ((t0 & 0xff) << 16) | ((dmactl & 0xff) << 24))
+        };
     }
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
@@ -1927,14 +2028,23 @@ fn run_legacy_acr_hs_falcon(
     guard.write(falcon_base + 0x040, 0)?;
     guard.write(falcon_base + 0x104, 0)?;
     guard.write(falcon_base + 0x100, 0x2)?;
-    for _ in 0..200_000 {
-        let cpuctl = guard.read(falcon_base + 0x100)?;
+    let mut cpuctl = 0u32;
+    let mut halted = false;
+    let polls = if wpr.is_some() { 2_000_000 } else { 200_000 };
+    for _ in 0..polls {
+        cpuctl = guard.read(falcon_base + 0x100)?;
         if (cpuctl & 0x10) != 0 {
+            halted = true;
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    guard.read(falcon_base + 0x040)
+    Ok(Some(LegacyAcrResult {
+        mailbox0: guard.read(falcon_base + 0x040)?,
+        mailbox1: guard.read(falcon_base + 0x044)?,
+        cpuctl,
+        halted,
+    }))
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -2349,6 +2459,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // Opt-in GM20x cold POST (nouveau-derived, not REA parity): run the VBIOS DEVINIT
+    // app on the PMU before VRAM sizing when 0x2240c bit 1 is clear (maxwell_devinit).
+    if profile.id.is_maxwell() && !profile.id.is_maxwell_gen1() {
+        crate::maxwell_devinit::run(&mut guard, unsafe { nv_rs_maxwell_devinit() });
+    }
+
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
@@ -2487,23 +2603,134 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
+        if level < 2 { unsafe { nv_rs_stage_mark(pci, 29, level); } return Ok(0x0018_0000); }
+        unsafe { nv_rs_stage_mark(pci, 30, level); }
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
         match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
             Ok(plan) => {
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
+                unsafe { nv_rs_stage_mark(pci, 31, 0); }
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                        unsafe { nv_rs_stage_mark(pci, 32, 0); }
+                        let mut acr_already_done = false;
+                        let wpr = if profile.id.is_maxwell_gen2()
+                            && unsafe { nv_rs_maxwell_wpr() } != 0
+                        {
+                            // GR must be out of reset for the ACR to load FECS/GPCCS.
+                            let pmc = guard.read(0x0000_0200)?;
+                            unsafe { nv_rs_stage_mark(pci, 0x3c, pmc); }
+                            if pmc & (1 << 12) == 0 {
+                                guard.write(0x0000_0200, pmc | (1 << 12))?;
+                                let _ = guard.read(0x0000_0200)?;
+                            }
+                            let debug = guard.read(plan.falcon_base + 0xc08).unwrap_or(0) & (1 << 20) != 0;
+                            let target = crate::maxwell_wpr::region_for(vram_bytes);
+                            // The WPR region and the PMU memory after it stay out of the
+                            // legacy runtime's VRAM pool.
+                            if let Some(region) = &target {
+                                crate::maxwell_wpr::reserve_below(region);
+                            }
+                            if let Some(region) = target.filter(|r| {
+                                crate::maxwell_wpr::already_established(&mut guard, r)
+                            }) {
+                                // Stage 0x36: WPR1 already set by an ACR earlier in this boot;
+                                // skip the image write and the ACR, continue the bring-up.
+                                unsafe { nv_rs_stage_mark(pci, 0x36, (region.primary >> 16) as u32); }
+                                acr_already_done = true;
+                                // maxwell_wpr=2: a PMU RTOS a previous open started may still
+                                // hold its INIT message; pick it up from there (stage 0x6b).
+                                // Nothing to pick up (INIT consumed by an earlier open):
+                                // check FECS answers, restart it through the PMU if not
+                                // (`maxwell_pmu::recover_falcons`, stages 0x5e/0x5f).
+                                if unsafe { nv_rs_maxwell_wpr() } == 2 {
+                                    let resumed = crate::maxwell_pmu::resume(&mut guard);
+                                    // GM200: the netlist's non-context list, so recovery
+                                    // loads GR before FECS/GPCCS start (mark 0x5e = 0xb...).
+                                    let netlist = if profile.id
+                                        == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+                                    {
+                                        gm200_netlist(&pack)
+                                    } else {
+                                        None
+                                    };
+                                    let non_ctx = netlist.as_ref().and_then(|n| {
+                                        nv_rs_core::gpu::golden_run_gm200::non_ctx_load(n.as_slice())
+                                    });
+                                    let ok = match resumed {
+                                        Ok(true) => true,
+                                        Ok(false) => {
+                                            crate::maxwell_pmu::recover_falcons(&mut guard, non_ctx)
+                                                .is_ok()
+                                        }
+                                        Err(()) => false,
+                                    };
+                                    if !ok {
+                                        crate::maxwell_wpr::report_status(&mut guard, &region, 3);
+                                        return Err(-5);
+                                    }
+                                }
+                                None
+                            } else {
+                                // maxwell_wpr=2: the 580 image with the PMU LS RTOS.
+                                let rtos = (unsafe { nv_rs_maxwell_wpr() } == 2)
+                                    .then(|| guard.read(0x0010_a108).unwrap_or(0));
+                                crate::maxwell_wpr::prepare(&mut guard, &pack, vram_bytes, debug, rtos)
+                            }
+                        } else {
+                            None
+                        };
+                        if unsafe { nv_rs_maxwell_wpr() } != 0
+                            && profile.id.is_maxwell_gen2()
+                            && wpr.is_none()
+                            && !acr_already_done
+                        {
+                            return Err(-5);
+                        }
+                        let acr_run = if acr_already_done {
+                            Ok(None)
+                        } else {
+                            run_legacy_acr_hs_falcon(
                             &mut guard,
                             &pack,
                             profile.id,
                             plan.falcon_base,
-                        ) {
-                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                            wpr,
+                        )
+                        };
+                        if let Some(region) = &wpr {
+                            // Stage 0x3d: Falcon EXCI (exception cause/PC) after the ACR halts.
+                            let exci = guard.read(plan.falcon_base + 0xd0).unwrap_or(u32::MAX);
+                            unsafe { nv_rs_stage_mark(pci, 0x3d, exci); }
+                            let rtos = unsafe { nv_rs_maxwell_wpr() } == 2;
+                            crate::maxwell_wpr::report_status(&mut guard, region, if rtos { 3 } else { 2 });
+                        }
+                        if let Ok(Some(acr)) = acr_run {
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, acr.mailbox0) };
+                            unsafe { nv_rs_stage_mark(pci, 33, acr.mailbox0); }
+                            unsafe { nv_rs_stage_mark(pci, 34, acr.mailbox1); }
+                            unsafe { nv_rs_stage_mark(pci, 35, acr.cpuctl); }
+                            if !acr.ok() {
+                                // Stage 36: ACR failed; bit 31 set when the Falcon never halted.
+                                let detail = if acr.halted { acr.mailbox0 & 0x7fff_ffff } else { 1 << 31 };
+                                unsafe { nv_rs_stage_mark(pci, 36, detail); }
+                                return Err(-5);
+                            }
+                            // maxwell_wpr=2: start the PMU LS RTOS the ACR loaded and have it
+                            // bootstrap FECS and GPCCS (`maxwell_pmu`, stage marks 0x60..0x6f).
+                            if let Some(region) = &wpr {
+                                if unsafe { nv_rs_maxwell_wpr() } == 2 {
+                                    if crate::maxwell_pmu::start(&mut guard, &pack, region).is_err() {
+                                        crate::maxwell_wpr::report_status(&mut guard, region, 3);
+                                        return Err(-5);
+                                    }
+                                    crate::maxwell_wpr::report_status(&mut guard, region, 3);
+                                }
+                            }
                         }
                     }
                 }
@@ -2514,6 +2741,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
+        if level < 3 { return Ok(0x0018_0000); }
+        unsafe { nv_rs_stage_mark(pci, 40, 0); }
         // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
         if profile.pmu_pri_reset {
             let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
@@ -2531,21 +2760,36 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
+        if level < 4 { return Ok(0x0018_0000); }
+        unsafe { nv_rs_stage_mark(pci, 50, 0); }
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let fecs_ops =
-            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-        let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-        let main_ctx_size = if fecs_size >= 0x1000
-            && fecs_size != u32::MAX
-            && (fecs_size & 0xffff_0000) != 0xbadf_0000
-        {
-            // Trigger golden GR context save via FECS when FECS responded with a valid image size.
-            let save_ops =
-                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
-            let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
-            u64::from(fecs_size)
+        // maxwell_wpr=2 on GM20x: FECS was started by the PMU RTOS; ask it through the
+        // 0x409800 mailbox route with the wait (`maxwell_pmu::fecs_image_size`, 0x6c/0x6d).
+        // No golden save here: 580 sends none at this point and no context is bound.
+        let main_ctx_size = if profile.id.is_maxwell_gen2() && unsafe { nv_rs_maxwell_wpr() } == 2 {
+            let sizes = crate::maxwell_pmu::fecs_context_sizes(&mut guard);
+            unsafe { nv_rs_stage_mark(pci, 51, sizes.main.unwrap_or(0)); }
+            match sizes.main {
+                Some(size) if size >= 0x1000 && (size & 0xffff_0000) != 0xbadf_0000 => u64::from(size),
+                _ => 0x18_0000,
+            }
         } else {
-            0x18_0000
+            let fecs_ops =
+                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
+            let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+            unsafe { nv_rs_stage_mark(pci, 51, fecs_size); }
+            if fecs_size >= 0x1000
+                && fecs_size != u32::MAX
+                && (fecs_size & 0xffff_0000) != 0xbadf_0000
+            {
+                // Trigger golden GR context save via FECS when FECS responded with a valid image size.
+                let save_ops =
+                    pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
+                let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
+                u64::from(fecs_size)
+            } else {
+                0x18_0000
+            }
         };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
@@ -2573,7 +2817,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     drop(guard);
 
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime {
+    if runtime || level >= 5 {
         unsafe extern "C" {
             fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
@@ -2585,16 +2829,42 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
+            nv_rs_stage_mark(pci, 70, 0);
+            // GM200 with the PMU RTOS: golden context creation (fail closed).
+            let gm200_golden = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+                && nv_rs_maxwell_wpr() == 2;
+            let mut netlist = if gm200_golden {
+                crate::devinit_bringup::HeapBuf::alloc(
+                    nv_rs_core::gpu::golden_run_gm200::NETLIST_BYTES,
+                )
+            } else {
+                None
+            };
+            let golden = if gm200_golden {
+                let pack = legacy_fw.as_ref().ok().and_then(|l| l.pack().ok());
+                let lists = match (pack, netlist.as_mut()) {
+                    (Some(pack), Some(buf)) => gm200_netlist_lists(&pack, buf.as_mut_slice()),
+                    _ => None,
+                };
+                nv_rs_stage_mark(pci, 73, u32::from(lists.is_some()));
+                crate::rmapi_engine::LegacyGolden::Gm200(lists)
+            } else {
+                crate::rmapi_engine::LegacyGolden::NotApplicable
+            };
             crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
+                golden,
             )?;
+            nv_rs_stage_mark(pci, 71, 0);
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            nv_rs_stage_mark(pci, 72, 0);
             let mut park_err: Option<i32> = None;
+            if runtime {
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
@@ -2608,6 +2878,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         break;
                     }
                 }
+            }
             }
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
@@ -3246,4 +3517,53 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
     }
+}
+
+/// The decoded GM200 GR netlist in a heap buffer of its exact size.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_netlist(pack: &firmware_pack_core::Pack<'_>) -> Option<crate::devinit_bringup::HeapBuf> {
+    let record = pack.descriptor(nv_rs_core::gpu::golden_run_gm200::NETLIST_DESCRIPTOR)?;
+    let bytes = record.header.decoded_size as usize;
+    let mut buf = crate::devinit_bringup::HeapBuf::alloc(bytes)?;
+    gm200_netlist_decode(pack, buf.as_mut_slice())?;
+    Some(buf)
+}
+
+/// Decodes the GM200 GR netlist into `out` (at least its decoded size).
+#[cfg(not(nv_rs_edu_guest))]
+fn gm200_netlist_decode<'a>(
+    pack: &firmware_pack_core::Pack<'_>,
+    out: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    use nv_rs_core::gpu::firmware_unpack::{self, Limits, Workspace};
+    let record = pack.descriptor(nv_rs_core::gpu::golden_run_gm200::NETLIST_DESCRIPTOR)?;
+    let bytes = record.header.decoded_size as usize;
+    let mut ws = crate::devinit_bringup::HeapBuf::alloc(core::mem::size_of::<Workspace>() + 16)?;
+    let workspace = crate::maxwell_wpr::heap_zeroed::<Workspace>(&mut ws)?;
+    let output = out.get_mut(..bytes)?;
+    firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        output,
+        workspace,
+        Limits {
+            max_output: bytes,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .ok()?;
+    Some(output)
+}
+
+/// Decodes the GM200 GR netlist (580 descriptor `0x11482b8`, in gm20x.fw) into `out`
+/// and picks the lists the golden replay needs.
+#[cfg(not(nv_rs_edu_guest))]
+fn gm200_netlist_lists<'a>(
+    pack: &firmware_pack_core::Pack<'_>,
+    out: &'a mut [u8],
+) -> Option<nv_rs_core::gpu::golden_run_gm200::Lists<'a>> {
+    let output: &'a [u8] = gm200_netlist_decode(pack, out)?;
+    nv_rs_core::gpu::golden_run_gm200::lists(output)
 }

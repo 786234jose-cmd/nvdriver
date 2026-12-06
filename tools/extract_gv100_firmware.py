@@ -98,6 +98,25 @@ LEGACY_FAMILY_BUNDLES = {
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
 }
 
+# GM20x GR light-secure inputs, selected for HAL chip 0x1a (GM200) by the original setters
+# (CPU-only control-flow trace of the HAL setters; see analysis notes for GM200 ACR):
+#   _nv005889rm GR slot 0x12b0 -> _nv032818rm -> 0x11482b8  GM200 GR netlist (FECS/GPCCS ucode regions 0..3)
+#   _nv005875rm FECS slot 0xb8 -> _nv027445rm -> 0x1148ac8  FECS LS signature (192 B, falcon id 2)
+#   _nv005875rm FECS slot 0x130 -> _nv027386rm -> 0x11492f0 FECS boot loader
+#   _nv005875rm FECS slot 0x138 -> _nv027375rm -> 0x11493f8 FECS image metadata
+#   _nv005879rm GPCCS slot 0xc8 -> _nv029707rm -> 0x1149c80 GPCCS LS signature (192 B, falcon id 3)
+#   _nv005879rm GPCCS BL/metadata slots: _nv029649rm -> 0x114a478, _nv029639rm -> 0x114a568 (same as GV100)
+# GM200 PMU LS (the RTOS the ACR bootstraps; it loads FECS/GPCCS on request in the original):
+#   _nv006035rm PMU slot 0x318 -> _nv052096rm -> bundle 0x1143790 (image 0x114f668, descriptor
+#   0x114f650, both already in the bundle records above); slot 0x378 -> _nv052121rm -> 0x114b0d8
+#   PMU LS signature (192 B, falcon id 0; GM200 and GM204, GM206 uses _nv052122rm)
+# Appended after the bundle records so existing record indices do not move.
+LEGACY_FAMILY_DIRECT = {
+    "gm20x": (0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8, 0x1149c80, 0x114a478, 0x114a568,
+              0x114b0d8),
+}
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     existing_stat = None
@@ -334,6 +353,12 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if desc_addr in fam_seen:
+                raise SystemExit(f"descriptor {desc_addr:#x} is already selected for {family_name}")
+            rec = descriptor(desc_addr)
+            fam_records.append(rec)
+            fam_seen[desc_addr] = rec
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:

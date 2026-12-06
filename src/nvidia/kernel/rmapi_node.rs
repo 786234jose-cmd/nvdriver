@@ -2140,6 +2140,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
+    golden: crate::rmapi_engine::LegacyGolden<'_>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2172,6 +2173,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             vram_probed,
+            golden,
         )?;
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);

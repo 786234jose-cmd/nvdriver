@@ -41,6 +41,14 @@ mod kernel_vec;
 mod nano_timer;
 #[path = "nano_timer.rs"]
 mod nano_timer_test;
+#[path = "../../src/nvidia/kernel/devinit_bringup.rs"]
+mod devinit_bringup;
+#[path = "../../src/nvidia/kernel/maxwell_devinit.rs"]
+mod maxwell_devinit;
+#[path = "../../src/nvidia/kernel/maxwell_pmu.rs"]
+mod maxwell_pmu;
+#[path = "../../src/nvidia/kernel/maxwell_wpr.rs"]
+mod maxwell_wpr;
 #[path = "../../src/nvidia/kernel/native_program.rs"]
 mod native_program;
 #[path = "../../src/nvidia/kernel/nvdec_bringup.rs"]

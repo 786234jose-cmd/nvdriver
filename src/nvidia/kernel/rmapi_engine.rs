@@ -4785,7 +4785,11 @@ impl Engine for LiveEngine {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+            // `_nv027818rm` only sets FORCE_CTX_RELOAD (bit 8); the enable is
+            // `_nv040207rm` (bit 10), as in the M40 test channel.
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
+            let cur = self.rd32(reg);
+            self.exec_legacy_mmio(legacy_fifo::ccsr_enable_set_mmio(channel, cur));
         } else {
             self.wr32(reg, cur | 0x400);
         }

@@ -225,10 +225,7 @@ pub const TSG_ID: u32 = 0;
 /// The GM200 580 writer was not traced (the V100 one uses 16-byte entries with
 /// the same scale 3 / timeout 0x80).
 pub const fn tsg_header(tsg_id: u32, channels: u32) -> [u32; 2] {
-    [
-        (channels << 26) | (128 << 18) | (3 << 14) | 0x2000 | (tsg_id & 0xfff),
-        0,
-    ]
+    lfifo::encode_runlist_tsg_v1(tsg_id, channels as u8, 3, 128)
 }
 /// TSG preempt (`0x2634`, type TSG bit 24).
 pub const PREEMPT_TSG: u32 = 0x0100_0000;

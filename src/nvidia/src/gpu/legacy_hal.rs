@@ -1816,22 +1816,26 @@ pub mod fifo {
         [chid & 0x0fff, 0]
     }
 
-    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
-    /// - word0: bit 0 = 1 (`TYPE_TSG`), bits `15:8` = timeslice (`scale << 4 | timeout`),
-    ///   bits `23:16` = `tsg_length`
-    /// - word1: bits `11:0` = `tsg_id`
+    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG),
+    /// the nvgpu gk20a/gm20b/gp10b and nouveau `gk110_runl_insert_cgrp` layout:
+    /// - word0: bits `11:0` = `tsg_id`, bit 13 = `TYPE_TSG`, bits `17:14` = timeslice scale,
+    ///   bits `25:18` = timeslice timeout, bits `31:26` = `tsg_length` (channels)
+    /// - word1: 0
+    ///
+    /// Proven on the M40 (test channel, 2026-12-05 runs 14..37). The earlier
+    /// layout (type in bit 0, length in `23:16`) was never accepted by GM200.
     pub const fn encode_runlist_tsg_v1(
         tsg_id: u32,
         tsg_length: u8,
         timeslice_scale: u8,
         timeslice_timeout: u8,
     ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
+        let w0 = (tsg_id & 0x0fff)
+            | 0x2000
+            | (((timeslice_scale as u32) & 0xf) << 14)
+            | ((timeslice_timeout as u32) << 18)
+            | (((tsg_length as u32) & 0x3f) << 26);
+        [w0, 0]
     }
 
     /// Pascal TSG identifier, timeslice and member count share word zero.
@@ -2528,7 +2532,7 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])

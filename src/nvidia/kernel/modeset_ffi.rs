@@ -3218,6 +3218,67 @@ pub unsafe extern "C" fn nv_rs_nvkms_cmd64_mark(rm_device_id: u32, index: u32) -
     }
 }
 
+/// Decodes a 32-byte (8x u32) hardware NVDisplay CRC32 DMA notifier (`nvkms-dma.c:394-458`).
+/// Returns `0` when a valid CRC32 snapshot is decoded, `-EAGAIN` (`-11`) when pending/overflow,
+/// or `-EINVAL` (`-22`) on invalid arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
+    words: *const u32,
+    comp_out: *mut u32,
+    rg_out: *mut u32,
+    out_out: *mut u32,
+) -> i32 {
+    use nv_rs_core::nvkms::state::{Crc32BitField, decode_crc32_notifier};
+    if words.is_null() {
+        return -22;
+    }
+    let raw = unsafe { core::slice::from_raw_parts(words, 8) };
+    let arr: [u32; 8] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ];
+    let count_f = Crc32BitField {
+        word_offset: 0,
+        base_bit: 0,
+        extent_bit: 8,
+    };
+    let overflow_f = Crc32BitField {
+        word_offset: 0,
+        base_bit: 16,
+        extent_bit: 16,
+    };
+    let comp_f = Crc32BitField {
+        word_offset: 1,
+        base_bit: 0,
+        extent_bit: 31,
+    };
+    let rg_f = Crc32BitField {
+        word_offset: 2,
+        base_bit: 0,
+        extent_bit: 31,
+    };
+    let out_f = Crc32BitField {
+        word_offset: 3,
+        base_bit: 0,
+        extent_bit: 31,
+    };
+    match decode_crc32_notifier(&arr, 4, 1, 0, count_f, overflow_f, comp_f, rg_f, out_f) {
+        Ok((_, Some(snap))) => {
+            if !comp_out.is_null() {
+                unsafe { *comp_out = snap.compositor_crc32 };
+            }
+            if !rg_out.is_null() {
+                unsafe { *rg_out = snap.raster_generator_crc32 };
+            }
+            if !out_out.is_null() {
+                unsafe { *out_out = snap.output_crc32 };
+            }
+            0
+        }
+        Ok((_, None)) => -11,
+        Err(e) => e,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_state_rel_dev(file_id: u64, device_handle: u32) {
     unsafe {

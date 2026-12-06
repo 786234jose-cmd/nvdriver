@@ -242,6 +242,7 @@ extern int nv_rs_nvkms_fliplock_set(u32 rm_device_id, u32 head, u32 group_id);
 extern int nv_rs_nvkms_mux_switch(u32 rm_device_id, u32 target_state);
 extern int nv_rs_nvkms_mux_get(u32 rm_device_id, u32 *out_state);
 extern int nv_rs_nvkms_cmd64_mark(u32 rm_device_id, u32 index);
+extern int nv_rs_nvkms_decode_crc32_notifier(const u32 *words, u32 *comp_out, u32 *rg_out, u32 *out_out);
 extern void nv_rs_nvkms_state_rel_dev(u64 file_id, u32 device_handle);
 extern void nv_rs_nvkms_state_rel_file(u64 file_id);
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
@@ -479,6 +480,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_fliplock_set);
 EXPORT_SYMBOL(nv_rs_nvkms_mux_switch);
 EXPORT_SYMBOL(nv_rs_nvkms_mux_get);
 EXPORT_SYMBOL(nv_rs_nvkms_cmd64_mark);
+EXPORT_SYMBOL(nv_rs_nvkms_decode_crc32_notifier);
 EXPORT_SYMBOL(nv_rs_nvkms_state_rel_dev);
 EXPORT_SYMBOL(nv_rs_nvkms_state_rel_file);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_alloc_nvkms);

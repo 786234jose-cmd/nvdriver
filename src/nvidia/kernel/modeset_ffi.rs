@@ -3232,11 +3232,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     if words.is_null() {
         return -22;
     }
-    let raw = unsafe { core::slice::from_raw_parts(words, 16) };
+    let raw = unsafe { core::slice::from_raw_parts(words, 336) };
     // Exact stock 580.178.04 clc37dcrcnotif.h layout:
     //   STATUS_0 (word 0): DONE=0:0, COMPOSITOR/RG/PRIMARY_OUTPUT_OVERFLOW=5:3, COUNT=27:16
     //   CRC_ENTRY0: COMPOSITOR=word 11 (0x0B), RG=word 12 (0x0C), PRIMARY_OUTPUT=word 13 (0x0D)
-    //   CRC_ENTRY1 starts at word 21 (0x15), stride = 10 words.
+    //   CRC_ENTRY1 starts at word 21 (0x15), stride = 10 words; 32 entries = 331 words <= 336.
     let count_f = Crc32BitField {
         word_offset: 0,
         base_bit: 16,
@@ -3262,7 +3262,23 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
         base_bit: 0,
         extent_bit: 31,
     };
-    match decode_crc32_notifier(raw, 10, 1, 0, count_f, overflow_f, comp_f, rg_f, out_f) {
+    let raw_count = (raw[0] >> 16) & 0xfff;
+    let entry_index: usize = if raw_count == 0 {
+        0
+    } else {
+        (raw_count - 1).min(31) as usize
+    };
+    match decode_crc32_notifier(
+        raw,
+        10,
+        32,
+        entry_index,
+        count_f,
+        overflow_f,
+        comp_f,
+        rg_f,
+        out_f,
+    ) {
         Ok((_, Some(snap))) => {
             if !comp_out.is_null() {
                 unsafe { *comp_out = snap.compositor_crc32 };

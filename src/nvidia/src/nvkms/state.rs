@@ -1101,6 +1101,22 @@ impl SwapGroupRegistry {
         handle: u32,
         member_id: u32,
     ) -> Result<(), i32> {
+        if handle == 0 {
+            if member_id == 0 {
+                return Err(EINVAL);
+            }
+            for m in &mut self.members {
+                if m.in_use
+                    && m.file_id == file_id
+                    && m.device_handle == device_handle
+                    && m.member_id == member_id
+                {
+                    m.in_use = false;
+                    return Ok(());
+                }
+            }
+            return Err(EINVAL);
+        }
         let gid = self
             .find_group_id(file_id, device_handle, handle)
             .ok_or(EINVAL)?;
@@ -1755,7 +1771,34 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
-        // No DPY attribute write is wired to display hardware yet; do not store fake
+        // DPMS (attr 29) is backed by live GSP monitor-power control (kms_set_monitor_power_gsp);
+        // record the committed value so GET_DPY_ATTRIBUTE(29) reflects the active state.
+        if attr == 29 {
+            let mut free_idx = None;
+            for (idx, e) in self.dpy_attrs.iter_mut().enumerate() {
+                if e.in_use
+                    && e.rm_device_id == rm_device_id
+                    && e.dpy_id == dpy_id
+                    && e.attr == attr
+                {
+                    e.value = value;
+                    return Ok(());
+                }
+                if !e.in_use && free_idx.is_none() {
+                    free_idx = Some(idx);
+                }
+            }
+            let idx = free_idx.ok_or(ENOSPC)?;
+            self.dpy_attrs[idx] = DpyAttrOverride {
+                in_use: true,
+                rm_device_id,
+                dpy_id,
+                attr,
+                value,
+            };
+            return Ok(());
+        }
+        // Other DPY attribute writes are not wired to display hardware yet; do not store fake
         // readback overrides and report honest -EOPNOTSUPP.
         Err(EOPNOTSUPP)
     }

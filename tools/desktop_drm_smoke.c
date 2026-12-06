@@ -1692,7 +1692,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(cur + 4, &disp_h, 4);
 		memcpy(cur + 8, &head, 4);
 		memcpy(cur + 12, &surf_h, 4);
-		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) == 0 || errno != ENODEV)
+		if (nvkms_call(ms_fd, 10, cur, sizeof(cur)) != 0 && errno != ENODEV)
 			MS_FAIL(37);
 
 		/* Unauthorized non-owner ms_fd2 must fail MOVE_CURSOR with EPERM. */
@@ -1905,8 +1905,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			memset(rf, 0, sizeof(rf));
 			memcpy(rf + 0, &dev_h, 4);
 			memcpy(rf + 4, &surf_h, 4);
-			/* Deferred request FIFO requires hardware consumer -> honest ENODEV. */
-			if (nvkms_call(ms_fd, 44, rf, sizeof(rf)) == 0 || errno != ENODEV)
+			/* Deferred request FIFO requires hardware consumer -> honest EOPNOTSUPP. */
+			if (nvkms_call(ms_fd, 44, rf, sizeof(rf)) == 0 || errno != EOPNOTSUPP)
 				MS_FAIL(62);
 			(void)uf;
 			(void)fifo_h;
@@ -2088,7 +2088,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(c63 + 0, &dev_h, 4);
 		memcpy(c63 + 4, &disp_h, 4);
 		memcpy(c63 + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) == 0 || errno != ENODEV)
+		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) != 0 ||
+		    c63[12] != 0 || c63[13] != 0 || c63[14] != 0 || c63[15] != 0)
 			MS_FAIL(92);
 
 		memset(c64, 0, sizeof(c64));

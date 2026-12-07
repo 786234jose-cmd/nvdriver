@@ -2676,8 +2676,8 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
     }
 }
 
-/// Overrides client-VRAM indices (`RAM_SIZE` 0x08 when capped, `HEAP_SIZE` 0x09,
-/// `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
+/// Overrides client-VRAM indices (`RAM_SIZE` 0x07 and `TOTAL_RAM_SIZE` 0x08 when capped,
+/// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
 /// (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap
 /// `[heap_base, client_last]`, effective `vram_limit_bytes`, and `Node`'s live video-memory accounting.
 #[inline(never)]
@@ -2697,7 +2697,7 @@ fn patch_fb_info_v2_heap(
     let mut needs_largest_free = false;
     for i in 0..count {
         match rd(params, 4 + i * 8) {
-            0x08 if g.mem.vram_limit_bytes != 0 => needs_ram = true,
+            0x07 | 0x08 if g.mem.vram_limit_bytes != 0 => needs_ram = true,
             0x09 => needs_total = true,
             0x12 => needs_largest_free = true,
             0x16 => needs_free = true,

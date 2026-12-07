@@ -3671,7 +3671,7 @@ fn fb_info_index_val(
     idx: u32,
 ) -> Result<u32, NvStatus> {
     let val = match idx {
-        0x7 | 0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
         0x4 | 0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
@@ -3682,7 +3682,7 @@ fn fb_info_index_val(
             None => return Err(status::NOT_SUPPORTED),
         },
         0x1d | 0x1f => bar1_avail_kib,
-        0x8 | 0x20 => ram_kib,
+        0x7 | 0x8 | 0x20 => ram_kib,
         0x9 => heap_kib,
         0xa => heap_kib.min(bar1_kib),
         0xb => match topology {
@@ -4006,9 +4006,9 @@ fn fb_info_v1_with_stats(
 }
 
 /// Patches `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) replies returned by GSP-RM so
-/// `RAM_SIZE` (`0x08`, clamped to `ram_cap_bytes` when non-zero), `HEAP_SIZE` (`0x09`),
-/// `LARGEST_FREE_REGION_SIZE_KB` (`0x12`), and `HEAP_FREE` (`0x16`) agree with the
-/// kernel-side capped client heap (`#174`).
+/// `RAM_SIZE` (`0x07`) and `TOTAL_RAM_SIZE` (`0x08`) (clamped to `ram_cap_bytes` when
+/// non-zero), `HEAP_SIZE` (`0x09`), `LARGEST_FREE_REGION_SIZE_KB` (`0x12`), and
+/// `HEAP_FREE` (`0x16`) agree with the kernel-side capped client heap (`#174`, `#817`).
 pub fn patch_fb_info_v2_gsp_reply(
     params: &mut [u8],
     ram_cap_bytes: u64,
@@ -4030,7 +4030,7 @@ pub fn patch_fb_info_v2_gsp_reply(
     for i in 0..count {
         let idx = get(params, 4 + i * 8);
         match idx {
-            0x08 if ram_cap_kib != 0 => {
+            0x07 | 0x08 if ram_cap_kib != 0 => {
                 let gsp_ram_kib = get(params, 8 + i * 8);
                 if gsp_ram_kib == 0 || gsp_ram_kib > ram_cap_kib {
                     put(params, 8 + i * 8, ram_cap_kib);

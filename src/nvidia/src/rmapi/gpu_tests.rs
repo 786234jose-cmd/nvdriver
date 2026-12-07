@@ -16779,8 +16779,8 @@ mod pr10_tests {
     fn r9_sibling_device_handle0_sparse_and_cross_client_orphan_quarantine_and_fb_info() {
         use crate::rmapi::gpu::fb_info_v2_with_heap;
 
-        // 1. PRRT_kwDOV-kH5s7AWxnd: unbacked placeholder FB_GET_INFO_V2 indices return
-        //    INVALID_ARGUMENT, index 0x7 returns 0 (base behavior), and 0x8 returns ram_kib.
+        // 1. PRRT_kwDOV-kH5s7AWxnd & #817: unbacked placeholder FB_GET_INFO_V2 indices return
+        //    INVALID_ARGUMENT, while RAM_SIZE (0x7) and TOTAL_RAM_SIZE (0x8) both return ram_kib.
         let bars = PciBars {
             bar0: 0xde00_0000,
             bar0_size: 0x100_0000,
@@ -16810,10 +16810,14 @@ mod pr10_tests {
             fb_info_v2_with_heap(&bars, 0x2_0000_0000, None, 0, &mut fb_78),
             status::OK
         );
-        assert_eq!(u32::from_le_bytes(fb_78[8..12].try_into().unwrap()), 0);
+        let expected_ram_kib = (0x2_0000_0000u64 >> 10) as u32;
+        assert_eq!(
+            u32::from_le_bytes(fb_78[8..12].try_into().unwrap()),
+            expected_ram_kib
+        );
         assert_eq!(
             u32::from_le_bytes(fb_78[16..20].try_into().unwrap()),
-            (0x2_0000_0000u64 >> 10) as u32
+            expected_ram_kib
         );
 
         // 2. PRRT_kwDOV-kH5s7AWxng & PRRT_kwDOV-kH5s7AXRX3:

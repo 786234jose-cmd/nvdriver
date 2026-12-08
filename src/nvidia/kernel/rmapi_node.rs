@@ -4878,6 +4878,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
     }
 }
 
+/// Returns the unambiguous RM major version negotiated by open control fds of `pid`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if node.is_null() {
+            return None;
+        }
+        (&*node).negotiated_major_for_pid(pid)
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" {
     fn nv_rs_firmware_installed(name: *const u8) -> bool;

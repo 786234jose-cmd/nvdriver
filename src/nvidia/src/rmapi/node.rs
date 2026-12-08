@@ -558,19 +558,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if pid == 0 {
             return 0;
         }
+        let mut matched: Option<(u32, usize)> = None;
         for entry in self.negotiated_versions.iter().flatten() {
             if entry.pid == pid {
                 let len = usize::from(entry.len).min(63);
-                let mut i = 0usize;
-                while i < len {
-                    out[i] = core::hint::black_box(entry.version[i]);
-                    i += 1;
+                let Some(major) = parse_version_major(&entry.version[..len]) else {
+                    continue;
+                };
+                match matched {
+                    None => {
+                        let mut i = 0usize;
+                        while i < len {
+                            out[i] = core::hint::black_box(entry.version[i]);
+                            i += 1;
+                        }
+                        out[len] = 0;
+                        matched = Some((major, len));
+                    }
+                    Some((prev_major, _)) if prev_major == major => {}
+                    Some(_) => {
+                        // Conflicting versions negotiated on the same PID: refuse ambiguous fallback.
+                        out[0] = 0;
+                        return 0;
+                    }
                 }
-                out[len] = 0;
-                return len;
             }
         }
-        0
+        matched.map_or(0, |(_, len)| len)
+    }
+
+    /// Returns the unambiguous major version explicitly negotiated by open control fds of `pid`
+    /// (`None` if `pid == 0`, no fd negotiated, or open fds of `pid` disagree on major version).
+    pub fn negotiated_major_for_pid(&self, pid: u32) -> Option<u32> {
+        let mut buf = [0u8; 64];
+        let len = self.copy_negotiated_version_for_pid(pid, &mut buf);
+        parse_version_major(&buf[..len])
     }
 
     #[inline(never)]
@@ -6843,26 +6865,32 @@ mod version_negotiation_tests {
     fn second_nvidiactl_fd_same_pid_inherits_r620_channel_alloc_size() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
         node.configure_version_for_test(false, true, b"620.73.04");
-        let (fd1, fd2, r580_fd, other_pid_fd) = (0x8101u64, 0x8102u64, 0x8103u64, 0x8104u64);
+        let (fd1, fd2, r580_fd, fd3, other_pid_fd) =
+            (0x8101u64, 0x8102u64, 0x8103u64, 0x8104u64, 0x8105u64);
         let mut req620 = [0u8; 72];
         req620[8..17].copy_from_slice(b"620.73.04");
         assert_eq!(node.check_version_str_for_pid(fd1, 4242, &mut req620), 0);
 
+        // Unambiguous R620 PID: unnegotiated second /dev/nvidiactl fd inherits R620 (#849).
+        assert_eq!(node.negotiated_major_for_pid(4242), Some(620));
+        assert!(node.userspace_from_r620_for_caller(fd2, fd2, 4242));
+        // A different PID or zero PID does not inherit R620.
+        assert!(!node.userspace_from_r620_for_caller(other_pid_fd, other_pid_fd, 9999));
+        assert!(!node.userspace_from_r620_for_caller(other_pid_fd, other_pid_fd, 0));
+
+        // If another fd on the same PID explicitly negotiates R580, conflicting records make
+        // PID-level inheritance ambiguous -> unnegotiated fd3 falls back to false, while explicit
+        // fds keep their own negotiated layout.
         let mut req580 = [0u8; 72];
         req580[8..18].copy_from_slice(b"580.178.04");
         assert_eq!(
             node.check_version_str_for_pid(r580_fd, 4242, &mut req580),
             0
         );
-
-        // Same PID's unnegotiated second /dev/nvidiactl fd inherits R620 from fd1 (#849).
-        assert!(node.userspace_from_r620_for_caller(fd2, fd2, 4242));
-        // An fd that explicitly negotiated R580 keeps R580 even within the same PID.
+        assert_eq!(node.negotiated_major_for_pid(4242), None);
+        assert!(node.userspace_from_r620_for_caller(fd1, fd1, 4242));
         assert!(!node.userspace_from_r620_for_caller(r580_fd, r580_fd, 4242));
-        // A different PID's unnegotiated fd does not inherit R620.
-        assert!(!node.userspace_from_r620_for_caller(other_pid_fd, other_pid_fd, 9999));
-        // Zero PID (unknown/legacy caller) does not inherit R620.
-        assert!(!node.userspace_from_r620_for_caller(other_pid_fd, other_pid_fd, 0));
+        assert!(!node.userspace_from_r620_for_caller(fd3, fd3, 4242));
     }
 
     fn ga102_gpu() -> system::Gpu {

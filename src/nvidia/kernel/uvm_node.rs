@@ -2006,7 +2006,8 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
 }
 
 /// # Safety
-/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes.
+/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes; caller holds
+/// `nv_rs_rmapi_node_lock()` so the process's negotiated RM version can be latched once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     unsafe {
@@ -2018,7 +2019,71 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         for i in 0..mem::size_of::<UvmFile>() {
             ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let pid = {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let pid = 0u32;
+        if crate::rmapi_node::negotiated_major_for_pid(pid).is_some_and(|m| m >= 615) {
+            (*file).set_r615_uvm_free(true);
+        }
         0
+    }
+}
+
+/// Per-file [`nv_rs_uvm_route_size`] honoring the file's latched `UVM_FREE` layout (#849).
+///
+/// # Safety
+/// `file` was initialized by `nv_rs_uvm_file_init`; `size` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_route_size(
+    file: *const UvmFile,
+    command: u32,
+    size: *mut usize,
+) -> i32 {
+    unsafe {
+        if file.is_null() || size.is_null() {
+            return EINVAL;
+        }
+        if command == ioctl::UVM_DEINITIALIZE {
+            ptr::write(size, 0);
+            return 1;
+        }
+        match ioctl::route_for_file((*file).r615_uvm_free(), command) {
+            Some(route) => {
+                ptr::write(size, route.size);
+                0
+            }
+            None => ENOSYS,
+        }
+    }
+}
+
+/// Per-file [`nv_rs_uvm_route_status_offset`] honoring the file's latched `UVM_FREE` layout (#849).
+///
+/// # Safety
+/// `file` was initialized by `nv_rs_uvm_file_init`; `offset` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_route_status_offset(
+    file: *const UvmFile,
+    command: u32,
+    offset: *mut usize,
+) -> i32 {
+    unsafe {
+        if file.is_null() || offset.is_null() {
+            return EINVAL;
+        }
+        match ioctl::route_for_file((*file).r615_uvm_free(), command) {
+            Some(route) => {
+                ptr::write(offset, route.status);
+                0
+            }
+            None => ENOSYS,
+        }
     }
 }
 

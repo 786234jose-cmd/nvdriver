@@ -36,6 +36,8 @@ extern size_t nv_rs_uvm_file_align(void);
 extern int nv_rs_uvm_file_init(void *file);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
+extern int nv_rs_uvm_file_route_size(const void *file, u32 command, size_t *size);
+extern int nv_rs_uvm_file_route_status_offset(const void *file, u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
                                 bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
@@ -448,7 +450,9 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         kfree(handle);
         return -ENOMEM;
     }
+    nv_rs_rmapi_node_lock();
     err = nv_rs_uvm_file_init(handle->state);
+    nv_rs_rmapi_node_unlock();
     if (err) {
         kvfree(handle->state);
         kfree(handle);
@@ -558,7 +562,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         return -EBADFD;
     if (cmd == NV_RS_UVM_EXPORT_DMABUF)
         return nv_rs_uvm_export_dmabuf(handle, arg);
-    route = nv_rs_uvm_route_size(cmd, &size);
+    route = nv_rs_uvm_file_route_size(handle->state, cmd, &size);
     if (route < 0)
         return route;
     if (route == 1)
@@ -594,7 +598,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
-        if (nv_rs_uvm_route_status_offset(cmd, &status_off) == 0 && status_off + 4 <= size)
+        if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 && status_off + 4 <= size)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
         if (rc != 0 || rm_st != 0) {
             u64 a0 = 0, a1 = 0;

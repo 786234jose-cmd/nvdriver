@@ -153,7 +153,6 @@ pub struct VersionStore {
     configured_len: AtomicUsize,
     override_buf: [AtomicU8; 64],
     override_len: AtomicUsize,
-    override_major: core::sync::atomic::AtomicU32,
     auto_mode: AtomicBool,
     /// An auto-mode `0xd2` negotiation has set the reported version at least once.
     auto_negotiated: AtomicBool,
@@ -175,7 +174,6 @@ impl VersionStore {
             configured_len: AtomicUsize::new(0),
             override_buf: [const { AtomicU8::new(0) }; 64],
             override_len: AtomicUsize::new(0),
-            override_major: core::sync::atomic::AtomicU32::new(0),
             auto_mode: AtomicBool::new(false),
             auto_negotiated: AtomicBool::new(false),
             strict_check: AtomicBool::new(false),
@@ -265,8 +263,6 @@ impl VersionStore {
 
     pub fn set_override(&self, version: &[u8]) {
         self.write_slot(&self.override_buf, &self.override_len, version);
-        self.override_major
-            .store(parse_leading_major(version), Ordering::Release);
     }
 
     pub fn copy_version(&self, out: &mut [u8; 64]) -> usize {
@@ -519,53 +515,6 @@ pub fn prefer_pre_gsp_auto_driver_version() -> bool {
 
 pub fn global_version_store() -> &'static VersionStore {
     &GLOBAL_VERSION_STORE
-}
-
-fn parse_leading_major(version: &[u8]) -> u32 {
-    let mut major = 0u32;
-    let mut digits = 0usize;
-    for &b in version {
-        if b == 0 || b == b'.' {
-            break;
-        }
-        if !b.is_ascii_digit() {
-            return 0;
-        }
-        major = major.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-        digits += 1;
-    }
-    if digits == 0 {
-        0
-    } else {
-        major
-    }
-}
-
-#[cfg(test)]
-extern crate std;
-
-#[cfg(test)]
-std::thread_local! {
-    static THREAD_VERSION_MAJOR: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub fn set_thread_version_major_override(major: Option<u32>) {
-    THREAD_VERSION_MAJOR.with(|c| c.set(major));
-}
-
-/// Lock-free major version of the active userspace-facing driver version string
-/// (from `driver_version=` / auto-negotiation override, falling back to the active ABI's default).
-pub fn active_driver_version_major() -> u32 {
-    #[cfg(test)]
-    if let Some(major) = THREAD_VERSION_MAJOR.with(|c| c.get()) {
-        return major;
-    }
-    let over = GLOBAL_VERSION_STORE.override_major.load(Ordering::Acquire);
-    if over != 0 {
-        return over;
-    }
-    parse_leading_major(crate::rmapi::abi::identity(crate::rmapi::abi::current()).driver_version)
 }
 
 /// Sets the module-configured driver version string (from `driver_version=` or `gsp_abi`

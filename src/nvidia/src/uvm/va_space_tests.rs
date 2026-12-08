@@ -4926,3 +4926,54 @@ fn uvm_unregister_channel_615_reads_handles_at_zero() {
         );
     }
 }
+
+#[test]
+fn r620_userspace_on_r580_abi_uses_16_byte_uvm_free() {
+    // Under R580 GSP-RM with driver_version=620.73.04 (#849), UVM_FREE (0x22) must route
+    // at 16 bytes (rmStatus at +0x08) and free the whole range by base address alone.
+    crate::rmapi::client::set_thread_version_major_override(Some(620));
+    let route = ioctl::route_active(ioctl::UVM_FREE).unwrap();
+    assert_eq!((route.size, route.status), (0x10, 0x08));
+
+    let (mut file, mut mock) = ready();
+    let base = 0x7f89_c040_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x20_0000
+        ),
+        0
+    );
+    let mut block = [0u8; 0x10];
+    ioctl::put64(&mut block, 0, base);
+    let rc = file
+        .ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &mut block,
+            MmTarget::NotUvm,
+        )
+        .unwrap();
+    assert_eq!(rc, 0);
+    assert_eq!(ioctl::get32(&block, 8), 0);
+    // Re-creating an external range at the same base succeeds (no UVM_ADDRESS_IN_USE 0x68).
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x20_0000
+        ),
+        0
+    );
+    crate::rmapi::client::set_thread_version_major_override(None);
+
+    // Default R580 userspace keeps the 24-byte layout.
+    let route_580 = ioctl::route_active(ioctl::UVM_FREE).unwrap();
+    assert_eq!((route_580.size, route_580.status), (0x18, 0x10));
+}

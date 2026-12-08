@@ -3170,7 +3170,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // 615.71.09: the session/counter/event-queue commands (new layouts) and the residency and dma-buf
             // commands are not ported; their blocks are routed at the 615 sizes and answered NOT_SUPPORTED
             0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
-            ioctl::UVM_FREE if r615 => self.free_615(backend, block)?,
+            ioctl::UVM_FREE if r615 || ioctl::use_r615_uvm_free() => {
+                self.free_615(backend, block)?
+            }
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
                 // uvm_va_space_pageable_mem_access_supported.
                 block[0] = u8::from(self.mm_enabled(environment) && environment.pageable_memory);

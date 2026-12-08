@@ -365,9 +365,23 @@ pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Ro
     }
 }
 
+/// R615+/R620+ `UVM_FREE_PARAMS` (`{ base: u64, rmStatus: u32 }`, 16 bytes, `length` removed).
+pub const UVM_FREE_ROUTE_615: Route = route(0x22, "UVM_FREE", 0x10, 0x08, true, false);
+
+/// `true` when UVM callers speak the R615+/R620+ 16-byte `UVM_FREE_PARAMS` layout — either
+/// under a GMCAPI driver profile (`Abi::Gmc`) or when running 580 GSP-RM with `driver_version >= 615` (#849).
+pub fn use_r615_uvm_free() -> bool {
+    crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc
+        || crate::rmapi::client::active_driver_version_major() >= 615
+}
+
 /// [`route_in`] for the interface the driver presents.
 pub fn route_active(command: u32) -> Option<&'static Route> {
-    route_in(crate::rmapi::abi::current(), command)
+    let abi = crate::rmapi::abi::current();
+    if abi == crate::rmapi::abi::Abi::R580 && command == UVM_FREE && use_r615_uvm_free() {
+        return Some(&UVM_FREE_ROUTE_615);
+    }
+    route_in(abi, command)
 }
 
 /// Linux error numbers the module returns from the system call itself.

@@ -4073,7 +4073,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
                 let _ver_guard = VersionLockGuard::acquire();
-                (&mut *node).check_version_str(file_owner, top)
+                (&mut *node).check_version_str_for_pid(file_owner, caller_pid, top)
             } else {
                 EINVAL
             };

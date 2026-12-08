@@ -48,8 +48,15 @@ fi
 case " $MODPROBE_ARGS " in
   *" driver_version="*) ;;
   *)
-    USER_DRIVER_VERSION=$(ls /usr/lib/x86_64-linux-gnu/libcuda.so.5* /usr/lib64/libcuda.so.5* 2>/dev/null \
-      | sed -n 's/.*libcuda\.so\.\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' | sort -V | tail -1 || true)
+    # The version of the library libcuda.so.1 actually resolves to, not the newest
+    # file installed next to it.
+    USER_DRIVER_VERSION=
+    for lib in /usr/lib/x86_64-linux-gnu/libcuda.so.1 /usr/lib64/libcuda.so.1; do
+      [ -e "$lib" ] || continue
+      USER_DRIVER_VERSION=$(readlink -f "$lib" \
+        | sed -n 's/.*libcuda\.so\.\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
+      if [ -n "$USER_DRIVER_VERSION" ]; then break; fi
+    done
     if [ -n "$USER_DRIVER_VERSION" ]; then
       MODPROBE_ARGS="$MODPROBE_ARGS driver_version=$USER_DRIVER_VERSION"
     fi

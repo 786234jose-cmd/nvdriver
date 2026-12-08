@@ -2465,6 +2465,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
+            // Maxwell: the flush page goes while the engine can still clear 0x100c10.
+            crate::uvm_node::release_flush_page(gpu_id);
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;

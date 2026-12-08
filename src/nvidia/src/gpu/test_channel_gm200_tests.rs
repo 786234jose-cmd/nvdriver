@@ -20,6 +20,8 @@ struct Fake {
     regs: Vec<(u32, u32)>,
     vram: BTreeMap<u64, u32>,
     copies: Vec<(u64, u64, u64)>,
+    /// Register reads and writes in order: (is_read, offset, value).
+    events: Vec<(bool, u32, u32)>,
 }
 
 impl Fake {
@@ -38,6 +40,7 @@ impl Fake {
             regs: Vec::new(),
             vram: BTreeMap::new(),
             copies: Vec::new(),
+            events: Vec::new(),
         }
     }
     fn pos(&self, reg: u32, value: Option<u32>) -> usize {
@@ -50,6 +53,19 @@ impl Fake {
 
 impl Io for Fake {
     fn read32(&mut self, offset: u32) -> u32 {
+        let value = self.read_value(offset);
+        self.events.push((true, offset, value));
+        value
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        self.regs.push((offset, value));
+        self.events.push((false, offset, value));
+    }
+    fn delay_us(&mut self, _microseconds: u32) {}
+}
+
+impl Fake {
+    fn read_value(&self, offset: u32) -> u32 {
         match offset {
             o if o == lfifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE && self.runlist_stuck => {
                 lfifo::NV_PFIFO_ENG_RUNLIST_PENDING_BIT
@@ -63,10 +79,6 @@ impl Io for Fake {
             _ => 0,
         }
     }
-    fn write32(&mut self, offset: u32, value: u32) {
-        self.regs.push((offset, value));
-    }
-    fn delay_us(&mut self, _microseconds: u32) {}
 }
 
 impl Vram for Fake {
@@ -87,6 +99,15 @@ impl Vram for Fake {
     }
     fn copy(&mut self, dst: u64, src: u64, bytes: u64) {
         self.copies.push((dst, src, bytes));
+        // Copy the stored words too, so a header rewritten before the copy is overwritten.
+        let words: Vec<(u64, u32)> = self
+            .vram
+            .range(src..src + bytes)
+            .map(|(&a, &v)| (a - src + dst, v))
+            .collect();
+        for (a, v) in words {
+            self.vram.insert(a, v);
+        }
     }
     fn flush(&mut self) {}
 }
@@ -225,15 +246,13 @@ fn fifo_state_is_read_before_teardown() {
         };
         assert_eq!(out.fifo[i], want);
     }
-    // Read while still bound: the unbind write (0) comes later.
     assert_eq!(out.fifo[FIFO_REGS.len()], 0x7000_0000 | ccsr);
-    // Teardown puts back the BAR1 values read before the run.
-    let restored = [
-        (ccsr, 0),
-        (BAR1_USERD_BASE, 0x7000_0000 | BAR1_USERD_BASE),
-        (BAR1_BLOCK, 0x7000_0000 | BAR1_BLOCK),
-    ];
-    assert_eq!(f.regs[f.regs.len() - 3..], restored);
+    // The empty runlist never retired: the channel stays bound and BAR1 keeps the
+    // USERD space, and the caller is told not to activate.
+    assert!(!out.retired);
+    assert!(!f.regs.contains(&(ccsr, 0)));
+    assert_eq!(f.unmaps, 0);
+    assert!(!f.regs.contains(&(BAR1_BLOCK, 0x7000_0000 | BAR1_BLOCK)));
     assert_eq!(
         out.bar1[..2],
         [0x7000_0000 | BAR1_BLOCK, 0x7000_0000 | BAR1_USERD_BASE]
@@ -244,6 +263,36 @@ fn fifo_state_is_read_before_teardown() {
         .iter()
         .filter(|&&r| r != BAR1_BLOCK && r != BAR1_USERD_BASE)
         .any(|&r| written(r)));
+}
+
+/// With retirement confirmed, every diagnostic read comes before the unbind and the
+/// BAR1 restore writes, which close the run in that order.
+#[test]
+fn diagnostics_precede_unbind_and_bar1_restore() {
+    let mut f = Fake::new();
+    f.echo_fifo = true;
+    let out = run(&mut f, CHID, &golden());
+    assert!(out.retired);
+    let ccsr = lfifo::NV_PCCSR_CHANNEL_INST_BASE + CHID * 8;
+    let write_at = |reg: u32, value: u32| {
+        f.events
+            .iter()
+            .rposition(|&e| e == (false, reg, value))
+            .unwrap()
+    };
+    let unbind = write_at(ccsr, 0);
+    let userd = write_at(BAR1_USERD_BASE, 0x7000_0000 | BAR1_USERD_BASE);
+    let block = write_at(BAR1_BLOCK, 0x7000_0000 | BAR1_BLOCK);
+    assert!(unbind < userd && userd < block);
+    assert_eq!(block, f.events.len() - 1);
+    for &reg in FIFO_REGS.iter().chain([ccsr].iter()) {
+        let last_read = f
+            .events
+            .iter()
+            .rposition(|&(read, r, _)| read && r == reg)
+            .unwrap();
+        assert!(last_read < unbind, "{reg:#x} read after the unbind");
+    }
 }
 
 #[test]

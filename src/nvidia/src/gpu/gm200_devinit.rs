@@ -395,21 +395,10 @@ pub fn plan(rom: &Rom<'_>) -> Result<Plan, Error> {
         u32::from(rom.rd16(i.offset + 0x1a)?),
     );
     // Touch every byte the upload will read, so a truncated ROM fails here, not halfway
-    // through the PMU upload.
-    let d = &devinit;
-    for (addr, len) in [
-        (d.boot_addr, d.boot_size),
-        (d.code_addr, d.code_size),
-        (d.data_addr, d.data_size),
-        tables,
-        scripts,
-    ] {
-        if len != 0 {
-            let words = len.div_ceil(4);
-            let _ = rom.rd32(addr + (words - 1) * 4)?;
-            let _ = rom.rd08(addr)?;
-        }
-    }
+    // through the PMU upload. (PRE_OS is checked by `post` when it is to run.)
+    preflight_app(rom, &devinit)?;
+    preflight_span(rom, tables.0, tables.1)?;
+    preflight_span(rom, scripts.0, scripts.1)?;
     Ok(Plan {
         devinit,
         preos,
@@ -529,6 +518,29 @@ fn pmu_upload<I: RegisterIo>(rom: &Rom<'_>, io: &mut I, app: &PmuApp) -> Result<
     pmu_data(rom, io, app.data_addr_pmu, app.data_addr, app.data_size)
 }
 
+/// Reads the first byte and the complete final word of `len` bytes at `addr`, as the upload
+/// will (it reads four bytes even when `len` is not a multiple of four); a span whose end
+/// overflows is out of bounds.
+fn preflight_span(rom: &Rom<'_>, addr: u32, len: u32) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    let last = (len.div_ceil(4) - 1)
+        .checked_mul(4)
+        .and_then(|off| addr.checked_add(off))
+        .ok_or(Error::OutOfBounds(addr))?;
+    let _ = rom.rd32(last)?;
+    let _ = rom.rd08(addr)?;
+    Ok(())
+}
+
+/// The boot, code and data payloads of a PMU application.
+fn preflight_app(rom: &Rom<'_>, app: &PmuApp) -> Result<(), Error> {
+    preflight_span(rom, app.boot_addr, app.boot_size)?;
+    preflight_span(rom, app.code_addr, app.code_size)?;
+    preflight_span(rom, app.data_addr, app.data_size)
+}
+
 /// `gm200_devinit_post(init, post = true)`: upload DEVINIT + tables + scripts to the PMU,
 /// run it, and wait up to 2 s for `0x10a040` bit 13. With `run_preos`, also start the
 /// PRE_OS application afterwards (`gm200_devinit_preos`), without waiting.
@@ -539,6 +551,12 @@ pub fn post<I: RegisterIo, D: FnMut(u32)>(
     delay_us: &mut D,
     run_preos: bool,
 ) -> Result<(), Error> {
+    // A requested PRE_OS is checked before the first PMU write; an unused one is not.
+    if run_preos {
+        if let Some(preos) = &plan.preos {
+            preflight_app(rom, preos)?;
+        }
+    }
     let app = &plan.devinit;
     pmu_falcon_reset(io, delay_us)?;
     pmu_upload(rom, io, app)?;

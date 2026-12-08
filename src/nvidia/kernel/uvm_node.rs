@@ -395,17 +395,8 @@ impl SysmemPageTree {
         self.gpu_id_hint = gpu_id;
         if self.v1 && unsafe { rmapi_node::legacy_needs_flush_page(gpu_id) } {
             // NV_PFB_NISO_FLUSH_SYSMEM_ADDR (`kmemsysProgramSysmemFlushBuffer_GM107`): one
-            // coherent page, kept for the module's life (the GPU keeps the address after
-            // unload).
-            let mut phys = 0u64;
-            let mut cpu: *mut c_void = ptr::null_mut();
-            let mut coherent = false;
-            if unsafe {
-                nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu, &mut coherent)
-            } == 0
-            {
-                unsafe { rmapi_node::legacy_set_flush_page(gpu_id, phys) };
-            }
+            // coherent page, owned by the GPU (`FLUSH_PAGES`) until its runtime is torn down.
+            install_flush_page(gpu_id);
         }
         let root = if self.v1 {
             self.alloc_v1(0, V1_PD_BYTES)
@@ -787,6 +778,74 @@ fn keeps_memory(owner: usize) -> bool {
 /// kept one, which the GPU may still walk as it was kept (`TreeHold::takes_new_mappings`).
 fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
     tree.active && tree.owner == owner && tree.hold.takes_new_mappings()
+}
+
+/// Maxwell sysmem flush page of one GPU: the coherent allocation and the device reference
+/// it was made with, kept until `release_flush_page`.
+#[derive(Clone, Copy)]
+struct FlushPage {
+    gpu_id: u32,
+    dev: *mut c_void,
+    cpu: *mut c_void,
+    phys: u64,
+    coherent: bool,
+}
+
+const NO_FLUSH_PAGE: FlushPage = FlushPage {
+    gpu_id: u32::MAX,
+    dev: ptr::null_mut(),
+    cpu: ptr::null_mut(),
+    phys: 0,
+    coherent: false,
+};
+
+static mut FLUSH_PAGES: [FlushPage; 8] = [NO_FLUSH_PAGE; 8];
+
+/// Allocates the flush page with its own device reference, programs it, and records it
+/// for `release_flush_page`. Nothing is programmed when there is no free slot.
+fn install_flush_page(gpu_id: u32) {
+    let pages = unsafe { &mut *ptr::addr_of_mut!(FLUSH_PAGES) };
+    if pages.iter().any(|p| p.gpu_id == gpu_id) {
+        return;
+    }
+    let Some(slot) = pages.iter_mut().find(|p| p.gpu_id == u32::MAX) else {
+        return;
+    };
+    let dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
+    if dev.is_null() {
+        return;
+    }
+    let mut phys = 0u64;
+    let mut cpu: *mut c_void = ptr::null_mut();
+    let mut coherent = false;
+    if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(dev, &mut phys, &mut cpu, &mut coherent) } != 0 {
+        unsafe { nv_rs_uvm_dev_put(dev) };
+        return;
+    }
+    *slot = FlushPage {
+        gpu_id,
+        dev,
+        cpu,
+        phys,
+        coherent,
+    };
+    unsafe { rmapi_node::legacy_set_flush_page(gpu_id, phys) };
+}
+
+/// Runtime teardown of a Maxwell GPU (no channel left to flush): clears the hardware
+/// reference to the flush page, then frees the page and drops its device reference.
+pub(crate) fn release_flush_page(gpu_id: u32) {
+    let pages = unsafe { &mut *ptr::addr_of_mut!(FLUSH_PAGES) };
+    let Some(slot) = pages.iter_mut().find(|p| p.gpu_id == gpu_id) else {
+        return;
+    };
+    let page = *slot;
+    *slot = NO_FLUSH_PAGE;
+    unsafe {
+        rmapi_node::legacy_set_flush_page(gpu_id, 0);
+        nv_rs_uvm_free_pt_page_for_dev(page.dev, page.cpu, page.phys, page.coherent);
+        nv_rs_uvm_dev_put(page.dev);
+    }
 }
 
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {

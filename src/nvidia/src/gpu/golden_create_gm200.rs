@@ -146,6 +146,19 @@ pub fn replay_init_lists_at<I: Io>(
     // after the method list). Not seen in the 580 GM200 path: declared deviation.
     io.write32(0x40_802c, 1);
     io.write32(0x260, 0);
+    let out = replay_with_unk260_clear(io, inputs, floorsweep);
+    // The successful path re-enables 0x260 itself; every failure restores it here.
+    if out.0 != NvStatus::OK {
+        io.write32(0x260, 1);
+    }
+    out
+}
+
+fn replay_with_unk260_clear<I: Io>(
+    io: &mut I,
+    inputs: &Inputs<'_>,
+    floorsweep: &mut dyn FnMut(&mut I) -> NvStatus,
+) -> (NvStatus, u32) {
     let st = wait_gr_idle(io);
     let at = 1;
     if st != NvStatus::OK {
@@ -240,6 +253,22 @@ fn snapshot<I: Io>(io: &mut I, row: usize) {
 /// GO_IDLE timeouts in the last bundle replay: bits 0..15 first such bundle
 /// index, 16..23 count (note 0x474f000a).
 pub static GO_IDLE_MISS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Clears the bundle diagnostics (`SNAPSHOT`, `GO_IDLE_MISS`, `gr_golden::FIRST_BUSY`) at
+/// the start of a golden attempt, so an attempt that stops early does not report the
+/// values of an earlier one. Attempts are serialized (bring-up runs under the RM API lock).
+pub fn reset_diagnostics() {
+    use core::sync::atomic::Ordering::Relaxed;
+    for row in SNAPSHOT.iter() {
+        for slot in row.iter() {
+            slot.store(0, Relaxed);
+        }
+    }
+    GO_IDLE_MISS.store(0, Relaxed);
+    for slot in super::gr_golden::FIRST_BUSY.iter() {
+        slot.store(u32::MAX, Relaxed);
+    }
+}
 
 /// The whole GM200 creation, with the same steps and outcome codes as
 /// `gr_golden::create_golden_diag`.

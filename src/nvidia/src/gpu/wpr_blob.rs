@@ -931,7 +931,13 @@ fn gm200_rtos_clients(
         ),
         image: Image::Packed(pmu_image),
         dma_context: 0,
-        arguments: Some(dmem_bytes(pmu_hwcfg).wrapping_sub(gm200::PMU_ARGUMENT_BYTES)),
+        // The argument block sits at the top of DMEM; a DMEM that cannot hold it (for
+        // example a failed HWCFG read decoding to 0) is refused.
+        arguments: Some(
+            dmem_bytes(pmu_hwcfg)
+                .checked_sub(gm200::PMU_ARGUMENT_BYTES)
+                .ok_or(Error::Clients)?,
+        ),
         required: true,
     };
     let mut gpccs_client = Client {

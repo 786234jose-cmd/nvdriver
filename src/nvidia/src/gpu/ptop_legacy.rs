@@ -57,7 +57,8 @@ const fn nv2080_engine(top_type: u32, instance: u32) -> Option<u32> {
         TOP_CE0..=TOP_CE2 => Some(ENGINE_COPY0 + (top_type - TOP_CE0)),
         TOP_CE if instance < 20 => Some(ENGINE_COPY0 + instance),
         TOP_NVDEC => Some(ENGINE_NVDEC0 + instance),
-        TOP_NVENC0 => Some(ENGINE_NVENC0),
+        // Type 0x0e is instanced on GP100 (NVENC0..2 on separate runlists).
+        TOP_NVENC0 => Some(ENGINE_NVENC0 + instance),
         TOP_NVENC1 => Some(ENGINE_NVENC1),
         TOP_SEC => Some(ENGINE_SEC2),
         _ => None,
@@ -65,13 +66,15 @@ const fn nv2080_engine(top_type: u32, instance: u32) -> Option<u32> {
 }
 
 /// Reads the 64 entries through `read32` (BAR0 offset -> value).
-pub fn runlists(mut read32: impl FnMut(u32) -> u32) -> Runlists {
+/// `None` when a read fails (PRI error or all-ones): an unreadable table is not
+/// an empty one, so callers must not cache it.
+pub fn runlists(mut read32: impl FnMut(u32) -> u32) -> Option<Runlists> {
     let mut out = Runlists::empty();
     let (mut top_type, mut runlist, mut instance) = (None, None, 0u32);
     for i in 0..64u32 {
         let word = read32(0x2_2700 + i * 4);
-        if word >> 20 == 0xbad {
-            break;
+        if word >> 20 == 0xbad || word == u32::MAX {
+            return None;
         }
         match word & 3 {
             0 => continue,
@@ -90,7 +93,7 @@ pub fn runlists(mut read32: impl FnMut(u32) -> u32) -> Runlists {
         }
         (top_type, runlist, instance) = (None, None, 0);
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]

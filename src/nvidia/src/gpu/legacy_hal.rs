@@ -2542,7 +2542,10 @@ mod tests {
             fifo::encode_runlist_tsg_v1(7, 4, 3, 8),
             Some([0x1020_e007, 0])
         );
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 63, 3, 8).map(|w| w[0] >> 26), Some(63));
+        assert_eq!(
+            fifo::encode_runlist_tsg_v1(7, 63, 3, 8).map(|w| w[0] >> 26),
+            Some(63)
+        );
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 64, 3, 8), None);
         assert_eq!(fifo::encode_runlist_tsg_v1(0x1000, 1, 3, 8), None);
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 1, 16, 8), None);

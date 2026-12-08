@@ -545,9 +545,9 @@ fn stays_busy<I: Io>(io: &mut I) -> bool {
 /// then ACTIVITY0..4, STATUS and GPC0 activity read at that moment.
 pub static FIRST_BUSY: [AtomicU32; 8] = [const { AtomicU32::new(u32::MAX) }; 8];
 
-/// `replay_bundle_list` that goes on past GO_IDLE timeouts (a GR unit that
-/// never reports idle) instead of stopping. Returns the first failure that is
-/// not a GO_IDLE wait, the GO_IDLE timeout count and the first such index.
+/// `replay_bundle_list` with the first-busy diagnostics (`FIRST_BUSY`). Stops at
+/// the first failed wait. Returns its status, the GO_IDLE timeout count (0 or 1)
+/// and the index of the failing GO_IDLE (u32::MAX when none failed).
 pub(crate) fn replay_bundle_list_lenient<I: Io>(io: &mut I, list: &[u8]) -> (NvStatus, u32, u32) {
     let mut last_data = 0u32;
     let mut first = true;
@@ -577,9 +577,13 @@ pub(crate) fn replay_bundle_list_lenient<I: Io>(io: &mut I, list: &[u8]) -> (NvS
             }
         }
         if (addr as i16) == -0x1f00 {
-            if wait_gr_idle(io) != NvStatus::OK {
+            // Stop at the first GO_IDLE that fails: later bundles would be written
+            // on top of a GR that never went idle.
+            let st = wait_gr_idle(io);
+            if st != NvStatus::OK {
                 misses += 1;
                 first_miss = first_miss.min(index as u32);
+                return (st, misses, first_miss);
             }
         } else {
             let st = wait_fe_bundle_ready(io);

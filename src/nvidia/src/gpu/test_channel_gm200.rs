@@ -409,6 +409,10 @@ pub struct Outcome {
     /// 0x1704 and 0x2254 before the run, then GP_PUT read back through
     /// PRAMIN after the BAR1 write (1 when BAR1 reached the USERD block).
     pub bar1: [u32; 3],
+    /// False when the channel reached PFIFO and its retirement (TSG preempt and empty
+    /// runlist) was not confirmed: the channel stays bound and BAR1 keeps the USERD
+    /// space, and the caller must not activate the runtime.
+    pub retired: bool,
 }
 
 fn exec<I: Io>(io: &mut I, op: MmioOp) -> bool {
@@ -481,6 +485,7 @@ pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings
         gr_status: 0,
         fifo: [0; FIFO_WORDS],
         bar1: [0; 3],
+        retired: true,
     };
     let mem = (|| {
         let inst = alloc_zeroed(e, 0x1000)?;
@@ -648,14 +653,12 @@ pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings
         Vram::write32(e, runlist + 4 * i as u64, w);
     }
     e.flush();
-    // Maxwell TLB invalidate for the new directory (as in golden_run_gm200).
-    Io::write32(
-        e,
-        super::golden_run_gm200::MMU_INVALIDATE_PDB,
-        ((dir >> 12) as u32) << 4,
-    );
-    Io::write32(e, super::golden_run_gm200::MMU_INVALIDATE, 0x8000_0001);
-    let _ = poll(e, super::golden_run_gm200::MMU_INVALIDATE, 0x8000_0000, 0);
+    // Maxwell TLB invalidate for the new directory (as in golden_run_gm200); the
+    // runlist is not submitted unless it completed.
+    if !super::golden_run_gm200::invalidate_tlb(e, dir) {
+        out.status = super::gr_golden::TIMEOUT;
+        return out;
+    }
 
     // BAR1: a space mapping the USERD block, bound at 0x1704, 0x2254 set,
     // the block mapped for the CPU.
@@ -690,13 +693,11 @@ pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings
         Vram::write32(e, phys, value);
     }
     e.flush();
-    Io::write32(
-        e,
-        super::golden_run_gm200::MMU_INVALIDATE_PDB,
-        ((b_dir >> 12) as u32) << 4,
-    );
-    Io::write32(e, super::golden_run_gm200::MMU_INVALIDATE, 0x8000_0001);
-    let _ = poll(e, super::golden_run_gm200::MMU_INVALIDATE, 0x8000_0000, 0);
+    // BAR1 is not bound unless its invalidate completed.
+    if !super::golden_run_gm200::invalidate_tlb(e, b_dir) {
+        out.status = super::gr_golden::TIMEOUT;
+        return out;
+    }
     let old = [Io::read32(e, BAR1_BLOCK), Io::read32(e, BAR1_USERD_BASE)];
     out.bar1[0] = old[0];
     out.bar1[1] = old[1];
@@ -781,8 +782,12 @@ pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings
     for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 0, RUNLIST) {
         emptied &= exec(e, op);
     }
-    exec(e, lfifo::ccsr_unbind_mmio(chid));
-    bar1_restore(e, old, true);
+    if preempted && emptied {
+        exec(e, lfifo::ccsr_unbind_mmio(chid));
+        bar1_restore(e, old, true);
+    } else {
+        out.retired = false;
+    }
     if out.step == 4 {
         if preempted && emptied {
             out.step = 5;

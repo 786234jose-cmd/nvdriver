@@ -506,13 +506,49 @@ fn bootstrap_falcons(guard: &mut LockedGpuRegisters) -> Result<(), ()> {
 /// Declared deviation: 580 never reloads over a running RTOS, so it never needs
 /// the consumed INIT again.
 #[inline(never)]
+/// Waits until the PMU has consumed every command queue and the message queue head has
+/// stopped moving, then consumes whatever the message queue still holds (tail = head).
+/// `Err` carries the first queue still pending (`n`, or 4 for the message queue).
+fn quiesce_queues(guard: &mut LockedGpuRegisters) -> Result<(), u32> {
+    let until = deadline();
+    for n in 0..4u32 {
+        loop {
+            let head = guard.read(GM200_QUEUES.head + 4 * n).unwrap_or(u32::MAX);
+            let tail = guard.read(GM200_QUEUES.tail + 4 * n).unwrap_or(u32::MAX);
+            if head == u32::MAX || tail == u32::MAX {
+                return Err(n);
+            }
+            if head == tail {
+                break;
+            }
+            if past(until) {
+                return Err(n);
+            }
+        }
+    }
+    let mut last = guard.read(PMU_MESSAGE_HEAD).map_err(|_| 4u32)?;
+    let mut stable = 0u32;
+    while stable < 1000 {
+        let head = guard.read(PMU_MESSAGE_HEAD).map_err(|_| 4u32)?;
+        if head == last {
+            stable += 1;
+        } else {
+            (last, stable) = (head, 0);
+        }
+        if past(until) {
+            return Err(4);
+        }
+    }
+    guard.write(PMU_MESSAGE_TAIL, last).map_err(|_| 4u32)?;
+    Ok(())
+}
+
 pub(crate) fn recover_falcons(
     guard: &mut LockedGpuRegisters,
     non_ctx: Option<&[u8]>,
 ) -> Result<(), ()> {
     let pci = guard.pci_token();
     let cpuctl = guard.read(PMU_CPUCTL).unwrap_or(u32::MAX);
-    let head = guard.read(PMU_MESSAGE_HEAD).unwrap_or(0);
     let tail = guard.read(PMU_MESSAGE_TAIL).unwrap_or(0);
     let fecs = guard.read(FECS_CPUCTL).unwrap_or(u32::MAX);
     mark(
@@ -527,8 +563,15 @@ pub(crate) fn recover_falcons(
         mark(pci, ST_RECOVERED, 0);
         return Ok(());
     }
-    if cpuctl == u32::MAX || cpuctl & 0x10 != 0 || head != tail {
+    if cpuctl == u32::MAX || cpuctl & 0x10 != 0 {
         return fail(pci, 0x16, cpuctl & 0xff);
+    }
+    // The pool and the sequence cookies are rebuilt from zero below: first make sure no
+    // earlier command still owns DMEM (every command queue consumed) and drop any reply
+    // the RTOS already posted for one (a command that timed out on an earlier open), so
+    // a late reply can neither land in a reused block nor match a new ticket.
+    if let Err(detail) = quiesce_queues(guard) {
+        return fail(pci, 0x16, 0x100 | detail);
     }
     let Some(mut state) = HeapBuf::alloc(core::mem::size_of::<Route>() + 16) else {
         return fail(pci, 0x17, 0);
@@ -791,7 +834,10 @@ fn request_and_start(
     }
     let until = deadline();
     let mailbox = loop {
-        let value = guard.read(FECS_MAILBOX0).unwrap_or(u32::MAX);
+        // A failed read is a failure, not the nonzero completion value.
+        let Ok(value) = guard.read(FECS_MAILBOX0) else {
+            return fail(pci, 15, u32::MAX);
+        };
         if value != 0 || past(until) {
             break value;
         }

@@ -25,7 +25,7 @@ fn m40_table_puts_ce2_on_the_gr_runlist() {
         (TOP_NVENC0, 2, 0),
         (TOP_NVENC1, 6, 0),
     ]);
-    let rl = runlists(|addr| words[((addr - 0x2_2700) / 4) as usize]);
+    let rl = runlists(|addr| words[((addr - 0x2_2700) / 4) as usize]).unwrap();
     assert_eq!(rl.get(0x01), Some(0));
     assert_eq!(rl.get(0x09), Some(4));
     assert_eq!(rl.get(0x0a), Some(5));
@@ -40,13 +40,23 @@ fn m40_table_puts_ce2_on_the_gr_runlist() {
 #[test]
 fn pascal_ce_entries_use_the_instance() {
     let words = table(&[(TOP_GR, 0, 0), (TOP_CE, 0, 2), (TOP_CE, 3, 0)]);
-    let rl = runlists(|addr| words[((addr - 0x2_2700) / 4) as usize]);
+    let rl = runlists(|addr| words[((addr - 0x2_2700) / 4) as usize]).unwrap();
     assert_eq!(rl.get(0x0b), Some(0));
     assert_eq!(rl.get(0x09), Some(3));
 }
 
 #[test]
-fn a_pri_error_stops_the_scan() {
-    let rl = runlists(|_| 0xbad0_0100);
-    assert_eq!(rl, Runlists::empty());
+fn a_pri_error_is_not_an_empty_table() {
+    assert_eq!(runlists(|_| 0xbad0_0100), None);
+    assert_eq!(runlists(|_| u32::MAX), None);
+    assert_eq!(runlists(|_| 0), Some(Runlists::empty()));
+}
+
+#[test]
+fn nvenc_instances_map_to_their_own_engines() {
+    let words = table(&[(TOP_NVENC0, 2, 0), (TOP_NVENC0, 6, 1), (TOP_NVENC0, 7, 2)]);
+    let rl = runlists(|addr| words[((addr - 0x2_2700) / 4) as usize]).unwrap();
+    assert_eq!(rl.get(0x1b), Some(2));
+    assert_eq!(rl.get(0x1c), Some(6));
+    assert_eq!(rl.get(0x1d), Some(7));
 }

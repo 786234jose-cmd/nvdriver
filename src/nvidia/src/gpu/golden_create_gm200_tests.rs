@@ -173,7 +173,12 @@ fn floorsweep_failure_stops_at_step_4_and_restores_halt() {
         (out.status, out.step),
         (NvStatus::NOT_SUPPORTED, 4 | 0x11 << 8)
     );
-    assert_eq!(io.writes.last(), Some(&(FE_CTXSW_HALT_REG, 0x1800)));
+    // 0x404154 restored, then PMC 0x260 re-enabled after the clear.
+    let n = io.writes.len();
+    assert_eq!(
+        io.writes[n - 2..],
+        [(FE_CTXSW_HALT_REG, 0x1800), (0x260, 1)]
+    );
     assert!(io.position(0x40_9504).map(|i| io.writes[i].1) == Some(3));
     assert!(!io.writes.contains(&(FECS_METHOD_PUSH, 9)));
 }

@@ -62,25 +62,70 @@ fn mark(pci: *mut c_void, stage: u32, detail: u32) {
     unsafe { nv_rs_stage_mark(pci, stage, detail) };
 }
 
-/// Where the regions go for a framebuffer of `vram_bytes`.
-/// The lowest framebuffer address the WPR region (shadow, primary) and the PMU memory after
-/// it (`maxwell_pmu`) use, once a bring-up has placed them; 0 when none has. The legacy
-/// runtime keeps its VRAM allocations below it (`rmapi_engine::activate_legacy`).
-static VRAM_CEILING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Room the legacy runtime's internal VRAM arena keeps between its floor
+/// (`legacy_vram_window`) and the WPR shadow (golden context, runlists, page tables, USERD).
+const MIN_INTERNAL_BYTES: u64 = 64 << 20;
 
-pub(crate) fn reserve_below(region: &WprRegion) {
-    VRAM_CEILING.store(region.shadow, core::sync::atomic::Ordering::Release);
+/// Per GPU (keyed by its PCI handle): the lowest framebuffer address the WPR region (shadow,
+/// primary) and the PMU memory after it (`maxwell_pmu`) use, once a bring-up has placed
+/// them. The legacy runtime keeps that GPU's VRAM allocations below it
+/// (`rmapi_engine::activate_legacy`); a GPU without a reservation keeps its normal window.
+struct Reservation {
+    owner: core::sync::atomic::AtomicUsize,
+    ceiling: core::sync::atomic::AtomicU64,
 }
 
-pub(crate) fn vram_ceiling() -> Option<u64> {
-    match VRAM_CEILING.load(core::sync::atomic::Ordering::Acquire) {
-        0 => None,
-        ceiling => Some(ceiling),
+const SLOTS: usize = 8;
+static RESERVATIONS: [Reservation; SLOTS] = [const {
+    Reservation {
+        owner: core::sync::atomic::AtomicUsize::new(0),
+        ceiling: core::sync::atomic::AtomicU64::new(0),
+    }
+}; SLOTS];
+
+pub(crate) fn reserve_below(pci: *mut c_void, region: &WprRegion) {
+    use core::sync::atomic::Ordering;
+    let key = pci as usize;
+    if key == 0 {
+        return;
+    }
+    let slot = RESERVATIONS
+        .iter()
+        .find(|r| r.owner.load(Ordering::Acquire) == key)
+        .or_else(|| {
+            RESERVATIONS.iter().find(|r| {
+                r.owner
+                    .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            })
+        });
+    if let Some(slot) = slot {
+        slot.ceiling.store(region.shadow, Ordering::Release);
     }
 }
 
+pub(crate) fn vram_ceiling(pci: *mut c_void) -> Option<u64> {
+    use core::sync::atomic::Ordering;
+    let key = pci as usize;
+    if key == 0 {
+        return None;
+    }
+    RESERVATIONS
+        .iter()
+        .find(|r| r.owner.load(Ordering::Acquire) == key)
+        .map(|r| r.ceiling.load(Ordering::Acquire))
+        .filter(|&ceiling| ceiling != 0)
+}
+
+/// Where the regions go for a framebuffer of `vram_bytes`: near the top, inside the internal
+/// window the RM API keeps out of user allocations, with `MIN_INTERNAL_BYTES` of that window
+/// left below it. `None` when the capacity cannot hold both.
 pub(crate) fn region_for(vram_bytes: u64) -> Option<WprRegion> {
     let shadow = vram_bytes.checked_sub(BELOW_TOP)? & !(u64::from(REGION_BYTES) - 1);
+    let (_, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+    if shadow < floor.checked_add(MIN_INTERNAL_BYTES)? {
+        return None;
+    }
     let region = WprRegion {
         primary: shadow + u64::from(REGION_BYTES),
         shadow,

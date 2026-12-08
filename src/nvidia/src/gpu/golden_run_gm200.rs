@@ -53,18 +53,25 @@ pub struct Lists<'a> {
 }
 
 /// Picks the three lists out of the decoded GM200 netlist; `None` when one
-/// is missing or empty.
+/// is missing, empty, or not a whole number of records (12-byte sw_ctx_load
+/// entries, 8-byte bundle and method entries), so no partial record is
+/// silently dropped by the replay.
 pub fn lists(netlist: &[u8]) -> Option<Lists<'_>> {
     let limits = gr_netlist::Limits {
         max_bytes: netlist.len(),
         max_regions: 4096,
     };
     let parsed = gr_netlist::Netlist::parse(netlist, limits).ok()?;
-    let region = |id| parsed.get(id).map(|r| r.bytes).filter(|b| !b.is_empty());
+    let region = |id, record: usize| {
+        parsed
+            .get(id)
+            .map(|r| r.bytes)
+            .filter(|b| !b.is_empty() && b.len() % record == 0)
+    };
     Some(Lists {
-        sw_ctx_load: region(5)?,
-        sw_bundle_init: region(4)?,
-        sw_method_init: region(7)?,
+        sw_ctx_load: region(5, 12)?,
+        sw_bundle_init: region(4, 8)?,
+        sw_method_init: region(7, 8)?,
     })
 }
 
@@ -77,6 +84,24 @@ pub trait Vram {
     fn copy(&mut self, dst: u64, src: u64, bytes: u64);
     /// Waits for the writes to reach memory.
     fn flush(&mut self);
+}
+
+/// Maxwell TLB invalidate: PDB of the directory `dir` in video memory, all VAs. True
+/// only once a valid read shows the invalidate completed (false on a PRI error or
+/// when it stays pending for all polls).
+pub fn invalidate_tlb<I: Io>(io: &mut I, dir: u64) -> bool {
+    io.write32(MMU_INVALIDATE_PDB, ((dir >> 12) as u32) << 4);
+    io.write32(MMU_INVALIDATE, 0x8000_0001);
+    for _ in 0..10_000 {
+        let v = io.read32(MMU_INVALIDATE);
+        if is_pri_error(v) {
+            return false;
+        }
+        if v & 0x8000_0000 == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn refuse<I: Io>(io: &mut I, status: NvStatus) -> GoldenOutcome {
@@ -109,10 +134,20 @@ pub fn checked_topology<I: Io>(io: &mut I) -> Result<Topology, NvStatus> {
     let topo = read_topology(io, gpcs as u8, &KEYS)?;
     let rows = topo.pes_mask.iter().take(gpcs as usize);
     if rows
+        .clone()
         .flatten()
         .any(|m| m.count_ones() > u32::from(KEYS.tpc_per_pes_limit))
     {
         return Err(NvStatus::NOT_SUPPORTED);
+    }
+    // The PES masks must name exactly the TPC IDs `init_units` sets up (0..tpc_count):
+    // a mask naming a higher ID would put an SM in `sm_order` that has no unit setup.
+    for (row, &tpcs) in rows.zip(topo.tpc_count.iter()) {
+        let union = row.iter().fold(0u32, |acc, &m| acc | u32::from(m));
+        let expect = (1u32 << u32::from(tpcs).min(31)) - 1;
+        if union != expect {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
     }
     tile_map(&topo, &KEYS)?;
     sm_order(&topo, &mut SmTable::new())?;
@@ -366,6 +401,7 @@ pub fn run<E: Io + Vram>(
     lists: &Lists<'_>,
     memory: &mut Backings,
 ) -> GoldenOutcome {
+    super::golden_create_gm200::reset_diagnostics();
     let topo = match checked_topology(e) {
         Ok(t) => t,
         Err(status) => return refuse(e, status),
@@ -423,14 +459,9 @@ pub fn run<E: Io + Vram>(
     // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
     Vram::write32(e, ctx + 0x1c, 1);
     e.flush();
-    // Maxwell TLB invalidate: PDB of the directory in video memory, all VAs.
-    Io::write32(e, MMU_INVALIDATE_PDB, ((dir >> 12) as u32) << 4);
-    Io::write32(e, MMU_INVALIDATE, 0x8000_0001);
-    for _ in 0..10_000 {
-        let v = Io::read32(e, MMU_INVALIDATE);
-        if is_pri_error(v) || v & 0x8000_0000 == 0 {
-            break;
-        }
+    // FECS must not reach the scratch space before its translations are confirmed.
+    if !invalidate_tlb(e, dir) {
+        return refuse(e, super::gr_golden::TIMEOUT);
     }
     e.flush();
 

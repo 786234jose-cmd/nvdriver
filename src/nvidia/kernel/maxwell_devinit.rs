@@ -56,52 +56,62 @@ fn fail(pci: *mut c_void, step: u32, err: dv::Error) {
 }
 
 #[inline(never)]
-pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) {
+pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
     if mode == 0 {
-        return;
+        return Ok(());
     }
     let pci = guard.pci_token();
     let Ok(posted_reg) = guard.read(dv::REG_POSTED) else {
         fail(pci, 1, dv::Error::Io(NvStatus(0xffff)));
-        return;
+        return Ok(());
     };
     mark(pci, ST_ENTER, (mode << 24) | (posted_reg & 0x00ff_ffff));
     let posted = posted_reg & dv::POSTED_BIT != 0;
     if posted {
         mark(pci, ST_POSTED, 1);
         if mode >= 2 {
-            return;
+            return Ok(());
         }
     }
 
     // nvbios_prom_init: ROM shadow off while PROM is read.
     let Ok(shadow) = guard.read(dv::PCI_ROM_SHADOW_REG) else {
         fail(pci, 2, dv::Error::Io(NvStatus(0xffff)));
-        return;
+        return Ok(());
     };
     if guard.write(dv::PCI_ROM_SHADOW_REG, shadow & !1).is_err() {
         fail(pci, 2, dv::Error::Io(NvStatus(0xffff)));
-        return;
+        return Ok(());
     }
     let rom = read_prom(guard, pci);
-    let _ = guard.write(dv::PCI_ROM_SHADOW_REG, shadow);
+    // Restored whatever the PROM read gave; a failed restore stops the startup.
+    if guard.write(dv::PCI_ROM_SHADOW_REG, shadow).is_err() {
+        fail(pci, 3, dv::Error::Io(NvStatus(0xffff)));
+        return Err(-5);
+    }
     let Some(rom_buf) = rom else {
-        return;
+        return Ok(());
     };
 
     let rom = match dv::Rom::new(rom_buf.as_slice()) {
         Ok(r) => r,
-        Err(e) => return fail(pci, 4, e),
+        Err(e) => {
+            fail(pci, 4, e);
+            return Ok(());
+        }
     };
     mark(pci, ST_BIT, rom.bit_offset);
     let plan = match dv::plan(&rom) {
         Ok(p) => p,
-        Err(e) => return fail(pci, 5, e),
+        Err(e) => {
+            fail(pci, 5, e);
+            return Ok(());
+        }
     };
     mark(pci, ST_APP_CODE, plan.devinit.code_size);
     mark(pci, ST_SCRIPTS, plan.scripts.1);
     if mode < 2 || posted {
-        return;
+        return Ok(());
     }
 
     mark(pci, ST_EXEC, plan.devinit.init_addr_pmu);
@@ -133,6 +143,7 @@ pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) {
         ST_AFTER_100CE0,
         guard.read(0x10_0ce0).unwrap_or(u32::MAX),
     );
+    Ok(())
 }
 
 /// Reads the PROM image chain into a heap buffer (`shadow_image` through `nvbios_prom`).

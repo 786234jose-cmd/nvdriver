@@ -121,6 +121,28 @@ fn remap_bit_and_pmu_table() {
     assert!(p.preos.is_some());
 }
 
+/// `synthetic_rom` with a 4 KiB type-3 image inserted before the 0xe0 image: the logical
+/// addresses stay the same, but image 1 now starts at physical 0x3000, so the parser only
+/// finds the payloads through a non-identity `Rom::addr` remap.
+#[test]
+fn remap_moves_payloads_behind_an_inserted_image() {
+    let base = synthetic_rom();
+    let mut b = vec![0u8; 0x5000];
+    b[..0x2000].copy_from_slice(&base[..0x2000]);
+    image(&mut b, 0x2000, 0x08, 0x03, false);
+    b[0x3000..].copy_from_slice(&base[0x2000..]);
+    let rom = Rom::new(&b).unwrap();
+    assert_eq!(rom.image0_size, 0x2000);
+    assert_eq!(rom.imaged_addr, 0x3000);
+    let p = plan(&rom).unwrap();
+    assert_eq!(p.devinit.init_addr_pmu, 0x40);
+    assert_eq!(p.tables, (0x2400, 8));
+    // Logical 0x2400 is physical 0x3400 (the inserted image holds zeros there).
+    assert_eq!(rom.rd32(0x2400).unwrap(), 0x7ab1_e000);
+    assert_eq!(rom.rd32(p.devinit.code_addr).unwrap(), 0xc0de_0001);
+    assert_eq!(u32::from_le_bytes(b[0x2400..0x2404].try_into().unwrap()), 0);
+}
+
 #[test]
 fn truncated_rom_fails_before_any_write() {
     let mut b = synthetic_rom();
@@ -181,6 +203,34 @@ impl RegisterIo for Mock {
         self.writes.push((offset, value));
         Ok(())
     }
+}
+
+/// A truncated PRE_OS payload fails a mode-3 POST before the first PMU write, while
+/// mode 2 (PRE_OS unused) still plans and posts.
+#[test]
+fn truncated_preos_fails_mode_3_before_any_write() {
+    let mut b = synthetic_rom();
+    // PRE_OS code size past the end of the ROM.
+    put32(&mut b, 0x2300 + 0x20, 0x10000);
+    let rom = Rom::new(&b).unwrap();
+    let p = plan(&rom).unwrap();
+    let mut io = Mock::default();
+    assert!(matches!(
+        post(&rom, &p, &mut io, &mut |_| {}, true),
+        Err(Error::OutOfBounds(_))
+    ));
+    assert!(io.writes.is_empty());
+    let mut io = Mock::default();
+    post(&rom, &p, &mut io, &mut |_| {}, false).unwrap();
+}
+
+/// A payload whose end overflows u32 is out of bounds, not an arithmetic overflow.
+#[test]
+fn overflowing_payload_span_is_out_of_bounds() {
+    let mut b = synthetic_rom();
+    put32(&mut b, 0x2200 + 0x20, 0xffff_fff0);
+    let rom = Rom::new(&b).unwrap();
+    assert!(matches!(plan(&rom), Err(Error::OutOfBounds(_))));
 }
 
 #[test]
@@ -519,14 +569,11 @@ fn gm200_rtos_wpr_composes_from_pack_if_available() {
     .unwrap();
     let at = placed.placement.image_offset as usize;
     assert!(output[at..at + n] == image[..], "PMU image copied verbatim");
-    // The argument offset (top of the 40 KiB DMEM minus 0x30) appears in the PMU boot
-    // descriptor.
+    // The PMU boot descriptor (`lsf_entry`): argc = 1 at +0x4c, argv = the argument
+    // offset (top of the 40 KiB DMEM minus 0x30) at +0x50.
     let bl = placed.placement.bootloader_data_offset as usize;
-    let words: std::vec::Vec<u32> = (0..21).map(|i| w(bl + 4 * i)).collect();
-    assert!(
-        words.contains(&(0xa000 - 0x30)),
-        "argument offset in {words:x?}"
-    );
+    assert_eq!(w(bl + 0x4c), 1, "argc");
+    assert_eq!(w(bl + 0x50), 0xa000 - 0x30, "argv");
     for c in composed.clients.iter().flatten() {
         std::eprintln!(
             "falcon {} image {:#x} bytes {:#x} lsb {:#x} bl-data {:#x}",
@@ -537,7 +584,7 @@ fn gm200_rtos_wpr_composes_from_pack_if_available() {
             c.placement.bootloader_data_offset
         );
     }
-    std::eprintln!("total {:#x} pmu bl-data {words:x?}", composed.total_bytes);
+    std::eprintln!("total {:#x}", composed.total_bytes);
     if let Ok(out) = std::env::var("NV_RS_GM200_RTOS_WPR_OUT") {
         std::fs::write(out, &output[..composed.total_bytes as usize]).unwrap();
     }

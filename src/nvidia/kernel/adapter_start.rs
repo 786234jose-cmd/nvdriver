@@ -1802,6 +1802,18 @@ impl LegacyAcrResult {
 }
 
 #[inline(never)]
+/// Debug-fuse state of a falcon for signature selection: bit 20 of PMU +0xc08 (nouveau
+/// `gm200_pmu` `.debug`, and the `0x10ac08` the 580 LSFM reads on GV100), SEC2 +0x1008.
+/// +0x1008 is not decoded on the GM200 PMU (reads 0xbadf1100, whose bit 20 is set) and
+/// selected the debug HS signature on a production M40, failing HS entry at PC 0x100.
+/// SEC2 keeps that offset (nouveau gp102 SEC2 uses +0x408; not verified on hardware).
+/// A failed read (all-ones or a PRI error) counts as production, for every image.
+fn falcon_debug_fused(guard: &mut LockedGpuRegisters, falcon_base: u32) -> bool {
+    let debug_reg = if falcon_base == 0x0010_a000 { 0xc08 } else { 0x1008 };
+    let scp_ctl = guard.read(falcon_base + debug_reg).unwrap_or(0);
+    scp_ctl != u32::MAX && (scp_ctl & 0xfff0_0000) != 0xbad0_0000 && (scp_ctl & (1 << 20)) != 0
+}
+
 fn run_legacy_acr_hs_falcon(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
@@ -1882,15 +1894,7 @@ fn run_legacy_acr_hs_falcon(
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
         if loc_rec.stored.len() >= 4 {
             let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            // Debug-fuse register: PMU +0xc08 (nouveau `gm200_pmu` `.debug`, and the
-            // `0x10ac08` the 580 LSFM reads on GV100). +0x1008 is not decoded on the GM200
-            // PMU (reads 0xbadf1100, whose bit 20 is set) and selected the debug HS
-            // signature on a production M40, failing HS entry at PC 0x100. SEC2 keeps the
-            // previous offset here (nouveau gp102 SEC2 uses +0x408; not verified on hardware).
-            let debug_reg = if falcon_base == 0x0010_a000 { 0xc08 } else { 0x1008 };
-            let scp_ctl = guard.read(falcon_base + debug_reg).unwrap_or(0);
-            let is_debug = scp_ctl != u32::MAX && (scp_ctl & 0xfff0_0000) != 0xbad0_0000
-                && (scp_ctl & (1 << 20)) != 0;
+            let is_debug = falcon_debug_fused(guard, falcon_base);
             let sig_rec = if is_debug {
                 pack.tagged(sig_bundle, 0x39)
                     .or_else(|| pack.tagged(sig_bundle, 0x3d))
@@ -2462,7 +2466,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Opt-in GM20x cold POST (nouveau-derived, not REA parity): run the VBIOS DEVINIT
     // app on the PMU before VRAM sizing when 0x2240c bit 1 is clear (maxwell_devinit).
     if profile.id.is_maxwell() && !profile.id.is_maxwell_gen1() {
-        crate::maxwell_devinit::run(&mut guard, unsafe { nv_rs_maxwell_devinit() });
+        crate::maxwell_devinit::run(&mut guard, unsafe { nv_rs_maxwell_devinit() })?;
     }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
@@ -2614,6 +2618,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unsafe { nv_rs_stage_mark(pci, 31, 0); }
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+                // maxwell_wpr needs a valid firmware pack; without it the WPR stage would
+                // be skipped and the bring-up would continue without WPR. The pack stays
+                // optional when WPR is off.
+                if profile.id.is_maxwell_gen2()
+                    && unsafe { nv_rs_maxwell_wpr() } != 0
+                    && !legacy_fw.as_ref().is_ok_and(|l| l.pack().is_ok())
+                {
+                    unsafe { nv_rs_stage_mark(pci, 0x39, 5); }
+                    return Err(-2);
+                }
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
                         unsafe { nv_rs_stage_mark(pci, 32, 0); }
@@ -2628,12 +2642,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 guard.write(0x0000_0200, pmc | (1 << 12))?;
                                 let _ = guard.read(0x0000_0200)?;
                             }
-                            let debug = guard.read(plan.falcon_base + 0xc08).unwrap_or(0) & (1 << 20) != 0;
+                            let debug = falcon_debug_fused(&mut guard, plan.falcon_base);
                             let target = crate::maxwell_wpr::region_for(vram_bytes);
                             // The WPR region and the PMU memory after it stay out of the
                             // legacy runtime's VRAM pool.
                             if let Some(region) = &target {
-                                crate::maxwell_wpr::reserve_below(region);
+                                crate::maxwell_wpr::reserve_below(pci, region);
                             }
                             if let Some(region) = target.filter(|r| {
                                 crate::maxwell_wpr::already_established(&mut guard, r)
@@ -2661,13 +2675,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     let non_ctx = netlist.as_ref().and_then(|n| {
                                         nv_rs_core::gpu::golden_run_gm200::non_ctx_load(n.as_slice())
                                     });
+                                    // A queued frame that is not a usable INIT (for example
+                                    // the late reply to a command that timed out on an
+                                    // earlier open) goes to recovery, which consumes it,
+                                    // instead of failing every later open the same way.
                                     let ok = match resumed {
                                         Ok(true) => true,
-                                        Ok(false) => {
+                                        Ok(false) | Err(()) => {
                                             crate::maxwell_pmu::recover_falcons(&mut guard, non_ctx)
                                                 .is_ok()
                                         }
-                                        Err(()) => false,
                                     };
                                     if !ok {
                                         crate::maxwell_wpr::report_status(&mut guard, &region, 3);
@@ -2691,8 +2708,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     }
                                 }
                                 // maxwell_wpr=2: the 580 image with the PMU LS RTOS.
-                                let rtos = (unsafe { nv_rs_maxwell_wpr() } == 2)
-                                    .then(|| guard.read(0x0010_a108).unwrap_or(0));
+                                // A failed HWCFG read stops here rather than composing a
+                                // descriptor from it; direct WPR (mode 1) does not read it.
+                                let rtos = if unsafe { nv_rs_maxwell_wpr() } == 2 {
+                                    match guard.read(0x0010_a108) {
+                                        Ok(hwcfg)
+                                            if hwcfg != u32::MAX
+                                                && (hwcfg & 0xfff0_0000) != 0xbad0_0000 =>
+                                        {
+                                            Some(hwcfg)
+                                        }
+                                        _ => {
+                                            unsafe { nv_rs_stage_mark(pci, 0x39, 6); }
+                                            return Err(-5);
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                                 crate::maxwell_wpr::prepare(&mut guard, &pack, vram_bytes, debug, rtos)
                             }
                         } else {
@@ -2716,6 +2749,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             wpr,
                         )
                         };
+                        // A prepared WPR needs the ACR to have run; an execution error (PMU
+                        // reset, FBIF write) is not the already-established case.
+                        if wpr.is_some() && !matches!(acr_run, Ok(Some(_))) {
+                            unsafe { nv_rs_stage_mark(pci, 36, 1 << 30); }
+                            return Err(-5);
+                        }
                         if let Some(region) = &wpr {
                             // Stage 0x3d: Falcon EXCI (exception cause/PC) after the ACR halts.
                             let exci = guard.read(plan.falcon_base + 0xd0).unwrap_or(u32::MAX);
@@ -2784,7 +2823,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let sizes = crate::maxwell_pmu::fecs_context_sizes(&mut guard);
             unsafe { nv_rs_stage_mark(pci, 51, sizes.main.unwrap_or(0)); }
             match sizes.main {
-                Some(size) if size >= 0x1000 && (size & 0xffff_0000) != 0xbadf_0000 => u64::from(size),
+                Some(size)
+                    if size >= 0x1000
+                        && size != u32::MAX
+                        && (size & 0xffff_0000) != 0xbadf_0000 =>
+                {
+                    u64::from(size)
+                }
                 _ => 0x18_0000,
             }
         } else {

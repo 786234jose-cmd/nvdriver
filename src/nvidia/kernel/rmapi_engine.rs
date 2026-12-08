@@ -2965,6 +2965,11 @@ impl LiveEngine {
         self.pramin_write64(phys, value);
     }
 
+    /// One 64-bit VRAM read through PRAMIN.
+    pub fn vram_read64(&self, phys: u64) -> Result<u64, NvStatus> {
+        self.pramin_read64_checked(phys)
+    }
+
     /// A bring-up note on this GPU (diagnostics).
     pub fn note(&self, id: u32, value: u32) {
         if !self.pci.is_null() {
@@ -5145,26 +5150,34 @@ impl Engine for LiveEngine {
             return status::INSUFFICIENT_RESOURCES;
         }
         let tsg_id = header[2] & 0xfff;
+        // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry, encoded
+        // (and range-checked) before any runlist or TSG bookkeeping changes.
+        // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
+        // header[0][31:24] = timeout.
+        let v1 = if self.arch_mode.is_legacy_8b_runlist() {
+            let Ok(tsg_len) = u8::try_from(header[1]) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let ts_scale = ((header[0] >> 16) & 0xf) as u8;
+            let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
+            let words = if self.arch_mode.is_pascal() {
+                legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout)
+            } else {
+                legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout)
+            };
+            let Some(words) = words else {
+                return status::INVALID_ARGUMENT;
+            };
+            Some(words)
+        } else {
+            None
+        };
         let active_rl = self.runlist_active as u8;
         self.record_tsg(tsg_id, active_rl);
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
-        if self.arch_mode.is_legacy_8b_runlist() {
-            // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry.
-            // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
-            // header[0][31:24] = timeout.
-            let tsg_len = (header[1] & 0xff) as u8;
-            let ts_scale = ((header[0] >> 16) & 0xf) as u8;
-            let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
-            let v1 = if self.arch_mode.is_pascal() {
-                let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
-                    return status::INVALID_ARGUMENT;
-                };
-                words
-            } else {
-                legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout)
-            };
+        if let Some(v1) = v1 {
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
             self.runlist_write_pos += 8;
@@ -5301,7 +5314,16 @@ impl Engine for LiveEngine {
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
             // Pascal routes CE by PTOP. A numeric runlist in 1..=5 can
             // belong to a copy engine and must use the hardware preempt.
-            if !self.arch_mode.is_legacy_8b_runlist() && matches!(rl_u8, 1..=5) {
+            // Maxwell keeps the scheduler toggle for its video runlists 1..=3
+            // and preempts CE0/CE1 (runlists 4/5) in hardware.
+            let sched_only = if self.arch_mode.is_pascal() {
+                false
+            } else if self.arch_mode.is_legacy_8b_runlist() {
+                matches!(rl_u8, 1..=3)
+            } else {
+                matches!(rl_u8, 1..=5)
+            };
+            if sched_only {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);

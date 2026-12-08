@@ -1824,18 +1824,24 @@ pub mod fifo {
     ///
     /// Proven on the M40 (test channel, 2026-12-05 runs 14..37). The earlier
     /// layout (type in bit 0, length in `23:16`) was never accepted by GM200.
+    ///
+    /// Returns `None` when a field does not fit (id >= 4096, length >= 64,
+    /// scale >= 16) instead of silently truncating it.
     pub const fn encode_runlist_tsg_v1(
         tsg_id: u32,
         tsg_length: u8,
         timeslice_scale: u8,
         timeslice_timeout: u8,
-    ) -> [u32; 2] {
-        let w0 = (tsg_id & 0x0fff)
+    ) -> Option<[u32; 2]> {
+        if tsg_id >= 0x1000 || tsg_length >= 64 || timeslice_scale >= 16 {
+            return None;
+        }
+        let w0 = tsg_id
             | 0x2000
-            | (((timeslice_scale as u32) & 0xf) << 14)
+            | ((timeslice_scale as u32) << 14)
             | ((timeslice_timeout as u32) << 18)
-            | (((tsg_length as u32) & 0x3f) << 26);
-        [w0, 0]
+            | ((tsg_length as u32) << 26);
+        Some([w0, 0])
     }
 
     /// Pascal TSG identifier, timeslice and member count share word zero.
@@ -2532,7 +2538,14 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
+        assert_eq!(
+            fifo::encode_runlist_tsg_v1(7, 4, 3, 8),
+            Some([0x1020_e007, 0])
+        );
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 63, 3, 8).map(|w| w[0] >> 26), Some(63));
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 64, 3, 8), None);
+        assert_eq!(fifo::encode_runlist_tsg_v1(0x1000, 1, 3, 8), None);
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 1, 16, 8), None);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])

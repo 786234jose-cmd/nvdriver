@@ -155,6 +155,9 @@ impl GpuProperties {
         let mut props = Self::volta(id, uuid);
         match arch {
             0x110 | 0x120 => {
+                // `uvm_maxwell_mmu.c`: 40 VA bits, 4K and 64K (big) pages only.
+                props.va_bits = 40;
+                props.page_sizes = 0x1000 | 0x1_0000;
                 props.scoped_atomics_supported = false;
                 props.replayable_faults_supported = false;
             }

@@ -1715,6 +1715,16 @@ pub(crate) unsafe fn legacy_vram_write64(gpu_id: u32, phys: u64, value: u64) {
     }
 }
 
+/// Maxwell UVM page tables: one 64-bit entry read through PRAMIN.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_vram_read64(gpu_id: u32, phys: u64) -> Option<u64> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|eng| eng.vram_read64(phys).ok())
+    }
+}
+
 /// Maxwell: no sysmem flush page programmed yet (`0x100c10` = 0).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_needs_flush_page(gpu_id: u32) -> bool {

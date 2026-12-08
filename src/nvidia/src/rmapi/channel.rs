@@ -1959,9 +1959,9 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // Pascal's six-bit TSG length is checked before allocating a CHID
-        // or modifying any channel/runlist state.
-        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
+        // The Maxwell/Pascal six-bit TSG length is checked before allocating
+        // a CHID or modifying any channel/runlist state.
+        let max_members = if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
             63
         } else {
             MAX_GROUP_CHANNELS
@@ -1975,6 +1975,14 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_ARGUMENT;
         }
         if !engine.present(request.gpu) {
+            cleanup_rm_group(self, engine);
+            return status::NOT_SUPPORTED;
+        }
+        // MMU v1 (Maxwell) builds channels only with the version-1 directory and the
+        // GM200 RAMFC of the legacy path; an explicit context share would take the
+        // version-2 subcontext path. Refused until the 580 contract for this form on
+        // MMU v1 is traced.
+        if share_handle != 0 && engine.mmu_v1(request.gpu) {
             cleanup_rm_group(self, engine);
             return status::NOT_SUPPORTED;
         }

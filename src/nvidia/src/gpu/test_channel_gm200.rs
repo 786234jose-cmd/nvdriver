@@ -225,7 +225,11 @@ pub const TSG_ID: u32 = 0;
 /// The GM200 580 writer was not traced (the V100 one uses 16-byte entries with
 /// the same scale 3 / timeout 0x80).
 pub const fn tsg_header(tsg_id: u32, channels: u32) -> [u32; 2] {
-    lfifo::encode_runlist_tsg_v1(tsg_id, channels as u8, 3, 128)
+    match lfifo::encode_runlist_tsg_v1(tsg_id, channels as u8, 3, 128) {
+        Some(words) => words,
+        // Only evaluated in const context: an out-of-range header fails the build.
+        None => panic!("test-channel TSG header out of range"),
+    }
 }
 /// TSG preempt (`0x2634`, type TSG bit 24).
 pub const PREEMPT_TSG: u32 = 0x0100_0000;
@@ -638,7 +642,7 @@ pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings
     let entry = gpfifo_entry(work_va + PUSH_OFFSET, push.len() as u32);
     Vram::write32(e, work + GPFIFO_OFFSET, entry[0]);
     Vram::write32(e, work + GPFIFO_OFFSET + 4, entry[1]);
-    let tsg = tsg_header(TSG_ID, 1);
+    let tsg = const { tsg_header(TSG_ID, 1) };
     let rl = lfifo::encode_runlist_channel_v1(chid);
     for (i, w) in [tsg[0], tsg[1], rl[0], rl[1]].into_iter().enumerate() {
         Vram::write32(e, runlist + 4 * i as u64, w);

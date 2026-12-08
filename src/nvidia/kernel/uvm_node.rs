@@ -109,6 +109,9 @@ const V1_BIG_SLOT: u16 = 0x4000;
 /// Child slots of the Maxwell directory: the 4K table and the big table of each entry.
 const V1_PD_SLOTS: usize = 2 << 14;
 const PAGE_64K: u64 = mmu_v1::PAGE_64K;
+/// Maxwell MMU v1 addresses 40 VA bits (`uvm_maxwell_mmu.c` `num_va_bits`); the
+/// two-level index would alias anything above.
+const V1_VA_LIMIT: u64 = 1 << 40;
 
 /// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
 fn free_children(children: *mut u32) {
@@ -236,6 +239,7 @@ impl SysmemPageTree {
             bytes,
         }) else {
             free_children(children);
+            unsafe { rmapi_node::legacy_vram_free(self.gpu_id_hint, phys, u64::from(bytes)) };
             return None;
         };
         Some(idx)
@@ -265,6 +269,9 @@ impl SysmemPageTree {
     /// PTEs instead, so it is not used here.)
     /// The 4K PTEs under the big page are cleared so a later big unmap cannot expose them.
     fn write_pte_64k_v1(&mut self, va: u64, pte: u64) -> bool {
+        if va >= V1_VA_LIMIT {
+            return false;
+        }
         let (pdi, _) = Self::v1_indices(va);
         let bpi = (va >> 16) & 0x3ff;
         let bt = match self.find_child(0, pdi | V1_BIG_SLOT) {
@@ -304,9 +311,61 @@ impl SysmemPageTree {
         }
     }
 
+    /// Maxwell: if a valid 64 KiB big PTE covers `va`, rewrites it as the 16 equivalent
+    /// 4K PTEs (same v1 format, address field advanced one 4K page each) and clears the
+    /// big PTE, so a 4K unmap or remap inside it touches only that 4K page. Returns false
+    /// if the big PTE could not be read or the small table could not be allocated; the big
+    /// PTE is then cleared so no stale translation of `va` survives.
+    fn split_big_v1(&mut self, va: u64) -> bool {
+        let (pdi, _) = Self::v1_indices(va);
+        let Some(bt) = self.find_child(0, pdi | V1_BIG_SLOT) else {
+            return true;
+        };
+        let at = self.pages.as_slice()[bt].phys + ((va >> 16) & 0x3ff) * 8;
+        let Some(big) = (unsafe { rmapi_node::legacy_vram_read64(self.gpu_id, at) }) else {
+            unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, 0) };
+            return false;
+        };
+        if big & 1 == 0 {
+            return true;
+        }
+        let Some(pt) = self.small_table_v1(pdi) else {
+            unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, 0) };
+            return false;
+        };
+        let small = self.pages.as_slice()[pt].phys;
+        let first = (va >> 12) & 0x3ff0;
+        let mut i = 0u64;
+        while i < 16 {
+            // v1 PTE address field: bits 4.. in 4K units.
+            let pte = big + (i << 4);
+            unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, small + (first + i) * 8, pte) };
+            i += 1;
+        }
+        unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, 0) };
+        true
+    }
+
+    /// Maxwell: the small page table of directory slot `pdi`, added on first use.
+    fn small_table_v1(&mut self, pdi: u16) -> Option<usize> {
+        if let Some(pt) = self.find_child(0, pdi) {
+            return Some(pt);
+        }
+        let pt = self.alloc_v1(1, V1_PT_BYTES)?;
+        if !mmu_v2::set_dir_child(self.children_mut(0), pdi, pt) {
+            return None;
+        }
+        self.write_pde_v1(pdi);
+        Some(pt)
+    }
+
     /// Maxwell: writes a 4K PTE, adding the small page table of its 64 MiB
     /// directory slot on first use (dual PDE; the big half is kept if present).
+    /// A big page covering `va` is split first so it does not hide the new PTE.
     fn write_pte_4k_v1(&mut self, va: u64, pte: u64) -> bool {
+        if va >= V1_VA_LIMIT || !self.split_big_v1(va) {
+            return false;
+        }
         let (pdi, pti) = Self::v1_indices(va);
         let pt = match self.find_child(0, pdi) {
             Some(pt) => pt,
@@ -617,17 +676,18 @@ impl SysmemPageTree {
 
     fn map_sked_reflected_4k(&mut self, va: u64) -> bool {
         if self.v1 {
-            // No SKED reflected mappings on Maxwell here; nothing to map.
-            return true;
+            return self.write_pte_4k(va, mmu_v1::make_sked_reflected_pte());
         }
         self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
     }
 
-    fn unmap_page_4k(&self, va: u64) {
+    fn unmap_page_4k(&mut self, va: u64) {
         if !self.active {
             return;
         }
         if self.v1 {
+            // Split a covering big page first; on failure it is cleared instead.
+            let _ = self.split_big_v1(va);
             let (pdi, pti) = Self::v1_indices(va);
             if let Some(pt) = self.find_child(0, pdi) {
                 let at = self.pages.as_slice()[pt].phys + u64::from(pti) * 8;
@@ -647,7 +707,7 @@ impl SysmemPageTree {
         }
     }
 
-    fn unmap_range(&self, base: u64, length: u64) {
+    fn unmap_range(&mut self, base: u64, length: u64) {
         if !self.active {
             return;
         }
@@ -768,6 +828,12 @@ fn map_peer_bar1(
     length: u64,
     attributes: &MappingAttributes,
 ) -> NvStatus {
+    // The peer-BAR1 window uses v2 system non-coherent PTEs; a Maxwell (MMU v1)
+    // tree has no such encoding here, so the form is refused rather than storing
+    // a v2 word in a v1 table.
+    if tree.v1 {
+        return status::NOT_SUPPORTED;
+    }
     let (p, _) =
         mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
     let p = if matches!(p, Protection::ReadWriteAtomic) {
@@ -1359,8 +1425,12 @@ impl Backend for KernelUvmBackend {
                                 }
                             }
                             let mapped = if is_peer_vram {
-                                let pte =
-                                    mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind);
+                                let pte = if tree.v1 {
+                                    // MMU v1 peer PTE (v2 address/aperture fields differ).
+                                    mmu_v1::make_pte(mmu_v1::Aperture::Peer(pid), phys, prot, cached)
+                                } else {
+                                    mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind)
+                                };
                                 tree.write_pte_4k(va, pte)
                             } else {
                                 tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
@@ -1431,7 +1501,7 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
@@ -1534,7 +1604,7 @@ impl Backend for KernelUvmBackend {
         va: u64,
         size: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
@@ -1645,7 +1715,7 @@ impl Backend for KernelUvmBackend {
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base) {
             let length = table.pools.as_slice()[pool_idx].length;
-            if let Some(tree) = find_tree(gpu_va_space) {
+            if let Some(tree) = find_tree_mut(gpu_va_space) {
                 for i in 0..(length / PAGE_4K) {
                     tree.unmap_page_4k(base + i * PAGE_4K);
                 }
@@ -1714,7 +1784,7 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(length / PAGE_4K) {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
@@ -1788,7 +1858,7 @@ impl Backend for KernelUvmBackend {
         if failed {
             for i in 0..allocated {
                 if !on_demand {
-                    for tree in trees.iter() {
+                    for tree in trees.iter_mut() {
                         if takes_owner_mappings(tree, owner) {
                             tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                         }
@@ -1970,7 +2040,7 @@ impl Backend for KernelUvmBackend {
         if length == 0 {
             return Ok(());
         }
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
@@ -2057,10 +2127,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     let total_len = (pages as u64).saturating_mul(PAGE_4K);
     // 1. Unmap both 4 KiB and 2 MiB THP PDE0 entries before flushing TLB.
-    for tree in trees.iter() {
+    for tree in trees.iter_mut() {
         if tree.active && tree.owner == owner {
             tree.unmap_range(base, total_len);
         }

@@ -2984,9 +2984,11 @@ impl LiveEngine {
         }
     }
 
-    /// Maxwell 2-level MMU v1 page tables.
+    /// The GM200 runtime path: Maxwell 2-level MMU v1 page tables, the GM200 RAMFC,
+    /// USERD prealloc, PTOP runlists and the shared GR patch list. Only GM200 (Tesla M40)
+    /// has been run on it; GM107/GM204/GM206 keep the pre-existing path until they are.
     pub fn uses_mmu_v1(&self) -> bool {
-        matches!(self.arch_mode, EngineArchMode::Maxwell(_))
+        matches!(self.arch_mode, EngineArchMode::Maxwell(ChipId::Gm200))
     }
 
     /// Maxwell: the shared patch list page `(va, phys)`.
@@ -4627,9 +4629,9 @@ impl Engine for LiveEngine {
     }
 
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
-        // Maxwell/Pascal: the GPU's own PTOP table (the M40 has CE2, the GR copy
-        // engine, on the GR runlist and CE0/CE1 on runlists 4/5).
-        if self.arch_mode.is_legacy_8b_runlist() {
+        // GM200: the GPU's own PTOP table (the M40 has CE2, the GR copy engine, on the
+        // GR runlist and CE0/CE1 on runlists 4/5). Other chips keep the table below.
+        if self.uses_mmu_v1() {
             if self.ptop_runlists.is_none() {
                 // Only a complete scan is cached; a failed read is retried next time.
                 self.ptop_runlists =
@@ -4994,6 +4996,10 @@ impl Engine for LiveEngine {
     }
 
     fn userd_prealloc(&mut self, _gpu: u32, channels: u32) -> Result<u64, NvStatus> {
+        // GM200 only: other chips keep USERD as a bare slot offset (the trait default).
+        if !self.uses_mmu_v1() {
+            return Ok(0);
+        }
         if self.userd_prealloc == 0 {
             let bytes = (u64::from(channels.max(1)) * 512 + 0xfff) & !0xfff;
             let base = self.alloc_vram(bytes, 0x1000).ok_or(status::NO_MEMORY)?;
@@ -5008,7 +5014,7 @@ impl Engine for LiveEngine {
         // where a BAR1 offset is the framebuffer address (BAR1 32 GiB on the M40), so
         // the base is the block's own address. Rewritten when another path (the
         // test channel teardown) put it back.
-        if self.arch_mode.is_legacy_8b_runlist() {
+        {
             let want = 0x1000_0000 | ((self.userd_prealloc >> 12) as u32 & 0x0fff_ffff);
             if self.rd32(0x2254) != want {
                 self.wr32(0x2254, want);
@@ -5028,13 +5034,16 @@ impl Engine for LiveEngine {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
-            // The enable is `_nv040207rm` (bit 10). `_nv027818rm` (FORCE_CTX_RELOAD, bit 8)
-            // is not written here: declared deviation, its 580 call condition is untraced.
-            // With it set, CE0/CE1 never loaded a CUDA channel (CCSR ON_PBDMA_CTX_RELOAD,
-            // engine status 0); without it GR and CE channels run (M40 2026-12-05:
-            // cuCtxCreate, memcpy and a kernel launch pass). The test channel keeps it.
+        if self.uses_mmu_v1() {
+            // GM200: the enable is `_nv040207rm` (bit 10). `_nv027818rm` (FORCE_CTX_RELOAD,
+            // bit 8) is not written here: declared deviation, its 580 call condition is
+            // untraced. With it set, CE0/CE1 never loaded a CUDA channel (CCSR
+            // ON_PBDMA_CTX_RELOAD, engine status 0); without it GR and CE channels run
+            // (M40 2026-12-05: cuCtxCreate, memcpy and a kernel launch pass). The test
+            // channel keeps it. Other Maxwell chips keep `_nv027818rm` until run.
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_set_mmio(channel, cur));
+        } else if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+            self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
         } else {
             self.wr32(reg, cur | 0x400);
         }
@@ -5184,15 +5193,21 @@ impl Engine for LiveEngine {
         // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
         // header[0][31:24] = timeout.
         let v1 = if self.arch_mode.is_legacy_8b_runlist() {
-            let Ok(tsg_len) = u8::try_from(header[1]) else {
-                return status::INVALID_ARGUMENT;
-            };
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
-            let words = if self.arch_mode.is_pascal() {
-                legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout)
+            let words = if self.uses_mmu_v1() {
+                // GM200: the length must fit the six-bit field; no masking.
+                let Ok(tsg_len) = u8::try_from(header[1]) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                legacy_fifo::encode_runlist_tsg_gm200(tsg_id, tsg_len, ts_scale, ts_timeout)
             } else {
-                legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout)
+                let tsg_len = (header[1] & 0xff) as u8;
+                if self.arch_mode.is_pascal() {
+                    legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout)
+                } else {
+                    Some(legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout))
+                }
             };
             let Some(words) = words else {
                 return status::INVALID_ARGUMENT;
@@ -5337,17 +5352,18 @@ impl Engine for LiveEngine {
         // runlist submit and CCSR unbind cleanly retire the channel.
         // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
         // TSG_PREEMPT (0x2634).
-        // Maxwell (legacy 8-byte runlists): runlists 4 and 5 are CE0/CE1 (PTOP), which take
-        // a real TSG preempt like GR; skipping it left their contexts resident on the copy
-        // engines, and the next process's CE channels stayed PENDING (M40 2026-12-05).
+        // GM200: runlists 4 and 5 are CE0/CE1 (PTOP), which take a real TSG preempt like
+        // GR; skipping it left their contexts resident on the copy engines, and the next
+        // process's CE channels stayed PENDING (M40 2026-12-05). Other Maxwell chips keep
+        // the scheduler toggle for 1..=5 until run.
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
             // Pascal routes CE by PTOP. A numeric runlist in 1..=5 can
             // belong to a copy engine and must use the hardware preempt.
-            // Maxwell keeps the scheduler toggle for its video runlists 1..=3
+            // GM200 keeps the scheduler toggle for its video runlists 1..=3
             // and preempts CE0/CE1 (runlists 4/5) in hardware.
             let sched_only = if self.arch_mode.is_pascal() {
                 false
-            } else if self.arch_mode.is_legacy_8b_runlist() {
+            } else if self.uses_mmu_v1() {
                 matches!(rl_u8, 1..=3)
             } else {
                 matches!(rl_u8, 1..=5)

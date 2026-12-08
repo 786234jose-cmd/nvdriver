@@ -40,7 +40,6 @@ unsigned int nv_rs_gpu_owner_retries(void);
 unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 /* Opt-in persistent runtime bring-up lifecycle (`runtime_engines=1`). */
 bool nv_rs_runtime_engines(void);
-u32 nv_rs_bringup_level(void);
 /* Opt-in storm-guarded PGRAPH-only PCI IRQ arming (`live_pci_irq=1`). */
 bool nv_rs_live_pci_irq(void);
 bool nv_rs_unlock_ada_tensor(void);

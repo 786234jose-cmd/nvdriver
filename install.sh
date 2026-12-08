@@ -41,27 +41,6 @@ MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
   MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
 fi
-# Report the installed userspace driver version. libcuda checks it (0x101
-# GET_BUILD_VERSION) without running NV_ESC_CHECK_VERSION_STR first, so with
-# driver_version=auto cuInit failed with 803 until another client (nvidia-smi)
-# had negotiated the version.
-case " $MODPROBE_ARGS " in
-  *" driver_version="*) ;;
-  *)
-    # The version of the library libcuda.so.1 actually resolves to, not the newest
-    # file installed next to it.
-    USER_DRIVER_VERSION=
-    for lib in /usr/lib/x86_64-linux-gnu/libcuda.so.1 /usr/lib64/libcuda.so.1; do
-      [ -e "$lib" ] || continue
-      USER_DRIVER_VERSION=$(readlink -f "$lib" \
-        | sed -n 's/.*libcuda\.so\.\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
-      if [ -n "$USER_DRIVER_VERSION" ]; then break; fi
-    done
-    if [ -n "$USER_DRIVER_VERSION" ]; then
-      MODPROBE_ARGS="$MODPROBE_ARGS driver_version=$USER_DRIVER_VERSION"
-    fi
-    ;;
-esac
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}

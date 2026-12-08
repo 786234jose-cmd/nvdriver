@@ -1206,7 +1206,12 @@ impl Backend for KernelUvmBackend {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
-        Ok(Ok(GpuProperties::for_arch(minor, *uuid, arch)))
+        let props = GpuProperties::for_arch(minor, *uuid, arch);
+        // GM200 MMU v1 path: 40 VA bits and no 2 MiB pages.
+        if unsafe { rmapi_node::gpu_minor_uses_mmu_v1(minor) } {
+            return Ok(Ok(props.with_maxwell_mmu_v1()));
+        }
+        Ok(Ok(props))
     }
 
     fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {

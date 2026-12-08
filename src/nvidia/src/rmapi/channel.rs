@@ -553,7 +553,9 @@ pub trait Engine {
     }
     fn gr_object_alloc(&mut self, gpu: u32, object: &GrObject) -> NvStatus;
 
-    /// The GPU takes Maxwell version-1 page tables (instance block directory words).
+    /// The GPU takes the GM200 path: Maxwell version-1 page tables (instance block
+    /// directory words), the GM200 RAMFC and the six-bit TSG length. False on every
+    /// other chip, including GM107/GM204/GM206 until they have been run on it.
     fn mmu_v1(&mut self, _gpu: u32) -> bool {
         false
     }
@@ -1959,9 +1961,11 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // The Maxwell/Pascal six-bit TSG length is checked before allocating
-        // a CHID or modifying any channel/runlist state.
-        let max_members = if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+        // The six-bit TSG length (Pascal, and GM200's `encode_runlist_tsg_gm200`) is
+        // checked before allocating a CHID or modifying any channel/runlist state.
+        let max_members = if request.class == CLASS_CHANNEL_PASCAL
+            || (request.class == CLASS_CHANNEL_MAXWELL && engine.mmu_v1(request.gpu))
+        {
             63
         } else {
             MAX_GROUP_CHANNELS

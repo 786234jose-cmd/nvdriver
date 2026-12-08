@@ -902,7 +902,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
-    if (!owner || (!runtime_engines && !bringup))
+    if (!owner || !runtime_engines)
         return 0;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can

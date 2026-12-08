@@ -151,13 +151,18 @@ impl GpuProperties {
     /// `uvm_volta.c`): Pascal (`0x130`) supports replayable faults without scoped atomics,
     /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`0x140` GV100, `0x150`
     /// GV11B Xavier, or unknown `0`) supports both.
+    /// `uvm_maxwell_mmu.c`: 40 VA bits, 4K and 64K (big) pages only. Applied by the
+    /// kernel to GPUs on the GM200 MMU v1 path.
+    pub const fn with_maxwell_mmu_v1(mut self) -> Self {
+        self.va_bits = 40;
+        self.page_sizes = 0x1000 | 0x1_0000;
+        self
+    }
+
     pub const fn for_arch(id: u8, uuid: [u8; 16], arch: u32) -> Self {
         let mut props = Self::volta(id, uuid);
         match arch {
             0x110 | 0x120 => {
-                // `uvm_maxwell_mmu.c`: 40 VA bits, 4K and 64K (big) pages only.
-                props.va_bits = 40;
-                props.page_sizes = 0x1000 | 0x1_0000;
                 props.scoped_atomics_supported = false;
                 props.replayable_faults_supported = false;
             }

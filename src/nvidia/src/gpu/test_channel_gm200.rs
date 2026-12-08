@@ -225,7 +225,7 @@ pub const TSG_ID: u32 = 0;
 /// The GM200 580 writer was not traced (the V100 one uses 16-byte entries with
 /// the same scale 3 / timeout 0x80).
 pub const fn tsg_header(tsg_id: u32, channels: u32) -> [u32; 2] {
-    match lfifo::encode_runlist_tsg_v1(tsg_id, channels as u8, 3, 128) {
+    match lfifo::encode_runlist_tsg_gm200(tsg_id, channels as u8, 3, 128) {
         Some(words) => words,
         // Only evaluated in const context: an out-of-range header fails the build.
         None => panic!("test-channel TSG header out of range"),

@@ -4171,12 +4171,17 @@ fn gv11b_dma_bits_and_volta_properties() {
     assert!(props.replayable_faults_supported);
 }
 
-/// Maxwell (`uvm_maxwell_mmu.c`): 40 VA bits (`uvm_gpu_can_address` then rejects VAs
-/// at or above 1 << 40) and 4K/64K pages, no 2M page size.
+/// Maxwell (`uvm_maxwell_mmu.c`) on the GM200 MMU v1 path: 40 VA bits
+/// (`uvm_gpu_can_address` then rejects VAs at or above 1 << 40) and 4K/64K pages, no 2M
+/// page size. `for_arch` alone keeps the pre-existing Maxwell properties.
 #[test]
 fn maxwell_properties_have_forty_va_bits_and_no_2m_pages() {
     for arch in [0x110, 0x120] {
-        let props = GpuProperties::for_arch(0, UUID_A, arch);
+        let base = GpuProperties::for_arch(0, UUID_A, arch);
+        assert_eq!(base.va_bits, GpuProperties::volta(0, UUID_A).va_bits);
+        assert!(!base.scoped_atomics_supported);
+        assert!(!base.replayable_faults_supported);
+        let props = base.with_maxwell_mmu_v1();
         assert_eq!(props.va_bits, 40);
         assert_eq!(props.page_sizes, 0x1000 | 0x1_0000);
         assert!(!props.scoped_atomics_supported);

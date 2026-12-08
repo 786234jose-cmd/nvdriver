@@ -1686,6 +1686,21 @@ pub(crate) unsafe fn gpu_uses_mmu_v1(gpu_id: u32) -> bool {
     }
 }
 
+/// [`gpu_uses_mmu_v1`] for the GPU behind an RM API minor.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_minor_uses_mmu_v1(minor: u8) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr)
+            .gpus
+            .gpu_id_of_minor(u32::from(minor))
+            .is_some_and(|gpu_id| gpu_uses_mmu_v1(gpu_id))
+    }
+}
+
 /// Maxwell UVM page tables: zeroed VRAM from the engine's internal arena.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_vram_alloc_zeroed(gpu_id: u32, bytes: u64) -> Option<u64> {
@@ -2283,10 +2298,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: legacy_video_last,
-                huge_pages: matches!(
-                    profile.mmu_version,
-                    nv_rs_core::gpu::legacy_hal::chip::MmuVersion::V2
-                ),
+                // GM200 runs without 2 MiB pages (GMMU v1); other chips keep them
+                // until run on this path.
+                huge_pages: profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200,
             });
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)

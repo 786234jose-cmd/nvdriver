@@ -3605,8 +3605,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_ecc = false;
         let mut legacy_boot0 = 0u32;
         let mut legacy_opt_display = 1u32;
+        let mut legacy_bar1_size = 0u64;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             legacy_boot0 = facts.boot0;
+            legacy_bar1_size = facts.bars.map_or(0, |b| b.bar1_size);
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
@@ -3895,6 +3897,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             pci,
             legacy_boot0,
             legacy_opt_display,
+            total_vram,
+            legacy_bar1_size,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))

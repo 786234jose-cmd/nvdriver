@@ -716,13 +716,37 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
             return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
         }
         let alloc_parms = *(nvos21.add(0x10) as *const u64) as *const u32;
-        let instance = if alloc_parms.is_null() {
-            0
+        let (instance, h_pb_ctx) = if alloc_parms.is_null() {
+            (0, 0)
         } else {
-            ptr::read_unaligned(alloc_parms)
+            (
+                ptr::read_unaligned(alloc_parms),
+                ptr::read_unaligned(alloc_parms.add(1)),
+            )
         };
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
-            Ok(_) => NV_OK,
+            Ok(_) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    if let Some(evo_rc) = crate::evo_display::alloc_channel(
+                        h_client,
+                        h_object_new,
+                        h_class,
+                        instance,
+                        h_pb_ctx,
+                    ) {
+                        if evo_rc != NV_OK {
+                            let _ = disp_mut().free_object_for(h_client, h_object_new);
+                            return Some(evo_rc);
+                        }
+                    }
+                }
+                #[cfg(nv_rs_edu_guest)]
+                {
+                    let _ = h_pb_ctx;
+                }
+                NV_OK
+            }
             Err(e) => e,
         };
         Some(status)
@@ -987,6 +1011,12 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     // backing. Leave it in place for the owner (RM memory
                     // free / close drain) and report the refusal instead of
                     // falling through to GSP-RM.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if h_client != 0 && h_object_old == h_client {
+                        crate::evo_display::free_client(h_client);
+                    } else {
+                        crate::evo_display::free_object(h_client, h_object_old);
+                    }
                     if disp_mut().free_object_for(h_client, h_object_old) {
                         *(nvos00.add(0x0c) as *mut u32) = NV_OK;
                         return;
@@ -1339,9 +1369,15 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let rc = crate::gsp_route::modeset_gsp_register_mem(
-            gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
-        );
+        let rc = if let Some(evo_rc) = crate::evo_display::register_mem(
+            gpu_id, h_client, h_memory, h_class, phys_addr, size, pte_kind,
+        ) {
+            evo_rc
+        } else {
+            crate::gsp_route::modeset_gsp_register_mem(
+                gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
+            )
+        };
         if rc == 0 && (h_class == 0 || h_class == 0x0040) {
             let _ = crate::rmapi_node::register_modeset_video_mem(
                 h_client,
@@ -1386,6 +1422,11 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
+        if let Some(evo_rc) =
+            crate::evo_display::alloc_ctxdma(gpu_id, h_client, h_ctxdma, h_memory, offset, limit)
+        {
+            return evo_rc;
+        }
         crate::gsp_route::modeset_gsp_alloc_ctxdma(
             gpu_id,
             h_client,
@@ -1431,6 +1472,11 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
+        if let Some(evo_rc) =
+            crate::evo_display::bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
+        {
+            return evo_rc;
+        }
         crate::gsp_route::modeset_gsp_bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
     }
     #[cfg(nv_rs_edu_guest)]
@@ -1465,6 +1511,44 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
     {
         let _ = (gpu_id, h_client, h_class, h_instance);
         0x56
+    }
+}
+
+/// Synchronously pumps EVO v02_05 Supervisor SV1/SV2/SV3 after a Core channel `UPDATE`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
+    gpu_id: u32,
+    head: u32,
+    sor: u32,
+    pclk_khz: u32,
+    enable: u32,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        crate::evo_display::service_supervisor(gpu_id, head, sor, pclk_khz, enable != 0)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, head, sor, pclk_khz, enable);
+        -19
+    }
+}
+
+/// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_evo_rg_dpca(gpu_id: u32, head: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        crate::evo_display::read_rg_dpca(gpu_id, head)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, head);
+        0
     }
 }
 

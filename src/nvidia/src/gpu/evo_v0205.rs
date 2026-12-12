@@ -556,6 +556,756 @@ impl PreGspDisplayTopology {
     }
 }
 
+// ============================================================================
+// Maxwell GMMU V1 BAR1 Identity Mapping (580.178.04 REA)
+// ============================================================================
+
+/// `NV_PBUS_BAR0_WINDOW` (`0x001700`) — selects 64 KiB VRAM window at `NV_PRAMIN` (`0x700000`).
+pub const REG_PBUS_BAR0_WINDOW: u32 = 0x001700;
+/// `NV_PBUS_BAR1_BLOCK` (`0x001704`) — BAR1 instance block pointer & mode (`_nv039290rm`).
+pub const REG_PBUS_BAR1_BLOCK: u32 = 0x001704;
+/// `NV_PBUS_BIND_STATUS` (`0x001710`) — poll bits `[1:0] == 0` after binding `0x1704`.
+pub const REG_PBUS_BIND_STATUS: u32 = 0x001710;
+/// `NV_PRAMIN` BAR0 base (`0x700000`, 1 MiB aperture).
+pub const REG_PRAMIN_BASE: u32 = 0x700000;
+/// `NV_PFB_PRI_MMU_CTRL` (`0x100c80`) — bit 0: big page size (0=128K, 1=64K); bit 15: inv done.
+pub const REG_PFB_PRI_MMU_CTRL: u32 = 0x100c80;
+/// `NV_PFB_PRI_MMU_INVALIDATE_PDB` (`0x100cb8`) — `_nv040940rm`.
+pub const REG_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x100cb8;
+/// `NV_PFB_PRI_MMU_INVALIDATE` (`0x100cbc`) — `_nv040663rm`.
+pub const REG_PFB_PRI_MMU_INVALIDATE: u32 = 0x100cbc;
+/// BAR1 MMU TLB invalidate trigger (`TRIGGER | ALL_VA | HUBTLB_ONLY`, `bar1_setup.rs`).
+pub const MMU_INVALIDATE_BAR1: u32 = 0x8000_0005;
+/// `NV_PFB_PRI_MMU_CTRL` bit 15 (`INVALIDATE_DONE`, `_nv040663rm` `test $0x80, %ah`).
+pub const MMU_CTRL_INVALIDATE_DONE: u32 = 0x8000;
+
+/// Encodes a Maxwell GMMU V1 big-page PDE (`_nv040765rm` + `_nv040763rm`) pointing to a
+/// VIDMEM big-page table covering 128 MiB (`size = 0` FULL, `aperture_big = 1` VIDMEM,
+/// `aperture_small = 0` INVALID).
+#[inline]
+pub const fn v1_pde_big_vidmem(pt_phys: u64) -> [u32; 2] {
+    let dw0 = ((((pt_phys >> 12) as u32) & 0x0fff_ffff) << 4) | 1;
+    [dw0, 0]
+}
+
+/// Encodes a Maxwell GMMU V1 VIDMEM RW pitch PTE (`_nv040780rm` + `_nv040773rm`):
+/// `dw0 = ((phys >> 12) << 4) | VALID(1)`, `dw1 = volatile ? 1 : 0` (`aperture=0` VIDMEM, `kind=0`).
+#[inline]
+pub const fn v1_pte_vidmem(phys: u64, volatile: bool) -> [u32; 2] {
+    let dw0 = ((((phys >> 12) as u32) & 0x0fff_ffff) << 4) | 1;
+    let dw1 = if volatile { 1 } else { 0 };
+    [dw0, dw1]
+}
+
+/// Encodes Maxwell GMMU V1 instance block words at `+0x200..+0x20c` (`_nv040835rm` + `_nv040839rm`):
+/// `[pdb_lo, pdb_hi, va_limit_lo, va_limit_hi]`, targeting VIDMEM (`aperture = 0`).
+#[inline]
+pub const fn v1_inst_block_words(pdb_phys: u64, va_limit_bytes: u64) -> [u32; 4] {
+    let limit = if va_limit_bytes > 0 {
+        (va_limit_bytes - 1) | 0xfff
+    } else {
+        0xfff
+    };
+    let pdb_lo = (pdb_phys as u32) & !0xfff;
+    let pdb_hi = ((pdb_phys >> 32) as u32) & 0xff;
+    [pdb_lo, pdb_hi, limit as u32, (limit >> 32) as u32]
+}
+
+/// Encodes `NV_PBUS_BAR1_BLOCK` (`0x1704`) bind word for a VIDMEM instance block (`_nv039290rm`).
+#[inline]
+pub const fn bar1_block_bind_vidmem(inst_phys: u64) -> u32 {
+    0x8000_0000 | (((inst_phys >> 12) as u32) & 0x0fff_ffff)
+}
+
+/// Encodes `NV_PBUS_BAR1_BLOCK` (`0x1704`) unbind mask (`_nv039617rm`).
+#[inline]
+pub const fn bar1_block_unbind(cur: u32) -> u32 {
+    cur & 0x4fff_ffff
+}
+
+/// Encodes `NV_PFB_PRI_MMU_INVALIDATE_PDB` (`0x100cb8`) for a VIDMEM PDB (`_nv040940rm`).
+#[inline]
+pub const fn mmu_invalidate_pdb_vidmem(pdb_phys: u64) -> u32 {
+    (((pdb_phys >> 12) as u32) & 0x0fff_ffff) << 4
+}
+
+// ============================================================================
+// EVO v02_05 (NV9570) PDISP Hardware Runtime Encoders & State (580.178.04 REA)
+// ============================================================================
+
+/// `NV_PDISP_DSI_INST_MEM0` (`0x610010`) — `_nv025112rm`.
+pub const REG_PDISP_DSI_INST_MEM0: u32 = 0x610010;
+/// `NV_PDISP_DSI_RM_INTR_DISPATCH` (`0x610088`).
+pub const REG_PDISP_DSI_RM_INTR_DISPATCH: u32 = 0x610088;
+/// `NV_PDISP_DSI_RM_INTR_EN0_AWAKEN` (`0x6100a0`).
+pub const REG_PDISP_DSI_RM_INTR_EN0_AWAKEN: u32 = 0x6100a0;
+/// `NV_PDISP_DSI_RM_INTR_SV` (`0x6100ac`, W1C: bit0=SV1, bit1=SV2, bit2=SV3) — `_nv024491rm`.
+pub const REG_PDISP_DSI_RM_INTR_SV: u32 = 0x6100ac;
+/// `NV_PDISP_DSI_RM_INTR_EN0_SV` (`0x6100b0`, `0x307`) — `_nv023114rm`.
+pub const REG_PDISP_DSI_RM_INTR_EN0_SV: u32 = 0x6100b0;
+/// `NV_PDISP_DSI_SUPERVISOR_MAIN` (`0x6101d0`, bit 31 = `RESTART_TRIGGER`) — `_nv022940rm`.
+pub const REG_PDISP_DSI_SUPERVISOR_MAIN: u32 = 0x6101d0;
+/// `NV_PDISP_DSI_SUPERVISOR_HEAD(h)` (`0x6101d4 + h * 0x800`) — `_nv024208rm`.
+pub const REG_PDISP_DSI_SUPERVISOR_HEAD0: u32 = 0x6101d4;
+/// `NV_PDISP_CHNCTL_CORE` (`0x610490`) — `_nv023280rm`.
+pub const REG_PDISP_CHNCTL_CORE: u32 = 0x610490;
+/// `NV_PDISP_CHNCTL_BASE(h)` (`0x6104a0 + h * 0x10`) — `_nv023280rm`.
+pub const REG_PDISP_CHNCTL_BASE0: u32 = 0x6104a0;
+/// `NV_PDISP_CHNCTL_CURS(h)` (`0x610560 + h * 0x10`) — `_nv023280rm`.
+pub const REG_PDISP_CHNCTL_CURS0: u32 = 0x610560;
+/// `NV_PDISP_PBBASE(ch)` (`0x610494 + ch * 0x10`, `ch in 0..=8`) — `_nv023498rm`.
+pub const REG_PDISP_PBBASE_CORE: u32 = 0x610494;
+/// `NV_PDISP_SUBDEV(ch)` (`0x610498 + ch * 0x10`).
+pub const REG_PDISP_SUBDEV_CORE: u32 = 0x610498;
+/// `NV_PDISP_CLIENT_ID(ch)` (`0x61049c + ch * 0x10`).
+pub const REG_PDISP_CLIENT_ID_CORE: u32 = 0x61049c;
+/// `NV_PDISP_CLK_REM_VPLL(h)` (`0x612200 + h * 0x800`).
+pub const REG_PDISP_CLK_REM_VPLL0: u32 = 0x612200;
+/// `NV_PDISP_CLK_REM_SOR(s)` (`0x612300 + s * 0x800`).
+pub const REG_PDISP_CLK_REM_SOR0: u32 = 0x612300;
+/// `NV_PDISP_VPLL_CFG(h)` (`0x614140 + h * 0x800`) — `_nv020442rm`.
+pub const REG_PDISP_VPLL0_CFG: u32 = 0x614140;
+/// `NV_PDISP_VPLL_COEFF(h)` (`0x614144 + h * 0x800`).
+pub const REG_PDISP_VPLL0_COEFF: u32 = 0x614144;
+/// `NV_PDISP_VPLL_CFG2(h)` (`0x61414c + h * 0x800`).
+pub const REG_PDISP_VPLL0_CFG2: u32 = 0x61414c;
+/// `NV_PDISP_VPLL_SSD0(h)` (`0x614150 + h * 0x800`, bits `[31:16]` = `SDM_DIN`).
+pub const REG_PDISP_VPLL0_SSD0: u32 = 0x614150;
+/// `NV_PDISP_RG_DPCA(h)` (`0x616340 + h * 0x800`, bits `[31:16]` frame counter, `[15:0]` line).
+pub const REG_PDISP_RG0_DPCA: u32 = 0x616340;
+/// `NV_PDISP_SOR_PWR(s)` (`0x61c004 + s * 0x800`) — `_nv057037rm`.
+pub const REG_PDISP_SOR0_PWR: u32 = 0x61c004;
+/// `NV_PDISP_SOR_PLL0(s)` (`0x61c00c + s * 0x800`) — `_nv056929rm` + GM200 VBIOS IED.
+pub const REG_PDISP_SOR0_PLL0: u32 = 0x61c00c;
+/// `NV_PDISP_SOR_PLL1(s)` (`0x61c010 + s * 0x800`).
+pub const REG_PDISP_SOR0_PLL1: u32 = 0x61c010;
+/// `NV_PDISP_SOR_PLL2(s)` (`0x61c014 + s * 0x800`) — `_nv025760rm`.
+pub const REG_PDISP_SOR0_PLL2: u32 = 0x61c014;
+/// `NV_PDISP_SOR_PLL3(s)` (`0x61c018 + s * 0x800`) — `_nv057028rm`.
+pub const REG_PDISP_SOR0_PLL3: u32 = 0x61c018;
+/// `NV_PDISP_SOR_LANE_SEQ_CTL(s)` (`0x61c080 + s * 0x800`).
+pub const REG_PDISP_SOR0_LANE_SEQ_CTL: u32 = 0x61c080;
+/// EVO user-area BAR0 base (`0x640000`, stride `0x1000` per channel).
+pub const REG_PDISP_USER_BASE: u32 = 0x640000;
+
+/// EVO v02_05 Display Instance Memory total size (32 KiB, 64 KiB aligned; `_nv037476rm`).
+pub const EVO_INSTMEM_BYTES: u64 = 0x8000;
+/// EVO v02_05 Hash Table entries (512 × 8 bytes = 4 KiB at instmem `+0x0000`).
+pub const EVO_HASH_ENTRIES: usize = 512;
+/// First 16-byte index in EVO instmem for ContextDMA descriptors (`0x1000 >> 4 = 0x100`).
+pub const EVO_CTXDMA_FIRST_IDX: u32 = 0x100;
+
+/// Physical aperture encoding for EVO Display Instance Memory, PBBASE, and ContextDMA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EvoAperture {
+    VidMem = 1,
+    SysCoh = 2,
+    SysNonCoh = 3,
+}
+
+impl EvoAperture {
+    /// Target bits `[1:0]` for EVO ContextDMA descriptor `w0` (`_nv037462rm`: 1=VIDMEM, 2=SYS_NONCOH, 3=SYS_COH).
+    #[inline]
+    pub const fn ctxdma_target(self) -> u32 {
+        match self {
+            Self::VidMem => 1,
+            Self::SysNonCoh => 2,
+            Self::SysCoh => 3,
+        }
+    }
+
+    /// Target bits `[1:0]` for `NV_PDISP_DSI_INST_MEM0` (`0x610010`) and `PBBASE` (`0x610494`).
+    #[inline]
+    pub const fn reg_target(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Encodes `NV_PDISP_DSI_INST_MEM0` (`0x610010`) — `_nv025112rm`.
+/// `phys_64k` must be 64 KiB aligned.
+#[inline]
+pub const fn evo_inst_mem0_reg(phys_64k: u64, target: EvoAperture) -> u32 {
+    ((((phys_64k >> 16) as u32) & 0x00ff_ffff) << 8) | target.reg_target() | 0x8
+}
+
+/// Computes the exact 9-bit EVO v02_05 hash table bucket index (`_nv037479rm`).
+#[inline]
+pub const fn evo_hash_index(h_ctxdma: u32, client: u32, chn_num: u32) -> u32 {
+    let p1 = ((chn_num >> 4) & 1) | ((client >> 9) & 0x1f);
+    let p2 = ((chn_num << 5) & 0x1e0) | (h_ctxdma >> 27);
+    let p3 = client & 0x1ff;
+    let p4 = ((h_ctxdma >> 18) ^ (h_ctxdma >> 9) ^ h_ctxdma) & 0x1ff;
+    (p1 ^ p2 ^ p3 ^ p4) & 0x1ff
+}
+
+/// Encodes an 8-byte EVO v02_05 hash table entry (`_nv037470rm` / `_nv037460rm`).
+/// `inst_32b_idx` is the ContextDMA offset inside Display Instance Memory in 32-byte units (`byte_off >> 5`).
+#[inline]
+pub const fn evo_hash_entry(h_ctxdma: u32, client: u32, chn_num: u32, inst_32b_idx: u32) -> [u32; 2] {
+    let w0 = h_ctxdma;
+    let w1 = (client & 0x3fff) | ((inst_32b_idx << 14) & 0x07ff_c000) | (chn_num << 27);
+    [w0, w1]
+}
+
+/// Encodes a 24-byte (6 dword) EVO v02_05 ContextDMA descriptor (`_nv037462rm`).
+#[inline]
+pub const fn evo_ctxdma_descriptor(
+    target: EvoAperture,
+    phys_base: u64,
+    limit: u64,
+    pte_kind: u8,
+) -> [u32; 6] {
+    let w0 = target.ctxdma_target() | 0x08 /* BIG_PAGE default */ | 0x40 /* PHYS_VALID */ | ((pte_kind as u32) << 20);
+    let w1 = (phys_base >> 8) as u32;
+    let w2 = ((phys_base.saturating_add(limit)) >> 8) as u32;
+    [w0, w1, w2, 0, 0, 0]
+}
+
+/// Encodes `NV_PDISP_PBBASE` (`0x610494 + ch * 0x10`) for a 4 KiB pushbuffer ring
+/// (`_nv022648rm` / `_nv023498rm`: target `1=VIDMEM, 2=SYS_NONCOH, 3=SYS_COH`).
+#[inline]
+pub const fn evo_pbbase_reg(pb_phys: u64, target: EvoAperture) -> u32 {
+    ((((pb_phys >> 12) as u32) & 0x0fff_ffff) << 4) | target.ctxdma_target()
+}
+
+/// EVO v02_05 channel descriptor returned by [`evo_channel_info`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvoChannelInfo {
+    pub chn_num: u32,
+    pub chnctl_reg: u32,
+    pub is_dma: bool,
+    pub is_core: bool,
+}
+
+/// Maps an EVO v02_05 RM channel class + instance to its hardware channel number and `CHNCTL` BAR0 offset.
+#[inline]
+pub const fn evo_channel_info(ch_class: u32, instance: u32) -> Option<EvoChannelInfo> {
+    match ch_class {
+        0x947d | 0x957d | 0x977d | 0x987d => Some(EvoChannelInfo {
+            chn_num: 0,
+            chnctl_reg: REG_PDISP_CHNCTL_CORE,
+            is_dma: true,
+            is_core: true,
+        }),
+        0x927c if instance < 4 => Some(EvoChannelInfo {
+            chn_num: 1 + instance,
+            chnctl_reg: REG_PDISP_CHNCTL_BASE0 + instance * 0x10,
+            is_dma: true,
+            is_core: false,
+        }),
+        0x917a if instance < 4 => Some(EvoChannelInfo {
+            chn_num: 0x11 + instance,
+            chnctl_reg: REG_PDISP_CHNCTL_CURS0 + instance * 0x10,
+            is_dma: false,
+            is_core: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Maxwell GM200 VPLL fractional coefficients for `NV_PDISP_VPLL_COEFF` (`0x614144`) and
+/// `NV_PDISP_VPLL_SSD0` (`0x614150`) from 27 MHz XTAL reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvoVpllCoeffs {
+    pub m: u8,
+    pub n: u8,
+    pub pl: u8,
+    pub sdm_din: i16,
+}
+
+impl EvoVpllCoeffs {
+    /// Computes VPLL `(M, N, PL, SDM_DIN)` for `pclk_khz` from a 27_000 kHz XTAL, keeping
+    /// VCO inside `[600_000, 1_400_000]` kHz (GM200 VPLL spec).
+    ///
+    /// Hardware formula verified against live GM200 (`0x614144 = 0x00072701`, `0x614150 = 0x0da10000`
+    /// -> `27_000 * (39 + 0.5 + 3489/8192) / (1 * 7) = 154_000.0 kHz`):
+    /// `f_out = 27_000 * (N + 0.5 + SDM_DIN / 8192) / (M * PL)`.
+    pub const fn compute(pclk_khz: u32) -> Self {
+        let pclk = if pclk_khz < 20_000 {
+            25_175
+        } else if pclk_khz > 600_000 {
+            600_000
+        } else {
+            pclk_khz
+        };
+        let target_vco: u64 = 1_080_000;
+        let mut pl = (target_vco / (pclk as u64)) as u32;
+        if pl < 2 {
+            pl = 2;
+        }
+        if pl > 63 {
+            pl = 63;
+        }
+        let vco_khz = (pclk as u64) * (pl as u64);
+        // If vco_khz < 640_000 and pl < 63, bump pl by 1.
+        let (pl, vco_khz) = if vco_khz < 640_000 && pl < 63 {
+            let pl2 = pl + 1;
+            (pl2, (pclk as u64) * (pl2 as u64))
+        } else {
+            (pl, vco_khz)
+        };
+        let m: u32 = 1;
+        // Scale by 8192: n_scaled = round(vco_khz * m * 8192 / 27_000)
+        let n_scaled = (vco_khz * (m as u64) * 8192 + 13_500) / 27_000;
+        // Hardware adds +0.5 (= +4096) before SDM_DIN, with SDM_DIN in [-4096, 4095].
+        let n = (n_scaled / 8192) as u32;
+        let rem = (n_scaled % 8192) as i32;
+        let sdm_din = (rem - 4096) as i16;
+        Self {
+            m: m as u8,
+            n: n as u8,
+            pl: pl as u8,
+            sdm_din,
+        }
+    }
+
+    #[inline]
+    pub const fn coeff_reg(self) -> u32 {
+        (self.m as u32) | ((self.n as u32) << 8) | ((self.pl as u32) << 16)
+    }
+
+    #[inline]
+    pub const fn ssd0_reg(self) -> u32 {
+        ((self.sdm_din as u16) as u32) << 16
+    }
+
+    /// Resulting pixel clock in kHz for verification.
+    #[inline]
+    pub const fn actual_khz(self) -> u32 {
+        let num = 27_000i64 * ((self.n as i64) * 8192 + 4096 + (self.sdm_din as i64));
+        let den = (self.m as i64) * (self.pl as i64) * 8192;
+        ((num + den / 2) / den) as u32
+    }
+}
+
+pub const EVO_MAX_MEM_HANDLES: usize = 128;
+pub const EVO_MAX_CTXDMA_HANDLES: usize = 128;
+pub const EVO_MAX_CHANNELS: usize = 16;
+
+#[derive(Clone, Copy)]
+pub struct EvoMemEntry {
+    pub in_use: bool,
+    pub h_client: u32,
+    pub h_memory: u32,
+    pub phys_addr: u64,
+    pub size: u64,
+    pub target: EvoAperture,
+    pub pte_kind: u8,
+}
+
+impl EvoMemEntry {
+    pub const fn empty() -> Self {
+        Self {
+            in_use: false,
+            h_client: 0,
+            h_memory: 0,
+            phys_addr: 0,
+            size: 0,
+            target: EvoAperture::VidMem,
+            pte_kind: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct EvoCtxDmaEntry {
+    pub in_use: bool,
+    pub h_client: u32,
+    pub h_ctxdma: u32,
+    pub h_memory: u32,
+    pub phys_base: u64,
+    pub limit: u64,
+    pub target: EvoAperture,
+    pub pte_kind: u8,
+    pub inst_16b_idx: u32,
+}
+
+impl EvoCtxDmaEntry {
+    pub const fn empty() -> Self {
+        Self {
+            in_use: false,
+            h_client: 0,
+            h_ctxdma: 0,
+            h_memory: 0,
+            phys_base: 0,
+            limit: 0,
+            target: EvoAperture::VidMem,
+            pte_kind: 0,
+            inst_16b_idx: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct EvoChannelEntry {
+    pub in_use: bool,
+    pub h_client: u32,
+    pub h_channel: u32,
+    pub ch_class: u32,
+    pub instance: u32,
+    pub chn_num: u32,
+    pub chnctl_reg: u32,
+    pub is_dma: bool,
+}
+
+impl EvoChannelEntry {
+    pub const fn empty() -> Self {
+        Self {
+            in_use: false,
+            h_client: 0,
+            h_channel: 0,
+            ch_class: 0,
+            instance: 0,
+            chn_num: 0,
+            chnctl_reg: 0,
+            is_dma: false,
+        }
+    }
+}
+
+/// Fixed-capacity `.bss` runtime table tracking EVO v02_05 BAR1, Display Instance Memory,
+/// registered memory handles, ContextDMA descriptors, hash buckets, and allocated channels.
+pub struct EvoRuntimeState {
+    pub active: bool,
+    pub gpu_id: u32,
+    pub bar1_bound: bool,
+    pub bar1_inst_phys: u64,
+    pub bar1_pdb_phys: u64,
+    pub instmem_phys: u64,
+    pub mems: [EvoMemEntry; EVO_MAX_MEM_HANDLES],
+    pub ctxdmas: [EvoCtxDmaEntry; EVO_MAX_CTXDMA_HANDLES],
+    pub channels: [EvoChannelEntry; EVO_MAX_CHANNELS],
+    /// Tracks occupied EVO 512-entry hash slots (storing `(h_ctxdma << 32) | chn_num` or 0).
+    pub hash_slots: [u64; EVO_HASH_ENTRIES],
+}
+
+impl EvoRuntimeState {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            gpu_id: 0,
+            bar1_bound: false,
+            bar1_inst_phys: 0,
+            bar1_pdb_phys: 0,
+            instmem_phys: 0,
+            mems: [EvoMemEntry::empty(); EVO_MAX_MEM_HANDLES],
+            ctxdmas: [EvoCtxDmaEntry::empty(); EVO_MAX_CTXDMA_HANDLES],
+            channels: [EvoChannelEntry::empty(); EVO_MAX_CHANNELS],
+            hash_slots: [0u64; EVO_HASH_ENTRIES],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.gpu_id = 0;
+        self.bar1_bound = false;
+        self.bar1_inst_phys = 0;
+        self.bar1_pdb_phys = 0;
+        self.instmem_phys = 0;
+        let mut i = 0;
+        while i < EVO_MAX_MEM_HANDLES {
+            self.mems[i].in_use = false;
+            i += 1;
+        }
+        i = 0;
+        while i < EVO_MAX_CTXDMA_HANDLES {
+            self.ctxdmas[i].in_use = false;
+            i += 1;
+        }
+        i = 0;
+        while i < EVO_MAX_CHANNELS {
+            self.channels[i].in_use = false;
+            i += 1;
+        }
+        i = 0;
+        while i < EVO_HASH_ENTRIES {
+            self.hash_slots[i] = core::hint::black_box(0u64);
+            i += 1;
+        }
+    }
+
+    pub fn register_mem(
+        &mut self,
+        h_client: u32,
+        h_memory: u32,
+        phys_addr: u64,
+        size: u64,
+        target: EvoAperture,
+        pte_kind: u8,
+    ) -> Result<(), u32> {
+        let mut free_slot = None;
+        let mut i = 0;
+        while i < EVO_MAX_MEM_HANDLES {
+            if self.mems[i].in_use
+                && self.mems[i].h_client == h_client
+                && self.mems[i].h_memory == h_memory
+            {
+                self.mems[i].phys_addr = phys_addr;
+                self.mems[i].size = size;
+                self.mems[i].target = target;
+                self.mems[i].pte_kind = pte_kind;
+                return Ok(());
+            }
+            if !self.mems[i].in_use && free_slot.is_none() {
+                free_slot = Some(i);
+            }
+            i += 1;
+        }
+        let Some(slot) = free_slot else {
+            return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+        };
+        self.mems[slot] = EvoMemEntry {
+            in_use: true,
+            h_client,
+            h_memory,
+            phys_addr,
+            size,
+            target,
+            pte_kind,
+        };
+        Ok(())
+    }
+
+    pub fn find_mem(&self, h_client: u32, h_memory: u32) -> Option<EvoMemEntry> {
+        let mut i = 0;
+        while i < EVO_MAX_MEM_HANDLES {
+            if self.mems[i].in_use
+                && self.mems[i].h_client == h_client
+                && self.mems[i].h_memory == h_memory
+            {
+                return Some(self.mems[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Allocates a ContextDMA slot and returns `(inst_offset_bytes, 6-dword descriptor)`.
+    pub fn alloc_ctxdma(
+        &mut self,
+        h_client: u32,
+        h_ctxdma: u32,
+        h_memory: u32,
+        offset: u64,
+        limit: u64,
+    ) -> Result<(u64, [u32; 6]), u32> {
+        let mem = self
+            .find_mem(h_client, h_memory)
+            .ok_or(NV_ERR_INVALID_ARGUMENT)?;
+        let phys_base = mem.phys_addr.saturating_add(offset);
+        let eff_limit = if limit != 0 {
+            limit
+        } else {
+            mem.size.saturating_sub(1)
+        };
+        let mut slot = None;
+        let mut i = 0;
+        while i < EVO_MAX_CTXDMA_HANDLES {
+            if self.ctxdmas[i].in_use
+                && self.ctxdmas[i].h_client == h_client
+                && self.ctxdmas[i].h_ctxdma == h_ctxdma
+            {
+                slot = Some(i);
+                break;
+            }
+            if !self.ctxdmas[i].in_use && slot.is_none() {
+                slot = Some(i);
+            }
+            i += 1;
+        }
+        let Some(idx) = slot else {
+            return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+        };
+        // 32-byte stride (2 × 16-byte units) in instmem starting at +0x1000 (`0x100 << 4`).
+        let inst_16b_idx = EVO_CTXDMA_FIRST_IDX + (idx as u32) * 2;
+        self.ctxdmas[idx] = EvoCtxDmaEntry {
+            in_use: true,
+            h_client,
+            h_ctxdma,
+            h_memory,
+            phys_base,
+            limit: eff_limit,
+            target: mem.target,
+            pte_kind: mem.pte_kind,
+            inst_16b_idx,
+        };
+        let desc = evo_ctxdma_descriptor(mem.target, phys_base, eff_limit, mem.pte_kind);
+        Ok((u64::from(inst_16b_idx) << 4, desc))
+    }
+
+    pub fn find_ctxdma(&self, h_client: u32, h_ctxdma: u32) -> Option<EvoCtxDmaEntry> {
+        let mut i = 0;
+        while i < EVO_MAX_CTXDMA_HANDLES {
+            if self.ctxdmas[i].in_use
+                && self.ctxdmas[i].h_client == h_client
+                && self.ctxdmas[i].h_ctxdma == h_ctxdma
+            {
+                return Some(self.ctxdmas[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn find_channel(&self, h_client: u32, h_channel: u32) -> Option<EvoChannelEntry> {
+        let mut i = 0;
+        while i < EVO_MAX_CHANNELS {
+            if self.channels[i].in_use
+                && self.channels[i].h_client == h_client
+                && self.channels[i].h_channel == h_channel
+            {
+                return Some(self.channels[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Computes hash slot and 8-byte entry to bind `h_ctxdma` to `h_channel` (using hardware
+    /// `client_id = 1`, matching `NV_PDISP_CLIENT_ID` programmed during channel allocation).
+    pub fn bind_ctxdma(
+        &mut self,
+        h_client: u32,
+        h_channel: u32,
+        h_ctxdma: u32,
+        hw_client_id: u32,
+    ) -> Result<(u64, [u32; 2]), u32> {
+        let ch = self
+            .find_channel(h_client, h_channel)
+            .ok_or(NV_ERR_INVALID_ARGUMENT)?;
+        let ctx = self
+            .find_ctxdma(h_client, h_ctxdma)
+            .ok_or(NV_ERR_INVALID_ARGUMENT)?;
+        let key = (u64::from(ch.chn_num + 1) << 32) | u64::from(h_ctxdma);
+        let start = evo_hash_index(h_ctxdma, hw_client_id, ch.chn_num) as usize;
+        // Linear probe within the 512-entry EVO hash table (matches RM hash table lookup).
+        let mut probe = 0usize;
+        let mut chosen = None;
+        while probe < EVO_HASH_ENTRIES {
+            let b = (start + probe) & (EVO_HASH_ENTRIES - 1);
+            if self.hash_slots[b] == key || self.hash_slots[b] == 0 {
+                chosen = Some(b);
+                break;
+            }
+            probe += 1;
+        }
+        let Some(bucket) = chosen else {
+            return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+        };
+        self.hash_slots[bucket] = key;
+        // `_nv037460rm` shifts 16-byte unit index right by 1 (32-byte units) for `_nv037470rm`.
+        let entry = evo_hash_entry(h_ctxdma, hw_client_id, ch.chn_num, ctx.inst_16b_idx >> 1);
+        Ok(((bucket as u64) * 8, entry))
+    }
+
+    pub fn record_channel(
+        &mut self,
+        h_client: u32,
+        h_channel: u32,
+        ch_class: u32,
+        instance: u32,
+        info: EvoChannelInfo,
+    ) -> Result<(), u32> {
+        let mut free_slot = None;
+        let mut i = 0;
+        while i < EVO_MAX_CHANNELS {
+            if self.channels[i].in_use
+                && self.channels[i].h_client == h_client
+                && self.channels[i].h_channel == h_channel
+            {
+                self.channels[i] = EvoChannelEntry {
+                    in_use: true,
+                    h_client,
+                    h_channel,
+                    ch_class,
+                    instance,
+                    chn_num: info.chn_num,
+                    chnctl_reg: info.chnctl_reg,
+                    is_dma: info.is_dma,
+                };
+                return Ok(());
+            }
+            if !self.channels[i].in_use && free_slot.is_none() {
+                free_slot = Some(i);
+            }
+            i += 1;
+        }
+        let Some(slot) = free_slot else {
+            return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+        };
+        self.channels[slot] = EvoChannelEntry {
+            in_use: true,
+            h_client,
+            h_channel,
+            ch_class,
+            instance,
+            chn_num: info.chn_num,
+            chnctl_reg: info.chnctl_reg,
+            is_dma: info.is_dma,
+        };
+        Ok(())
+    }
+
+    /// Removes any memory/ctxdma/channel matching `(h_client, h_object)`.
+    /// Returns `Some(EvoChannelEntry)` if a hardware channel should be torn down, and writes
+    /// cleared hash bucket offsets into `cleared_buckets` (returning count).
+    pub fn free_object(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        cleared_buckets: &mut [u64; 16],
+    ) -> (Option<EvoChannelEntry>, usize) {
+        let mut cleared = 0usize;
+        let mut i = 0;
+        while i < EVO_MAX_MEM_HANDLES {
+            if self.mems[i].in_use
+                && self.mems[i].h_client == h_client
+                && self.mems[i].h_memory == h_object
+            {
+                self.mems[i].in_use = false;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < EVO_MAX_CTXDMA_HANDLES {
+            if self.ctxdmas[i].in_use
+                && self.ctxdmas[i].h_client == h_client
+                && self.ctxdmas[i].h_ctxdma == h_object
+            {
+                self.ctxdmas[i].in_use = false;
+                let mut b = 0;
+                while b < EVO_HASH_ENTRIES {
+                    if self.hash_slots[b] != 0 && (self.hash_slots[b] as u32) == h_object {
+                        self.hash_slots[b] = 0;
+                        if cleared < cleared_buckets.len() {
+                            cleared_buckets[cleared] = (b as u64) * 8;
+                            cleared += 1;
+                        }
+                    }
+                    b += 1;
+                }
+            }
+            i += 1;
+        }
+        let mut freed_ch = None;
+        i = 0;
+        while i < EVO_MAX_CHANNELS {
+            if self.channels[i].in_use
+                && self.channels[i].h_client == h_client
+                && self.channels[i].h_channel == h_object
+            {
+                freed_ch = Some(self.channels[i]);
+                self.channels[i].in_use = false;
+            }
+            i += 1;
+        }
+        (freed_ch, cleared)
+    }
+}
+
+const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +1545,80 @@ mod tests {
         );
         assert_eq!(idx::u32(&assign, 0x28), 1);
         assert_eq!(idx::u32(&assign, 0x2c), 1);
+    }
+
+    #[test]
+    fn maxwell_v1_bar1_and_evo_encoders_match_580_rea() {
+        // Maxwell GMMU V1 PDE/PTE/InstBlk/BAR1 bind
+        assert_eq!(v1_pde_big_vidmem(0x1_7ff0_2000), [0x017f_f021, 0]);
+        assert_eq!(v1_pte_vidmem(0x0010_0000, false), [0x0000_1001, 0]);
+        assert_eq!(v1_pte_vidmem(0x0010_0000, true), [0x0000_1001, 1]);
+        assert_eq!(
+            v1_inst_block_words(0x1_7ff0_1000, 0x1000_0000),
+            [0x7ff0_1000, 0x0000_0001, 0x0fff_ffff, 0]
+        );
+        assert_eq!(bar1_block_bind_vidmem(0x1_7ff0_0000), 0x8017_ff00);
+        assert_eq!(bar1_block_unbind(0x8017_ff00), 0x0017_ff00);
+        assert_eq!(mmu_invalidate_pdb_vidmem(0x1_7ff0_1000), 0x017f_f010);
+
+        // Live GM200 PDISP_INST_MEM0 (0x610010): phys 0x1_7f65_0000 VIDMEM -> 0x017f_6509
+        assert_eq!(
+            evo_inst_mem0_reg(0x1_7f65_0000, EvoAperture::VidMem),
+            0x017f_6509
+        );
+
+        // EVO 9-bit hash, entry, and ContextDMA descriptor
+        let h_ctx = 0xc1d2_0001u32;
+        let bucket = evo_hash_index(h_ctx, 1, 0);
+        assert!(bucket < 512);
+        let entry = evo_hash_entry(h_ctx, 1, 0, 0x80);
+        assert_eq!(entry[0], h_ctx);
+        assert_eq!(entry[1], 1 | (0x80 << 14));
+        let desc = evo_ctxdma_descriptor(EvoAperture::VidMem, 0x0020_0000, 0x008f_ffff, 0);
+        assert_eq!(desc[0], 0x49); // VIDMEM(1) | BIG_PAGE(8) | PHYS_VALID(0x40)
+        assert_eq!(desc[1], 0x2000);
+        assert_eq!(desc[2], 0xafff);
+        assert_eq!(
+            evo_pbbase_reg(0xbf75_b000, EvoAperture::SysCoh),
+            0x00bf_75b3
+        );
+
+        // Live GM200 VPLL0 at 154_000 kHz (1920x1200@60Hz): M=1, N=39, PL=7, SDM_DIN=0x0da1
+        let vpll = EvoVpllCoeffs::compute(154_000);
+        assert_eq!(vpll.coeff_reg(), 0x0007_2701);
+        assert_eq!(vpll.ssd0_reg(), 0x0da1_0000);
+        assert_eq!(vpll.actual_khz(), 154_000);
+
+        // Other common desktop pixel clocks stay within +-2 kHz
+        for pclk in [25_175u32, 65_000, 108_000, 148_500, 162_000] {
+            let c = EvoVpllCoeffs::compute(pclk);
+            let actual = c.actual_khz();
+            assert!(
+                actual.abs_diff(pclk) <= 2,
+                "pclk={pclk}, actual={actual}, coeffs={c:?}"
+            );
+        }
+
+        // EvoRuntimeState full register -> ctxdma -> channel -> bind -> free lifecycle
+        let mut rt = EvoRuntimeState::empty();
+        assert!(rt
+            .register_mem(1, 0xc1d1_0001, 0x0020_0000, 0x0090_0000, EvoAperture::VidMem, 0)
+            .is_ok());
+        let (off, d) = rt
+            .alloc_ctxdma(1, 0xc1d2_0001, 0xc1d1_0001, 0, 0x008f_ffff)
+            .unwrap();
+        assert_eq!(off, 0x1000);
+        assert_eq!(d[0], 0x49);
+        let core_info = evo_channel_info(0x957d, 0).unwrap();
+        assert!(rt.record_channel(1, 0xc1d0_0010, 0x957d, 0, core_info).is_ok());
+        let (h_off, h_ent) = rt.bind_ctxdma(1, 0xc1d0_0010, 0xc1d2_0001, 1).unwrap();
+        assert_eq!(h_ent[0], 0xc1d2_0001);
+        assert_eq!(h_ent[1], 1 | (0x80 << 14));
+        assert_eq!(h_off, u64::from(evo_hash_index(0xc1d2_0001, 1, 0)) * 8);
+        let mut cleared = [0u64; 16];
+        let (freed_ch, cnt) = rt.free_object(1, 0xc1d2_0001, &mut cleared);
+        assert!(freed_ch.is_none());
+        assert_eq!(cnt, 1);
+        assert_eq!(cleared[0], h_off);
     }
 }

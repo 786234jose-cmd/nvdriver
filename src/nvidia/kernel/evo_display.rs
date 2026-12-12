@@ -1,9 +1,12 @@
 //! Kernel runtime for pre-GSP EVO v02_05 (`0x9570` / Maxwell2, Pascal) display bring-up:
-//! PROM VBIOS DCB 4.x topology parsing, live PMGR I2C DDC/EDID probing, and `NV0073` control
-//! dispatch.
+//! - PROM VBIOS DCB 4.x topology parsing + live PMGR I2C DDC/EDID probing + `NV0073` dispatch
+//! - Maxwell GMMU V1 1:1 BAR1 identity mapping via PRAMIN (`0x1700`/`0x1704`/`0x100cb8`/`0x100cbc`)
+//! - EVO v02_05 Display Instance Memory (`0x610010`), 512-entry hash table, 24-byte ContextDMAs
+//! - EVO v02_05 Core (`0x957d`), Base (`0x927c`), and CursorImm (`0x917a`) channel allocation
+//! - EVO v02_05 Supervisor SV1/SV2/SV3 handling (VPLL + SOR TMDS clock/pad/power + restart)
 //!
-//! All mutable state lives in `.bss` (`EVO_TOPOLOGY`) guarded by `nv_rs_rm_api_lock` so kernel
-//! stack frames stay well below the 1 KiB gate limit.
+//! All mutable state lives in `.bss` (`EVO_TOPOLOGY`, `EVO_RUNTIME`) guarded by `nv_rs_rm_api_lock`
+//! so kernel stack frames stay well below the 1 KiB gate limit.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -11,7 +14,22 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
 use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_into;
-use nv_rs_core::gpu::evo_v0205::PreGspDisplayTopology;
+use nv_rs_core::gpu::evo_v0205::{
+    bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_inst_mem0_reg,
+    evo_pbbase_reg, mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem,
+    v1_pte_vidmem, EvoAperture, EvoRuntimeState, EvoVpllCoeffs, PreGspDisplayTopology,
+    EVO_INSTMEM_BYTES, MMU_CTRL_INVALIDATE_DONE, MMU_INVALIDATE_BAR1, REG_PBUS_BAR0_WINDOW,
+    REG_PBUS_BAR1_BLOCK, REG_PBUS_BIND_STATUS, REG_PDISP_CHNCTL_BASE0, REG_PDISP_CHNCTL_CORE,
+    REG_PDISP_CHNCTL_CURS0, REG_PDISP_CLIENT_ID_CORE, REG_PDISP_CLK_REM_SOR0,
+    REG_PDISP_CLK_REM_VPLL0, REG_PDISP_DSI_INST_MEM0, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN,
+    REG_PDISP_DSI_RM_INTR_EN0_SV, REG_PDISP_DSI_RM_INTR_SV, REG_PDISP_DSI_SUPERVISOR_HEAD0,
+    REG_PDISP_DSI_SUPERVISOR_MAIN,
+    REG_PDISP_PBBASE_CORE, REG_PDISP_RG0_DPCA, REG_PDISP_SOR0_LANE_SEQ_CTL, REG_PDISP_SOR0_PLL0,
+    REG_PDISP_SOR0_PLL1, REG_PDISP_SOR0_PLL2, REG_PDISP_SOR0_PLL3, REG_PDISP_SOR0_PWR,
+    REG_PDISP_SUBDEV_CORE, REG_PDISP_USER_BASE, REG_PDISP_VPLL0_CFG, REG_PDISP_VPLL0_COEFF,
+    REG_PDISP_VPLL0_SSD0, REG_PFB_PRI_MMU_CTRL, REG_PFB_PRI_MMU_INVALIDATE,
+    REG_PFB_PRI_MMU_INVALIDATE_PDB, REG_PRAMIN_BASE,
+};
 use nv_rs_core::gpu::registers::RegisterIo;
 
 unsafe extern "C" {
@@ -20,7 +38,11 @@ unsafe extern "C" {
 }
 
 static mut EVO_TOPOLOGY: PreGspDisplayTopology = PreGspDisplayTopology::empty();
+static mut EVO_RUNTIME: EvoRuntimeState = EvoRuntimeState::empty();
 static mut EVO_PCI: *mut c_void = ptr::null_mut();
+
+const EVO_HW_CLIENT_ID: u32 = 1;
+const MAX_BAR1_IDENTITY_BYTES: u64 = 256 * 1024 * 1024;
 
 struct EvoPciBar0 {
     pci: *mut c_void,
@@ -50,6 +72,439 @@ impl RegisterIo for EvoPciBar0 {
 }
 
 #[inline(always)]
+unsafe fn rd32(pci: *mut c_void, off: u32) -> u32 {
+    let mut val = 0u32;
+    let _ = unsafe { nv_rs_pci_read32(pci, u64::from(off), &mut val) };
+    val
+}
+
+#[inline(always)]
+unsafe fn wr32(pci: *mut c_void, off: u32, val: u32) {
+    let _ = unsafe { nv_rs_pci_write32(pci, u64::from(off), val) };
+}
+
+#[inline(always)]
+fn delay_us(us: u32) {
+    let _ = crate::scheduling::LinuxScheduling.delay_us(us);
+}
+
+/// Writes `words` sequentially to VIDMEM physical address `vram_addr` via `NV_PRAMIN` (`0x700000`),
+/// saving and restoring `NV_PBUS_BAR0_WINDOW` (`0x1700`).
+#[inline(never)]
+unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) {
+    unsafe {
+        if words.is_empty() {
+            return;
+        }
+        let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let mut cur_win = u32::MAX;
+        let mut i = 0usize;
+        while i < words.len() {
+            let addr = vram_addr + (i as u64) * 4;
+            let win = (addr >> 16) as u32;
+            if win != cur_win {
+                wr32(pci, REG_PBUS_BAR0_WINDOW, win);
+                let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+                cur_win = win;
+            }
+            let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
+            wr32(pci, off, words[i]);
+            i += 1;
+        }
+        wr32(pci, REG_PBUS_BAR0_WINDOW, saved_win);
+        let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+    }
+}
+
+/// Zeros `byte_len` (multiple of 4) bytes of VIDMEM at `vram_addr` via `NV_PRAMIN`.
+#[inline(never)]
+unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) {
+    unsafe {
+        let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let mut cur_win = u32::MAX;
+        let mut off_bytes = 0u64;
+        while off_bytes < byte_len {
+            let addr = vram_addr + off_bytes;
+            let win = (addr >> 16) as u32;
+            if win != cur_win {
+                wr32(pci, REG_PBUS_BAR0_WINDOW, win);
+                let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+                cur_win = win;
+            }
+            let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
+            wr32(pci, off, 0);
+            off_bytes += 4;
+        }
+        wr32(pci, REG_PBUS_BAR0_WINDOW, saved_win);
+        let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+    }
+}
+
+/// Programs a Maxwell GMMU V1 1:1 BAR1 identity mapping `[0..mapped)` -> VIDMEM `[0..mapped)`
+/// using big pages (`128 KiB` or `64 KiB` per `NV_PFB_PRI_MMU_CTRL[11]/[0]`) placed at top of VRAM.
+#[inline(never)]
+unsafe fn setup_maxwell_bar1(
+    pci: *mut c_void,
+    rt: &mut EvoRuntimeState,
+    vram_bytes: u64,
+    bar1_size: u64,
+) {
+    unsafe {
+        let mapped = bar1_size.min(MAX_BAR1_IDENTITY_BYTES);
+        if vram_bytes < 0x2000_0000 || mapped < 0x0800_0000 {
+            return;
+        }
+        let mmu_ctrl = rd32(pci, REG_PFB_PRI_MMU_CTRL);
+        if (mmu_ctrl >> 20) == 0xbad || mmu_ctrl == u32::MAX {
+            return;
+        }
+        // On Maxwell2 (`GM200+`), `NV_PFB_PRI_MMU_CTRL[11]` (`0x800`, `USE_PDB_BIG_PAGE_SIZE`)
+        // selects per-VAS big page size from `RAMIN+0x200[11]` (`0 = 128 KiB`, `1 = 64 KiB`),
+        // ignoring legacy `NV_PFB_PRI_MMU_CTRL[0]`. Since `v1_inst_block_words` leaves bit 11 = 0,
+        // use 128 KiB big pages whenever bit 11 of `MMU_CTRL` is set.
+        let use_pdb_big_page_size = (mmu_ctrl & 0x800) != 0;
+        let big_page_shift: u32 = if !use_pdb_big_page_size && (mmu_ctrl & 1) != 0 {
+            16
+        } else {
+            17
+        };
+        let page_bytes = 1u64 << big_page_shift;
+        let pde_span: u64 = 128 * 1024 * 1024; // 128 MiB per Maxwell V1 PDE
+        let entries_per_pde = (pde_span / page_bytes) as usize;
+        let num_pdes = ((mapped + pde_span - 1) / pde_span).min(2) as usize;
+
+        // Place BAR1 tables at vram_top - 1 MiB (well outside [0..256 MiB) framebuffer space).
+        let base = (vram_bytes & !0x000f_ffff).saturating_sub(0x0010_0000);
+        let inst_phys = base;
+        let pdb_phys = base + 0x1000;
+        let pt_base = base + 0x4000; // 16 KiB stride per PT (covers both 8K and 16K PTs)
+
+        pramin_zero_vram(pci, inst_phys, 0x2000);
+
+        // Populate big-page PTs and PDEs.
+        let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let mut cur_win = u32::MAX;
+        let mut pde_idx = 0usize;
+        while pde_idx < num_pdes {
+            let pt_phys = pt_base + (pde_idx as u64) * 0x4000;
+            let mut e = 0usize;
+            while e < entries_per_pde {
+                let pa = (pde_idx as u64) * pde_span + (e as u64) * page_bytes;
+                let pte = v1_pte_vidmem(pa, true);
+                let addr = pt_phys + (e as u64) * 8;
+                let win = (addr >> 16) as u32;
+                if win != cur_win {
+                    wr32(pci, REG_PBUS_BAR0_WINDOW, win);
+                    let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+                    cur_win = win;
+                }
+                let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
+                wr32(pci, off, pte[0]);
+                wr32(pci, off + 4, pte[1]);
+                e += 1;
+            }
+            let pde = v1_pde_big_vidmem(pt_phys);
+            let pde_addr = pdb_phys + (pde_idx as u64) * 8;
+            let win = (pde_addr >> 16) as u32;
+            if win != cur_win {
+                wr32(pci, REG_PBUS_BAR0_WINDOW, win);
+                let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+                cur_win = win;
+            }
+            let off = REG_PRAMIN_BASE + ((pde_addr & 0xffff) as u32);
+            wr32(pci, off, pde[0]);
+            wr32(pci, off + 4, pde[1]);
+            pde_idx += 1;
+        }
+        wr32(pci, REG_PBUS_BAR0_WINDOW, saved_win);
+        let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+
+        // Write V1 instance block (+0x200..+0x20c).
+        let inst_words = v1_inst_block_words(pdb_phys, mapped);
+        pramin_write_words(pci, inst_phys + 0x200, &inst_words);
+
+        // Bind BAR1 instance block and poll NV_PBUS_BIND_STATUS.
+        wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_bind_vidmem(inst_phys));
+        let mut tries = 0u32;
+        while tries < 1000 {
+            if (rd32(pci, REG_PBUS_BIND_STATUS) & 0x3) == 0 {
+                break;
+            }
+            delay_us(10);
+            tries += 1;
+        }
+
+        // Flush Maxwell MMU TLB for BAR1 PDB.
+        wr32(
+            pci,
+            REG_PFB_PRI_MMU_INVALIDATE_PDB,
+            mmu_invalidate_pdb_vidmem(pdb_phys),
+        );
+        wr32(pci, REG_PFB_PRI_MMU_INVALIDATE, MMU_INVALIDATE_BAR1);
+        tries = 0;
+        while tries < 1000 {
+            if (rd32(pci, REG_PFB_PRI_MMU_CTRL) & MMU_CTRL_INVALIDATE_DONE) != 0 {
+                break;
+            }
+            delay_us(10);
+            tries += 1;
+        }
+
+        rt.bar1_bound = true;
+        rt.bar1_inst_phys = inst_phys;
+        rt.bar1_pdb_phys = pdb_phys;
+    }
+}
+
+/// Clears any pending EVO channel exception via `NV_PDISP_EXCEPT(chn)` (`0x6101f0 + chn*0xc`):
+/// `_nv023653rm` writes `RESTART_TRIGGER (0x8000_0000) | RESTART_MODE_SKIP (1 << 28)`.
+#[inline(never)]
+unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
+    unsafe {
+        if chn_num > 16 {
+            return;
+        }
+        let exc_reg = 0x6101f0 + chn_num * 0x0c;
+        let intr_bit = 1u32 << chn_num;
+        wr32(pci, 0x61009c, intr_bit);
+        wr32(pci, exc_reg, 0x9000_0000);
+        let mut tries = 0u32;
+        while tries < 200 {
+            if (rd32(pci, exc_reg) & 0x8000_0000) == 0 {
+                break;
+            }
+            delay_us(10);
+            tries += 1;
+        }
+        wr32(pci, 0x61009c, intr_bit);
+    }
+}
+
+/// Quiesces an EVO display channel to `DEALLOC (0)` using `_nv022668rm` TRASH_AND_ABORT bits
+/// while clearing any stalled Supervisor (`0x6101d0`) or Exception (`0x6101f0`) halts.
+#[inline(never)]
+unsafe fn quiesce_channel(
+    pci: *mut c_void,
+    chnctl_reg: u32,
+    chn_num: u32,
+    is_core: bool,
+    is_dma: bool,
+) {
+    unsafe {
+        if !is_dma {
+            wr32(pci, chnctl_reg, 0);
+            return;
+        }
+        // Clear any stuck exception or halted supervisor first so hardware can advance into shutdown.
+        clear_channel_exception(pci, chn_num);
+        resume_supervisor(pci);
+        // `_nv022668rm`: Core uses 0x4b00 (TRASH_AND_ABORT | IGNORE_PI | IGNORE_FLIPLOCK | IGNORE_INTERLOCK),
+        // Base/Overlay uses 0x4f00. Apply TRASH_AND_ABORT first while keeping ALLOC/CONNECT so an active
+        // or halted channel drains to IDLE/EMPTY, then clear ALLOC/CONNECT to reach DEALLOC (0).
+        let trash = if is_core { 0x0000_4b00 } else { 0x0000_4f00 };
+        if ((rd32(pci, chnctl_reg) >> 16) & 0x1f) != 0 {
+            wr32(pci, chnctl_reg, trash | 0x3);
+            let mut drain = 0u32;
+            while drain < 400 {
+                let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
+                if (sv & 0x7) != 0 {
+                    wr32(pci, REG_PDISP_DSI_RM_INTR_SV, sv & 0x7);
+                    resume_supervisor(pci);
+                }
+                if (rd32(pci, 0x61009c) & (1u32 << chn_num)) != 0 {
+                    clear_channel_exception(pci, chn_num);
+                }
+                let st = (rd32(pci, chnctl_reg) >> 16) & 0x1f;
+                if st == 0 || st == 0x0a || st == 0x0b || st == 0x0c {
+                    break;
+                }
+                delay_us(50);
+                drain += 1;
+            }
+        }
+        wr32(pci, chnctl_reg, trash);
+        let mut tries = 0u32;
+        while tries < 2000 {
+            let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
+            if (sv & 0x7) != 0 {
+                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, sv & 0x7);
+                resume_supervisor(pci);
+            } else if tries == 20 || tries == 100 || tries == 400 {
+                // Unstick a supervisor halt whose status bit in 0x6100ac was already cleared.
+                let mut h = 0u32;
+                while h < 4 {
+                    wr32(pci, REG_PDISP_DSI_SUPERVISOR_HEAD0 + h * 0x800, 0);
+                    h += 1;
+                }
+                wr32(
+                    pci,
+                    REG_PDISP_DSI_SUPERVISOR_MAIN,
+                    if tries >= 400 { 0x9000_0000 } else { 0x8000_0000 },
+                );
+                clear_channel_exception(pci, chn_num);
+            }
+            if (rd32(pci, 0x61009c) & (1u32 << chn_num)) != 0 {
+                clear_channel_exception(pci, chn_num);
+            }
+            if ((rd32(pci, chnctl_reg) >> 16) & 0x1f) == 0 {
+                break;
+            }
+            delay_us(50);
+            tries += 1;
+        }
+        wr32(pci, chnctl_reg, 0);
+    }
+}
+
+/// Initializes EVO v02_05 Display Instance Memory (32 KiB, 64 KiB aligned) in top of VRAM.
+#[inline(never)]
+unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes: u64) {
+    unsafe {
+        if vram_bytes < 0x2000_0000 {
+            return;
+        }
+        // Quiesce any leftover Base, Cursor, and Core channels to DEALLOC (0).
+        let mut h = 0u32;
+        while h < 4 {
+            quiesce_channel(pci, REG_PDISP_CHNCTL_BASE0 + h * 0x10, 1 + h, false, true);
+            quiesce_channel(pci, REG_PDISP_CHNCTL_CURS0 + h * 0x10, 0x11 + h, false, false);
+            h += 1;
+        }
+        quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true);
+        let core_after = rd32(pci, REG_PDISP_CHNCTL_CORE);
+        if ((core_after >> 16) & 0x1f) != 0 {
+            // Core remained wedged (e.g., from a prior aborted modeset): preserve VBIOS SOR0
+            // sequencer microcode & VPLL/SOR pad config, pulse NV_PMC_ENABLE.PDISP (bit 30),
+            // and restore the preserved sequencer/pad registers.
+            let saved_vpll_cfg2 = rd32(pci, 0x61414c);
+            let saved_seq_ctl = rd32(pci, 0x61c030);
+            let saved_pll0 = rd32(pci, REG_PDISP_SOR0_PLL0);
+            let saved_pll1 = rd32(pci, REG_PDISP_SOR0_PLL1);
+            let saved_pll2 = rd32(pci, REG_PDISP_SOR0_PLL2);
+            let saved_pll3 = rd32(pci, REG_PDISP_SOR0_PLL3);
+            let saved_lane_seq = rd32(pci, REG_PDISP_SOR0_LANE_SEQ_CTL);
+            let mut seq_inst = [0u32; 16];
+            let mut k = 0usize;
+            while k < 16 {
+                seq_inst[k] = rd32(pci, 0x61c040 + (k as u32) * 4);
+                k += 1;
+            }
+            let pmc = rd32(pci, 0x200);
+            wr32(pci, 0x200, pmc & !0x4000_0000);
+            let _ = rd32(pci, 0x200);
+            delay_us(100);
+            wr32(pci, 0x200, pmc | 0x4000_0000);
+            let _ = rd32(pci, 0x200);
+            delay_us(500);
+            k = 0;
+            while k < 16 {
+                wr32(pci, 0x61c040 + (k as u32) * 4, seq_inst[k]);
+                k += 1;
+            }
+            wr32(pci, 0x61c030, saved_seq_ctl & !0x8000_0000);
+            wr32(pci, 0x61414c, saved_vpll_cfg2);
+            wr32(pci, REG_PDISP_SOR0_PLL0, saved_pll0);
+            wr32(pci, REG_PDISP_SOR0_PLL1, saved_pll1);
+            wr32(pci, REG_PDISP_SOR0_PLL2, saved_pll2);
+            wr32(pci, REG_PDISP_SOR0_PLL3, saved_pll3);
+            wr32(pci, REG_PDISP_SOR0_LANE_SEQ_CTL, saved_lane_seq & !0x8000_0000);
+        }
+
+        // Program EVO class register `NV_PDISP_CLASS` (`0x61000c`, `_nv024775rm`) from
+        // `NV_PDISP_CLASSES(0)` (`0x610000`, e.g. `0x9570` on GM200) and clear VBIOS bit
+        // `0x610488[0]` (`_nv022694rm`) so freshly reset PDISP channels initialize cleanly.
+        let class_id = rd32(pci, 0x610000) & 0xffff;
+        if class_id != 0 {
+            let cur_cls = rd32(pci, 0x61000c);
+            if (cur_cls & 0xffff) != class_id || (cur_cls & 0x0100_0000) != 0 {
+                let mut tries = 0u32;
+                while tries < 1000 {
+                    if (rd32(pci, 0x61000c) & 0x8000_0000) != 0 {
+                        break;
+                    }
+                    delay_us(10);
+                    tries += 1;
+                }
+                wr32(
+                    pci,
+                    0x61000c,
+                    (cur_cls & 0xbeff_0000) | class_id | 0x4000_0000,
+                );
+                tries = 0;
+                while tries < 1000 {
+                    if (rd32(pci, 0x61000c) & 0x4000_0000) == 0 {
+                        break;
+                    }
+                    delay_us(10);
+                    tries += 1;
+                }
+            }
+        }
+        let mut vbios_ctl = rd32(pci, 0x610488);
+        if (vbios_ctl & 1) != 0 {
+            let mut tries = 0u32;
+            while (vbios_ctl & 1) != 0 && tries < 1000 {
+                wr32(pci, 0x610488, vbios_ctl & !1);
+                delay_us(10);
+                vbios_ctl = rd32(pci, 0x610488);
+                tries += 1;
+            }
+        }
+
+        // Populate EVO DSI software capability registers (`0x6101a0` SYS_CAP: bits `[3:0]` heads,
+        // bits `[11:8]` SORs; `0x6101b4..bc` HEAD_CAP from HW `0x616104..0c`; and `0x6301c4`
+        // SOR_CAP per `_nv035466rm` / `_nv057085rm`) if cleared (e.g., after a PDISP reset).
+        let cur_sys_cap = rd32(pci, 0x6101a0);
+        if (cur_sys_cap & 0x0000_0101) != 0x0000_0101 || rd32(pci, 0x6301c4) == 0 {
+            let sys_cap = cur_sys_cap | 0x0000_0f0f;
+            let mut h = 0u32;
+            while h < 4 {
+                let hb = h * 0x800;
+                let mut r = 0u32;
+                while r < 3 {
+                    let hw_cap = rd32(pci, 0x616104 + hb + r * 4);
+                    let sw_cap = if hw_cap != 0 {
+                        ((hw_cap & 0x7fff) << 16) | ((hw_cap >> 16) & 0x7fff)
+                    } else {
+                        0x1000_1000
+                    };
+                    wr32(pci, 0x6101b4 + hb + r * 4, sw_cap);
+                    r += 1;
+                }
+                h += 1;
+            }
+            let mut s = 0u32;
+            while s < 4 {
+                let sor_cap_reg = 0x6301c4 + s * 0x800;
+                let cur_sc = rd32(pci, sor_cap_reg);
+                wr32(pci, sor_cap_reg, cur_sc | 0x0300_2b00);
+                s += 1;
+            }
+            wr32(pci, 0x6101a0, sys_cap);
+        }
+
+        let instmem_phys = (vram_bytes & !0x000f_ffff).saturating_sub(0x0018_0000);
+        pramin_zero_vram(pci, instmem_phys, EVO_INSTMEM_BYTES);
+
+        wr32(
+            pci,
+            REG_PDISP_DSI_INST_MEM0,
+            evo_inst_mem0_reg(instmem_phys, EvoAperture::VidMem),
+        );
+        let _ = rd32(pci, REG_PDISP_DSI_INST_MEM0);
+
+        // Clear any pending awaken/exception/supervisor interrupts and enable SV1/SV2/SV3 + awaken.
+        wr32(pci, 0x61008c, 0x0001_ffff);
+        wr32(pci, 0x61009c, 0x0001_ffff);
+        wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x0000_0307);
+        wr32(pci, REG_PDISP_DSI_RM_INTR_EN0_SV, 0x0000_0307);
+        wr32(pci, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN, 0x0001_ffff);
+
+        rt.instmem_phys = instmem_phys;
+    }
+}
+
+#[inline(always)]
 fn family_from_boot0(boot0: u32) -> ArchFamily {
     match (boot0 >> 20) & 0x1ff {
         0x110..=0x11f => ArchFamily::Maxwell1,
@@ -60,8 +515,8 @@ fn family_from_boot0(boot0: u32) -> ArchFamily {
     }
 }
 
-/// Initializes pre-GSP VBIOS DCB 4.x display topology from BAR0 PROM (`0x300000`) when display
-/// hardware is not fused off (`(opt_display_fuse & 1) == 0`).
+/// Initializes pre-GSP VBIOS DCB 4.x display topology, Maxwell BAR1 identity mapping, and EVO
+/// v02_05 Display Instance Memory when display hardware is not fused off.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock`, and `pci` is a live mapped PCI device token for `gpu_id`.
@@ -71,6 +526,8 @@ pub(crate) unsafe fn configure_pre_gsp_display(
     pci: *mut c_void,
     boot0: u32,
     opt_display_fuse: u32,
+    vram_bytes: u64,
+    bar1_size: u64,
 ) {
     unsafe {
         if pci.is_null() || (opt_display_fuse & 1) != 0 {
@@ -84,7 +541,9 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         let boot42_impl = (boot0 >> 20) & 0xf;
         let prof = DisplayProfile::for_chip(family, boot42_impl);
         let topo = &mut *ptr::addr_of_mut!(EVO_TOPOLOGY);
+        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
         topo.reset();
+        rt.reset();
         let ok = read_prom_dcb_board_info_into(&mut topo.board, |addr| {
             let mut val = 0u32;
             let _ = nv_rs_pci_read32(pci, addr, &mut val);
@@ -93,13 +552,22 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         if ok {
             topo.finalize_init(gpu_id, family, u32::from(prof.max_heads));
             EVO_PCI = pci;
+            // Maxwell1/Maxwell2 (0x110..=0x12f) use GMMU V1 BAR1 + EVO v02_04/v02_05 PDISP.
+            if (0x110..=0x12f).contains(&arch) {
+                setup_maxwell_bar1(pci, rt, vram_bytes, bar1_size);
+                init_evo_pdisp(pci, rt, vram_bytes);
+                if rt.instmem_phys != 0 {
+                    rt.active = true;
+                    rt.gpu_id = gpu_id;
+                }
+            }
         } else {
             EVO_PCI = ptr::null_mut();
         }
     }
 }
 
-/// Clears pre-GSP display state when `gpu_id` is removed or unregistered.
+/// Clears pre-GSP display state and tears down EVO channels & BAR1 binding on unload.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock`.
@@ -107,10 +575,541 @@ pub(crate) unsafe fn configure_pre_gsp_display(
 pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
     unsafe {
         let topo = &mut *ptr::addr_of_mut!(EVO_TOPOLOGY);
+        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
+        let pci = EVO_PCI;
+        if rt.active && rt.gpu_id == gpu_id && !pci.is_null() {
+            let mut h = 0u32;
+            while h < 4 {
+                quiesce_channel(pci, REG_PDISP_CHNCTL_BASE0 + h * 0x10, 1 + h, false, true);
+                quiesce_channel(pci, REG_PDISP_CHNCTL_CURS0 + h * 0x10, 0x11 + h, false, false);
+                h += 1;
+            }
+            quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true);
+            if rt.bar1_bound {
+                let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
+                wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
+            }
+            rt.reset();
+        }
         if topo.initialized && topo.gpu_id == gpu_id {
             topo.reset();
             EVO_PCI = ptr::null_mut();
         }
+    }
+}
+
+/// Returns true if EVO v02_05 hardware runtime is active for `gpu_id`.
+#[inline]
+pub(crate) unsafe fn is_active(gpu_id: u32) -> bool {
+    unsafe {
+        let rt = &*ptr::addr_of!(EVO_RUNTIME);
+        rt.active && rt.gpu_id == gpu_id && !EVO_PCI.is_null()
+    }
+}
+
+/// Returns true if EVO v02_05 hardware runtime is active for any GPU.
+#[inline]
+pub(crate) unsafe fn any_active() -> bool {
+    unsafe { (*ptr::addr_of!(EVO_RUNTIME)).active && !EVO_PCI.is_null() }
+}
+
+/// Registers a VRAM (`0x0040`/`0`) or DMA-coherent sysmem (`0x003e`) surface in EVO runtime.
+#[inline(never)]
+pub(crate) unsafe fn register_mem(
+    gpu_id: u32,
+    h_client: u32,
+    h_memory: u32,
+    h_class: u32,
+    phys_addr: u64,
+    size: u64,
+    pte_kind: u32,
+) -> Option<u32> {
+    unsafe {
+        if !is_active(gpu_id) {
+            return None;
+        }
+        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
+        let target = if h_class == 0x003e {
+            EvoAperture::SysCoh
+        } else {
+            EvoAperture::VidMem
+        };
+        match rt.register_mem(h_client, h_memory, phys_addr, size, target, pte_kind as u8) {
+            Ok(()) => Some(0),
+            Err(e) => Some(e),
+        }
+    }
+}
+
+/// Allocates an EVO ContextDMA descriptor in Display Instance Memory via PRAMIN.
+#[inline(never)]
+pub(crate) unsafe fn alloc_ctxdma(
+    gpu_id: u32,
+    h_client: u32,
+    h_ctxdma: u32,
+    h_memory: u32,
+    offset: u64,
+    limit: u64,
+) -> Option<u32> {
+    unsafe {
+        if !is_active(gpu_id) {
+            return None;
+        }
+        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
+        let pci = EVO_PCI;
+        match rt.alloc_ctxdma(h_client, h_ctxdma, h_memory, offset, limit) {
+            Ok((inst_off, desc)) => {
+                pramin_write_words(pci, rt.instmem_phys + inst_off, &desc);
+                Some(0)
+            }
+            Err(e) => Some(e),
+        }
+    }
+}
+
+/// Binds an EVO ContextDMA into the Display Instance Memory 512-entry hash table via PRAMIN.
+#[inline(never)]
+pub(crate) unsafe fn bind_ctxdma(
+    gpu_id: u32,
+    h_client: u32,
+    h_channel: u32,
+    h_ctxdma: u32,
+) -> Option<u32> {
+    unsafe {
+        if !is_active(gpu_id) {
+            return None;
+        }
+        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
+        let pci = EVO_PCI;
+        match rt.bind_ctxdma(h_client, h_channel, h_ctxdma, EVO_HW_CLIENT_ID) {
+            Ok((hash_off, entry)) => {
+                pramin_write_words(pci, rt.instmem_phys + hash_off, &entry);
+                Some(0)
+            }
+            Err(e) => Some(e),
+        }
+    }
+}
+
+/// Programs hardware `PBBASE`/`SUBDEV`/`CLIENT_ID`/`PUT`/`CHNCTL` when `Core` (`0x957d`),
+/// `Base` (`0x927c`), or `CursorImm` (`0x917a`) is allocated on an active EVO GPU.
+#[inline(never)]
+pub(crate) unsafe fn alloc_channel(
+    h_client: u32,
+    h_channel: u32,
+    ch_class: u32,
+    instance: u32,
+    h_pb_ctx: u32,
+) -> Option<u32> {
+    unsafe {
+        if !any_active() {
+            return None;
+        }
+        let info = evo_channel_info(ch_class, instance)?;
+        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
+        let pci = EVO_PCI;
+
+        // First disable channel cleanly using TRASH_AND_ABORT if not already DEALLOC (0).
+        if ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) != 0 {
+            quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma);
+        }
+
+        if info.is_dma {
+            let Some(ctx) = rt.find_ctxdma(h_client, h_pb_ctx) else {
+                return Some(0x1f); // NV_ERR_INVALID_ARGUMENT
+            };
+            let stride = info.chn_num * 0x10;
+            wr32(
+                pci,
+                REG_PDISP_PBBASE_CORE + stride,
+                evo_pbbase_reg(ctx.phys_base, ctx.target),
+            );
+            wr32(pci, REG_PDISP_SUBDEV_CORE + stride, 0x8001_0000);
+            wr32(pci, REG_PDISP_CLIENT_ID_CORE + stride, EVO_HW_CLIENT_ID);
+            // `_nv023124rm` enables PUTPTR_WRITE (0x10) before resetting PUT = 0 so hardware
+            // latches the initial PUT register before ALLOC/CONN transition.
+            wr32(pci, info.chnctl_reg, 0x0000_0010);
+            wr32(pci, REG_PDISP_USER_BASE + info.chn_num * 0x1000, 0);
+            // Enable ALLOC(0x1) | CONN(0x2) | PUTPTR_WRITE(0x10) (+ FCODEINIT 0x0100_0000 on Core).
+            let ctl = if info.is_core { 0x0100_0013 } else { 0x0000_0013 };
+            wr32(pci, info.chnctl_reg, ctl);
+            let mut tries = 0u32;
+            while tries < 2000 {
+                let st = (rd32(pci, info.chnctl_reg) >> 16) & 0x1f;
+                if info.is_core {
+                    // Wait for IDLE (0x0a), WRTIDLE (0x0b), EMPTY (0x0c), or FLUSHED (0x0d) — NOT BUSY (0x0e).
+                    if (0x0a..=0x0d).contains(&st) {
+                        break;
+                    }
+                } else if st == 0x05 {
+                    break;
+                }
+                delay_us(20);
+                tries += 1;
+            }
+        } else {
+            // CursorImm PIO channel (`0x917a`): ALLOC(1) | CONN(4) = 0x5.
+            wr32(pci, info.chnctl_reg, 0x0000_0005);
+            let mut tries = 0u32;
+            while tries < 1000 {
+                if (rd32(pci, info.chnctl_reg) & 0x80) != 0 {
+                    break;
+                }
+                delay_us(10);
+                tries += 1;
+            }
+        }
+
+        match rt.record_channel(h_client, h_channel, ch_class, instance, info) {
+            Ok(()) => Some(0),
+            Err(e) => Some(e),
+        }
+    }
+}
+
+/// Cleans up EVO hardware channel / hash slots on RM `Free`.
+#[inline(never)]
+pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) {
+    unsafe {
+        if !any_active() {
+            return;
+        }
+        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
+        let pci = EVO_PCI;
+        let mut cleared = [0u64; 16];
+        let (freed_ch, count) = rt.free_object(h_client, h_object, &mut cleared);
+        let zero = [0u32; 2];
+        let mut i = 0usize;
+        while i < count {
+            pramin_write_words(pci, rt.instmem_phys + cleared[i], &zero);
+            i += 1;
+        }
+        if let Some(ch) = freed_ch {
+            quiesce_channel(pci, ch.chnctl_reg, ch.chn_num, ch.chn_num == 0, ch.is_dma);
+        }
+    }
+}
+
+/// Cleans up all EVO handles and channels owned by `h_client` when the RM client closes.
+#[inline(never)]
+pub(crate) unsafe fn free_client(h_client: u32) {
+    unsafe {
+        if !any_active() || h_client == 0 {
+            return;
+        }
+        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
+        let pci = EVO_PCI;
+        let mut i = 0;
+        while i < rt.channels.len() {
+            if rt.channels[i].in_use && rt.channels[i].h_client == h_client {
+                quiesce_channel(
+                    pci,
+                    rt.channels[i].chnctl_reg,
+                    rt.channels[i].chn_num,
+                    rt.channels[i].chn_num == 0,
+                    rt.channels[i].is_dma,
+                );
+                rt.channels[i].in_use = false;
+            }
+            i += 1;
+        }
+        let zero = [0u32; 2];
+        i = 0;
+        while i < rt.ctxdmas.len() {
+            if rt.ctxdmas[i].in_use && rt.ctxdmas[i].h_client == h_client {
+                let h_ctx = rt.ctxdmas[i].h_ctxdma;
+                rt.ctxdmas[i].in_use = false;
+                let mut b = 0;
+                while b < rt.hash_slots.len() {
+                    if rt.hash_slots[b] != 0 && (rt.hash_slots[b] as u32) == h_ctx {
+                        rt.hash_slots[b] = 0;
+                        pramin_write_words(pci, rt.instmem_phys + (b as u64) * 8, &zero);
+                    }
+                    b += 1;
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < rt.mems.len() {
+            if rt.mems[i].in_use && rt.mems[i].h_client == h_client {
+                rt.mems[i].in_use = false;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Programs Maxwell GM200 VPLL for `head` (`0..4`) to `pclk_khz` if not already locked there.
+#[inline(never)]
+unsafe fn program_vpll(pci: *mut c_void, head: u32, pclk_khz: u32) {
+    unsafe {
+        let base = head * 0x800;
+        let cfg_reg = REG_PDISP_VPLL0_CFG + base;
+        let coeff_reg = REG_PDISP_VPLL0_COEFF + base;
+        let ssd0_reg = REG_PDISP_VPLL0_SSD0 + base;
+        let rem_vpll = REG_PDISP_CLK_REM_VPLL0 + base;
+
+        // Enable PDISP head VPLL clock (`0x612200`) BEFORE programming & locking VPLL0,
+        // keeping bit 1 (`0x0200_0002`) asserted so VPLL0 locks cleanly before SV2 resumes.
+        if rd32(pci, rem_vpll) != 0x0080_0040 {
+            wr32(pci, rem_vpll, 0x0080_0040);
+            delay_us(20);
+        }
+
+        let target = EvoVpllCoeffs::compute(pclk_khz);
+        let cur_cfg = rd32(pci, cfg_reg);
+        let cur_coeff = rd32(pci, coeff_reg);
+        let cur_ssd0 = rd32(pci, ssd0_reg);
+
+        if (cur_cfg & 0x0002_0000) == 0
+            || cur_coeff != target.coeff_reg()
+            || cur_ssd0 != target.ssd0_reg()
+        {
+            let cfg2_reg = REG_PDISP_VPLL0_CFG + base + 0x0c; // 0x61414c VPLL_CFG2
+            let mut cfg = cur_cfg & !0x0001_0001; // clear SYNC_MODE & bit0 during re-lock
+            cfg |= 0x0200_0002; // EN_LCKDET | power on
+            wr32(pci, cfg_reg, cfg);
+            delay_us(20);
+            wr32(pci, coeff_reg, target.coeff_reg());
+            wr32(pci, ssd0_reg, target.ssd0_reg());
+            // Match live GM200 `0x614148 = 0xf000_0000` and `0x61414c = 0x0000_0100` (SDM_EN=1, SSC_EN=0).
+            wr32(pci, cfg_reg + 0x08, 0xf000_0000);
+            wr32(pci, cfg2_reg, 0x0000_0100);
+            // Enable VPLL + SYNC_MODE (`0x0201_0003`); on hot mode changes (where hardware
+            // already ungated `0x61412c`), poll briefly for LOCK (bit 17 -> `0x0203_0003`).
+            // On cold modeset after reset, hardware ungates `0x61412c` on SV2 resume.
+            wr32(pci, cfg_reg, cfg | 0x0001_0001);
+            if (rd32(pci, 0x61412c + base) & 0x100) != 0 {
+                let mut tries = 0u32;
+                while tries < 200 {
+                    if (rd32(pci, cfg_reg) & 0x0002_0000) != 0 {
+                        break;
+                    }
+                    delay_us(10);
+                    tries += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Programs Maxwell GM200 SOR `sor` (`0..4`) single-link TMDS clock, PLL, power, and lane seq.
+#[inline(never)]
+unsafe fn program_sor_tmds(pci: *mut c_void, sor: u32, pclk_khz: u32) {
+    unsafe {
+        let base = sor * 0x800;
+        let rem_sor = REG_PDISP_CLK_REM_SOR0 + base;
+        let pwr_reg = REG_PDISP_SOR0_PWR + base;
+        let pll0_reg = REG_PDISP_SOR0_PLL0 + base;
+        let pll1_reg = REG_PDISP_SOR0_PLL1 + base;
+        let pll2_reg = REG_PDISP_SOR0_PLL2 + base;
+        let pll3_reg = REG_PDISP_SOR0_PLL3 + base;
+        let lane_seq = REG_PDISP_SOR0_LANE_SEQ_CTL + base;
+
+        // GM200 TMDS SOR OnInt2 drive current, pre-emphasis, pad power-on, and analog PLL
+        // (`0x61c00c..0x61c018`, verified against GM200 VBIOS IED OnInt2 and `_nv056929rm`/`_nv025760rm`).
+        let dc = if pclk_khz > 65_000 { 0x35u32 } else { 0x34u32 };
+        let dc4 = dc | (dc << 8) | (dc << 16) | (dc << 24);
+        wr32(pci, 0x61c118 + base, dc4);
+        wr32(pci, 0x61c11c + base, dc);
+        wr32(pci, 0x61c198 + base, dc4);
+        wr32(pci, 0x61c19c + base, dc);
+        wr32(pci, 0x61c120 + base, 0);
+        wr32(pci, 0x61c1a0 + base, 0);
+
+        let pad_ctl = 0x61c138 + base;
+        wr32(pci, pad_ctl, (rd32(pci, pad_ctl) & 0xffff_f00c) | 0x0000_0222);
+
+        // Configure SOR TMDS analog PLL (`0x61c00c..0x61c018`).
+        wr32(pci, pll0_reg, 0x0100_0000);
+        wr32(pci, pll1_reg, 0x0000_0d00);
+        wr32(pci, pll2_reg, 0x0002_0000);
+        wr32(pci, pll3_reg, 0x0024_5af8);
+        delay_us(50);
+        wr32(pci, pad_ctl, 0x3800_0220);
+
+        // Enable SOR TMDS clock (`0x612300`): `BYPASS_NONE` (`bits[17:16]=0`, `_nv022680rm`) +
+        // `FEEDBACK_DIV=10` (TMDS, `_nv057153rm`) + normal clock enable (`0x40`, dual-link > 165 MHz sets bit 25).
+        let rem_val = if pclk_khz > 165_000 {
+            0x02a8_0040
+        } else {
+            0x00a8_0040
+        };
+        wr32(pci, rem_sor, rem_val);
+        // `NV_PDISP_CLK_REM_LINK_CTRL(link)` (`0x612308 + link * 0x80`, `_nv024560rm`):
+        // each SOR owns two links (`sor * 2` and `sor * 2 + 1`, stride `0x100` per SOR).
+        let link0 = 0x612308 + sor * 0x100;
+        let link1 = 0x612388 + sor * 0x100;
+        wr32(pci, link0, (rd32(pci, link0) & 0xffff_f0ff) | 0x0000_0800);
+        wr32(pci, link1, (rd32(pci, link1) & 0xffff_f0ff) | 0x0000_0800);
+        delay_us(100);
+
+        // Wait for SOR sequencer idle (`NV_PDISP_SOR_SEQ_CTL` `0x61c030` bit 28 == 0, `_nv057213rm`).
+        let seq_ctl = 0x61c030 + base;
+        let mut tries = 0u32;
+        while tries < 1000 {
+            if (rd32(pci, seq_ctl) & 0x1000_0000) == 0 {
+                break;
+            }
+            delay_us(10);
+            tries += 1;
+        }
+
+        // Program SOR power sequencer microcode (`0x61c040..0x61c07c` + `0x61c030`, GM200 VBIOS IED + `_nv057056rm`).
+        const SEQ_INST: [u32; 16] = [
+            0x1f0b_0000, 0x060a_0000, 0x0608_0000, 0x0604_2000,
+            0x0000_8000, 0x0000_8000, 0x0000_8000, 0x0000_8000,
+            0x0000_2000, 0x1f00_2000, 0x1f0c_0000, 0x1f0a_0000,
+            0x1f0b_8000, 0x1f0b_8000, 0x1f0b_8000, 0x1f0b_8000,
+        ];
+        let mut s = 0usize;
+        while s < SEQ_INST.len() {
+            wr32(pci, 0x61c040 + base + (s as u32) * 4, SEQ_INST[s]);
+            s += 1;
+        }
+        let cur_seq = rd32(pci, seq_ctl);
+        wr32(pci, seq_ctl, (cur_seq & 0xbfff_000f) | 0x0000_8800);
+
+        wr32(pci, 0x61c130 + base, (rd32(pci, 0x61c130 + base) & 0xffbf_f0ff) | 0x0040_0600);
+        wr32(pci, 0x61c1b0 + base, (rd32(pci, 0x61c1b0 + base) & 0xffbf_f0ff) | 0x0040_0600);
+        wr32(pci, 0x61c5bc + base, (rd32(pci, 0x61c5bc + base) & 0x0000_ffff) | 0x0214_0000);
+
+        // Power up SOR normal state (`0x8000_0001` = TRIGGER | MODE=NORMAL | NORMAL_STATE=PU,
+        // per `_nv024851rm` `0x3b7316` — must clear bit 28 `MODE=SAFE` and bits 17:16 `SAFE_STATE`).
+        let cur_pwr = rd32(pci, pwr_reg);
+        if (cur_pwr & 0x1003_0003) != 0x0000_0001 {
+            wr32(pci, pwr_reg, 0x8000_0001);
+            tries = 0;
+            while tries < 1000 {
+                if (rd32(pci, pwr_reg) & 0x8000_0000) == 0
+                    && (rd32(pci, seq_ctl) & 0x1000_0000) == 0
+                {
+                    break;
+                }
+                delay_us(10);
+                tries += 1;
+            }
+        }
+
+        // Ensure TMDS lanes are powered up (`POWER_STATE_UP` = bit 14 clear, matching live 0x0004_1eb0).
+        let cur_lane = rd32(pci, lane_seq);
+        if cur_lane == 0 || (cur_lane & 0x0000_4000) != 0 {
+            let target_lane = if cur_lane == 0 {
+                0x8004_1eb0
+            } else {
+                (cur_lane & !0x0000_4000) | 0x8000_0000
+            };
+            wr32(pci, lane_seq, target_lane);
+            tries = 0;
+            while tries < 1000 {
+                if (rd32(pci, lane_seq) & 0x8000_0000) == 0 {
+                    break;
+                }
+                delay_us(10);
+                tries += 1;
+            }
+        }
+    }
+}
+
+/// Resumes EVO supervisor state machine via `NV_PDISP_DSI_SUPERVISOR_HEAD(0..3)` +
+/// `NV_PDISP_DSI_SUPERVISOR_MAIN` (`0x6101d0`, `_nv022940rm`).
+#[inline(never)]
+unsafe fn resume_supervisor(pci: *mut c_void) {
+    unsafe {
+        let mut h = 0u32;
+        while h < 4 {
+            wr32(pci, REG_PDISP_DSI_SUPERVISOR_HEAD0 + h * 0x800, 0);
+            h += 1;
+        }
+        wr32(pci, REG_PDISP_DSI_SUPERVISOR_MAIN, 0x8000_0000);
+        let mut tries = 0u32;
+        while tries < 2000 {
+            if (rd32(pci, REG_PDISP_DSI_SUPERVISOR_MAIN) & 0x8000_0000) == 0 {
+                break;
+            }
+            delay_us(10);
+            tries += 1;
+        }
+    }
+}
+
+/// Synchronously pumps EVO v02_05 Supervisor interrupts SV1 -> SV2 -> SV3 after a Core `UPDATE`.
+/// Returns `0` on completion, or `-110` (`-ETIMEDOUT`) if Core never drained.
+#[inline(never)]
+pub(crate) unsafe fn service_supervisor(
+    gpu_id: u32,
+    head: u32,
+    sor: u32,
+    pclk_khz: u32,
+    enable: bool,
+) -> i32 {
+    unsafe {
+        if !is_active(gpu_id) || head >= 4 || sor >= 4 {
+            return -19;
+        }
+        let pci = EVO_PCI;
+        let mut sv_seen = 0u32;
+        let mut iter = 0u32;
+        while iter < 10000 {
+            let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
+            if (sv & 0x1) != 0 {
+                // SV1: pre-modeset preparation
+                sv_seen |= 0x1;
+                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x1);
+                resume_supervisor(pci);
+            } else if (sv & 0x2) != 0 {
+                // SV2: program VPLL & SOR TMDS clocks/pads
+                sv_seen |= 0x2;
+                if enable && pclk_khz > 0 {
+                    program_vpll(pci, head, pclk_khz);
+                    program_sor_tmds(pci, sor, pclk_khz);
+                }
+                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2);
+                resume_supervisor(pci);
+            } else if (sv & 0x4) != 0 {
+                // SV3: post-modeset completion — OnInt3 clear + ensure SOR power/lanes are up.
+                sv_seen |= 0x4;
+                if enable && pclk_khz > 0 {
+                    let sbase = sor * 0x800;
+                    let hbase = head * 0x800;
+                    wr32(pci, 0x61c10c + sbase, rd32(pci, 0x61c10c + sbase) & !1u32);
+                    wr32(pci, 0x616600 + hbase, rd32(pci, 0x616600 + hbase) & !1u32);
+                }
+                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x4);
+                resume_supervisor(pci);
+            } else {
+                // Check if Core channel has drained (GET == PUT) and no SV pending.
+                // Once SV1 or SV2 has fired, always wait for SV3 (bit 2) before returning
+                // so the supervisor state machine never stays halted at SV3.
+                let put = rd32(pci, REG_PDISP_USER_BASE);
+                let get = rd32(pci, REG_PDISP_USER_BASE + 4);
+                if put == get && ((sv_seen & 0x4) != 0 || (sv_seen == 0 && iter >= 200)) {
+                    return 0;
+                }
+                if (rd32(pci, 0x61009c) & 0x1) != 0 {
+                    break;
+                }
+                delay_us(50);
+            }
+            iter += 1;
+        }
+        let put = rd32(pci, REG_PDISP_USER_BASE);
+        let get = rd32(pci, REG_PDISP_USER_BASE + 4);
+        if put == get && (sv_seen & 0x4) != 0 { 0 } else { -110 }
+    }
+}
+
+/// Reads `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`): bits `[31:16]` frame counter,
+/// bits `[15:0]` current scanline.
+#[inline(never)]
+pub(crate) unsafe fn read_rg_dpca(gpu_id: u32, head: u32) -> u32 {
+    unsafe {
+        if !is_active(gpu_id) || head >= 4 {
+            return 0;
+        }
+        rd32(EVO_PCI, REG_PDISP_RG0_DPCA + head * 0x800)
     }
 }
 

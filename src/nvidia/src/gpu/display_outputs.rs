@@ -45,6 +45,10 @@ impl DisplayOutput {
         self.entry.device_type()
     }
 
+    pub const fn is_crt(&self) -> bool {
+        matches!(self.entry.device_type(), Some(DcbDeviceType::Crt))
+    }
+
     pub const fn is_dp(&self) -> bool {
         matches!(self.entry.device_type(), Some(DcbDeviceType::Dp))
     }
@@ -275,6 +279,21 @@ impl BoardDisplayInfo {
         } else {
             (1u32 << count) - 1
         }
+    }
+
+    /// Bitmask of physical connector display IDs (`1 << i`), excluding virtual WFD writeback outputs.
+    pub fn physical_display_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut i = 0usize;
+        while i < self.outputs.output_count() && i < 32 {
+            if let Some(out) = self.outputs.get(i) {
+                if !out.is_wfd() {
+                    mask |= 1u32 << i;
+                }
+            }
+            i += 1;
+        }
+        mask
     }
 
     /// Bitmask of enumerated displays with a valid DDC/AUX port in DCB.

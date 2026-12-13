@@ -3885,6 +3885,18 @@ static void nv_rs_crtc_finish_recovery_locked(struct nv_rs_drm_crtc *nv_crtc,
 	nv_crtc->pending_event = NULL;
 }
 
+static void nv_rs_crtc_complete_failed_event_locked(
+	struct drm_crtc *crtc,
+	struct drm_pending_vblank_event *ev,
+	int err)
+{
+	if (!ev)
+		return;
+	if (ev->base.fence)
+		dma_fence_set_error(ev->base.fence, err ? err : -EIO);
+	drm_crtc_send_vblank_event(crtc, ev);
+}
+
 static void nv_rs_crtc_recovery_work(struct work_struct *work)
 {
 	struct nv_rs_drm_crtc *nv_crtc =
@@ -3902,8 +3914,8 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (!nv_crtc->recovery_active || !nv_dev->kms_dev || nv_dev->removing) {
 		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
-		if (ev)
-			drm_crtc_send_vblank_event(crtc, ev);
+		nv_rs_crtc_complete_failed_event_locked(
+			crtc, ev, nv_dev->removing ? -ENODEV : -ECANCELED);
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		if (drop_fb)
 			drm_framebuffer_put(drop_fb);
@@ -3944,8 +3956,7 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 		return;
 	}
 	nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
-	if (ev)
-		drm_crtc_send_vblank_event(crtc, ev);
+	nv_rs_crtc_complete_failed_event_locked(crtc, ev, rc ? rc : -EIO);
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	if (drop_fb)
 		drm_framebuffer_put(drop_fb);
@@ -3968,8 +3979,7 @@ static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *nv_crtc)
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
-	if (ev)
-		drm_crtc_send_vblank_event(crtc, ev);
+	nv_rs_crtc_complete_failed_event_locked(crtc, ev, -ECANCELED);
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	if (drop_fb)
 		drm_framebuffer_put(drop_fb);
@@ -4125,6 +4135,24 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			   nv_dev->caps.disp_class != 0U &&
 			   nv_dev->caps.disp_class < 0xc370U;
 
+	if (is_phys_evo) {
+		/* Stop any in-flight recovery retry before issuing the newer commit so
+		 * the worker can never program a stale framebuffer after this flush. */
+		struct drm_framebuffer *stale_fb = NULL;
+
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		nv_crtc->recovery_active = false;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		cancel_delayed_work_sync(&nv_crtc->recovery_work);
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		stale_fb = nv_crtc->recovery_fb;
+		nv_crtc->recovery_fb = NULL;
+		nv_crtc->recovery_attempts = 0U;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (stale_fb)
+			drm_framebuffer_put(stale_fb);
+	}
+
 	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
@@ -4244,8 +4272,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		old_pending = nv_crtc->pending_event;
 		old_fb = nv_crtc->recovery_fb;
-		if (old_pending)
-			drm_crtc_send_vblank_event(crtc, old_pending);
+		nv_rs_crtc_complete_failed_event_locked(crtc, old_pending, -ECANCELED);
 		nv_crtc->pending_event = crtc_state ? crtc_state->event : NULL;
 		if (crtc_state)
 			crtc_state->event = NULL;

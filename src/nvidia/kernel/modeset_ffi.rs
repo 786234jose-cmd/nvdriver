@@ -671,6 +671,14 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retry_retained_evo_pci_lease(gpu_id: u32) -> bool {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        crate::evo_display::retry_retained_pci_lease(gpu_id)
+    }
+}
+
 /// Handles `NV0073` (`DispCommon`) RM control commands directly when invoked via
 /// `nv_rs_modeset_op` (`RM_CONTROL` = `0x36`), returning `Some(status)` if handled.
 #[inline(never)]

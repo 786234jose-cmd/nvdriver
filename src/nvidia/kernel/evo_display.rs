@@ -38,7 +38,6 @@ unsafe extern "C" {
     fn nv_rs_pci_get(pci: *mut c_void) -> bool;
     fn nv_rs_pci_put(pci: *mut c_void);
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_retain_removed_dma(pci: *mut c_void);
 }
 
 static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
@@ -765,6 +764,75 @@ unsafe fn quiesce_all_evo_channels(pci: *mut c_void) -> bool {
     }
 }
 
+#[inline(never)]
+unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
+    unsafe {
+        let pci = slot.pci;
+        let needs_hw_quiesce = slot.rt.active || slot.rt.has_any_channel() || slot.rt.bar1_bound;
+        let mut all_quiesced = true;
+        if needs_hw_quiesce && !pci.is_null() {
+            if nv_rs_pci_is_removed(pci) {
+                all_quiesced = false;
+            } else {
+                if (slot.rt.active || slot.rt.has_any_channel()) && !quiesce_all_evo_channels(pci) {
+                    all_quiesced = false;
+                }
+                if all_quiesced && slot.rt.bar1_bound {
+                    slot.bar1_identity_bytes = 0;
+                    if !unbind_maxwell_bar1_checked(pci) {
+                        all_quiesced = false;
+                    }
+                }
+            }
+            if all_quiesced {
+                slot.rt.reset();
+            } else {
+                // Keep unconfirmed channel / BAR1 ownership quarantined so teardown can retry
+                // without releasing hardware state. Once PCI removal marks the adapter removed,
+                // release the dead PCI lease so BAR0 is freed before the next probe while
+                // keeping channel/BAR1 quarantine attached to `owner_gpu_id`.
+                slot.rt.active = false;
+                if nv_rs_pci_is_removed(pci) {
+                    slot.pci = ptr::null_mut();
+                    nv_rs_pci_put(pci);
+                }
+                return;
+            }
+        }
+        clear_evo_disp_objects(gpu_id);
+        if slot.topo.initialized && slot.topo.gpu_id == gpu_id {
+            slot.topo.reset();
+        }
+        slot.rt.reset();
+        slot.owner_gpu_id = None;
+        slot.bar1_attempted = false;
+        slot.bar1_identity_bytes = 0;
+        slot.pci = ptr::null_mut();
+        if !pci.is_null() {
+            nv_rs_pci_put(pci);
+        }
+    }
+}
+
+/// Retries teardown of any retained EVO PCI lease for `gpu_id` during PCI removal DMA
+/// retirement (`nv_rs_gpu_pm_retry_dma_leases`). Returns `true` when no PCI lease remains held.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`.
+#[inline(never)]
+pub(crate) unsafe fn retry_retained_pci_lease(gpu_id: u32) -> bool {
+    unsafe {
+        let Some(slot) = slot_for_gpu_mut(gpu_id) else {
+            return true;
+        };
+        if slot.rt.active || slot.pci.is_null() {
+            return true;
+        }
+        unregister_slot(slot, gpu_id);
+        slot.pci.is_null()
+    }
+}
+
 /// Initializes pre-GSP VBIOS DCB 4.x display topology, Maxwell BAR1 identity mapping, and EVO
 /// v02_05 Display Instance Memory when display hardware is not fused off.
 ///
@@ -795,22 +863,25 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         };
         // If this slot holds retained teardown state from an earlier bind, retire any
         // removed old PCI lease without issuing MMIO through it, and quiesce channels
-        // through the live PCI token before reconfiguring.
+        // through the live PCI token before reconfiguring. Use `unregister_slot(slot, ...)`
+        // so we never create an aliasing `&mut EvoGpuSlot`.
         if slot.owner_gpu_id == Some(gpu_id) {
             let old_pci = slot.pci;
             if !old_pci.is_null() && old_pci != pci {
                 if nv_rs_pci_is_removed(old_pci) {
-                    nv_rs_pci_retain_removed_dma(old_pci);
-                    nv_rs_pci_put(old_pci);
                     slot.pci = ptr::null_mut();
+                    nv_rs_pci_put(old_pci);
                 } else {
-                    unregister_pre_gsp_display(gpu_id);
+                    unregister_slot(slot, gpu_id);
                     if slot.owner_gpu_id.is_some() {
                         return;
                     }
                 }
-            } else if !old_pci.is_null() && !slot.rt.active && (slot.rt.has_any_channel() || slot.rt.bar1_bound) {
-                unregister_pre_gsp_display(gpu_id);
+            } else if !old_pci.is_null()
+                && !slot.rt.active
+                && (slot.rt.has_any_channel() || slot.rt.bar1_bound)
+            {
+                unregister_slot(slot, gpu_id);
                 if slot.owner_gpu_id.is_some() {
                     return;
                 }
@@ -820,8 +891,11 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 if slot.rt.has_any_channel() && !quiesce_all_evo_channels(pci) {
                     ok_quiesce = false;
                 }
-                if ok_quiesce && slot.rt.bar1_bound && !unbind_maxwell_bar1_checked(pci) {
-                    ok_quiesce = false;
+                if ok_quiesce && slot.rt.bar1_bound {
+                    slot.bar1_identity_bytes = 0;
+                    if !unbind_maxwell_bar1_checked(pci) {
+                        ok_quiesce = false;
+                    }
                 }
                 if !ok_quiesce {
                     return;
@@ -834,13 +908,17 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 slot.bar1_identity_bytes = 0;
             }
         }
-        if !nv_rs_pci_get(pci) {
-            return;
+        // Reuse the existing owned PCI lease on same-token resume rather than leaking a
+        // second reference count increment on `pci`.
+        if slot.pci != pci {
+            if !nv_rs_pci_get(pci) {
+                return;
+            }
+            slot.pci = pci;
         }
         slot.topo.reset();
         slot.rt.reset();
         slot.owner_gpu_id = Some(gpu_id);
-        slot.pci = pci;
         slot.bar1_attempted = false;
         slot.bar1_identity_bytes = 0;
         let ok = read_prom_dcb_board_info_into(&mut slot.topo.board, |addr| {
@@ -865,13 +943,13 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                     slot.rt.active = true;
                     slot.rt.gpu_id = gpu_id;
                 } else if slot.rt.bar1_bound {
-                    // Release BAR1 immediately when PDISP init fails; if unbind cannot be
+                    // Stop advertising BAR1 before starting unbind; if unbind cannot be
                     // confirmed, retain `bar1_bound` and `owner_gpu_id` for unregister retry.
+                    slot.bar1_identity_bytes = 0;
                     if unbind_maxwell_bar1_checked(pci) {
                         slot.rt.bar1_bound = false;
                         slot.rt.bar1_inst_phys = 0;
                         slot.rt.bar1_pdb_phys = 0;
-                        slot.bar1_identity_bytes = 0;
                     }
                 }
             }
@@ -901,48 +979,7 @@ pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
             clear_evo_disp_objects(gpu_id);
             return;
         };
-        let pci = slot.pci;
-        let needs_hw_quiesce = slot.rt.active || slot.rt.has_any_channel() || slot.rt.bar1_bound;
-        let mut all_quiesced = true;
-        if needs_hw_quiesce && !pci.is_null() {
-            if nv_rs_pci_is_removed(pci) {
-                all_quiesced = false;
-            } else {
-                if (slot.rt.active || slot.rt.has_any_channel()) && !quiesce_all_evo_channels(pci) {
-                    all_quiesced = false;
-                }
-                if all_quiesced && slot.rt.bar1_bound && !unbind_maxwell_bar1_checked(pci) {
-                    all_quiesced = false;
-                }
-            }
-            if all_quiesced {
-                slot.rt.reset();
-            } else {
-                // Keep unconfirmed channel / BAR1 ownership quarantined so teardown can retry
-                // without releasing hardware state. If the PCI adapter is already removed,
-                // retain removed DMA and drop the dead PCI lease so rebind can adopt a fresh
-                // lease without touching the removed adapter.
-                slot.rt.active = false;
-                if nv_rs_pci_is_removed(pci) {
-                    nv_rs_pci_retain_removed_dma(pci);
-                    slot.pci = ptr::null_mut();
-                    nv_rs_pci_put(pci);
-                }
-                return;
-            }
-        }
-        clear_evo_disp_objects(gpu_id);
-        if slot.topo.initialized && slot.topo.gpu_id == gpu_id {
-            slot.topo.reset();
-        }
-        slot.rt.reset();
-        slot.owner_gpu_id = None;
-        slot.bar1_attempted = false;
-        slot.bar1_identity_bytes = 0;
-        slot.pci = ptr::null_mut();
-        if !pci.is_null() {
-            nv_rs_pci_put(pci);
-        }
+        unregister_slot(slot, gpu_id);
     }
 }
 
@@ -1461,7 +1498,7 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
 
 /// Programs Maxwell GM200 VPLL for `head` (`0..4`) to `target` coefficients if not already locked.
 #[inline(never)]
-unsafe fn program_vpll(pci: *mut c_void, head: u32, target: EvoVpllCoeffs) {
+unsafe fn program_vpll(pci: *mut c_void, head: u32, target: EvoVpllCoeffs) -> Result<(), i32> {
     unsafe {
         let base = head * 0x800;
         let cfg_reg = REG_PDISP_VPLL0_CFG + base;
@@ -1471,14 +1508,21 @@ unsafe fn program_vpll(pci: *mut c_void, head: u32, target: EvoVpllCoeffs) {
 
         // Enable PDISP head VPLL clock (`0x612200`) BEFORE programming & locking VPLL0,
         // keeping bit 1 (`0x0200_0002`) asserted so VPLL0 locks cleanly before SV2 resumes.
-        if rd32(pci, rem_vpll) != 0x0080_0040 {
-            wr32(pci, rem_vpll, 0x0080_0040);
+        let cur_rem = rd32_checked(pci, rem_vpll).map_err(|_| -5)?;
+        if cur_rem == u32::MAX {
+            return Err(-5);
+        }
+        if cur_rem != 0x0080_0040 {
+            wr32_checked(pci, rem_vpll, 0x0080_0040).map_err(|_| -5)?;
             delay_us(20);
         }
 
-        let cur_cfg = rd32(pci, cfg_reg);
-        let cur_coeff = rd32(pci, coeff_reg);
-        let cur_ssd0 = rd32(pci, ssd0_reg);
+        let cur_cfg = rd32_checked(pci, cfg_reg).map_err(|_| -5)?;
+        let cur_coeff = rd32_checked(pci, coeff_reg).map_err(|_| -5)?;
+        let cur_ssd0 = rd32_checked(pci, ssd0_reg).map_err(|_| -5)?;
+        if cur_cfg == u32::MAX || cur_coeff == u32::MAX || cur_ssd0 == u32::MAX {
+            return Err(-5);
+        }
 
         if (cur_cfg & 0x0002_0000) == 0
             || cur_coeff != target.coeff_reg()
@@ -1487,28 +1531,42 @@ unsafe fn program_vpll(pci: *mut c_void, head: u32, target: EvoVpllCoeffs) {
             let cfg2_reg = REG_PDISP_VPLL0_CFG + base + 0x0c; // 0x61414c VPLL_CFG2
             let mut cfg = cur_cfg & !0x0001_0001; // clear SYNC_MODE & bit0 during re-lock
             cfg |= 0x0200_0002; // EN_LCKDET | power on
-            wr32(pci, cfg_reg, cfg);
+            wr32_checked(pci, cfg_reg, cfg).map_err(|_| -5)?;
             delay_us(20);
-            wr32(pci, coeff_reg, target.coeff_reg());
-            wr32(pci, ssd0_reg, target.ssd0_reg());
+            wr32_checked(pci, coeff_reg, target.coeff_reg()).map_err(|_| -5)?;
+            wr32_checked(pci, ssd0_reg, target.ssd0_reg()).map_err(|_| -5)?;
             // Match live GM200 `0x614148 = 0xf000_0000` and `0x61414c = 0x0000_0100` (SDM_EN=1, SSC_EN=0).
-            wr32(pci, cfg_reg + 0x08, 0xf000_0000);
-            wr32(pci, cfg2_reg, 0x0000_0100);
+            wr32_checked(pci, cfg_reg + 0x08, 0xf000_0000).map_err(|_| -5)?;
+            wr32_checked(pci, cfg2_reg, 0x0000_0100).map_err(|_| -5)?;
             // Enable VPLL + SYNC_MODE (`0x0201_0003`); on hot mode changes (where hardware
-            // already ungated `0x61412c`), poll briefly for LOCK (bit 17 -> `0x0203_0003`).
+            // already ungated `0x61412c`), verify LOCK (bit 17 -> `0x0203_0003`).
             // On cold modeset after reset, hardware ungates `0x61412c` on SV2 resume.
-            wr32(pci, cfg_reg, cfg | 0x0001_0001);
-            if (rd32(pci, 0x61412c + base) & 0x100) != 0 {
+            wr32_checked(pci, cfg_reg, cfg | 0x0001_0001).map_err(|_| -5)?;
+            let gate = rd32_checked(pci, 0x61412c + base).map_err(|_| -5)?;
+            if gate == u32::MAX {
+                return Err(-5);
+            }
+            if (gate & 0x100) != 0 {
+                let mut locked = false;
                 let mut tries = 0u32;
                 while tries < 200 {
-                    if (rd32(pci, cfg_reg) & 0x0002_0000) != 0 {
+                    let v = rd32_checked(pci, cfg_reg).map_err(|_| -5)?;
+                    if v == u32::MAX {
+                        return Err(-5);
+                    }
+                    if (v & 0x0002_0000) != 0 {
+                        locked = true;
                         break;
                     }
                     delay_us(10);
                     tries += 1;
                 }
+                if !locked {
+                    return Err(-110);
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -1522,7 +1580,7 @@ unsafe fn program_sor_tmds(
     pad_macro: u32,
     sor_proto: u32,
     pclk_khz: u32,
-) {
+) -> Result<(), i32> {
     unsafe {
         let base = sor * 0x800;
         let rem_sor = REG_PDISP_CLK_REM_SOR0 + base;
@@ -1540,28 +1598,32 @@ unsafe fn program_sor_tmds(
         // (`0x61c00c..0x61c018`, verified against GM200 VBIOS IED OnInt2 and `_nv056929rm`/`_nv025760rm`).
         let dc = if pclk_khz > 65_000 { 0x35u32 } else { 0x34u32 };
         let dc4 = dc | (dc << 8) | (dc << 16) | (dc << 24);
-        wr32(pci, 0x61c118 + base, dc4);
-        wr32(pci, 0x61c11c + base, dc);
-        wr32(pci, 0x61c198 + base, dc4);
-        wr32(pci, 0x61c19c + base, dc);
-        wr32(pci, 0x61c120 + base, 0);
-        wr32(pci, 0x61c1a0 + base, 0);
+        wr32_checked(pci, 0x61c118 + base, dc4).map_err(|_| -5)?;
+        wr32_checked(pci, 0x61c11c + base, dc).map_err(|_| -5)?;
+        wr32_checked(pci, 0x61c198 + base, dc4).map_err(|_| -5)?;
+        wr32_checked(pci, 0x61c19c + base, dc).map_err(|_| -5)?;
+        wr32_checked(pci, 0x61c120 + base, 0).map_err(|_| -5)?;
+        wr32_checked(pci, 0x61c1a0 + base, 0).map_err(|_| -5)?;
 
         let pad_ctl = 0x61c138 + base;
-        wr32(pci, pad_ctl, (rd32(pci, pad_ctl) & 0xffff_f00c) | 0x0000_0222);
+        let cur_pad = rd32_checked(pci, pad_ctl).map_err(|_| -5)?;
+        if cur_pad == u32::MAX {
+            return Err(-5);
+        }
+        wr32_checked(pci, pad_ctl, (cur_pad & 0xffff_f00c) | 0x0000_0222).map_err(|_| -5)?;
 
         // Configure SOR TMDS analog PLL (`0x61c00c..0x61c018`).
-        wr32(pci, pll0_reg, 0x0100_0000);
-        wr32(pci, pll1_reg, 0x0000_0d00);
-        wr32(pci, pll2_reg, 0x0002_0000);
-        wr32(pci, pll3_reg, 0x0024_5af8);
+        wr32_checked(pci, pll0_reg, 0x0100_0000).map_err(|_| -5)?;
+        wr32_checked(pci, pll1_reg, 0x0000_0d00).map_err(|_| -5)?;
+        wr32_checked(pci, pll2_reg, 0x0002_0000).map_err(|_| -5)?;
+        wr32_checked(pci, pll3_reg, 0x0024_5af8).map_err(|_| -5)?;
         delay_us(50);
-        wr32(pci, pad_ctl, 0x3800_0220);
+        wr32_checked(pci, pad_ctl, 0x3800_0220).map_err(|_| -5)?;
 
         // Enable SOR TMDS clock (`0x612300`): `BYPASS_NONE` (`bits[17:16]=0`, `_nv022680rm`) +
         // `FEEDBACK_DIV=10` (TMDS, `_nv057153rm`) + normal clock enable (`0x40`, dual-link sets bit 25).
         let rem_val = if dual_link { 0x02a8_0040 } else { 0x00a8_0040 };
-        wr32(pci, rem_sor, rem_val);
+        wr32_checked(pci, rem_sor, rem_val).map_err(|_| -5)?;
         // `NV_PDISP_CLK_REM_LINK_CTRL(link)` (`0x612308 + link * 0x80`, `_nv024560rm`/`_nv024628rm`):
         // each pad macro owns two links (`pad_macro * 2` = sublink A, `pad_macro * 2 + 1` = sublink B).
         // Bits `[3:0]` program the GM200 SOR crossbar (`sor + 1`), bit 4 selects sublink (0=A, 1=B).
@@ -1570,38 +1632,66 @@ unsafe fn program_sor_tmds(
         let link1 = 0x612388 + macro_idx * 0x100;
         let mut cleared_l1 = false;
         if use_link_a {
-            let l0 = (rd32(pci, link0) & 0xffff_f0e0) | 0x0000_0800 | (sor + 1);
-            wr32(pci, link0, l0);
+            let cur_l0 = rd32_checked(pci, link0).map_err(|_| -5)?;
+            if cur_l0 == u32::MAX {
+                return Err(-5);
+            }
+            let l0 = (cur_l0 & 0xffff_f0e0) | 0x0000_0800 | (sor + 1);
+            wr32_checked(pci, link0, l0).map_err(|_| -5)?;
         }
         if use_link_b {
-            let l1 = (rd32(pci, link1) & 0xffff_f0e0) | 0x0000_0800 | (sor + 1) | 0x10;
-            wr32(pci, link1, l1);
+            let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
+            if cur_l1 == u32::MAX {
+                return Err(-5);
+            }
+            let l1 = (cur_l1 & 0xffff_f0e0) | 0x0000_0800 | (sor + 1) | 0x10;
+            wr32_checked(pci, link1, l1).map_err(|_| -5)?;
         } else if use_link_a {
             // Single-link A on this pad macro: clear sublink B crossbar route only if it
             // previously pointed at this SOR so another output on sublink B is not disturbed.
-            let cur_l1 = rd32(pci, link1);
+            let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
+            if cur_l1 == u32::MAX {
+                return Err(-5);
+            }
             if (cur_l1 & 0x0f) == (sor + 1) {
-                wr32(pci, link1, (cur_l1 & 0xffff_f0e0) | 0x0000_0800);
+                wr32_checked(pci, link1, (cur_l1 & 0xffff_f0e0) | 0x0000_0800).map_err(|_| -5)?;
                 cleared_l1 = true;
             }
         }
         delay_us(100);
         if use_link_a {
-            wr32(pci, link0, (rd32(pci, link0) & 0xffff_0fff) | 0x0000_4000);
+            let cur_l0 = rd32_checked(pci, link0).map_err(|_| -5)?;
+            if cur_l0 == u32::MAX {
+                return Err(-5);
+            }
+            wr32_checked(pci, link0, (cur_l0 & 0xffff_0fff) | 0x0000_4000).map_err(|_| -5)?;
         }
         if use_link_b || cleared_l1 {
-            wr32(pci, link1, (rd32(pci, link1) & 0xffff_0fff) | 0x0000_4000);
+            let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
+            if cur_l1 == u32::MAX {
+                return Err(-5);
+            }
+            wr32_checked(pci, link1, (cur_l1 & 0xffff_0fff) | 0x0000_4000).map_err(|_| -5)?;
         }
 
         // Wait for SOR sequencer idle (`NV_PDISP_SOR_SEQ_CTL` `0x61c030` bit 28 == 0, `_nv057213rm`).
         let seq_ctl = 0x61c030 + base;
+        let mut seq_idle = false;
         let mut tries = 0u32;
         while tries < 1000 {
-            if (rd32(pci, seq_ctl) & 0x1000_0000) == 0 {
+            let v = rd32_checked(pci, seq_ctl).map_err(|_| -5)?;
+            if v == u32::MAX {
+                return Err(-5);
+            }
+            if (v & 0x1000_0000) == 0 {
+                seq_idle = true;
                 break;
             }
             delay_us(10);
             tries += 1;
+        }
+        if !seq_idle {
+            return Err(-110);
         }
 
         // Program SOR power sequencer microcode (`0x61c040..0x61c07c` + `0x61c030`, GM200 VBIOS IED + `_nv057056rm`).
@@ -1613,51 +1703,84 @@ unsafe fn program_sor_tmds(
         ];
         let mut s = 0usize;
         while s < SEQ_INST.len() {
-            wr32(pci, 0x61c040 + base + (s as u32) * 4, SEQ_INST[s]);
+            wr32_checked(pci, 0x61c040 + base + (s as u32) * 4, SEQ_INST[s]).map_err(|_| -5)?;
             s += 1;
         }
-        let cur_seq = rd32(pci, seq_ctl);
-        wr32(pci, seq_ctl, (cur_seq & 0xbfff_000f) | 0x0000_8800);
+        let cur_seq = rd32_checked(pci, seq_ctl).map_err(|_| -5)?;
+        if cur_seq == u32::MAX {
+            return Err(-5);
+        }
+        wr32_checked(pci, seq_ctl, (cur_seq & 0xbfff_000f) | 0x0000_8800).map_err(|_| -5)?;
 
-        wr32(pci, 0x61c130 + base, (rd32(pci, 0x61c130 + base) & 0xffbf_f0ff) | 0x0040_0600);
-        wr32(pci, 0x61c1b0 + base, (rd32(pci, 0x61c1b0 + base) & 0xffbf_f0ff) | 0x0040_0600);
-        wr32(pci, 0x61c5bc + base, (rd32(pci, 0x61c5bc + base) & 0x0000_ffff) | 0x0214_0000);
+        let r130 = rd32_checked(pci, 0x61c130 + base).map_err(|_| -5)?;
+        let r1b0 = rd32_checked(pci, 0x61c1b0 + base).map_err(|_| -5)?;
+        let r5bc = rd32_checked(pci, 0x61c5bc + base).map_err(|_| -5)?;
+        if r130 == u32::MAX || r1b0 == u32::MAX || r5bc == u32::MAX {
+            return Err(-5);
+        }
+        wr32_checked(pci, 0x61c130 + base, (r130 & 0xffbf_f0ff) | 0x0040_0600).map_err(|_| -5)?;
+        wr32_checked(pci, 0x61c1b0 + base, (r1b0 & 0xffbf_f0ff) | 0x0040_0600).map_err(|_| -5)?;
+        wr32_checked(pci, 0x61c5bc + base, (r5bc & 0x0000_ffff) | 0x0214_0000).map_err(|_| -5)?;
 
         // Power up SOR normal state (`0x8000_0001` = TRIGGER | MODE=NORMAL | NORMAL_STATE=PU,
         // per `_nv024851rm` `0x3b7316` — must clear bit 28 `MODE=SAFE` and bits 17:16 `SAFE_STATE`).
-        let cur_pwr = rd32(pci, pwr_reg);
+        let cur_pwr = rd32_checked(pci, pwr_reg).map_err(|_| -5)?;
+        if cur_pwr == u32::MAX {
+            return Err(-5);
+        }
         if (cur_pwr & 0x1003_0003) != 0x0000_0001 {
-            wr32(pci, pwr_reg, 0x8000_0001);
+            wr32_checked(pci, pwr_reg, 0x8000_0001).map_err(|_| -5)?;
+            let mut pwr_done = false;
             tries = 0;
             while tries < 1000 {
-                if (rd32(pci, pwr_reg) & 0x8000_0000) == 0
-                    && (rd32(pci, seq_ctl) & 0x1000_0000) == 0
-                {
+                let p = rd32_checked(pci, pwr_reg).map_err(|_| -5)?;
+                let q = rd32_checked(pci, seq_ctl).map_err(|_| -5)?;
+                if p == u32::MAX || q == u32::MAX {
+                    return Err(-5);
+                }
+                if (p & 0x8000_0000) == 0 && (q & 0x1000_0000) == 0 {
+                    pwr_done = true;
                     break;
                 }
                 delay_us(10);
                 tries += 1;
             }
+            if !pwr_done {
+                return Err(-110);
+            }
         }
 
         // Ensure TMDS lanes are powered up (`POWER_STATE_UP` = bit 14 clear, matching live 0x0004_1eb0).
-        let cur_lane = rd32(pci, lane_seq);
+        let cur_lane = rd32_checked(pci, lane_seq).map_err(|_| -5)?;
+        if cur_lane == u32::MAX {
+            return Err(-5);
+        }
         if cur_lane == 0 || (cur_lane & 0x0000_4000) != 0 {
             let target_lane = if cur_lane == 0 {
                 0x8004_1eb0
             } else {
                 (cur_lane & !0x0000_4000) | 0x8000_0000
             };
-            wr32(pci, lane_seq, target_lane);
+            wr32_checked(pci, lane_seq, target_lane).map_err(|_| -5)?;
+            let mut lane_done = false;
             tries = 0;
             while tries < 1000 {
-                if (rd32(pci, lane_seq) & 0x8000_0000) == 0 {
+                let l = rd32_checked(pci, lane_seq).map_err(|_| -5)?;
+                if l == u32::MAX {
+                    return Err(-5);
+                }
+                if (l & 0x8000_0000) == 0 {
+                    lane_done = true;
                     break;
                 }
                 delay_us(10);
                 tries += 1;
             }
+            if !lane_done {
+                return Err(-110);
+            }
         }
+        Ok(())
     }
 }
 
@@ -1744,6 +1867,7 @@ pub(crate) unsafe fn service_supervisor(
         };
         let pci = slot.pci;
         let mut sv_seen = 0u32;
+        let mut sv2_err: Option<i32> = None;
         let mut iter = 0u32;
         let idle_iters = if enable_mode == 1 && pclk_khz > 0 {
             200
@@ -1765,11 +1889,15 @@ pub(crate) unsafe fn service_supervisor(
                 wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x1);
                 resume_supervisor(pci);
             } else if (sv & 0x2) != 0 {
-                // SV2: program VPLL & SOR TMDS clocks/pads
+                // SV2: program VPLL & SOR TMDS clocks/pads; record any timeout/MMIO error
+                // while still acknowledging & resuming SV2 so the supervisor never hangs.
                 sv_seen |= 0x2;
                 if let Some(vpll) = vpll_target {
-                    program_vpll(pci, head, vpll);
-                    program_sor_tmds(pci, sor, pad_macro, sor_proto, pclk_khz);
+                    if let Err(e) = program_vpll(pci, head, vpll)
+                        .and_then(|()| program_sor_tmds(pci, sor, pad_macro, sor_proto, pclk_khz))
+                    {
+                        sv2_err = Some(e);
+                    }
                 }
                 wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2);
                 resume_supervisor(pci);
@@ -1847,6 +1975,9 @@ pub(crate) unsafe fn service_supervisor(
             }
         }
         if rc == 0 {
+            if let Some(err) = sv2_err {
+                return err;
+            }
             if enable_mode == 1 {
                 slot.topo.set_head_active(
                     head,

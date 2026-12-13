@@ -37,12 +37,75 @@ unsafe extern "C" {
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
 }
 
-static mut EVO_TOPOLOGY: PreGspDisplayTopology = PreGspDisplayTopology::empty();
-static mut EVO_RUNTIME: EvoRuntimeState = EvoRuntimeState::empty();
-static mut EVO_PCI: *mut c_void = ptr::null_mut();
+static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
+    EvoGpuSlot::empty(),
+    EvoGpuSlot::empty(),
+    EvoGpuSlot::empty(),
+    EvoGpuSlot::empty(),
+];
 
+const MAX_EVO_GPUS: usize = 4;
 const EVO_HW_CLIENT_ID: u32 = 1;
 const MAX_BAR1_IDENTITY_BYTES: u64 = 256 * 1024 * 1024;
+const NV_ERR_GENERIC: u32 = 0xffff;
+
+struct EvoGpuSlot {
+    topo: PreGspDisplayTopology,
+    rt: EvoRuntimeState,
+    pci: *mut c_void,
+}
+
+impl EvoGpuSlot {
+    const fn empty() -> Self {
+        Self {
+            topo: PreGspDisplayTopology::empty(),
+            rt: EvoRuntimeState::empty(),
+            pci: ptr::null_mut(),
+        }
+    }
+
+    #[inline]
+    fn in_use(&self) -> bool {
+        self.topo.initialized || self.rt.active || !self.pci.is_null()
+    }
+}
+
+#[inline(never)]
+unsafe fn slot_for_gpu_mut(gpu_id: u32) -> Option<&'static mut EvoGpuSlot> {
+    unsafe {
+        let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
+        let mut i = 0usize;
+        while i < MAX_EVO_GPUS {
+            let s = &mut *base.add(i);
+            if (s.rt.active && s.rt.gpu_id == gpu_id)
+                || (s.topo.initialized && s.topo.gpu_id == gpu_id)
+            {
+                return Some(s);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+#[inline(never)]
+unsafe fn alloc_slot_for_gpu_mut(gpu_id: u32) -> Option<&'static mut EvoGpuSlot> {
+    unsafe {
+        if let Some(existing) = slot_for_gpu_mut(gpu_id) {
+            return Some(existing);
+        }
+        let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
+        let mut i = 0usize;
+        while i < MAX_EVO_GPUS {
+            let s = &mut *base.add(i);
+            if !s.in_use() {
+                return Some(s);
+            }
+            i += 1;
+        }
+        None
+    }
+}
 
 struct EvoPciBar0 {
     pci: *mut c_void,
@@ -84,35 +147,52 @@ unsafe fn wr32(pci: *mut c_void, off: u32, val: u32) {
 }
 
 #[inline(always)]
+unsafe fn wr32_checked(pci: *mut c_void, off: u32, val: u32) -> Result<(), u32> {
+    if unsafe { nv_rs_pci_write32(pci, u64::from(off), val) } == 0 {
+        Ok(())
+    } else {
+        Err(NV_ERR_GENERIC)
+    }
+}
+
+#[inline(always)]
 fn delay_us(us: u32) {
     let _ = crate::scheduling::LinuxScheduling.delay_us(us);
 }
 
 /// Writes `words` sequentially to VIDMEM physical address `vram_addr` via `NV_PRAMIN` (`0x700000`),
-/// saving and restoring `NV_PBUS_BAR0_WINDOW` (`0x1700`).
+/// saving and restoring `NV_PBUS_BAR0_WINDOW` (`0x1700`). Returns `Err` if any PCI MMIO write fails.
 #[inline(never)]
-unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) {
+unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) -> Result<(), u32> {
     unsafe {
         if words.is_empty() {
-            return;
+            return Ok(());
         }
         let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
         let mut cur_win = u32::MAX;
+        let mut result = Ok(());
         let mut i = 0usize;
         while i < words.len() {
             let addr = vram_addr + (i as u64) * 4;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                wr32(pci, REG_PBUS_BAR0_WINDOW, win);
+                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win) {
+                    result = Err(e);
+                    break;
+                }
                 let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
                 cur_win = win;
             }
             let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
-            wr32(pci, off, words[i]);
+            if let Err(e) = wr32_checked(pci, off, words[i]) {
+                result = Err(e);
+                break;
+            }
             i += 1;
         }
-        wr32(pci, REG_PBUS_BAR0_WINDOW, saved_win);
+        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win);
         let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        result.and(restore_res)
     }
 }
 
@@ -221,7 +301,9 @@ unsafe fn setup_maxwell_bar1(
 
         // Write V1 instance block (+0x200..+0x20c).
         let inst_words = v1_inst_block_words(pdb_phys, mapped);
-        pramin_write_words(pci, inst_phys + 0x200, &inst_words);
+        if pramin_write_words(pci, inst_phys + 0x200, &inst_words).is_err() {
+            return;
+        }
 
         // Bind BAR1 instance block and poll NV_PBUS_BIND_STATUS.
         wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_bind_vidmem(inst_phys));
@@ -540,29 +622,29 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         let family = family_from_boot0(boot0);
         let boot42_impl = (boot0 >> 20) & 0xf;
         let prof = DisplayProfile::for_chip(family, boot42_impl);
-        let topo = &mut *ptr::addr_of_mut!(EVO_TOPOLOGY);
-        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
-        topo.reset();
-        rt.reset();
-        let ok = read_prom_dcb_board_info_into(&mut topo.board, |addr| {
+        let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
+            return;
+        };
+        slot.topo.reset();
+        slot.rt.reset();
+        slot.pci = ptr::null_mut();
+        let ok = read_prom_dcb_board_info_into(&mut slot.topo.board, |addr| {
             let mut val = 0u32;
             let _ = nv_rs_pci_read32(pci, addr, &mut val);
             val
         });
         if ok {
-            topo.finalize_init(gpu_id, family, u32::from(prof.max_heads));
-            EVO_PCI = pci;
+            slot.topo.finalize_init(gpu_id, family, u32::from(prof.max_heads));
+            slot.pci = pci;
             // Maxwell1/Maxwell2 (0x110..=0x12f) use GMMU V1 BAR1 + EVO v02_04/v02_05 PDISP.
             if (0x110..=0x12f).contains(&arch) {
-                setup_maxwell_bar1(pci, rt, vram_bytes, bar1_size);
-                init_evo_pdisp(pci, rt, vram_bytes);
-                if rt.instmem_phys != 0 {
-                    rt.active = true;
-                    rt.gpu_id = gpu_id;
+                setup_maxwell_bar1(pci, &mut slot.rt, vram_bytes, bar1_size);
+                init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                if slot.rt.instmem_phys != 0 {
+                    slot.rt.active = true;
+                    slot.rt.gpu_id = gpu_id;
                 }
             }
-        } else {
-            EVO_PCI = ptr::null_mut();
         }
     }
 }
@@ -574,10 +656,11 @@ pub(crate) unsafe fn configure_pre_gsp_display(
 #[inline(never)]
 pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
     unsafe {
-        let topo = &mut *ptr::addr_of_mut!(EVO_TOPOLOGY);
-        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
-        let pci = EVO_PCI;
-        if rt.active && rt.gpu_id == gpu_id && !pci.is_null() {
+        let Some(slot) = slot_for_gpu_mut(gpu_id) else {
+            return;
+        };
+        let pci = slot.pci;
+        if slot.rt.active && slot.rt.gpu_id == gpu_id && !pci.is_null() {
             let mut h = 0u32;
             while h < 4 {
                 quiesce_channel(pci, REG_PDISP_CHNCTL_BASE0 + h * 0x10, 1 + h, false, true);
@@ -585,32 +668,17 @@ pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
                 h += 1;
             }
             quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true);
-            if rt.bar1_bound {
+            if slot.rt.bar1_bound {
                 let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
                 wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
             }
-            rt.reset();
+            slot.rt.reset();
         }
-        if topo.initialized && topo.gpu_id == gpu_id {
-            topo.reset();
-            EVO_PCI = ptr::null_mut();
+        if slot.topo.initialized && slot.topo.gpu_id == gpu_id {
+            slot.topo.reset();
         }
+        slot.pci = ptr::null_mut();
     }
-}
-
-/// Returns true if EVO v02_05 hardware runtime is active for `gpu_id`.
-#[inline]
-pub(crate) unsafe fn is_active(gpu_id: u32) -> bool {
-    unsafe {
-        let rt = &*ptr::addr_of!(EVO_RUNTIME);
-        rt.active && rt.gpu_id == gpu_id && !EVO_PCI.is_null()
-    }
-}
-
-/// Returns true if EVO v02_05 hardware runtime is active for any GPU.
-#[inline]
-pub(crate) unsafe fn any_active() -> bool {
-    unsafe { (*ptr::addr_of!(EVO_RUNTIME)).active && !EVO_PCI.is_null() }
 }
 
 /// Registers a VRAM (`0x0040`/`0`) or DMA-coherent sysmem (`0x003e`) surface in EVO runtime.
@@ -625,16 +693,19 @@ pub(crate) unsafe fn register_mem(
     pte_kind: u32,
 ) -> Option<u32> {
     unsafe {
-        if !is_active(gpu_id) {
+        let slot = slot_for_gpu_mut(gpu_id)?;
+        if !slot.rt.active || slot.pci.is_null() {
             return None;
         }
-        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
         let target = if h_class == 0x003e {
             EvoAperture::SysCoh
         } else {
             EvoAperture::VidMem
         };
-        match rt.register_mem(h_client, h_memory, phys_addr, size, target, pte_kind as u8) {
+        match slot
+            .rt
+            .register_mem(h_client, h_memory, phys_addr, size, target, pte_kind as u8)
+        {
             Ok(()) => Some(0),
             Err(e) => Some(e),
         }
@@ -652,15 +723,22 @@ pub(crate) unsafe fn alloc_ctxdma(
     limit: u64,
 ) -> Option<u32> {
     unsafe {
-        if !is_active(gpu_id) {
+        let slot = slot_for_gpu_mut(gpu_id)?;
+        if !slot.rt.active || slot.pci.is_null() {
             return None;
         }
-        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
-        let pci = EVO_PCI;
-        match rt.alloc_ctxdma(h_client, h_ctxdma, h_memory, offset, limit) {
-            Ok((inst_off, desc)) => {
-                pramin_write_words(pci, rt.instmem_phys + inst_off, &desc);
-                Some(0)
+        let pci = slot.pci;
+        match slot
+            .rt
+            .alloc_ctxdma(h_client, h_ctxdma, h_memory, offset, limit)
+        {
+            Ok((ctx_slot, prev, inst_off, desc)) => {
+                if let Err(e) = pramin_write_words(pci, slot.rt.instmem_phys + inst_off, &desc) {
+                    slot.rt.rollback_ctxdma(ctx_slot, prev);
+                    Some(e)
+                } else {
+                    Some(0)
+                }
             }
             Err(e) => Some(e),
         }
@@ -676,18 +754,70 @@ pub(crate) unsafe fn bind_ctxdma(
     h_ctxdma: u32,
 ) -> Option<u32> {
     unsafe {
-        if !is_active(gpu_id) {
+        let slot = slot_for_gpu_mut(gpu_id)?;
+        if !slot.rt.active || slot.pci.is_null() {
             return None;
         }
-        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
-        let pci = EVO_PCI;
-        match rt.bind_ctxdma(h_client, h_channel, h_ctxdma, EVO_HW_CLIENT_ID) {
-            Ok((hash_off, entry)) => {
-                pramin_write_words(pci, rt.instmem_phys + hash_off, &entry);
-                Some(0)
+        let pci = slot.pci;
+        match slot
+            .rt
+            .bind_ctxdma(h_client, h_channel, h_ctxdma, EVO_HW_CLIENT_ID)
+        {
+            Ok((bucket, prev, hash_off, entry)) => {
+                if let Err(e) = pramin_write_words(pci, slot.rt.instmem_phys + hash_off, &entry) {
+                    slot.rt.rollback_hash_slot(bucket, prev);
+                    Some(e)
+                } else {
+                    Some(0)
+                }
             }
             Err(e) => Some(e),
         }
+    }
+}
+
+#[inline(never)]
+unsafe fn resolve_active_slot_for_channel(
+    gpu_id_hint: Option<u32>,
+    h_client: u32,
+    h_pb_ctx: u32,
+) -> Option<&'static mut EvoGpuSlot> {
+    unsafe {
+        if let Some(gpu_id) = gpu_id_hint {
+            let s = slot_for_gpu_mut(gpu_id)?;
+            return if s.rt.active && !s.pci.is_null() {
+                Some(s)
+            } else {
+                None
+            };
+        }
+        let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
+        if h_pb_ctx != 0 {
+            let mut i = 0usize;
+            while i < MAX_EVO_GPUS {
+                let s = &mut *base.add(i);
+                if s.rt.active
+                    && !s.pci.is_null()
+                    && s.rt.find_ctxdma(h_client, h_pb_ctx).is_some()
+                {
+                    return Some(s);
+                }
+                i += 1;
+            }
+        }
+        let mut active_idx = None;
+        let mut i = 0usize;
+        while i < MAX_EVO_GPUS {
+            let s = &*base.add(i);
+            if s.rt.active && !s.pci.is_null() {
+                if active_idx.is_some() {
+                    return None;
+                }
+                active_idx = Some(i);
+            }
+            i += 1;
+        }
+        active_idx.map(|idx| &mut *base.add(idx))
     }
 }
 
@@ -695,6 +825,7 @@ pub(crate) unsafe fn bind_ctxdma(
 /// `Base` (`0x927c`), or `CursorImm` (`0x917a`) is allocated on an active EVO GPU.
 #[inline(never)]
 pub(crate) unsafe fn alloc_channel(
+    gpu_id_hint: Option<u32>,
     h_client: u32,
     h_channel: u32,
     ch_class: u32,
@@ -702,22 +833,35 @@ pub(crate) unsafe fn alloc_channel(
     h_pb_ctx: u32,
 ) -> Option<u32> {
     unsafe {
-        if !any_active() {
-            return None;
-        }
         let info = evo_channel_info(ch_class, instance)?;
-        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
-        let pci = EVO_PCI;
+        let slot = resolve_active_slot_for_channel(gpu_id_hint, h_client, h_pb_ctx)?;
+        let pci = slot.pci;
+
+        let dma_ctx = if info.is_dma {
+            let Some(ctx) = slot.rt.find_ctxdma(h_client, h_pb_ctx) else {
+                return Some(0x1f); // NV_ERR_INVALID_ARGUMENT
+            };
+            Some(ctx)
+        } else {
+            None
+        };
+
+        // Reserve the hardware channel slot BEFORE touching registers so a second handle
+        // targeting an already-allocated `chn_num` is rejected without clobbering the owner.
+        let ch_slot = match slot
+            .rt
+            .reserve_channel(h_client, h_channel, ch_class, instance, info)
+        {
+            Ok(s) => s,
+            Err(e) => return Some(e),
+        };
 
         // First disable channel cleanly using TRASH_AND_ABORT if not already DEALLOC (0).
         if ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) != 0 {
             quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma);
         }
 
-        if info.is_dma {
-            let Some(ctx) = rt.find_ctxdma(h_client, h_pb_ctx) else {
-                return Some(0x1f); // NV_ERR_INVALID_ARGUMENT
-            };
+        if let Some(ctx) = dma_ctx {
             let stride = info.chn_num * 0x10;
             wr32(
                 pci,
@@ -759,11 +903,8 @@ pub(crate) unsafe fn alloc_channel(
                 tries += 1;
             }
         }
-
-        match rt.record_channel(h_client, h_channel, ch_class, instance, info) {
-            Ok(()) => Some(0),
-            Err(e) => Some(e),
-        }
+        let _ = ch_slot;
+        Some(0)
     }
 }
 
@@ -771,21 +912,40 @@ pub(crate) unsafe fn alloc_channel(
 #[inline(never)]
 pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) {
     unsafe {
-        if !any_active() {
-            return;
-        }
-        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
-        let pci = EVO_PCI;
-        let mut cleared = [0u64; 16];
-        let (freed_ch, count) = rt.free_object(h_client, h_object, &mut cleared);
+        let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
         let zero = [0u32; 2];
-        let mut i = 0usize;
-        while i < count {
-            pramin_write_words(pci, rt.instmem_phys + cleared[i], &zero);
-            i += 1;
-        }
-        if let Some(ch) = freed_ch {
-            quiesce_channel(pci, ch.chnctl_reg, ch.chn_num, ch.chn_num == 0, ch.is_dma);
+        let mut cleared = [0u64; 16];
+        let mut s_idx = 0usize;
+        while s_idx < MAX_EVO_GPUS {
+            let slot = &mut *base.add(s_idx);
+            if slot.rt.active && !slot.pci.is_null() {
+                let pci = slot.pci;
+                let (freed_ch, freed_ctx) = slot.rt.free_object_handles(h_client, h_object);
+                // Quiesce any freed hardware channel BEFORE clearing its bound hash entries.
+                if let Some(ch) = freed_ch {
+                    quiesce_channel(pci, ch.chnctl_reg, ch.chn_num, ch.chn_num == 0, ch.is_dma);
+                }
+                let chn_opt = freed_ch.map(|ch| ch.chn_num as u8);
+                if freed_ctx.is_some() || chn_opt.is_some() {
+                    loop {
+                        let cnt = slot.rt.drain_hash_buckets(
+                            h_client,
+                            freed_ctx,
+                            chn_opt,
+                            &mut cleared,
+                        );
+                        if cnt == 0 {
+                            break;
+                        }
+                        let mut i = 0usize;
+                        while i < cnt {
+                            let _ = pramin_write_words(pci, slot.rt.instmem_phys + cleared[i], &zero);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            s_idx += 1;
         }
     }
 }
@@ -794,55 +954,64 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) {
 #[inline(never)]
 pub(crate) unsafe fn free_client(h_client: u32) {
     unsafe {
-        if !any_active() || h_client == 0 {
+        if h_client == 0 {
             return;
         }
-        let rt = &mut *ptr::addr_of_mut!(EVO_RUNTIME);
-        let pci = EVO_PCI;
-        let mut i = 0;
-        while i < rt.channels.len() {
-            if rt.channels[i].in_use && rt.channels[i].h_client == h_client {
-                quiesce_channel(
-                    pci,
-                    rt.channels[i].chnctl_reg,
-                    rt.channels[i].chn_num,
-                    rt.channels[i].chn_num == 0,
-                    rt.channels[i].is_dma,
-                );
-                rt.channels[i].in_use = false;
-            }
-            i += 1;
-        }
+        let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
         let zero = [0u32; 2];
-        i = 0;
-        while i < rt.ctxdmas.len() {
-            if rt.ctxdmas[i].in_use && rt.ctxdmas[i].h_client == h_client {
-                let h_ctx = rt.ctxdmas[i].h_ctxdma;
-                rt.ctxdmas[i].in_use = false;
+        let mut s_idx = 0usize;
+        while s_idx < MAX_EVO_GPUS {
+            let slot = &mut *base.add(s_idx);
+            if slot.rt.active && !slot.pci.is_null() {
+                let pci = slot.pci;
+                let mut i = 0;
+                while i < slot.rt.channels.len() {
+                    if slot.rt.channels[i].in_use && slot.rt.channels[i].h_client == h_client {
+                        quiesce_channel(
+                            pci,
+                            slot.rt.channels[i].chnctl_reg,
+                            slot.rt.channels[i].chn_num,
+                            slot.rt.channels[i].chn_num == 0,
+                            slot.rt.channels[i].is_dma,
+                        );
+                        slot.rt.channels[i].in_use = false;
+                    }
+                    i += 1;
+                }
                 let mut b = 0;
-                while b < rt.hash_slots.len() {
-                    if rt.hash_slots[b] != 0 && (rt.hash_slots[b] as u32) == h_ctx {
-                        rt.hash_slots[b] = 0;
-                        pramin_write_words(pci, rt.instmem_phys + (b as u64) * 8, &zero);
+                while b < slot.rt.hash_slots.len() {
+                    if slot.rt.hash_slots[b].in_use && slot.rt.hash_slots[b].h_client == h_client {
+                        slot.rt.hash_slots[b].in_use = false;
+                        slot.rt.hash_slots[b].h_client = 0;
+                        slot.rt.hash_slots[b].h_ctxdma = 0;
+                        slot.rt.hash_slots[b].chn_num = 0;
+                        let _ = pramin_write_words(pci, slot.rt.instmem_phys + (b as u64) * 8, &zero);
                     }
                     b += 1;
                 }
+                i = 0;
+                while i < slot.rt.ctxdmas.len() {
+                    if slot.rt.ctxdmas[i].in_use && slot.rt.ctxdmas[i].h_client == h_client {
+                        slot.rt.ctxdmas[i].in_use = false;
+                    }
+                    i += 1;
+                }
+                i = 0;
+                while i < slot.rt.mems.len() {
+                    if slot.rt.mems[i].in_use && slot.rt.mems[i].h_client == h_client {
+                        slot.rt.mems[i].in_use = false;
+                    }
+                    i += 1;
+                }
             }
-            i += 1;
-        }
-        i = 0;
-        while i < rt.mems.len() {
-            if rt.mems[i].in_use && rt.mems[i].h_client == h_client {
-                rt.mems[i].in_use = false;
-            }
-            i += 1;
+            s_idx += 1;
         }
     }
 }
 
-/// Programs Maxwell GM200 VPLL for `head` (`0..4`) to `pclk_khz` if not already locked there.
+/// Programs Maxwell GM200 VPLL for `head` (`0..4`) to `target` coefficients if not already locked.
 #[inline(never)]
-unsafe fn program_vpll(pci: *mut c_void, head: u32, pclk_khz: u32) {
+unsafe fn program_vpll(pci: *mut c_void, head: u32, target: EvoVpllCoeffs) {
     unsafe {
         let base = head * 0x800;
         let cfg_reg = REG_PDISP_VPLL0_CFG + base;
@@ -857,7 +1026,6 @@ unsafe fn program_vpll(pci: *mut c_void, head: u32, pclk_khz: u32) {
             delay_us(20);
         }
 
-        let target = EvoVpllCoeffs::compute(pclk_khz);
         let cur_cfg = rd32(pci, cfg_reg);
         let cur_coeff = rd32(pci, coeff_reg);
         let cur_ssd0 = rd32(pci, ssd0_reg);
@@ -937,13 +1105,20 @@ unsafe fn program_sor_tmds(pci: *mut c_void, sor: u32, pclk_khz: u32) {
             0x00a8_0040
         };
         wr32(pci, rem_sor, rem_val);
-        // `NV_PDISP_CLK_REM_LINK_CTRL(link)` (`0x612308 + link * 0x80`, `_nv024560rm`):
+        // `NV_PDISP_CLK_REM_LINK_CTRL(link)` (`0x612308 + link * 0x80`, `_nv024560rm`/`_nv022900rm`):
         // each SOR owns two links (`sor * 2` and `sor * 2 + 1`, stride `0x100` per SOR).
+        // Bits `[3:0]` program the GM200 SOR crossbar (`sor + 1`), bit 4 selects sublink (0=A, 1=B).
         let link0 = 0x612308 + sor * 0x100;
         let link1 = 0x612388 + sor * 0x100;
-        wr32(pci, link0, (rd32(pci, link0) & 0xffff_f0ff) | 0x0000_0800);
-        wr32(pci, link1, (rd32(pci, link1) & 0xffff_f0ff) | 0x0000_0800);
+        let l0 = (rd32(pci, link0) & 0xffff_f0e0) | 0x0000_0800 | (sor + 1);
+        let l1 = (rd32(pci, link1) & 0xffff_f0e0)
+            | 0x0000_0800
+            | if pclk_khz > 165_000 { (sor + 1) | 0x10 } else { 0 };
+        wr32(pci, link0, l0);
+        wr32(pci, link1, l1);
         delay_us(100);
+        wr32(pci, link0, (rd32(pci, link0) & 0xffff_0fff) | 0x0000_4000);
+        wr32(pci, link1, (rd32(pci, link1) & 0xffff_0fff) | 0x0000_4000);
 
         // Wait for SOR sequencer idle (`NV_PDISP_SOR_SEQ_CTL` `0x61c030` bit 28 == 0, `_nv057213rm`).
         let seq_ctl = 0x61c030 + base;
@@ -1036,22 +1211,44 @@ unsafe fn resume_supervisor(pci: *mut c_void) {
 }
 
 /// Synchronously pumps EVO v02_05 Supervisor interrupts SV1 -> SV2 -> SV3 after a Core `UPDATE`.
-/// Returns `0` on completion, or `-110` (`-ETIMEDOUT`) if Core never drained.
+/// `enable_mode`: `0` = flip/ISO-only SV service (keep active state), `1` = head enable (program
+/// VPLL + SOR TMDS and mark head active), `2` = head disable/detach (mark head inactive).
+/// Returns `0` on completion, `-22` (`-EINVAL`) for out-of-range pixel clocks, or `-110` (`-ETIMEDOUT`).
 #[inline(never)]
 pub(crate) unsafe fn service_supervisor(
     gpu_id: u32,
     head: u32,
     sor: u32,
     pclk_khz: u32,
-    enable: bool,
+    enable_mode: u32,
 ) -> i32 {
     unsafe {
-        if !is_active(gpu_id) || head >= 4 || sor >= 4 {
+        if head >= 4 || sor >= 4 {
             return -19;
         }
-        let pci = EVO_PCI;
+        let Some(slot) = slot_for_gpu_mut(gpu_id) else {
+            return -19;
+        };
+        if !slot.rt.active || slot.pci.is_null() {
+            return -19;
+        }
+        let vpll_target = if enable_mode == 1 {
+            match EvoVpllCoeffs::try_compute(pclk_khz) {
+                Some(c) => Some(c),
+                None => return -22,
+            }
+        } else {
+            None
+        };
+        let pci = slot.pci;
         let mut sv_seen = 0u32;
         let mut iter = 0u32;
+        let idle_iters = if enable_mode == 1 && pclk_khz > 0 {
+            200
+        } else {
+            40
+        };
+        let mut rc = -110i32;
         while iter < 10000 {
             let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
             if (sv & 0x1) != 0 {
@@ -1062,8 +1259,8 @@ pub(crate) unsafe fn service_supervisor(
             } else if (sv & 0x2) != 0 {
                 // SV2: program VPLL & SOR TMDS clocks/pads
                 sv_seen |= 0x2;
-                if enable && pclk_khz > 0 {
-                    program_vpll(pci, head, pclk_khz);
+                if let Some(vpll) = vpll_target {
+                    program_vpll(pci, head, vpll);
                     program_sor_tmds(pci, sor, pclk_khz);
                 }
                 wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2);
@@ -1071,7 +1268,7 @@ pub(crate) unsafe fn service_supervisor(
             } else if (sv & 0x4) != 0 {
                 // SV3: post-modeset completion — OnInt3 clear + ensure SOR power/lanes are up.
                 sv_seen |= 0x4;
-                if enable && pclk_khz > 0 {
+                if vpll_target.is_some() {
                     let sbase = sor * 0x800;
                     let hbase = head * 0x800;
                     wr32(pci, 0x61c10c + sbase, rd32(pci, 0x61c10c + sbase) & !1u32);
@@ -1085,8 +1282,9 @@ pub(crate) unsafe fn service_supervisor(
                 // so the supervisor state machine never stays halted at SV3.
                 let put = rd32(pci, REG_PDISP_USER_BASE);
                 let get = rd32(pci, REG_PDISP_USER_BASE + 4);
-                if put == get && ((sv_seen & 0x4) != 0 || (sv_seen == 0 && iter >= 200)) {
-                    return 0;
+                if put == get && ((sv_seen & 0x4) != 0 || (sv_seen == 0 && iter >= idle_iters)) {
+                    rc = 0;
+                    break;
                 }
                 if (rd32(pci, 0x61009c) & 0x1) != 0 {
                     break;
@@ -1095,21 +1293,41 @@ pub(crate) unsafe fn service_supervisor(
             }
             iter += 1;
         }
-        let put = rd32(pci, REG_PDISP_USER_BASE);
-        let get = rd32(pci, REG_PDISP_USER_BASE + 4);
-        if put == get && (sv_seen & 0x4) != 0 { 0 } else { -110 }
+        if rc != 0 {
+            let put = rd32(pci, REG_PDISP_USER_BASE);
+            let get = rd32(pci, REG_PDISP_USER_BASE + 4);
+            if put == get && (sv_seen & 0x4) != 0 {
+                rc = 0;
+            }
+        }
+        if rc == 0 {
+            if enable_mode == 1 {
+                let dpy_id = slot.topo.sor_assign[sor as usize];
+                slot.topo
+                    .set_head_active(head, if dpy_id != 0 { dpy_id } else { 1u32 << head }, true);
+            } else if enable_mode == 2 {
+                slot.topo.set_head_active(head, 0, false);
+            }
+        }
+        rc
     }
 }
 
-/// Reads `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`): bits `[31:16]` frame counter,
-/// bits `[15:0]` current scanline.
+/// Reads live EVO v02_05 `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`): bits `[31:16]`
+/// frame counter, bits `[15:0]` current scanline.
 #[inline(never)]
 pub(crate) unsafe fn read_rg_dpca(gpu_id: u32, head: u32) -> u32 {
     unsafe {
-        if !is_active(gpu_id) || head >= 4 {
+        if head >= 4 {
             return 0;
         }
-        rd32(EVO_PCI, REG_PDISP_RG0_DPCA + head * 0x800)
+        let Some(slot) = slot_for_gpu_mut(gpu_id) else {
+            return 0;
+        };
+        if !slot.rt.active || slot.pci.is_null() {
+            return 0;
+        }
+        rd32(slot.pci, REG_PDISP_RG0_DPCA + head * 0x800)
     }
 }
 
@@ -1118,17 +1336,39 @@ pub(crate) unsafe fn read_rg_dpca(gpu_id: u32, head: u32) -> u32 {
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock`.
 #[inline(never)]
-pub(crate) unsafe fn try_handle_nv0073_ctrl(cmd: u32, params: &mut [u8]) -> Option<u32> {
+pub(crate) unsafe fn try_handle_nv0073_ctrl(
+    gpu_id_hint: Option<u32>,
+    cmd: u32,
+    params: &mut [u8],
+) -> Option<u32> {
     unsafe {
-        let topo = &mut *ptr::addr_of_mut!(EVO_TOPOLOGY);
-        let pci = EVO_PCI;
-        if !topo.initialized || pci.is_null() {
+        let slot = if let Some(gpu_id) = gpu_id_hint {
+            slot_for_gpu_mut(gpu_id)?
+        } else {
+            let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
+            let mut found = None;
+            let mut i = 0usize;
+            while i < MAX_EVO_GPUS {
+                let s = &*base.add(i);
+                if s.topo.initialized && !s.pci.is_null() {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+                i += 1;
+            }
+            &mut *base.add(found?)
+        };
+        let pci = slot.pci;
+        if !slot.topo.initialized || pci.is_null() {
             return None;
         }
         let mut io = EvoPciBar0 { pci };
         let mut delay = |us: u32| {
             let _ = crate::scheduling::LinuxScheduling.delay_us(us);
         };
-        topo.handle_nv0073_ctrl(cmd, params, Some(&mut io), &mut delay)
+        slot.topo
+            .handle_nv0073_ctrl(cmd, params, Some(&mut io), &mut delay)
     }
 }

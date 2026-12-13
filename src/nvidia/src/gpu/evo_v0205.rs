@@ -19,7 +19,7 @@ use crate::le::idx;
 
 /// `NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS` (`0x0073011e`, 8 bytes).
 pub const NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS: u32 = 0x0073_011e;
-/// `NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER` (`0x00730295`, 12 bytes).
+/// `NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER` (`0x00730295`, 20 bytes).
 pub const NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER: u32 = 0x0073_0295;
 /// `NV0073_CTRL_CMD_DFP_ASSIGN_SOR` (`0x00731152`, 80 bytes).
 pub const NV0073_CTRL_CMD_DFP_ASSIGN_SOR: u32 = 0x0073_1152;
@@ -84,6 +84,7 @@ pub struct PreGspDisplayTopology {
     pub family: ArchFamily,
     pub num_heads: u32,
     pub active_head_mask: u32,
+    pub head_dpy: [u32; 4],
     pub board: BoardDisplayInfo,
     pub connected_mask: u32,
     pub active_mask: u32,
@@ -101,6 +102,7 @@ impl PreGspDisplayTopology {
             family: ArchFamily::Maxwell2,
             num_heads: 0,
             active_head_mask: 0,
+            head_dpy: [0; 4],
             board: BoardDisplayInfo::empty(),
             connected_mask: 0,
             active_mask: 0,
@@ -119,6 +121,11 @@ impl PreGspDisplayTopology {
         self.family = ArchFamily::Maxwell2;
         self.num_heads = 0;
         self.active_head_mask = 0;
+        let mut h = 0usize;
+        while h < self.head_dpy.len() {
+            self.head_dpy[h] = 0;
+            h += 1;
+        }
         self.board.reset_empty();
         self.connected_mask = 0;
         self.active_mask = 0;
@@ -142,7 +149,12 @@ impl PreGspDisplayTopology {
         self.gpu_id = gpu_id;
         self.family = family;
         self.num_heads = heads;
-        self.active_head_mask = if heads == 0 { 0 } else { (1u32 << heads) - 1 };
+        self.active_head_mask = 0;
+        let mut h = 0usize;
+        while h < self.head_dpy.len() {
+            self.head_dpy[h] = 0;
+            h += 1;
+        }
         self.connected_mask = 0;
         self.active_mask = 0;
         self.hdmi_enabled_mask = 0;
@@ -151,12 +163,50 @@ impl PreGspDisplayTopology {
             self.sor_assign[s] = 0;
             s += 1;
         }
-        self.initialized = self.board.physical_display_mask() != 0;
+        self.initialized = self.supported_display_mask() != 0;
+    }
+
+    /// Updates active display/head tracking after an EVO head enable or detach completes.
+    pub fn set_head_active(&mut self, head: u32, dpy_id: u32, active: bool) {
+        let h = head as usize;
+        if h >= self.head_dpy.len() {
+            return;
+        }
+        self.head_dpy[h] = if active { dpy_id } else { 0 };
+        let mut head_mask = 0u32;
+        let mut disp_mask = 0u32;
+        let mut i = 0usize;
+        while i < self.head_dpy.len() {
+            if self.head_dpy[i] != 0 {
+                head_mask |= 1u32 << i;
+                disp_mask |= self.head_dpy[i];
+            }
+            i += 1;
+        }
+        self.active_head_mask = head_mask;
+        self.active_mask = disp_mask;
     }
 
     /// Returns the bitmask of all physical connector outputs (excluding virtual WFD writeback).
     pub fn physical_display_mask(&self) -> u32 {
         self.board.physical_display_mask()
+    }
+
+    /// Returns the bitmask of physical outputs supported by the pre-GSP PMGR I2C/TMDS path.
+    /// Native DisplayPort outputs are excluded until DP AUX probing and link training are wired
+    /// (DP++ passive adapters remain reachable through their sibling DCB TMDS entries).
+    pub fn supported_display_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut i = 0usize;
+        while i < self.board.outputs.output_count() && i < 32 {
+            if let Some(out) = self.board.outputs.get(i) {
+                if !out.is_wfd() && !out.is_dp() {
+                    mask |= 1u32 << i;
+                }
+            }
+            i += 1;
+        }
+        mask
     }
 
     /// Returns the cached EDID bytes for output `idx`, if present.
@@ -180,14 +230,15 @@ impl PreGspDisplayTopology {
         delay_us: &mut D,
         query_mask: u32,
     ) -> u32 {
-        let phys_mask = self.board.physical_display_mask();
-        let target_mask = query_mask & phys_mask;
+        let sup_mask = self.supported_display_mask();
+        let target_mask = query_mask & sup_mask;
         if target_mask == 0 {
             return 0;
         }
 
         let mut port_edid_len = [0u16; PMGR_I2C_MAX_PORTS as usize];
-        let mut connected = 0u32;
+        let mut updated_mask = target_mask;
+        let mut connected_all = 0u32;
 
         // Probe one physical PMGR port at a time using `self.probe_buf` in `.bss`.
         let mut port = 0u32;
@@ -230,14 +281,18 @@ impl PreGspDisplayTopology {
                     _ => false,
                 };
 
+                // Update every supported output sharing this physical DDC port so sibling
+                // outputs (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state
+                // when a sink changes and only one output bit was queried.
                 let mut out_idx = 0usize;
                 while out_idx < self.board.outputs.output_count() && out_idx < 32 {
                     let bit = 1u32 << out_idx;
-                    if (target_mask & bit) != 0
+                    if (sup_mask & bit) != 0
                         && self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8)
                     {
+                        updated_mask |= bit;
                         if let Some(out) = self.board.outputs.get(out_idx) {
-                            if !out.is_dp() && ok && edid_matches_output(&out, &self.probe_buf) {
+                            if ok && edid_matches_output(&out, &self.probe_buf) {
                                 let copy_len = usize::from(port_edid_len[port as usize]);
                                 idx::zero(&mut self.edids[out_idx].data);
                                 idx::copy(
@@ -245,8 +300,8 @@ impl PreGspDisplayTopology {
                                     &self.probe_buf[..copy_len],
                                 );
                                 self.edids[out_idx].len = copy_len as u16;
-                                connected |= bit;
-                            } else if !out.is_dp() {
+                                connected_all |= bit;
+                            } else {
                                 self.edids[out_idx].len = 0;
                             }
                         }
@@ -257,9 +312,9 @@ impl PreGspDisplayTopology {
             port += 1;
         }
 
-        // Update only queried bits in cached `connected_mask`.
-        self.connected_mask = (self.connected_mask & !target_mask) | connected;
-        connected
+        // Update all probed bits (including shared-port siblings) in cached `connected_mask`.
+        self.connected_mask = (self.connected_mask & !updated_mask) | connected_all;
+        connected_all & target_mask
     }
 
     /// Dispatches `NV0073` (`DispCommon`) RM controls backed by live pre-GSP VBIOS DCB and PMGR I2C.
@@ -274,7 +329,7 @@ impl PreGspDisplayTopology {
         if !self.initialized || (cmd >> 16) != 0x0073 {
             return None;
         }
-        let phys_mask = self.physical_display_mask();
+        let sup_mask = self.supported_display_mask();
         match cmd {
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CAPS_V2 => {
                 if params.len() < 2 {
@@ -318,23 +373,23 @@ impl PreGspDisplayTopology {
                 if idx::u32(params, 0) != 0 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                idx::put_u32(params, 4, phys_mask);
-                idx::put_u32(params, 8, self.board.ddc_display_mask() & phys_mask);
+                idx::put_u32(params, 4, sup_mask);
+                idx::put_u32(params, 8, self.board.ddc_display_mask() & sup_mask);
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED => {
                 if params.len() < core::mem::size_of::<Nv0073GetSupportedParams>() {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                idx::put_u32(params, 4, phys_mask);
-                idx::put_u32(params, 8, self.board.ddc_display_mask() & phys_mask);
+                idx::put_u32(params, 4, sup_mask);
+                idx::put_u32(params, 8, self.board.ddc_display_mask() & sup_mask);
                 Some(NV_OK)
             }
             NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS => {
                 if params.len() < 8 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                idx::put_u32(params, 4, self.board.boot_display_mask() & phys_mask);
+                idx::put_u32(params, 4, self.board.boot_display_mask() & sup_mask);
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE => {
@@ -429,7 +484,13 @@ impl PreGspDisplayTopology {
                     idx::put_u32(params, 8, 0);
                     return Some(NV_ERR_NOT_SUPPORTED);
                 };
-                let avail = params.len().saturating_sub(hdr_sz);
+                let buf_cap = params.len().saturating_sub(hdr_sz);
+                let req_size = idx::u32(params, 8) as usize;
+                let avail = if req_size > 0 {
+                    buf_cap.min(req_size)
+                } else {
+                    buf_cap
+                };
                 let copy_len = edid.len().min(avail);
                 idx::copy(&mut params[hdr_sz..hdr_sz + copy_len], &edid[..copy_len]);
                 idx::put_u32(params, 8, copy_len as u32);
@@ -507,14 +568,14 @@ impl PreGspDisplayTopology {
                 let Some((_, out)) = self.board.output_for_dpy_id(display_id) else {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 };
+                if out.is_crt() || out.is_wfd() || out.entry.or_mask == 0 {
+                    return Some(NV_ERR_INVALID_ARGUMENT);
+                }
                 let avail = u32::from(out.entry.or_mask) & !exclude_mask & 0x0f;
-                let sor = if avail != 0 {
-                    avail.trailing_zeros() as usize
-                } else if out.entry.or_mask != 0 {
-                    (out.entry.or_mask.trailing_zeros() as usize).min(3)
-                } else {
-                    0
-                };
+                if avail == 0 {
+                    return Some(NV_ERR_INSUFFICIENT_RESOURCES);
+                }
+                let sor = avail.trailing_zeros() as usize;
                 self.sor_assign[sor] = display_id;
                 let mut s = 0usize;
                 while s < 4 {
@@ -546,10 +607,10 @@ impl PreGspDisplayTopology {
                 Some(NV_OK)
             }
             NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER => {
-                if params.len() < 12 {
+                if params.len() < 20 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                Some(NV_OK)
+                Some(NV_ERR_NOT_SUPPORTED)
             }
             _ => None,
         }
@@ -804,6 +865,10 @@ pub const fn evo_channel_info(ch_class: u32, instance: u32) -> Option<EvoChannel
     }
 }
 
+/// Supported GM200 VPLL pixel clock range in kHz.
+pub const EVO_VPLL_MIN_PCLK_KHZ: u32 = 20_000;
+pub const EVO_VPLL_MAX_PCLK_KHZ: u32 = 600_000;
+
 /// Maxwell GM200 VPLL fractional coefficients for `NV_PDISP_VPLL_COEFF` (`0x614144`) and
 /// `NV_PDISP_VPLL_SSD0` (`0x614150`) from 27 MHz XTAL reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -816,19 +881,17 @@ pub struct EvoVpllCoeffs {
 
 impl EvoVpllCoeffs {
     /// Computes VPLL `(M, N, PL, SDM_DIN)` for `pclk_khz` from a 27_000 kHz XTAL, keeping
-    /// VCO inside `[600_000, 1_400_000]` kHz (GM200 VPLL spec).
+    /// VCO inside `[600_000, 1_400_000]` kHz (GM200 VPLL spec). Returns `None` if `pclk_khz`
+    /// is outside `[EVO_VPLL_MIN_PCLK_KHZ, EVO_VPLL_MAX_PCLK_KHZ]`.
     ///
     /// Hardware formula verified against live GM200 (`0x614144 = 0x00072701`, `0x614150 = 0x0da10000`
     /// -> `27_000 * (39 + 0.5 + 3489/8192) / (1 * 7) = 154_000.0 kHz`):
     /// `f_out = 27_000 * (N + 0.5 + SDM_DIN / 8192) / (M * PL)`.
-    pub const fn compute(pclk_khz: u32) -> Self {
-        let pclk = if pclk_khz < 20_000 {
-            25_175
-        } else if pclk_khz > 600_000 {
-            600_000
-        } else {
-            pclk_khz
-        };
+    pub const fn try_compute(pclk_khz: u32) -> Option<Self> {
+        if pclk_khz < EVO_VPLL_MIN_PCLK_KHZ || pclk_khz > EVO_VPLL_MAX_PCLK_KHZ {
+            return None;
+        }
+        let pclk = pclk_khz;
         let target_vco: u64 = 1_080_000;
         let mut pl = (target_vco / (pclk as u64)) as u32;
         if pl < 2 {
@@ -852,12 +915,12 @@ impl EvoVpllCoeffs {
         let n = (n_scaled / 8192) as u32;
         let rem = (n_scaled % 8192) as i32;
         let sdm_din = (rem - 4096) as i16;
-        Self {
+        Some(Self {
             m: m as u8,
             n: n as u8,
             pl: pl as u8,
             sdm_din,
-        }
+        })
     }
 
     #[inline]
@@ -964,6 +1027,25 @@ impl EvoChannelEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct EvoHashSlot {
+    pub in_use: bool,
+    pub chn_num: u8,
+    pub h_client: u32,
+    pub h_ctxdma: u32,
+}
+
+impl EvoHashSlot {
+    pub const fn empty() -> Self {
+        Self {
+            in_use: false,
+            chn_num: 0,
+            h_client: 0,
+            h_ctxdma: 0,
+        }
+    }
+}
+
 /// Fixed-capacity `.bss` runtime table tracking EVO v02_05 BAR1, Display Instance Memory,
 /// registered memory handles, ContextDMA descriptors, hash buckets, and allocated channels.
 pub struct EvoRuntimeState {
@@ -976,8 +1058,8 @@ pub struct EvoRuntimeState {
     pub mems: [EvoMemEntry; EVO_MAX_MEM_HANDLES],
     pub ctxdmas: [EvoCtxDmaEntry; EVO_MAX_CTXDMA_HANDLES],
     pub channels: [EvoChannelEntry; EVO_MAX_CHANNELS],
-    /// Tracks occupied EVO 512-entry hash slots (storing `(h_ctxdma << 32) | chn_num` or 0).
-    pub hash_slots: [u64; EVO_HASH_ENTRIES],
+    /// Tracks occupied EVO 512-entry hash slots with client and channel ownership.
+    pub hash_slots: [EvoHashSlot; EVO_HASH_ENTRIES],
 }
 
 impl EvoRuntimeState {
@@ -992,7 +1074,7 @@ impl EvoRuntimeState {
             mems: [EvoMemEntry::empty(); EVO_MAX_MEM_HANDLES],
             ctxdmas: [EvoCtxDmaEntry::empty(); EVO_MAX_CTXDMA_HANDLES],
             channels: [EvoChannelEntry::empty(); EVO_MAX_CHANNELS],
-            hash_slots: [0u64; EVO_HASH_ENTRIES],
+            hash_slots: [EvoHashSlot::empty(); EVO_HASH_ENTRIES],
         }
     }
 
@@ -1020,7 +1102,10 @@ impl EvoRuntimeState {
         }
         i = 0;
         while i < EVO_HASH_ENTRIES {
-            self.hash_slots[i] = core::hint::black_box(0u64);
+            self.hash_slots[i].in_use = core::hint::black_box(false);
+            self.hash_slots[i].chn_num = 0;
+            self.hash_slots[i].h_client = 0;
+            self.hash_slots[i].h_ctxdma = 0;
             i += 1;
         }
     }
@@ -1081,7 +1166,7 @@ impl EvoRuntimeState {
         None
     }
 
-    /// Allocates a ContextDMA slot and returns `(inst_offset_bytes, 6-dword descriptor)`.
+    /// Allocates a ContextDMA slot and returns `(slot, prev_entry, inst_offset_bytes, 6-dword descriptor)`.
     pub fn alloc_ctxdma(
         &mut self,
         h_client: u32,
@@ -1089,7 +1174,7 @@ impl EvoRuntimeState {
         h_memory: u32,
         offset: u64,
         limit: u64,
-    ) -> Result<(u64, [u32; 6]), u32> {
+    ) -> Result<(usize, EvoCtxDmaEntry, u64, [u32; 6]), u32> {
         let mem = self
             .find_mem(h_client, h_memory)
             .ok_or(NV_ERR_INVALID_ARGUMENT)?;
@@ -1117,6 +1202,7 @@ impl EvoRuntimeState {
         let Some(idx) = slot else {
             return Err(NV_ERR_INSUFFICIENT_RESOURCES);
         };
+        let prev = self.ctxdmas[idx];
         // 32-byte stride (2 × 16-byte units) in instmem starting at +0x1000 (`0x100 << 4`).
         let inst_16b_idx = EVO_CTXDMA_FIRST_IDX + (idx as u32) * 2;
         self.ctxdmas[idx] = EvoCtxDmaEntry {
@@ -1131,7 +1217,13 @@ impl EvoRuntimeState {
             inst_16b_idx,
         };
         let desc = evo_ctxdma_descriptor(mem.target, phys_base, eff_limit, mem.pte_kind);
-        Ok((u64::from(inst_16b_idx) << 4, desc))
+        Ok((idx, prev, u64::from(inst_16b_idx) << 4, desc))
+    }
+
+    pub fn rollback_ctxdma(&mut self, slot: usize, prev: EvoCtxDmaEntry) {
+        if slot < EVO_MAX_CTXDMA_HANDLES {
+            self.ctxdmas[slot] = prev;
+        }
     }
 
     pub fn find_ctxdma(&self, h_client: u32, h_ctxdma: u32) -> Option<EvoCtxDmaEntry> {
@@ -1164,27 +1256,33 @@ impl EvoRuntimeState {
 
     /// Computes hash slot and 8-byte entry to bind `h_ctxdma` to `h_channel` (using hardware
     /// `client_id = 1`, matching `NV_PDISP_CLIENT_ID` programmed during channel allocation).
+    /// Returns `(bucket, prev_slot, hash_offset_bytes, entry)`.
     pub fn bind_ctxdma(
         &mut self,
         h_client: u32,
         h_channel: u32,
         h_ctxdma: u32,
         hw_client_id: u32,
-    ) -> Result<(u64, [u32; 2]), u32> {
+    ) -> Result<(usize, EvoHashSlot, u64, [u32; 2]), u32> {
         let ch = self
             .find_channel(h_client, h_channel)
             .ok_or(NV_ERR_INVALID_ARGUMENT)?;
         let ctx = self
             .find_ctxdma(h_client, h_ctxdma)
             .ok_or(NV_ERR_INVALID_ARGUMENT)?;
-        let key = (u64::from(ch.chn_num + 1) << 32) | u64::from(h_ctxdma);
+        let chn_u8 = ch.chn_num as u8;
         let start = evo_hash_index(h_ctxdma, hw_client_id, ch.chn_num) as usize;
         // Linear probe within the 512-entry EVO hash table (matches RM hash table lookup).
         let mut probe = 0usize;
         let mut chosen = None;
         while probe < EVO_HASH_ENTRIES {
             let b = (start + probe) & (EVO_HASH_ENTRIES - 1);
-            if self.hash_slots[b] == key || self.hash_slots[b] == 0 {
+            let slot = self.hash_slots[b];
+            if !slot.in_use
+                || (slot.h_client == h_client
+                    && slot.chn_num == chn_u8
+                    && slot.h_ctxdma == h_ctxdma)
+            {
                 chosen = Some(b);
                 break;
             }
@@ -1193,40 +1291,48 @@ impl EvoRuntimeState {
         let Some(bucket) = chosen else {
             return Err(NV_ERR_INSUFFICIENT_RESOURCES);
         };
-        self.hash_slots[bucket] = key;
+        let prev = self.hash_slots[bucket];
+        self.hash_slots[bucket] = EvoHashSlot {
+            in_use: true,
+            chn_num: chn_u8,
+            h_client,
+            h_ctxdma,
+        };
         // `_nv037460rm` shifts 16-byte unit index right by 1 (32-byte units) for `_nv037470rm`.
         let entry = evo_hash_entry(h_ctxdma, hw_client_id, ch.chn_num, ctx.inst_16b_idx >> 1);
-        Ok(((bucket as u64) * 8, entry))
+        Ok((bucket, prev, (bucket as u64) * 8, entry))
     }
 
-    pub fn record_channel(
+    pub fn rollback_hash_slot(&mut self, bucket: usize, prev: EvoHashSlot) {
+        if bucket < EVO_HASH_ENTRIES {
+            self.hash_slots[bucket] = prev;
+        }
+    }
+
+    /// Reserves an EVO hardware channel slot before programming hardware registers.
+    /// Rejects duplicate hardware channel ownership (`chn_num`) across handles/clients so a second
+    /// allocation cannot clobber an active channel.
+    pub fn reserve_channel(
         &mut self,
         h_client: u32,
         h_channel: u32,
         ch_class: u32,
         instance: u32,
         info: EvoChannelInfo,
-    ) -> Result<(), u32> {
+    ) -> Result<usize, u32> {
         let mut free_slot = None;
         let mut i = 0;
         while i < EVO_MAX_CHANNELS {
-            if self.channels[i].in_use
-                && self.channels[i].h_client == h_client
-                && self.channels[i].h_channel == h_channel
-            {
-                self.channels[i] = EvoChannelEntry {
-                    in_use: true,
-                    h_client,
-                    h_channel,
-                    ch_class,
-                    instance,
-                    chn_num: info.chn_num,
-                    chnctl_reg: info.chnctl_reg,
-                    is_dma: info.is_dma,
-                };
-                return Ok(());
-            }
-            if !self.channels[i].in_use && free_slot.is_none() {
+            if self.channels[i].in_use {
+                if self.channels[i].chn_num == info.chn_num {
+                    return Err(NV_ERR_STATE_IN_USE);
+                }
+                if self.channels[i].h_client == h_client
+                    && self.channels[i].h_channel == h_channel
+                {
+                    return Err(NV_ERR_STATE_IN_USE);
+                }
+            } else if free_slot.is_none() {
                 free_slot = Some(i);
             }
             i += 1;
@@ -1244,19 +1350,48 @@ impl EvoRuntimeState {
             chnctl_reg: info.chnctl_reg,
             is_dma: info.is_dma,
         };
-        Ok(())
+        Ok(slot)
+    }
+
+    pub fn unreserve_channel(&mut self, slot: usize) {
+        if slot < EVO_MAX_CHANNELS {
+            self.channels[slot].in_use = false;
+        }
+    }
+
+    /// Clears up to `out.len()` occupied hash buckets owned by `h_client` matching `h_ctxdma`
+    /// and/or `chn_num`, writing their byte offsets into `out` and returning the count drained.
+    pub fn drain_hash_buckets(
+        &mut self,
+        h_client: u32,
+        h_ctxdma: Option<u32>,
+        chn_num: Option<u8>,
+        out: &mut [u64; 16],
+    ) -> usize {
+        let mut cleared = 0usize;
+        let mut b = 0;
+        while b < EVO_HASH_ENTRIES && cleared < out.len() {
+            let slot = self.hash_slots[b];
+            let matches_ctx = h_ctxdma.is_some_and(|ctx| slot.h_ctxdma == ctx);
+            let matches_chn = chn_num.is_some_and(|chn| slot.chn_num == chn);
+            if slot.in_use && slot.h_client == h_client && (matches_ctx || matches_chn) {
+                self.hash_slots[b] = EvoHashSlot::empty();
+                out[cleared] = (b as u64) * 8;
+                cleared += 1;
+            }
+            b += 1;
+        }
+        cleared
     }
 
     /// Removes any memory/ctxdma/channel matching `(h_client, h_object)`.
-    /// Returns `Some(EvoChannelEntry)` if a hardware channel should be torn down, and writes
-    /// cleared hash bucket offsets into `cleared_buckets` (returning count).
-    pub fn free_object(
+    /// Returns `(freed_ch, freed_ctxdma)` so callers can quiesce any freed hardware channel first
+    /// and then drain all matching hash buckets via `drain_hash_buckets`.
+    pub fn free_object_handles(
         &mut self,
         h_client: u32,
         h_object: u32,
-        cleared_buckets: &mut [u64; 16],
-    ) -> (Option<EvoChannelEntry>, usize) {
-        let mut cleared = 0usize;
+    ) -> (Option<EvoChannelEntry>, Option<u32>) {
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
             if self.mems[i].in_use
@@ -1267,6 +1402,7 @@ impl EvoRuntimeState {
             }
             i += 1;
         }
+        let mut freed_ctx = None;
         i = 0;
         while i < EVO_MAX_CTXDMA_HANDLES {
             if self.ctxdmas[i].in_use
@@ -1274,17 +1410,7 @@ impl EvoRuntimeState {
                 && self.ctxdmas[i].h_ctxdma == h_object
             {
                 self.ctxdmas[i].in_use = false;
-                let mut b = 0;
-                while b < EVO_HASH_ENTRIES {
-                    if self.hash_slots[b] != 0 && (self.hash_slots[b] as u32) == h_object {
-                        self.hash_slots[b] = 0;
-                        if cleared < cleared_buckets.len() {
-                            cleared_buckets[cleared] = (b as u64) * 8;
-                            cleared += 1;
-                        }
-                    }
-                    b += 1;
-                }
+                freed_ctx = Some(h_object);
             }
             i += 1;
         }
@@ -1300,11 +1426,12 @@ impl EvoRuntimeState {
             }
             i += 1;
         }
-        (freed_ch, cleared)
+        (freed_ch, freed_ctx)
     }
 }
 
 const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
+const NV_ERR_STATE_IN_USE: u32 = 0x59;
 
 #[cfg(test)]
 mod tests {
@@ -1469,6 +1596,12 @@ mod tests {
 
         // Physical mask excludes output 9 (WFD writeback), keeping outputs 0..=8 (0x1ff).
         assert_eq!(topo.physical_display_mask(), 0x1ff);
+        // Supported pre-GSP EVO mask also excludes native DP outputs until DP AUX is wired.
+        let sup_mask = topo.supported_display_mask();
+        assert_eq!(sup_mask & !0x1ff, 0);
+        assert_ne!(sup_mask & 0x0001, 0); // DVI-I TMDS
+        assert_ne!(sup_mask & 0x0002, 0); // DVI-I CRT (shared DDC port 0)
+        assert_ne!(sup_mask, 0x1ff); // native DP bits excluded
 
         let mut io = MockEdidI2c::new(0, EIZO_S2431W_EDID);
         let mut delay = |_us: u32| {};
@@ -1484,12 +1617,12 @@ mod tests {
             ),
             Some(NV_OK)
         );
-        assert_eq!(idx::u32(&sup, 4), 0x1ff);
+        assert_eq!(idx::u32(&sup, 4), sup_mask);
 
         // GET_CONNECT_STATE (0x00730108): only bit 0 (DVI-I TMDS) connects; bit 1 (CRT on same
         // I2C port 0) stays disconnected because EIZO S2431W EDID byte 20 has digital bit 7 set.
         let mut conn = [0u8; 16];
-        idx::put_u32(&mut conn, 8, 0x1ff);
+        idx::put_u32(&mut conn, 8, sup_mask);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
@@ -1500,6 +1633,25 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(idx::u32(&conn, 8), 0x0001);
+
+        // Shared DDC port sibling invalidation: if bit 1 (CRT) had stale cached state and only
+        // bit 0 (TMDS on port 0) is queried, probing port 0 clears sibling bit 1 too.
+        topo.connected_mask |= 0x0002;
+        topo.edids[1].len = 128;
+        let mut single_conn = [0u8; 16];
+        idx::put_u32(&mut single_conn, 8, 0x0001);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+                &mut single_conn,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&single_conn, 8), 0x0001);
+        assert_eq!(topo.connected_mask & 0x0002, 0);
+        assert!(topo.cached_edid(1).is_none());
 
         // GET_CONNECTOR_DATA for bit 0 reports DVI-I (0x30), connector index 0.
         let mut cd = [0u8; 80];
@@ -1516,7 +1668,7 @@ mod tests {
         assert_eq!(idx::u32(&cd, 0x10), 1);
         assert_eq!(idx::u32(&cd, 0x18), 0x30);
 
-        // GET_EDID_V2 returns the exact 128-byte EIZO S2431W EDID.
+        // GET_EDID_V2 returns the exact 128-byte EIZO S2431W EDID and honors caller buffer_size.
         let mut edid_req = [0u8; 16 + 256];
         idx::put_u32(&mut edid_req, 4, 1);
         assert_eq!(
@@ -1531,7 +1683,23 @@ mod tests {
         assert_eq!(idx::u32(&edid_req, 8), 128);
         assert_eq!(&edid_req[16..16 + 128], &EIZO_S2431W_EDID);
 
-        // DFP_ASSIGN_SOR assigns SOR 0 for output 0 (`or_mask = 0x1`).
+        let mut edid_small = [0u8; 16 + 256];
+        idx::put_u32(&mut edid_small, 4, 1);
+        idx::put_u32(&mut edid_small, 8, 64);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2,
+                &mut edid_small,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&edid_small, 8), 64);
+        assert_eq!(&edid_small[16..16 + 64], &EIZO_S2431W_EDID[..64]);
+
+        // DFP_ASSIGN_SOR assigns SOR 0 for output 0 (`or_mask = 0x1`), rejects CRT (bit 1),
+        // and returns NV_ERR_INSUFFICIENT_RESOURCES when all candidate SORs are excluded.
         let mut assign = [0u8; 80];
         idx::put_u32(&mut assign, 4, 1);
         assert_eq!(
@@ -1545,6 +1713,95 @@ mod tests {
         );
         assert_eq!(idx::u32(&assign, 0x28), 1);
         assert_eq!(idx::u32(&assign, 0x2c), 1);
+
+        let mut assign_crt = [0u8; 80];
+        idx::put_u32(&mut assign_crt, 4, 2); // bit 1 = CRT
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_crt,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_ERR_INVALID_ARGUMENT)
+        );
+
+        let mut assign_excl = [0u8; 80];
+        idx::put_u32(&mut assign_excl, 4, 1);
+        idx::put_u32(&mut assign_excl, 8, 0x0f); // exclude all SORs
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_excl,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+
+        // SET_MONITOR_POWER validates 20-byte struct length and reports NOT_SUPPORTED.
+        let mut pwr_short = [0u8; 12];
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut pwr_short,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_ERR_INVALID_ARGUMENT)
+        );
+        let mut pwr_ok_len = [0u8; 20];
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut pwr_ok_len,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_ERR_NOT_SUPPORTED)
+        );
+
+        // GET_NUM_HEADS(active_only) and GET_ACTIVE track head activation/deactivation.
+        let mut heads_active = [0u8; 12];
+        idx::put_u32(&mut heads_active, 4, 1);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS,
+                &mut heads_active,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&heads_active, 8), 0);
+
+        topo.set_head_active(0, 1, true);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS,
+                &mut heads_active,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&heads_active, 8), 1);
+
+        let mut active_p = [0u8; 20];
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+                &mut active_p,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&active_p, 0x0c), 1);
+
+        topo.set_head_active(0, 0, false);
+        assert_eq!(topo.active_head_mask, 0);
+        assert_eq!(topo.active_mask, 0);
     }
 
     #[test]
@@ -1584,14 +1841,16 @@ mod tests {
         );
 
         // Live GM200 VPLL0 at 154_000 kHz (1920x1200@60Hz): M=1, N=39, PL=7, SDM_DIN=0x0da1
-        let vpll = EvoVpllCoeffs::compute(154_000);
+        let vpll = EvoVpllCoeffs::try_compute(154_000).expect("valid pclk");
         assert_eq!(vpll.coeff_reg(), 0x0007_2701);
         assert_eq!(vpll.ssd0_reg(), 0x0da1_0000);
         assert_eq!(vpll.actual_khz(), 154_000);
+        assert!(EvoVpllCoeffs::try_compute(19_999).is_none());
+        assert!(EvoVpllCoeffs::try_compute(600_001).is_none());
 
         // Other common desktop pixel clocks stay within +-2 kHz
         for pclk in [25_175u32, 65_000, 108_000, 148_500, 162_000] {
-            let c = EvoVpllCoeffs::compute(pclk);
+            let c = EvoVpllCoeffs::try_compute(pclk).expect("valid pclk");
             let actual = c.actual_khz();
             assert!(
                 actual.abs_diff(pclk) <= 2,
@@ -1599,26 +1858,57 @@ mod tests {
             );
         }
 
-        // EvoRuntimeState full register -> ctxdma -> channel -> bind -> free lifecycle
+        // EvoRuntimeState full register -> ctxdma -> channel -> bind -> free lifecycle,
+        // including duplicate hardware channel rejection, cross-client hash isolation, and
+        // channel-close hash draining.
         let mut rt = EvoRuntimeState::empty();
         assert!(rt
             .register_mem(1, 0xc1d1_0001, 0x0020_0000, 0x0090_0000, EvoAperture::VidMem, 0)
             .is_ok());
-        let (off, d) = rt
+        assert!(rt
+            .register_mem(2, 0xc1d1_0001, 0x0040_0000, 0x0090_0000, EvoAperture::VidMem, 0)
+            .is_ok());
+        let (_s1, _p1, off, d) = rt
             .alloc_ctxdma(1, 0xc1d2_0001, 0xc1d1_0001, 0, 0x008f_ffff)
             .unwrap();
         assert_eq!(off, 0x1000);
         assert_eq!(d[0], 0x49);
+        let (_s2, _p2, _off2, _d2) = rt
+            .alloc_ctxdma(2, 0xc1d2_0001, 0xc1d1_0001, 0, 0x008f_ffff)
+            .unwrap();
+
         let core_info = evo_channel_info(0x957d, 0).unwrap();
-        assert!(rt.record_channel(1, 0xc1d0_0010, 0x957d, 0, core_info).is_ok());
-        let (h_off, h_ent) = rt.bind_ctxdma(1, 0xc1d0_0010, 0xc1d2_0001, 1).unwrap();
-        assert_eq!(h_ent[0], 0xc1d2_0001);
-        assert_eq!(h_ent[1], 1 | (0x80 << 14));
-        assert_eq!(h_off, u64::from(evo_hash_index(0xc1d2_0001, 1, 0)) * 8);
+        let base0_info = evo_channel_info(0x927c, 0).unwrap();
+        assert!(rt.reserve_channel(1, 0xc1d0_0010, 0x957d, 0, core_info).is_ok());
+        // Second handle targeting the same hardware chn_num (Core = 0) must be rejected.
+        assert_eq!(
+            rt.reserve_channel(2, 0xc1d0_0099, 0x957d, 0, core_info),
+            Err(NV_ERR_STATE_IN_USE)
+        );
+        // Different hardware channel (Base0 = 1) for client 2 succeeds.
+        assert!(rt.reserve_channel(2, 0xc1d0_0020, 0x927c, 0, base0_info).is_ok());
+
+        let (_b1, _pb1, h_off1, h_ent1) = rt.bind_ctxdma(1, 0xc1d0_0010, 0xc1d2_0001, 1).unwrap();
+        assert_eq!(h_ent1[0], 0xc1d2_0001);
+        assert_eq!(h_ent1[1], 1 | (0x80 << 14));
+        assert_eq!(h_off1, u64::from(evo_hash_index(0xc1d2_0001, 1, 0)) * 8);
+        let (_b2, _pb2, h_off2, _h_ent2) = rt.bind_ctxdma(2, 0xc1d0_0020, 0xc1d2_0001, 1).unwrap();
+
+        // Freeing client 1's ContextDMA clears only client 1's hash bucket, leaving client 2 intact.
         let mut cleared = [0u64; 16];
-        let (freed_ch, cnt) = rt.free_object(1, 0xc1d2_0001, &mut cleared);
+        let (freed_ch, freed_ctx) = rt.free_object_handles(1, 0xc1d2_0001);
         assert!(freed_ch.is_none());
+        assert_eq!(freed_ctx, Some(0xc1d2_0001));
+        let cnt = rt.drain_hash_buckets(1, freed_ctx, None, &mut cleared);
         assert_eq!(cnt, 1);
-        assert_eq!(cleared[0], h_off);
+        assert_eq!(cleared[0], h_off1);
+
+        // Freeing client 2's channel before its ContextDMA still drains client 2's bound hash slot.
+        let (freed_ch2, freed_ctx2) = rt.free_object_handles(2, 0xc1d0_0020);
+        let ch2 = freed_ch2.expect("freed base0 channel");
+        assert!(freed_ctx2.is_none());
+        let cnt2 = rt.drain_hash_buckets(2, None, Some(ch2.chn_num as u8), &mut cleared);
+        assert_eq!(cnt2, 1);
+        assert_eq!(cleared[0], h_off2);
     }
 }

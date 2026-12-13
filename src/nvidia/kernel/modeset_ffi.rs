@@ -671,7 +671,12 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
 /// Handles `NV0073` (`DispCommon`) RM control commands directly when invoked via
 /// `nv_rs_modeset_op` (`RM_CONTROL` = `0x36`), returning `Some(status)` if handled.
 #[inline(never)]
-unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+unsafe fn try_handle_disp_ctrl(
+    h_client: u32,
+    cmd: u32,
+    params_ptr: *mut u8,
+    params_size: u32,
+) -> Option<u32> {
     unsafe {
         if (cmd >> 16) != 0x0073 {
             return None;
@@ -681,8 +686,18 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
         }
         let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(status) = crate::evo_display::try_handle_nv0073_ctrl(cmd, buf) {
-            return Some(status);
+        {
+            let gpu_id_hint = {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                crate::rmapi_node::query_client_gpu_id(h_client)
+            };
+            if let Some(status) = crate::evo_display::try_handle_nv0073_ctrl(gpu_id_hint, cmd, buf) {
+                return Some(status);
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = h_client;
         }
         disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
     }
@@ -697,6 +712,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
         // +0x10 pAllocParms (u64), +0x18 status (u32)
         let h_client = *(nvos21 as *const u32);
+        let h_object_parent = *(nvos21.add(0x04) as *const u32);
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
         if !DisplayProfile::is_display_rm_class(h_class) {
@@ -708,9 +724,12 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // generic RM table; otherwise the client would hold two objects under
         // one handle and a later FREE would retire only the display one.
         // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
-        let duplicate = {
+        let (duplicate, gpu_id_hint) = {
             let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some()
+            let dup = crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some();
+            let gid = crate::rmapi_node::query_object_gpu_id(h_client, h_object_parent)
+                .or_else(|| crate::rmapi_node::query_client_gpu_id(h_client));
+            (dup, gid)
         };
         if duplicate {
             return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
@@ -729,6 +748,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     if let Some(evo_rc) = crate::evo_display::alloc_channel(
+                        gpu_id_hint,
                         h_client,
                         h_object_new,
                         h_class,
@@ -743,7 +763,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
                 }
                 #[cfg(nv_rs_edu_guest)]
                 {
-                    let _ = h_pb_ctx;
+                    let _ = (gpu_id_hint, h_pb_ctx);
                 }
                 NV_OK
             }
@@ -949,10 +969,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
                     // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
                     let nvos54 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos54 as *const u32);
                     let cmd = *(nvos54.add(0x08) as *const u32);
                     let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
                     let params_size = *(nvos54.add(0x18) as *const u32);
-                    if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
+                    if let Some(status) = try_handle_disp_ctrl(h_client, cmd, params_ptr, params_size) {
                         *(nvos54.add(0x1c) as *mut u32) = status;
                         return;
                     }
@@ -1527,7 +1548,7 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         let _guard = LockGuard::acquire();
-        crate::evo_display::service_supervisor(gpu_id, head, sor, pclk_khz, enable != 0)
+        crate::evo_display::service_supervisor(gpu_id, head, sor, pclk_khz, enable)
     }
     #[cfg(nv_rs_edu_guest)]
     {

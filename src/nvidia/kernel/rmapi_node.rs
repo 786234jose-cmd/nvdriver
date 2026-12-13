@@ -7490,6 +7490,27 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     node.classes.find(client, handle).map(|e| e.gpu_id)
 }
 
+pub(crate) unsafe fn query_client_gpu_id(client: u32) -> Option<u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    let node = unsafe { RMAPI_NODE_PTR };
+    #[cfg(nv_rs_edu_guest)]
+    let node: *mut Node = ptr::null_mut();
+    if !valid(node) {
+        return None;
+    }
+    let node = unsafe { &*node };
+    node.classes
+        .entries()
+        .find(|e| {
+            e.client == client
+                && matches!(
+                    e.kind,
+                    nv_rs_core::rmapi::gpu::Kind::Device | nv_rs_core::rmapi::gpu::Kind::Subdevice
+                )
+        })
+        .map(|e| e.gpu_id)
+}
+
 /// Invalidates the C fast non-stall snapshot before an RMAPI operation or teardown that may
 /// mutate event registrations, action masks, or async waiters, and re-syncs it on every return
 /// path while the caller still holds `nv_rs_rmapi_lock`.

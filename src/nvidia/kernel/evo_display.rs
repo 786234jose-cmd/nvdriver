@@ -1046,13 +1046,7 @@ pub(crate) unsafe fn alloc_channel(
             let mut tries = 0u32;
             while tries < 2000 {
                 let st = (rd32(pci, info.chnctl_reg) >> 16) & 0x1f;
-                if info.is_core {
-                    // Wait for IDLE (0x0a), WRTIDLE (0x0b), EMPTY (0x0c), or FLUSHED (0x0d) — NOT BUSY (0x0e).
-                    if (0x0a..=0x0d).contains(&st) {
-                        ready = true;
-                        break;
-                    }
-                } else if st == 0x05 {
+                if (0x0a..=0x0d).contains(&st) || (!info.is_core && st == 0x05) {
                     ready = true;
                     break;
                 }
@@ -1060,11 +1054,12 @@ pub(crate) unsafe fn alloc_channel(
                 tries += 1;
             }
         } else {
-            // CursorImm PIO channel (`0x917a`): ALLOC(1) | CONN(4) = 0x5.
+            // CursorImm PIO channel (`0x917a`): ALLOC(1) | CONN(4) = 0x5;
+            // EVO v02_05 reports IDLE in bits `[17:16]` (`0x0001_0000`), legacy in bit 7 (`0x80`).
             wr32(pci, info.chnctl_reg, 0x0000_0005);
             let mut tries = 0u32;
             while tries < 1000 {
-                if (rd32(pci, info.chnctl_reg) & 0x80) != 0 {
+                if (rd32(pci, info.chnctl_reg) & 0x0003_0080) != 0 {
                     ready = true;
                     break;
                 }
@@ -1077,7 +1072,7 @@ pub(crate) unsafe fn alloc_channel(
             let quiesced = if info.is_dma {
                 ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) == 0
             } else {
-                (rd32(pci, info.chnctl_reg) & 0x80) == 0
+                (rd32(pci, info.chnctl_reg) & 0x0003_0080) == 0
             };
             // Release reservation only if hardware reached DEALLOC; otherwise quarantine `chn_num`.
             if quiesced {
@@ -1319,6 +1314,7 @@ unsafe fn program_sor_tmds(
         let macro_idx = pad_macro.min(3);
         let link0 = 0x612308 + macro_idx * 0x100;
         let link1 = 0x612388 + macro_idx * 0x100;
+        let mut cleared_l1 = false;
         if use_link_a {
             let l0 = (rd32(pci, link0) & 0xffff_f0e0) | 0x0000_0800 | (sor + 1);
             wr32(pci, link0, l0);
@@ -1332,13 +1328,14 @@ unsafe fn program_sor_tmds(
             let cur_l1 = rd32(pci, link1);
             if (cur_l1 & 0x0f) == (sor + 1) {
                 wr32(pci, link1, (cur_l1 & 0xffff_f0e0) | 0x0000_0800);
+                cleared_l1 = true;
             }
         }
         delay_us(100);
         if use_link_a {
             wr32(pci, link0, (rd32(pci, link0) & 0xffff_0fff) | 0x0000_4000);
         }
-        if use_link_b {
+        if use_link_b || cleared_l1 {
             wr32(pci, link1, (rd32(pci, link1) & 0xffff_0fff) | 0x0000_4000);
         }
 

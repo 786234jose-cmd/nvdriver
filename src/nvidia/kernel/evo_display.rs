@@ -35,6 +35,10 @@ use nv_rs_core::gpu::registers::RegisterIo;
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_put(pci: *mut c_void);
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_retain_removed_dma(pci: *mut c_void);
 }
 
 static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
@@ -71,6 +75,7 @@ impl EvoDispObj {
 }
 
 struct EvoGpuSlot {
+    owner_gpu_id: Option<u32>,
     topo: PreGspDisplayTopology,
     rt: EvoRuntimeState,
     pci: *mut c_void,
@@ -81,6 +86,7 @@ struct EvoGpuSlot {
 impl EvoGpuSlot {
     const fn empty() -> Self {
         Self {
+            owner_gpu_id: None,
             topo: PreGspDisplayTopology::empty(),
             rt: EvoRuntimeState::empty(),
             pci: ptr::null_mut(),
@@ -91,7 +97,10 @@ impl EvoGpuSlot {
 
     #[inline]
     fn in_use(&self) -> bool {
-        self.topo.initialized || self.rt.active || !self.pci.is_null()
+        self.owner_gpu_id.is_some()
+            || self.topo.initialized
+            || self.rt.active
+            || !self.pci.is_null()
     }
 }
 
@@ -102,10 +111,7 @@ unsafe fn slot_for_gpu_mut(gpu_id: u32) -> Option<&'static mut EvoGpuSlot> {
         let mut i = 0usize;
         while i < MAX_EVO_GPUS {
             let s = &mut *base.add(i);
-            if (s.rt.active && s.rt.gpu_id == gpu_id)
-                || (s.topo.initialized && s.topo.gpu_id == gpu_id)
-                || (!s.pci.is_null() && s.rt.gpu_id == gpu_id)
-            {
+            if s.owner_gpu_id == Some(gpu_id) {
                 return Some(s);
             }
             i += 1;
@@ -204,7 +210,7 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
         if words.is_empty() {
             return Ok(());
         }
-        let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let saved_win = rd32_checked(pci, REG_PBUS_BAR0_WINDOW)?;
         let mut cur_win = u32::MAX;
         let mut result = Ok(());
         let mut i = 0usize;
@@ -212,11 +218,12 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
             let addr = vram_addr + (i as u64) * 4;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win) {
+                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win)
+                    .and_then(|()| rd32_checked(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()))
+                {
                     result = Err(e);
                     break;
                 }
-                let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
                 cur_win = win;
             }
             let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
@@ -226,8 +233,8 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
             }
             i += 1;
         }
-        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win);
-        let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win)
+            .and_then(|()| rd32_checked(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()));
         result.and(restore_res)
     }
 }
@@ -695,6 +702,69 @@ fn family_from_boot0(boot0: u32) -> ArchFamily {
     }
 }
 
+/// Unbinds Maxwell BAR1 block (`0x1704`) and verifies `NV_PBUS_BIND_STATUS[1:0] == 0`.
+#[inline(never)]
+unsafe fn unbind_maxwell_bar1_checked(pci: *mut c_void) -> bool {
+    unsafe {
+        let Ok(cur) = rd32_checked(pci, REG_PBUS_BAR1_BLOCK) else {
+            return false;
+        };
+        if cur == u32::MAX {
+            return false;
+        }
+        if wr32_checked(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur)).is_err() {
+            return false;
+        }
+        let mut tries = 0u32;
+        while tries < 1000 {
+            let Ok(st) = rd32_checked(pci, REG_PBUS_BIND_STATUS) else {
+                return false;
+            };
+            if st != u32::MAX && (st & 3) == 0 {
+                return true;
+            }
+            delay_us(10);
+            tries += 1;
+        }
+        false
+    }
+}
+
+#[inline(never)]
+unsafe fn clear_evo_disp_objects(gpu_id: u32) {
+    unsafe {
+        let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
+        let mut o = 0usize;
+        while o < MAX_EVO_DISP_OBJS {
+            if (*objs.add(o)).in_use && (*objs.add(o)).gpu_id == gpu_id {
+                *objs.add(o) = EvoDispObj::empty();
+            }
+            o += 1;
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn quiesce_all_evo_channels(pci: *mut c_void) -> bool {
+    unsafe {
+        let mut all_quiesced = true;
+        let mut h = 0u32;
+        while h < 4 {
+            if !quiesce_channel(pci, REG_PDISP_CHNCTL_BASE0 + h * 0x10, 1 + h, false, true) {
+                all_quiesced = false;
+            }
+            if !quiesce_channel(pci, REG_PDISP_CHNCTL_CURS0 + h * 0x10, 0x11 + h, false, false) {
+                all_quiesced = false;
+            }
+            h += 1;
+        }
+        if !quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true) {
+            all_quiesced = false;
+        }
+        all_quiesced
+    }
+}
+
 /// Initializes pre-GSP VBIOS DCB 4.x display topology, Maxwell BAR1 identity mapping, and EVO
 /// v02_05 Display Instance Memory when display hardware is not fused off.
 ///
@@ -723,15 +793,54 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
             return;
         };
-        if !slot.pci.is_null() && !slot.rt.active && slot.rt.gpu_id == gpu_id && slot.rt.has_any_channel() {
-            unregister_pre_gsp_display(gpu_id);
-            if !slot.pci.is_null() && slot.rt.has_any_channel() {
-                return;
+        // If this slot holds retained teardown state from an earlier bind, retire any
+        // removed old PCI lease without issuing MMIO through it, and quiesce channels
+        // through the live PCI token before reconfiguring.
+        if slot.owner_gpu_id == Some(gpu_id) {
+            let old_pci = slot.pci;
+            if !old_pci.is_null() && old_pci != pci {
+                if nv_rs_pci_is_removed(old_pci) {
+                    nv_rs_pci_retain_removed_dma(old_pci);
+                    nv_rs_pci_put(old_pci);
+                    slot.pci = ptr::null_mut();
+                } else {
+                    unregister_pre_gsp_display(gpu_id);
+                    if slot.owner_gpu_id.is_some() {
+                        return;
+                    }
+                }
+            } else if !old_pci.is_null() && !slot.rt.active && (slot.rt.has_any_channel() || slot.rt.bar1_bound) {
+                unregister_pre_gsp_display(gpu_id);
+                if slot.owner_gpu_id.is_some() {
+                    return;
+                }
             }
+            if slot.owner_gpu_id == Some(gpu_id) && slot.pci.is_null() {
+                let mut ok_quiesce = true;
+                if slot.rt.has_any_channel() && !quiesce_all_evo_channels(pci) {
+                    ok_quiesce = false;
+                }
+                if ok_quiesce && slot.rt.bar1_bound && !unbind_maxwell_bar1_checked(pci) {
+                    ok_quiesce = false;
+                }
+                if !ok_quiesce {
+                    return;
+                }
+                clear_evo_disp_objects(gpu_id);
+                slot.topo.reset();
+                slot.rt.reset();
+                slot.owner_gpu_id = None;
+                slot.bar1_attempted = false;
+                slot.bar1_identity_bytes = 0;
+            }
+        }
+        if !nv_rs_pci_get(pci) {
+            return;
         }
         slot.topo.reset();
         slot.rt.reset();
-        slot.pci = ptr::null_mut();
+        slot.owner_gpu_id = Some(gpu_id);
+        slot.pci = pci;
         slot.bar1_attempted = false;
         slot.bar1_identity_bytes = 0;
         let ok = read_prom_dcb_board_info_into(&mut slot.topo.board, |addr| {
@@ -755,18 +864,28 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;
                     slot.rt.gpu_id = gpu_id;
+                } else if slot.rt.bar1_bound {
+                    // Release BAR1 immediately when PDISP init fails; if unbind cannot be
+                    // confirmed, retain `bar1_bound` and `owner_gpu_id` for unregister retry.
+                    if unbind_maxwell_bar1_checked(pci) {
+                        slot.rt.bar1_bound = false;
+                        slot.rt.bar1_inst_phys = 0;
+                        slot.rt.bar1_pdb_phys = 0;
+                        slot.bar1_identity_bytes = 0;
+                    }
                 }
             }
-            // Only claim the slot if either topology or EVO runtime initialized so
-            // `unregister_pre_gsp_display(gpu_id)` can always find and release it.
-            if slot.topo.initialized || slot.rt.active {
-                slot.pci = pci;
-            } else {
-                slot.topo.reset();
-                slot.rt.reset();
-                slot.bar1_attempted = false;
-                slot.bar1_identity_bytes = 0;
-            }
+        }
+        // Only keep the slot + PCI lease if topology, active EVO runtime, or unconfirmed
+        // BAR1 teardown remains owned by `gpu_id`.
+        if !(slot.topo.initialized || slot.rt.active || slot.rt.bar1_bound) {
+            slot.topo.reset();
+            slot.rt.reset();
+            slot.owner_gpu_id = None;
+            slot.bar1_attempted = false;
+            slot.bar1_identity_bytes = 0;
+            slot.pci = ptr::null_mut();
+            nv_rs_pci_put(pci);
         }
     }
 }
@@ -779,61 +898,51 @@ pub(crate) unsafe fn configure_pre_gsp_display(
 pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
     unsafe {
         let Some(slot) = slot_for_gpu_mut(gpu_id) else {
-            let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
-            let mut o = 0usize;
-            while o < MAX_EVO_DISP_OBJS {
-                if (*objs.add(o)).in_use && (*objs.add(o)).gpu_id == gpu_id {
-                    *objs.add(o) = EvoDispObj::empty();
-                }
-                o += 1;
-            }
+            clear_evo_disp_objects(gpu_id);
             return;
         };
         let pci = slot.pci;
+        let needs_hw_quiesce = slot.rt.active || slot.rt.has_any_channel() || slot.rt.bar1_bound;
         let mut all_quiesced = true;
-        if (slot.rt.active || slot.rt.has_any_channel()) && slot.rt.gpu_id == gpu_id && !pci.is_null() {
-            let mut h = 0u32;
-            while h < 4 {
-                if !quiesce_channel(pci, REG_PDISP_CHNCTL_BASE0 + h * 0x10, 1 + h, false, true) {
-                    all_quiesced = false;
-                }
-                if !quiesce_channel(pci, REG_PDISP_CHNCTL_CURS0 + h * 0x10, 0x11 + h, false, false) {
-                    all_quiesced = false;
-                }
-                h += 1;
-            }
-            if !quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true) {
+        if needs_hw_quiesce && !pci.is_null() {
+            if nv_rs_pci_is_removed(pci) {
                 all_quiesced = false;
+            } else {
+                if (slot.rt.active || slot.rt.has_any_channel()) && !quiesce_all_evo_channels(pci) {
+                    all_quiesced = false;
+                }
+                if all_quiesced && slot.rt.bar1_bound && !unbind_maxwell_bar1_checked(pci) {
+                    all_quiesced = false;
+                }
             }
             if all_quiesced {
-                if slot.rt.bar1_bound {
-                    let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
-                    wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
-                }
                 slot.rt.reset();
             } else {
-                // Keep unconfirmed channel ownership and slot reservation intact so teardown
-                // can retry instead of releasing hardware state while channels may still run.
+                // Keep unconfirmed channel / BAR1 ownership quarantined so teardown can retry
+                // without releasing hardware state. If the PCI adapter is already removed,
+                // retain removed DMA and drop the dead PCI lease so rebind can adopt a fresh
+                // lease without touching the removed adapter.
                 slot.rt.active = false;
+                if nv_rs_pci_is_removed(pci) {
+                    nv_rs_pci_retain_removed_dma(pci);
+                    slot.pci = ptr::null_mut();
+                    nv_rs_pci_put(pci);
+                }
+                return;
             }
         }
-        if !all_quiesced {
-            return;
-        }
-        let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
-        let mut o = 0usize;
-        while o < MAX_EVO_DISP_OBJS {
-            if (*objs.add(o)).in_use && (*objs.add(o)).gpu_id == gpu_id {
-                *objs.add(o) = EvoDispObj::empty();
-            }
-            o += 1;
-        }
+        clear_evo_disp_objects(gpu_id);
         if slot.topo.initialized && slot.topo.gpu_id == gpu_id {
             slot.topo.reset();
         }
+        slot.rt.reset();
+        slot.owner_gpu_id = None;
         slot.bar1_attempted = false;
         slot.bar1_identity_bytes = 0;
         slot.pci = ptr::null_mut();
+        if !pci.is_null() {
+            nv_rs_pci_put(pci);
+        }
     }
 }
 

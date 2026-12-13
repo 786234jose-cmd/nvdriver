@@ -688,12 +688,7 @@ impl PreGspDisplayTopology {
                 if Nv0073GetEdidV2Header::validate_single_display_id(display_id).is_err() {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                if params[8] != 0 {
-                    self.hdmi_enabled_mask |= display_id;
-                } else {
-                    self.hdmi_enabled_mask &= !display_id;
-                }
-                Some(NV_OK)
+                Some(NV_ERR_NOT_SUPPORTED)
             }
             NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER => {
                 if params.len() < 20 {
@@ -1361,23 +1356,29 @@ impl EvoRuntimeState {
             .ok_or(NV_ERR_INVALID_ARGUMENT)?;
         let chn_u8 = ch.chn_num as u8;
         let start = evo_hash_index(h_ctxdma, hw_client_id, ch.chn_num) as usize;
-        // Linear probe within the 512-entry EVO hash table (matches RM hash table lookup).
+        // Linear probe within the 512-entry EVO hash table: scan for an existing
+        // `(h_client, chn_num, h_ctxdma)` binding before reusing an earlier freed hole
+        // so rebinding after a colliding neighbor is freed never duplicates the entry.
         let mut probe = 0usize;
+        let mut first_free = None;
         let mut chosen = None;
         while probe < EVO_HASH_ENTRIES {
             let b = (start + probe) & (EVO_HASH_ENTRIES - 1);
             let slot = self.hash_slots[b];
-            if !slot.in_use
-                || (slot.h_client == h_client
+            if slot.in_use {
+                if slot.h_client == h_client
                     && slot.chn_num == chn_u8
-                    && slot.h_ctxdma == h_ctxdma)
-            {
-                chosen = Some(b);
-                break;
+                    && slot.h_ctxdma == h_ctxdma
+                {
+                    chosen = Some(b);
+                    break;
+                }
+            } else if first_free.is_none() {
+                first_free = Some(b);
             }
             probe += 1;
         }
-        let Some(bucket) = chosen else {
+        let Some(bucket) = chosen.or(first_free) else {
             return Err(NV_ERR_INSUFFICIENT_RESOURCES);
         };
         let prev = self.hash_slots[bucket];
@@ -1396,6 +1397,17 @@ impl EvoRuntimeState {
         if bucket < EVO_HASH_ENTRIES {
             self.hash_slots[bucket] = prev;
         }
+    }
+
+    pub fn has_any_channel(&self) -> bool {
+        let mut i = 0;
+        while i < EVO_MAX_CHANNELS {
+            if self.channels[i].in_use {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Reserves an EVO hardware channel slot before programming hardware registers.
@@ -2169,5 +2181,33 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(idx::u32(&sup, 4), 0);
+    }
+
+    #[test]
+    fn rebind_after_colliding_hash_hole_reuses_existing_bucket() {
+        let mut rt = EvoRuntimeState::empty();
+        rt.active = true;
+        let core_info = evo_channel_info(0x957d, 0).unwrap();
+        let _ = rt.reserve_channel(1, 0xc1d0_0001, 0x957d, 0, core_info).unwrap();
+        rt.register_mem(1, 0x2001, 0x0010_0000, 0x10_0000, EvoAperture::VidMem, 0)
+            .unwrap();
+        let h1 = 0x3001u32;
+        // Find a second ContextDMA handle that hashes to the same starting bucket as `h1`.
+        let b_start = evo_hash_index(h1, 1, 0);
+        let h2 = (0x3002u32..0x5000u32)
+            .find(|&h| evo_hash_index(h, 1, 0) == b_start)
+            .expect("colliding handle");
+        let _ = rt.alloc_ctxdma(1, h1, 0x2001, 0, 0xffff).unwrap();
+        let _ = rt.alloc_ctxdma(1, h2, 0x2001, 0, 0xffff).unwrap();
+        let (b1, _, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h1, 1).unwrap();
+        let (b2, _, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h2, 1).unwrap();
+        assert_eq!(b1, b_start as usize);
+        assert_eq!(b2, (b1 + 1) & (EVO_HASH_ENTRIES - 1));
+        // Free first bucket creating a hole, then rebind `h2`: must update `b2`, not duplicate into `b1`.
+        rt.clear_hash_bucket(b1);
+        let (b2_rebound, _, _, _) = rt.bind_ctxdma(1, 0xc1d0_0001, h2, 1).unwrap();
+        assert_eq!(b2_rebound, b2);
+        assert!(!rt.hash_slots[b1].in_use);
+        assert!(rt.hash_slots[b2].in_use);
     }
 }

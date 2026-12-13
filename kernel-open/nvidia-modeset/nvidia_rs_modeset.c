@@ -2863,26 +2863,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
 
-	{
-		LIST_HEAD(to_free);
-
-		mutex_lock(&nv_rs_kms_lock);
-		list_splice_init(&dev->mem_list, &to_free);
-		list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
-		mutex_unlock(&nv_rs_kms_lock);
-		list_for_each_entry_safe(entry, tmp, &to_free, link) {
-			list_del_init(&entry->link);
-			kms_free_memory_entry(dev, entry);
-		}
-	}
-
-	/* Quiesce the display engine before the DMA-backed push buffers are
-	 * freed.  A ring left with in-flight methods keeps the display PBDMA
-	 * reading memory that we are about to hand back to the allocator; the
-	 * engine then wedges and the next driver (stock nvidia) times out
-	 * allocating its own display push buffer (NV_ERR_TIMEOUT 0x65).
-	 * nouveau only destroys the channels once GET has reached PUT. */
-	if (dev->disp_bar0 && dev->hw_channels_ready) {
+	/* Quiesce the NvDisplay engine before the DMA-backed push buffers are
+	 * freed.  EVO heads are detached in the teardown block below before
+	 * freeing scanout buffers and channels. */
+	if (!kms_is_evo(dev) && dev->disp_bar0 && dev->hw_channels_ready) {
 		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 			void __iomem *wctrl;
 			u32 tries;
@@ -2909,7 +2893,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					    dev->core_put, readl(dev->disp_bar0 + 0x004U));
 	}
 
-	if (dev->disp_bar0) {
+	if (!kms_is_evo(dev) && dev->disp_bar0) {
 		u32 s, hh;
 
 		/* Snapshot the display engine exactly as we hand it back, so the
@@ -2990,6 +2974,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		u32 unquiesced_mask = 0U;
 		u32 h_client = dev->h_client;
 		bool root_freed = true;
+		bool evo_detach_unconfirmed = false;
+		LIST_HEAD(to_free);
 
 		if (h_client != 0U) {
 			u32 pending_mask, pwr_off_mask;
@@ -3002,9 +2988,12 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
-					} else if (dev->heads[i].hw_dsc_enabled &&
-						   dev->heads[i].hw_dpy_id != 0) {
-						unquiesced_mask |= dev->heads[i].hw_dpy_id;
+					} else {
+						if (kms_is_evo(dev))
+							evo_detach_unconfirmed = true;
+						if (dev->heads[i].hw_dsc_enabled &&
+						    dev->heads[i].hw_dpy_id != 0)
+							unquiesced_mask |= dev->heads[i].hw_dpy_id;
 					}
 				}
 				if (dev->heads[i].hw_dsc_enabled && dev->heads[i].hw_dpy_id != 0) {
@@ -3075,16 +3064,35 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			pending_mask = kms_dp_pending_dsc_mask(dev);
 			if (need_quiesce && dev->hw_channels_ready && dev->caps.disp_class != 0) {
 				/* Free NvDisplay (parent of Core/Window/Cursor channels) before
-				 * mutating DP sink DSC/FEC via NV_KMS_H_DISP_COMMON so even a
-				 * stalled Core channel cannot still be scanning out compressed pixels. */
+				 * releasing framebuffer backing or mutating DP sink DSC/FEC so
+				 * even a stalled Core channel cannot still be scanning out. */
 				u32 disp_st = kms_rm_free_status(h_client, NV_KMS_H_DEVICE,
 								 NV_KMS_H_NVDISPLAY);
 
 				if (disp_st == 0U || disp_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
 					dev->hw_channels_ready = false;
 					unquiesced_mask = 0U;
+					evo_detach_unconfirmed = false;
 				}
 			}
+
+			/* Release framebuffer backing only after EVO scanout detach / channel
+			 * teardown; retain ContextDMA-backed buffers while detach is unconfirmed. */
+			mutex_lock(&nv_rs_kms_lock);
+			list_splice_init(&dev->mem_list, &to_free);
+			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
+			mutex_unlock(&nv_rs_kms_lock);
+			list_for_each_entry_safe(entry, tmp, &to_free, link) {
+				list_del_init(&entry->link);
+				if (evo_detach_unconfirmed && entry->mem.rm_ctxdma_handle != 0) {
+					mutex_lock(&nv_rs_kms_lock);
+					list_add_tail(&entry->link, &dev->pending_free_mem_list);
+					mutex_unlock(&nv_rs_kms_lock);
+				} else {
+					kms_free_memory_entry(dev, entry);
+				}
+			}
+
 			pending_mask &= ~unquiesced_mask;
 			for (i = 0; i < 32 && pending_mask != 0U; i++) {
 				u32 dpy_bit = 1U << i;
@@ -3131,9 +3139,19 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				client_h = h_client;
 			}
 			dev->h_client = 0;
-		} else if (dev->disp_bar0) {
-			iounmap(dev->disp_bar0);
-			dev->disp_bar0 = NULL;
+		} else {
+			if (dev->disp_bar0) {
+				iounmap(dev->disp_bar0);
+				dev->disp_bar0 = NULL;
+			}
+			mutex_lock(&nv_rs_kms_lock);
+			list_splice_init(&dev->mem_list, &to_free);
+			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
+			mutex_unlock(&nv_rs_kms_lock);
+			list_for_each_entry_safe(entry, tmp, &to_free, link) {
+				list_del_init(&entry->link);
+				kms_free_memory_entry(dev, entry);
+			}
 		}
 		/* Already-quiesced displays remain eligible for successor adoption; any
 		 * displays still unquiesced after a failed root FREE stay gated until RM
@@ -3938,6 +3956,15 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			mutex_unlock(&nv_rs_kms_lock);
 			return &entry->mem;
 		}
+	}
+
+	/* Physical EVO scanout requires a ContextDMA-backed VRAM surface; do not fall
+	 * back to an unscannable page-backed buffer for scanout requests (keep fallback
+	 * for non-scanout allocations and virtual outputs). */
+	if (kms_is_evo(dev) && dev->has_physical_connectors && !(flags & 1U)) {
+		kms_destroy_mem_entry_sync(entry);
+		kfree(entry);
+		return NULL;
 	}
 
 	entry->mem.pages = kvcalloc(page_count, sizeof(struct page *), GFP_KERNEL);
@@ -6674,8 +6701,15 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 		if (mode->pixel_clock_khz < 20000U || mode->pixel_clock_khz > 600000U)
 			return -EINVAL;
-		return kms_query_evo_tmds_proto(dev, dpy_id, mode->pixel_clock_khz,
-						&evo_proto, &evo_or_idx);
+		rc = kms_query_evo_tmds_proto(dev, dpy_id, mode->pixel_clock_khz,
+					      &evo_proto, &evo_or_idx);
+		if (rc != 0)
+			return rc;
+		if (connector_type == NV_RS_KMS_CONN_DVI &&
+		    evo_proto != NVDISP_SOR_PROTO_DUAL_TMDS &&
+		    mode->pixel_clock_khz > 165000U)
+			return -EINVAL;
+		return 0;
 	}
 	if (connector_type != NV_RS_KMS_CONN_DP &&
 	    connector_type != NV_RS_KMS_CONN_EDP)

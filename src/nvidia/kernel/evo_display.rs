@@ -104,6 +104,7 @@ unsafe fn slot_for_gpu_mut(gpu_id: u32) -> Option<&'static mut EvoGpuSlot> {
             let s = &mut *base.add(i);
             if (s.rt.active && s.rt.gpu_id == gpu_id)
                 || (s.topo.initialized && s.topo.gpu_id == gpu_id)
+                || (!s.pci.is_null() && s.rt.gpu_id == gpu_id)
             {
                 return Some(s);
             }
@@ -233,25 +234,34 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
 
 /// Zeros `byte_len` (multiple of 4) bytes of VIDMEM at `vram_addr` via `NV_PRAMIN`.
 #[inline(never)]
-unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) {
+unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> Result<(), u32> {
     unsafe {
-        let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let saved_win = rd32_checked(pci, REG_PBUS_BAR0_WINDOW)?;
         let mut cur_win = u32::MAX;
+        let mut result = Ok(());
         let mut off_bytes = 0u64;
         while off_bytes < byte_len {
             let addr = vram_addr + off_bytes;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                wr32(pci, REG_PBUS_BAR0_WINDOW, win);
-                let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win)
+                    .and_then(|()| rd32_checked(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()))
+                {
+                    result = Err(e);
+                    break;
+                }
                 cur_win = win;
             }
             let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
-            wr32(pci, off, 0);
+            if let Err(e) = wr32_checked(pci, off, 0) {
+                result = Err(e);
+                break;
+            }
             off_bytes += 4;
         }
-        wr32(pci, REG_PBUS_BAR0_WINDOW, saved_win);
-        let _ = rd32(pci, REG_PBUS_BAR0_WINDOW);
+        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win)
+            .and_then(|()| rd32_checked(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()));
+        result.and(restore_res)
     }
 }
 
@@ -298,7 +308,9 @@ unsafe fn setup_maxwell_bar1(
         let pdb_phys = base + 0x1000;
         let pt_base = base + 0x4000; // 16 KiB stride per PT (covers both 8K and 16K PTs)
 
-        pramin_zero_vram(pci, inst_phys, 0x2000);
+        if pramin_zero_vram(pci, inst_phys, 0x2000).is_err() {
+            return;
+        }
 
         // Populate big-page PTs and PDEs.
         let saved_win = rd32(pci, REG_PBUS_BAR0_WINDOW);
@@ -643,21 +655,30 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
         }
 
         let instmem_phys = (vram_bytes & !0x000f_ffff).saturating_sub(0x0018_0000);
-        pramin_zero_vram(pci, instmem_phys, EVO_INSTMEM_BYTES);
+        if pramin_zero_vram(pci, instmem_phys, EVO_INSTMEM_BYTES).is_err() {
+            return;
+        }
 
-        wr32(
-            pci,
-            REG_PDISP_DSI_INST_MEM0,
-            evo_inst_mem0_reg(instmem_phys, EvoAperture::VidMem),
-        );
-        let _ = rd32(pci, REG_PDISP_DSI_INST_MEM0);
+        let inst_val = evo_inst_mem0_reg(instmem_phys, EvoAperture::VidMem);
+        if wr32_checked(pci, REG_PDISP_DSI_INST_MEM0, inst_val).is_err() {
+            return;
+        }
+        let Ok(inst_readback) = rd32_checked(pci, REG_PDISP_DSI_INST_MEM0) else {
+            return;
+        };
+        if inst_readback == u32::MAX || inst_readback != inst_val {
+            return;
+        }
 
         // Clear any pending awaken/exception/supervisor interrupts and enable SV1/SV2/SV3 + awaken.
-        wr32(pci, 0x61008c, 0x0001_ffff);
-        wr32(pci, 0x61009c, 0x0001_ffff);
-        wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x0000_0307);
-        wr32(pci, REG_PDISP_DSI_RM_INTR_EN0_SV, 0x0000_0307);
-        wr32(pci, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN, 0x0001_ffff);
+        if wr32_checked(pci, 0x61008c, 0x0001_ffff).is_err()
+            || wr32_checked(pci, 0x61009c, 0x0001_ffff).is_err()
+            || wr32_checked(pci, REG_PDISP_DSI_RM_INTR_SV, 0x0000_0307).is_err()
+            || wr32_checked(pci, REG_PDISP_DSI_RM_INTR_EN0_SV, 0x0000_0307).is_err()
+            || wr32_checked(pci, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN, 0x0001_ffff).is_err()
+        {
+            return;
+        }
 
         rt.instmem_phys = instmem_phys;
     }
@@ -702,6 +723,12 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
             return;
         };
+        if !slot.pci.is_null() && !slot.rt.active && slot.rt.gpu_id == gpu_id && slot.rt.has_any_channel() {
+            unregister_pre_gsp_display(gpu_id);
+            if !slot.pci.is_null() && slot.rt.has_any_channel() {
+                return;
+            }
+        }
         slot.topo.reset();
         slot.rt.reset();
         slot.pci = ptr::null_mut();
@@ -751,6 +778,48 @@ pub(crate) unsafe fn configure_pre_gsp_display(
 #[inline(never)]
 pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
     unsafe {
+        let Some(slot) = slot_for_gpu_mut(gpu_id) else {
+            let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
+            let mut o = 0usize;
+            while o < MAX_EVO_DISP_OBJS {
+                if (*objs.add(o)).in_use && (*objs.add(o)).gpu_id == gpu_id {
+                    *objs.add(o) = EvoDispObj::empty();
+                }
+                o += 1;
+            }
+            return;
+        };
+        let pci = slot.pci;
+        let mut all_quiesced = true;
+        if (slot.rt.active || slot.rt.has_any_channel()) && slot.rt.gpu_id == gpu_id && !pci.is_null() {
+            let mut h = 0u32;
+            while h < 4 {
+                if !quiesce_channel(pci, REG_PDISP_CHNCTL_BASE0 + h * 0x10, 1 + h, false, true) {
+                    all_quiesced = false;
+                }
+                if !quiesce_channel(pci, REG_PDISP_CHNCTL_CURS0 + h * 0x10, 0x11 + h, false, false) {
+                    all_quiesced = false;
+                }
+                h += 1;
+            }
+            if !quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true) {
+                all_quiesced = false;
+            }
+            if all_quiesced {
+                if slot.rt.bar1_bound {
+                    let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
+                    wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
+                }
+                slot.rt.reset();
+            } else {
+                // Keep unconfirmed channel ownership and slot reservation intact so teardown
+                // can retry instead of releasing hardware state while channels may still run.
+                slot.rt.active = false;
+            }
+        }
+        if !all_quiesced {
+            return;
+        }
         let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
         let mut o = 0usize;
         while o < MAX_EVO_DISP_OBJS {
@@ -758,24 +827,6 @@ pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
                 *objs.add(o) = EvoDispObj::empty();
             }
             o += 1;
-        }
-        let Some(slot) = slot_for_gpu_mut(gpu_id) else {
-            return;
-        };
-        let pci = slot.pci;
-        if slot.rt.active && slot.rt.gpu_id == gpu_id && !pci.is_null() {
-            let mut h = 0u32;
-            while h < 4 {
-                quiesce_channel(pci, REG_PDISP_CHNCTL_BASE0 + h * 0x10, 1 + h, false, true);
-                quiesce_channel(pci, REG_PDISP_CHNCTL_CURS0 + h * 0x10, 0x11 + h, false, false);
-                h += 1;
-            }
-            quiesce_channel(pci, REG_PDISP_CHNCTL_CORE, 0, true, true);
-            if slot.rt.bar1_bound {
-                let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
-                wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
-            }
-            slot.rt.reset();
         }
         if slot.topo.initialized && slot.topo.gpu_id == gpu_id {
             slot.topo.reset();

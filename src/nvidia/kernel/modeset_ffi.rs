@@ -686,15 +686,29 @@ unsafe fn try_handle_disp_ctrl(
         if (cmd >> 16) != 0x0073 {
             return None;
         }
-        if params_ptr.is_null() {
+        #[cfg(not(nv_rs_edu_guest))]
+        let evo_gpu = crate::evo_display::gpu_for_disp_object(h_client, h_object);
+        #[cfg(nv_rs_edu_guest)]
+        let evo_gpu: Option<u32> = {
+            let _ = (h_client, h_object);
+            None
+        };
+        // Preserve GSP routing for non-EVO GPUs when local fallback is disabled, including
+        // zero-parameter NV0073 calls where `params_ptr` may be NULL.
+        if evo_gpu.is_none() && !allow_local_fallback {
+            return None;
+        }
+        if params_ptr.is_null() && params_size != 0 {
             return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
         }
-        let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
+        let buf = if params_size == 0 {
+            &mut [][..]
+        } else {
+            slice::from_raw_parts_mut(params_ptr, params_size as usize)
+        };
         #[cfg(not(nv_rs_edu_guest))]
         {
-            // Resolve target GPU strictly from the addressed `h_object` (DispCommon) rather than
-            // guessing from the first device under `h_client`.
-            if let Some(gid) = crate::evo_display::gpu_for_disp_object(h_client, h_object) {
+            if let Some(gid) = evo_gpu {
                 if let Some(status) =
                     crate::evo_display::try_handle_nv0073_ctrl(Some(gid), cmd, buf)
                 {
@@ -705,10 +719,6 @@ unsafe fn try_handle_disp_ctrl(
                     return Some(status);
                 }
             }
-        }
-        #[cfg(nv_rs_edu_guest)]
-        {
-            let _ = (h_client, h_object);
         }
         if allow_local_fallback {
             disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())

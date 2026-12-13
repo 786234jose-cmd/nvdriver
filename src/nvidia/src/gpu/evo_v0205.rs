@@ -198,6 +198,29 @@ impl PreGspDisplayTopology {
         }
     }
 
+    /// Marks `head` inactive in `active_head_mask` / `active_mask` without releasing its
+    /// SOR assignment (used when an in-place SV2 enable fails so `GET_ACTIVE` agrees with
+    /// KMS while preserving SOR state for recovery/detach).
+    pub fn clear_head_active_keep_sor(&mut self, head: u32) {
+        let h = head as usize;
+        if h >= self.head_dpy.len() {
+            return;
+        }
+        self.head_dpy[h] = 0;
+        let mut head_mask = 0u32;
+        let mut disp_mask = 0u32;
+        let mut i = 0usize;
+        while i < self.head_dpy.len() {
+            if self.head_dpy[i] != 0 {
+                head_mask |= 1u32 << i;
+                disp_mask |= self.head_dpy[i];
+            }
+            i += 1;
+        }
+        self.active_head_mask = head_mask;
+        self.active_mask = disp_mask;
+    }
+
     /// Returns `true` when the board's DCB version supports the SOR crossbar (`0x41`, `_nv000055rm`).
     #[inline]
     pub const fn has_sor_crossbar(&self) -> bool {

@@ -80,6 +80,7 @@ struct EvoGpuSlot {
     pci: *mut c_void,
     bar1_attempted: bool,
     bar1_identity_bytes: u64,
+    quiesce_pending: bool,
 }
 
 impl EvoGpuSlot {
@@ -91,6 +92,7 @@ impl EvoGpuSlot {
             pci: ptr::null_mut(),
             bar1_attempted: false,
             bar1_identity_bytes: 0,
+            quiesce_pending: false,
         }
     }
 
@@ -99,6 +101,7 @@ impl EvoGpuSlot {
         self.owner_gpu_id.is_some()
             || self.topo.initialized
             || self.rt.active
+            || self.quiesce_pending
             || !self.pci.is_null()
     }
 }
@@ -375,8 +378,11 @@ unsafe fn setup_maxwell_bar1(
             tries += 1;
         }
         if !bind_ok {
-            let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
-            wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
+            if !unbind_maxwell_bar1_checked(pci) {
+                rt.bar1_bound = true;
+                rt.bar1_inst_phys = inst_phys;
+                rt.bar1_pdb_phys = pdb_phys;
+            }
             return;
         }
 
@@ -398,8 +404,11 @@ unsafe fn setup_maxwell_bar1(
             tries += 1;
         }
         if !inv_ok {
-            let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
-            wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
+            if !unbind_maxwell_bar1_checked(pci) {
+                rt.bar1_bound = true;
+                rt.bar1_inst_phys = inst_phys;
+                rt.bar1_pdb_phys = pdb_phys;
+            }
             return;
         }
 
@@ -768,14 +777,24 @@ unsafe fn quiesce_all_evo_channels(pci: *mut c_void) -> bool {
 unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
     unsafe {
         let pci = slot.pci;
-        let needs_hw_quiesce = slot.rt.active || slot.rt.has_any_channel() || slot.rt.bar1_bound;
+        let needs_channel_quiesce =
+            slot.rt.active || slot.rt.has_any_channel() || slot.quiesce_pending;
+        let needs_hw_quiesce = needs_channel_quiesce || slot.rt.bar1_bound;
         let mut all_quiesced = true;
         if needs_hw_quiesce && !pci.is_null() {
             if nv_rs_pci_is_removed(pci) {
+                if needs_channel_quiesce {
+                    slot.quiesce_pending = true;
+                }
                 all_quiesced = false;
             } else {
-                if (slot.rt.active || slot.rt.has_any_channel()) && !quiesce_all_evo_channels(pci) {
-                    all_quiesced = false;
+                if needs_channel_quiesce {
+                    if quiesce_all_evo_channels(pci) {
+                        slot.quiesce_pending = false;
+                    } else {
+                        slot.quiesce_pending = true;
+                        all_quiesced = false;
+                    }
                 }
                 if all_quiesced && slot.rt.bar1_bound {
                     slot.bar1_identity_bytes = 0;
@@ -785,6 +804,7 @@ unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
                 }
             }
             if all_quiesced {
+                slot.quiesce_pending = false;
                 slot.rt.reset();
             } else {
                 // Keep unconfirmed channel / BAR1 ownership quarantined so teardown can retry
@@ -807,6 +827,7 @@ unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
         slot.owner_gpu_id = None;
         slot.bar1_attempted = false;
         slot.bar1_identity_bytes = 0;
+        slot.quiesce_pending = false;
         slot.pci = ptr::null_mut();
         if !pci.is_null() {
             nv_rs_pci_put(pci);
@@ -879,7 +900,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 }
             } else if !old_pci.is_null()
                 && !slot.rt.active
-                && (slot.rt.has_any_channel() || slot.rt.bar1_bound)
+                && (slot.rt.has_any_channel() || slot.quiesce_pending || slot.rt.bar1_bound)
             {
                 unregister_slot(slot, gpu_id);
                 if slot.owner_gpu_id.is_some() {
@@ -888,8 +909,13 @@ pub(crate) unsafe fn configure_pre_gsp_display(
             }
             if slot.owner_gpu_id == Some(gpu_id) && slot.pci.is_null() {
                 let mut ok_quiesce = true;
-                if slot.rt.has_any_channel() && !quiesce_all_evo_channels(pci) {
-                    ok_quiesce = false;
+                if slot.rt.has_any_channel() || slot.quiesce_pending {
+                    if quiesce_all_evo_channels(pci) {
+                        slot.quiesce_pending = false;
+                    } else {
+                        slot.quiesce_pending = true;
+                        ok_quiesce = false;
+                    }
                 }
                 if ok_quiesce && slot.rt.bar1_bound {
                     slot.bar1_identity_bytes = 0;
@@ -906,6 +932,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 slot.owner_gpu_id = None;
                 slot.bar1_attempted = false;
                 slot.bar1_identity_bytes = 0;
+                slot.quiesce_pending = false;
             }
         }
         // Reuse the existing owned PCI lease on same-token resume rather than leaking a
@@ -938,7 +965,9 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                     vram_bytes,
                     bar1_size,
                 );
-                init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                if slot.bar1_identity_bytes != 0 || !slot.rt.bar1_bound {
+                    init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
+                }
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;
                     slot.rt.gpu_id = gpu_id;
@@ -1728,7 +1757,7 @@ unsafe fn program_sor_tmds(
         if cur_pwr == u32::MAX {
             return Err(-5);
         }
-        if (cur_pwr & 0x1003_0003) != 0x0000_0001 {
+        if (cur_pwr & 0x9003_0003) != 0x0000_0001 {
             wr32_checked(pci, pwr_reg, 0x8000_0001).map_err(|_| -5)?;
             let mut pwr_done = false;
             tries = 0;
@@ -1755,7 +1784,7 @@ unsafe fn program_sor_tmds(
         if cur_lane == u32::MAX {
             return Err(-5);
         }
-        if cur_lane == 0 || (cur_lane & 0x0000_4000) != 0 {
+        if cur_lane == 0 || (cur_lane & 0x0000_4000) != 0 || (cur_lane & 0x8000_0000) != 0 {
             let target_lane = if cur_lane == 0 {
                 0x8004_1eb0
             } else {
@@ -1976,6 +2005,9 @@ pub(crate) unsafe fn service_supervisor(
         }
         if rc == 0 {
             if let Some(err) = sv2_err {
+                if enable_mode == 1 {
+                    slot.topo.clear_head_active_keep_sor(head);
+                }
                 return err;
             }
             if enable_mode == 1 {

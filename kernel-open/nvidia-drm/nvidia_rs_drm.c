@@ -4137,8 +4137,11 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	if (is_phys_evo) {
 		/* Stop any in-flight recovery retry before issuing the newer commit so
-		 * the worker can never program a stale framebuffer after this flush. */
+		 * the worker can never program a stale framebuffer after this flush, and
+		 * cancel any superseded unconfirmed predecessor event with -ECANCELED so
+		 * this flush's success branch cannot signal the predecessor as succeeded. */
 		struct drm_framebuffer *stale_fb = NULL;
+		struct drm_pending_vblank_event *stale_event = NULL;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		nv_crtc->recovery_active = false;
@@ -4148,6 +4151,9 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		stale_fb = nv_crtc->recovery_fb;
 		nv_crtc->recovery_fb = NULL;
 		nv_crtc->recovery_attempts = 0U;
+		stale_event = nv_crtc->pending_event;
+		nv_crtc->pending_event = NULL;
+		nv_rs_crtc_complete_failed_event_locked(crtc, stale_event, -ECANCELED);
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		if (stale_fb)
 			drm_framebuffer_put(stale_fb);
@@ -4566,65 +4572,6 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	if (nv_dev->num_heads == 0 || nv_dev->num_heads > NV_RS_KMS_MAX_HEADS)
 		nv_dev->num_heads = 1;
 
-	/* The atomic helpers flush CRTCs in DRM index order. Register the
-	 * firmware head first, keeping the hardware arrays indexed by head. */
-	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
-	if (boot >= nv_dev->num_heads)
-		boot = 0;
-	for (order = 0; order < nv_dev->num_heads; order++) {
-		u32 crtc_mask = BIT(order);
-		bool is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
-
-		i = !order ? boot : (order <= boot ? order - 1U : order);
-
-		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       is_evo ? nv_rs_evo_primary_formats
-						      : nv_rs_primary_formats,
-					       is_evo ? ARRAY_SIZE(nv_rs_evo_primary_formats)
-						      : ARRAY_SIZE(nv_rs_primary_formats),
-					       nv_dev->modifiers,
-					       DRM_PLANE_TYPE_PRIMARY, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->primary_planes[i],
-				     &nv_rs_plane_helper_funcs);
-#ifdef DRM_MODE_BLEND_PREMULTI
-		drm_plane_create_blend_mode_property(&nv_dev->primary_planes[i],
-						     BIT(DRM_MODE_BLEND_PREMULTI));
-#endif
-
-		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_cursor_formats,
-					       ARRAY_SIZE(nv_rs_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_cursor_plane_helper_funcs);
-#ifdef DRM_MODE_BLEND_PREMULTI
-		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
-						     BIT(DRM_MODE_BLEND_PREMULTI));
-#endif
-
-		nv_dev->crtcs[i].head = i;
-		mutex_init(&nv_dev->crtcs[i].cursor_lock);
-		INIT_DELAYED_WORK(&nv_dev->crtcs[i].recovery_work,
-				  nv_rs_crtc_recovery_work);
-		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
-						&nv_dev->primary_planes[i],
-						&nv_dev->cursor_planes[i],
-						&nv_rs_crtc_funcs, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
-	}
-
-	ret = drm_vblank_init(dev, nv_dev->num_heads);
-	if (ret)
-		goto err_cleanup;
-
 	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 	if (!conns) {
 		ret = -ENOMEM;
@@ -4651,13 +4598,91 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 
 	nv_dev->has_physical_connectors = false;
 	for (i = 0; i < conn_count; i++) {
+		if (!conns[i].is_virtual)
+			nv_dev->has_physical_connectors = true;
+	}
+
+	/* The atomic helpers flush CRTCs in DRM index order. Register the
+	 * firmware head first, keeping the hardware arrays indexed by head. */
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (boot >= nv_dev->num_heads)
+		boot = 0;
+	for (order = 0; order < nv_dev->num_heads; order++) {
+		u32 crtc_mask = BIT(order);
+		bool is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
+		bool is_phys_evo = nv_dev->has_physical_connectors && is_evo;
+		struct drm_plane *cursor_plane = NULL;
+
+		i = !order ? boot : (order <= boot ? order - 1U : order);
+
+		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
+					       crtc_mask, &nv_rs_plane_funcs,
+					       is_evo ? nv_rs_evo_primary_formats
+						      : nv_rs_primary_formats,
+					       is_evo ? ARRAY_SIZE(nv_rs_evo_primary_formats)
+						      : ARRAY_SIZE(nv_rs_primary_formats),
+					       nv_dev->modifiers,
+					       DRM_PLANE_TYPE_PRIMARY, NULL);
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
+		drm_plane_helper_add(&nv_dev->primary_planes[i],
+				     &nv_rs_plane_helper_funcs);
+#ifdef DRM_MODE_BLEND_PREMULTI
+		drm_plane_create_blend_mode_property(&nv_dev->primary_planes[i],
+						     BIT(DRM_MODE_BLEND_PREMULTI));
+#endif
+
+		/* Omit the hardware cursor plane on physical EVO until EVO cursor
+		 * programming consumes cursor_mem so compositors fall back cleanly to
+		 * software-composited cursors instead of invisible pointers. */
+		if (!is_phys_evo) {
+			ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
+						       crtc_mask, &nv_rs_plane_funcs,
+						       nv_rs_cursor_formats,
+						       ARRAY_SIZE(nv_rs_cursor_formats),
+						       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+			if (ret) {
+				kfree(conns);
+				goto err_cleanup;
+			}
+			drm_plane_helper_add(&nv_dev->cursor_planes[i],
+					     &nv_rs_cursor_plane_helper_funcs);
+#ifdef DRM_MODE_BLEND_PREMULTI
+			drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
+							     BIT(DRM_MODE_BLEND_PREMULTI));
+#endif
+			cursor_plane = &nv_dev->cursor_planes[i];
+		}
+
+		nv_dev->crtcs[i].head = i;
+		mutex_init(&nv_dev->crtcs[i].cursor_lock);
+		INIT_DELAYED_WORK(&nv_dev->crtcs[i].recovery_work,
+				  nv_rs_crtc_recovery_work);
+		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
+						&nv_dev->primary_planes[i],
+						cursor_plane,
+						&nv_rs_crtc_funcs, NULL);
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
+		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
+	}
+
+	ret = drm_vblank_init(dev, nv_dev->num_heads);
+	if (ret) {
+		kfree(conns);
+		goto err_cleanup;
+	}
+
+	for (i = 0; i < conn_count; i++) {
 		struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[i];
 		int enc_type = (conns[i].type == NV_RS_KMS_CONN_VGA)
 				       ? DRM_MODE_ENCODER_DAC
 				       : DRM_MODE_ENCODER_TMDS;
 
-		if (!conns[i].is_virtual)
-			nv_dev->has_physical_connectors = true;
 		nv_conn->info = conns[i];
 		nv_conn->encoder.possible_crtcs = 0;
 		for (order = 0; order < nv_dev->num_heads; order++)

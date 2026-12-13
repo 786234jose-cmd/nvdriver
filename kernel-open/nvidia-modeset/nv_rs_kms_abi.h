@@ -105,6 +105,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u8  is_virtual;       /* Nonzero for headless/VM virtual fallback connectors */
 };
 
 struct nv_rs_kms_mode_timings {

@@ -418,6 +418,7 @@ struct nv_rs_drm_device {
 	u32 num_connectors;
 	bool mode_config_inited;
 	bool is_placeholder;
+	bool has_physical_connectors;
 	bool removing;
 	struct mutex master_lock;
 	struct drm_file *active_master_file;
@@ -3522,6 +3523,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
+	    nv_dev->has_physical_connectors &&
 	    nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U) {
 		struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
 		u64 mod = nv_fb->has_modifier ?
@@ -3529,12 +3531,13 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		u32 pitch = new_state->fb->pitches[0];
 		bool is_bl;
 
-		/* EVO primary scanout requires a KMS memory object with a bound ContextDMA
-		 * (single-segment PRIME DMA-BUF FBs and page-backed fallbacks without a
-		 * ContextDMA cannot be flipped on EVO Core ISO). */
+		/* Physical EVO primary scanout requires a KMS memory object with a bound
+		 * ContextDMA and 256-byte-aligned offset (`fb_offset >> 8` hardware field). */
 		if (!nv_fb->nv_gem || nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF ||
 		    !nv_fb->nv_gem->kms_mem ||
 		    nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U)
+			return -EINVAL;
+		if ((new_state->fb->offsets[0] & 0xffU) != 0U)
 			return -EINVAL;
 
 		is_bl = (mod == 0ULL) ? false :
@@ -4460,12 +4463,15 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
 		conn_count = NV_RS_KMS_MAX_CONNECTORS;
 
+	nv_dev->has_physical_connectors = false;
 	for (i = 0; i < conn_count; i++) {
 		struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[i];
 		int enc_type = (conns[i].type == NV_RS_KMS_CONN_VGA)
 				       ? DRM_MODE_ENCODER_DAC
 				       : DRM_MODE_ENCODER_TMDS;
 
+		if (!conns[i].is_virtual)
+			nv_dev->has_physical_connectors = true;
 		nv_conn->info = conns[i];
 		nv_conn->encoder.possible_crtcs = 0;
 		for (order = 0; order < nv_dev->num_heads; order++)

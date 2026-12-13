@@ -3467,6 +3467,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			c->type = NV_RS_KMS_CONN_DP;
 			c->display_type = 2u; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
 			c->connected = 1;
+			c->is_virtual = 1;
 		}
 	}
 
@@ -7030,6 +7031,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	if (will_flip) {
 		u32 hw_fmt = 0;
 
+		if ((commit->fb_offset & 0xffULL) != 0ULL)
+			return -EINVAL;
 		if (!evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt))
 			return -EINVAL;
 		if (!evo_pitch_valid(evo_commit_is_block_linear(commit), commit->fb_pitch))

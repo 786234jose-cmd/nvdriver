@@ -172,6 +172,16 @@ unsafe fn wr32(pci: *mut c_void, off: u32, val: u32) {
 }
 
 #[inline(always)]
+unsafe fn rd32_checked(pci: *mut c_void, off: u32) -> Result<u32, u32> {
+    let mut val = 0u32;
+    if unsafe { nv_rs_pci_read32(pci, u64::from(off), &mut val) } == 0 {
+        Ok(val)
+    } else {
+        Err(NV_ERR_GENERIC)
+    }
+}
+
+#[inline(always)]
 unsafe fn wr32_checked(pci: *mut c_void, off: u32, val: u32) -> Result<(), u32> {
     if unsafe { nv_rs_pci_write32(pci, u64::from(off), val) } == 0 {
         Ok(())
@@ -408,6 +418,8 @@ unsafe fn clear_channel_exception(pci: *mut c_void, chn_num: u32) {
 
 /// Quiesces an EVO display channel to `DEALLOC (0)` using `_nv022668rm` TRASH_AND_ABORT bits
 /// while clearing any stalled Supervisor (`0x6101d0`) or Exception (`0x6101f0`) halts.
+/// Quiesces an EVO channel to `DEALLOC` (0) using `TRASH_AND_ABORT` and returns `true` only
+/// when hardware status is verified back in `DEALLOC`/idle via checked BAR0 readback.
 #[inline(never)]
 unsafe fn quiesce_channel(
     pci: *mut c_void,
@@ -415,11 +427,23 @@ unsafe fn quiesce_channel(
     chn_num: u32,
     is_core: bool,
     is_dma: bool,
-) {
+) -> bool {
     unsafe {
         if !is_dma {
-            wr32(pci, chnctl_reg, 0);
-            return;
+            if wr32_checked(pci, chnctl_reg, 0).is_err() {
+                return false;
+            }
+            let mut tries = 0u32;
+            while tries < 200 {
+                if rd32_checked(pci, chnctl_reg)
+                    .is_ok_and(|v| (v & 0x0003_0080) == 0)
+                {
+                    return true;
+                }
+                delay_us(10);
+                tries += 1;
+            }
+            return false;
         }
         // Clear any stuck exception or halted supervisor first so hardware can advance into shutdown.
         clear_channel_exception(pci, chn_num);
@@ -428,7 +452,7 @@ unsafe fn quiesce_channel(
         // Base/Overlay uses 0x4f00. Apply TRASH_AND_ABORT first while keeping ALLOC/CONNECT so an active
         // or halted channel drains to IDLE/EMPTY, then clear ALLOC/CONNECT to reach DEALLOC (0).
         let trash = if is_core { 0x0000_4b00 } else { 0x0000_4f00 };
-        if ((rd32(pci, chnctl_reg) >> 16) & 0x1f) != 0 {
+        if rd32_checked(pci, chnctl_reg).is_ok_and(|v| ((v >> 16) & 0x1f) != 0) {
             wr32(pci, chnctl_reg, trash | 0x3);
             let mut drain = 0u32;
             while drain < 400 {
@@ -440,15 +464,20 @@ unsafe fn quiesce_channel(
                 if (rd32(pci, 0x61009c) & (1u32 << chn_num)) != 0 {
                     clear_channel_exception(pci, chn_num);
                 }
-                let st = (rd32(pci, chnctl_reg) >> 16) & 0x1f;
-                if st == 0 || st == 0x0a || st == 0x0b || st == 0x0c {
-                    break;
+                if let Ok(v) = rd32_checked(pci, chnctl_reg) {
+                    let st = (v >> 16) & 0x1f;
+                    if st == 0 || st == 0x0a || st == 0x0b || st == 0x0c {
+                        break;
+                    }
                 }
                 delay_us(50);
                 drain += 1;
             }
         }
-        wr32(pci, chnctl_reg, trash);
+        if wr32_checked(pci, chnctl_reg, trash).is_err() {
+            return false;
+        }
+        let mut dealloc_ok = false;
         let mut tries = 0u32;
         while tries < 2000 {
             let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
@@ -472,13 +501,17 @@ unsafe fn quiesce_channel(
             if (rd32(pci, 0x61009c) & (1u32 << chn_num)) != 0 {
                 clear_channel_exception(pci, chn_num);
             }
-            if ((rd32(pci, chnctl_reg) >> 16) & 0x1f) == 0 {
+            if rd32_checked(pci, chnctl_reg).is_ok_and(|v| ((v >> 16) & 0x1f) == 0) {
+                dealloc_ok = true;
                 break;
             }
             delay_us(50);
             tries += 1;
         }
-        wr32(pci, chnctl_reg, 0);
+        if dealloc_ok {
+            let _ = wr32_checked(pci, chnctl_reg, 0);
+        }
+        dealloc_ok
     }
 }
 
@@ -1068,14 +1101,8 @@ pub(crate) unsafe fn alloc_channel(
             }
         }
         if !ready {
-            quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma);
-            let quiesced = if info.is_dma {
-                ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) == 0
-            } else {
-                (rd32(pci, info.chnctl_reg) & 0x0003_0080) == 0
-            };
             // Release reservation only if hardware reached DEALLOC; otherwise quarantine `chn_num`.
-            if quiesced {
+            if quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma) {
                 slot.rt.unreserve_channel(ch_slot);
             }
             return Some(nv_rs_core::rmapi::status::TIMEOUT.0);
@@ -1084,12 +1111,21 @@ pub(crate) unsafe fn alloc_channel(
     }
 }
 
+/// Outcome of an EVO hardware teardown (`free_object` / `free_client`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EvoFreeResult {
+    pub(crate) owned: bool,
+    pub(crate) failed: bool,
+}
+
 /// Cleans up EVO hardware channel / hash slots on RM `Free`.
-/// Leaves any hash bucket whose PRAMIN clear fails occupied so retries remain possible.
+/// Retains channel ownership (quarantining `chn_num`) and reports `failed = true` if hardware
+/// fails to reach `DEALLOC`, and leaves any hash bucket whose PRAMIN clear fails occupied.
 #[inline(never)]
-pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> bool {
+pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult {
     unsafe {
         let mut owned = unregister_disp_object(h_client, h_object);
+        let mut failed = false;
         let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
         let zero = [0u32; 2];
         let mut s_idx = 0usize;
@@ -1097,13 +1133,28 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> bool {
             let slot = &mut *base.add(s_idx);
             if slot.rt.active && !slot.pci.is_null() {
                 let pci = slot.pci;
+                // Quiesce any matching hardware channel BEFORE removing software ownership.
+                let mut ch_quiesce_failed = false;
+                let mut i = 0usize;
+                while i < slot.rt.channels.len() {
+                    let ch = slot.rt.channels[i];
+                    if ch.in_use && ch.h_client == h_client && ch.h_channel == h_object {
+                        owned = true;
+                        if !quiesce_channel(pci, ch.chnctl_reg, ch.chn_num, ch.chn_num == 0, ch.is_dma)
+                        {
+                            ch_quiesce_failed = true;
+                            failed = true;
+                        }
+                    }
+                    i += 1;
+                }
+                if ch_quiesce_failed {
+                    s_idx += 1;
+                    continue;
+                }
                 let (freed_ch, freed_ctx) = slot.rt.free_object_handles(h_client, h_object);
                 if freed_ch.is_some() || freed_ctx.is_some() {
                     owned = true;
-                }
-                // Quiesce any freed hardware channel BEFORE clearing its bound hash entries.
-                if let Some(ch) = freed_ch {
-                    quiesce_channel(pci, ch.chnctl_reg, ch.chn_num, ch.chn_num == 0, ch.is_dma);
                 }
                 let chn_opt = freed_ch.map(|ch| ch.chn_num as u8);
                 // Always scan hash_slots by `h_object` as well so retries after a prior PRAMIN
@@ -1119,6 +1170,8 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> bool {
                             .is_ok()
                         {
                             slot.rt.clear_hash_bucket(b);
+                        } else {
+                            failed = true;
                         }
                     }
                     b += 1;
@@ -1126,28 +1179,23 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> bool {
             }
             s_idx += 1;
         }
-        owned
+        EvoFreeResult { owned, failed }
     }
 }
 
 /// Cleans up all EVO handles and channels owned by `h_client` when the RM client closes.
+/// Quarantines any channel that fails to reach `DEALLOC` along with its backing handles.
 #[inline(never)]
-pub(crate) unsafe fn free_client(h_client: u32) -> bool {
+pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
     unsafe {
         if h_client == 0 {
-            return false;
+            return EvoFreeResult {
+                owned: false,
+                failed: false,
+            };
         }
         let mut owned = false;
-        let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
-        let mut o = 0usize;
-        while o < MAX_EVO_DISP_OBJS {
-            let e = &mut *objs.add(o);
-            if e.in_use && e.h_client == h_client {
-                *e = EvoDispObj::empty();
-                owned = true;
-            }
-            o += 1;
-        }
+        let mut failed = false;
         let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
         let zero = [0u32; 2];
         let mut s_idx = 0usize;
@@ -1155,20 +1203,32 @@ pub(crate) unsafe fn free_client(h_client: u32) -> bool {
             let slot = &mut *base.add(s_idx);
             if slot.rt.active && !slot.pci.is_null() {
                 let pci = slot.pci;
+                let mut slot_failed = false;
                 let mut i = 0;
                 while i < slot.rt.channels.len() {
                     if slot.rt.channels[i].in_use && slot.rt.channels[i].h_client == h_client {
                         owned = true;
-                        quiesce_channel(
+                        let ch = slot.rt.channels[i];
+                        if quiesce_channel(
                             pci,
-                            slot.rt.channels[i].chnctl_reg,
-                            slot.rt.channels[i].chn_num,
-                            slot.rt.channels[i].chn_num == 0,
-                            slot.rt.channels[i].is_dma,
-                        );
-                        slot.rt.channels[i].in_use = false;
+                            ch.chnctl_reg,
+                            ch.chn_num,
+                            ch.chn_num == 0,
+                            ch.is_dma,
+                        ) {
+                            slot.rt.channels[i].in_use = false;
+                        } else {
+                            slot_failed = true;
+                            failed = true;
+                        }
                     }
                     i += 1;
+                }
+                if slot_failed {
+                    // Keep hash buckets, ctxdmas, and backing mem records intact while a channel
+                    // may still DMA from them.
+                    s_idx += 1;
+                    continue;
                 }
                 let mut b = 0;
                 while b < slot.rt.hash_slots.len() {
@@ -1178,6 +1238,8 @@ pub(crate) unsafe fn free_client(h_client: u32) -> bool {
                             .is_ok()
                         {
                             slot.rt.clear_hash_bucket(b);
+                        } else {
+                            failed = true;
                         }
                     }
                     b += 1;
@@ -1201,7 +1263,19 @@ pub(crate) unsafe fn free_client(h_client: u32) -> bool {
             }
             s_idx += 1;
         }
-        owned
+        if !failed {
+            let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
+            let mut o = 0usize;
+            while o < MAX_EVO_DISP_OBJS {
+                let e = &mut *objs.add(o);
+                if e.in_use && e.h_client == h_client {
+                    *e = EvoDispObj::empty();
+                    owned = true;
+                }
+                o += 1;
+            }
+        }
+        EvoFreeResult { owned, failed }
     }
 }
 
@@ -1493,7 +1567,10 @@ pub(crate) unsafe fn service_supervisor(
         };
         let mut rc = -110i32;
         while iter < 10000 {
-            let sv = rd32(pci, REG_PDISP_DSI_RM_INTR_SV);
+            let Ok(sv) = rd32_checked(pci, REG_PDISP_DSI_RM_INTR_SV) else {
+                rc = -5;
+                break;
+            };
             if (sv & 0x1) != 0 {
                 // SV1: pre-modeset preparation
                 sv_seen |= 0x1;
@@ -1523,8 +1600,13 @@ pub(crate) unsafe fn service_supervisor(
                 // Check if Core channel has drained (GET == PUT) and no SV pending.
                 // For head enable (`enable_mode == 1`), require both SV2 (VPLL/SOR programming)
                 // and SV3 (completion) so we never report success without programming clocks.
-                let put = rd32(pci, REG_PDISP_USER_BASE);
-                let get = rd32(pci, REG_PDISP_USER_BASE + 4);
+                let (Ok(put), Ok(get)) = (
+                    rd32_checked(pci, REG_PDISP_USER_BASE),
+                    rd32_checked(pci, REG_PDISP_USER_BASE + 4),
+                ) else {
+                    rc = -5;
+                    break;
+                };
                 let done = if enable_mode == 1 {
                     put == get && (sv_seen & 0x6) == 0x6
                 } else {
@@ -1534,23 +1616,26 @@ pub(crate) unsafe fn service_supervisor(
                     rc = 0;
                     break;
                 }
-                if (rd32(pci, 0x61009c) & 0x1) != 0 {
+                if rd32_checked(pci, 0x61009c).is_ok_and(|v| (v & 0x1) != 0) {
                     break;
                 }
                 delay_us(50);
             }
             iter += 1;
         }
-        if rc != 0 {
-            let put = rd32(pci, REG_PDISP_USER_BASE);
-            let get = rd32(pci, REG_PDISP_USER_BASE + 4);
-            let done = if enable_mode == 1 {
-                put == get && (sv_seen & 0x6) == 0x6
-            } else {
-                put == get && (sv_seen & 0x4) != 0
-            };
-            if done {
-                rc = 0;
+        if rc == -110 {
+            if let (Ok(put), Ok(get)) = (
+                rd32_checked(pci, REG_PDISP_USER_BASE),
+                rd32_checked(pci, REG_PDISP_USER_BASE + 4),
+            ) {
+                let done = if enable_mode == 1 {
+                    put == get && (sv_seen & 0x6) == 0x6
+                } else {
+                    put == get && (sv_seen & 0x4) != 0
+                };
+                if done {
+                    rc = 0;
+                }
             }
         }
         if rc == 0 {

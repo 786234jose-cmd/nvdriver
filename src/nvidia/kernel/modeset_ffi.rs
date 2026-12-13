@@ -1062,13 +1062,23 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     retire_client = h_client;
                 }
                 #[cfg(not(nv_rs_edu_guest))]
-                let evo_owned = if h_client != 0 && h_object_old == h_client {
+                let evo_free = if h_client != 0 && h_object_old == h_client {
                     crate::evo_display::free_client(h_client)
                 } else {
                     crate::evo_display::free_object(h_client, h_object_old)
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let evo_owned = false;
+                let evo_free = (false, false);
+
+                #[cfg(not(nv_rs_edu_guest))]
+                let (evo_owned, evo_failed) = (evo_free.owned, evo_free.failed);
+                #[cfg(nv_rs_edu_guest)]
+                let (evo_owned, evo_failed) = evo_free;
+
+                if evo_failed {
+                    *(nvos00.add(0x0c) as *mut u32) = nv_rs_core::rmapi::status::TIMEOUT.0;
+                    return;
+                }
 
                 if allow_local_fallback || evo_owned {
                     if disp_mut().free_object_for(h_client, h_object_old) {

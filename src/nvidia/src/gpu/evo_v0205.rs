@@ -210,14 +210,14 @@ impl PreGspDisplayTopology {
     }
 
     /// Returns the bitmask of physical outputs supported by the pre-GSP PMGR I2C/TMDS path.
-    /// Native DisplayPort outputs are excluded until DP AUX probing and link training are wired
-    /// (DP++ passive adapters remain reachable through their sibling DCB TMDS entries).
+    /// Native DisplayPort (pending DP AUX) and analog CRT/DAC outputs (pending DAC modeset)
+    /// are excluded so KMS only advertises outputs that EVO TMDS modeset can actually drive.
     pub fn supported_display_mask(&self) -> u32 {
         let mut mask = 0u32;
         let mut i = 0usize;
         while i < self.board.outputs.output_count() && i < 32 {
             if let Some(out) = self.board.outputs.get(i) {
-                if !out.is_wfd() && !out.is_dp() {
+                if !out.is_wfd() && !out.is_dp() && !out.is_crt() {
                     mask |= 1u32 << i;
                 }
             }
@@ -298,29 +298,31 @@ impl PreGspDisplayTopology {
                     _ => false,
                 };
 
-                // Update every supported output sharing this physical DDC port so sibling
-                // outputs (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state
-                // when a sink changes and only one output bit was queried.
+                // Update every physical output sharing this DDC port so sibling outputs
+                // (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state when a sink
+                // changes, while only marking outputs in `sup_mask` connected.
                 let mut out_idx = 0usize;
                 while out_idx < self.board.outputs.output_count() && out_idx < 32 {
                     let bit = 1u32 << out_idx;
-                    if (sup_mask & bit) != 0
-                        && self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8)
-                    {
+                    if self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8) {
                         updated_mask |= bit;
-                        if let Some(out) = self.board.outputs.get(out_idx) {
-                            if ok && edid_matches_output(&out, &self.probe_buf) {
-                                let copy_len = usize::from(port_edid_len[port as usize]);
-                                idx::zero(&mut self.edids[out_idx].data);
-                                idx::copy(
-                                    &mut self.edids[out_idx].data[..copy_len],
-                                    &self.probe_buf[..copy_len],
-                                );
-                                self.edids[out_idx].len = copy_len as u16;
-                                connected_all |= bit;
-                            } else {
-                                self.edids[out_idx].len = 0;
+                        if (sup_mask & bit) != 0 {
+                            if let Some(out) = self.board.outputs.get(out_idx) {
+                                if ok && edid_matches_output(&out, &self.probe_buf) {
+                                    let copy_len = usize::from(port_edid_len[port as usize]);
+                                    idx::zero(&mut self.edids[out_idx].data);
+                                    idx::copy(
+                                        &mut self.edids[out_idx].data[..copy_len],
+                                        &self.probe_buf[..copy_len],
+                                    );
+                                    self.edids[out_idx].len = copy_len as u16;
+                                    connected_all |= bit;
+                                } else {
+                                    self.edids[out_idx].len = 0;
+                                }
                             }
+                        } else {
+                            self.edids[out_idx].len = 0;
                         }
                     }
                     out_idx += 1;
@@ -1690,12 +1692,12 @@ mod tests {
 
         // Physical mask excludes output 9 (WFD writeback), keeping outputs 0..=8 (0x1ff).
         assert_eq!(topo.physical_display_mask(), 0x1ff);
-        // Supported pre-GSP EVO mask also excludes native DP outputs until DP AUX is wired.
+        // Supported pre-GSP EVO mask excludes native DP (no DP AUX yet) and analog CRT (no DAC modeset yet).
         let sup_mask = topo.supported_display_mask();
         assert_eq!(sup_mask & !0x1ff, 0);
         assert_ne!(sup_mask & 0x0001, 0); // DVI-I TMDS
-        assert_ne!(sup_mask & 0x0002, 0); // DVI-I CRT (shared DDC port 0)
-        assert_ne!(sup_mask, 0x1ff); // native DP bits excluded
+        assert_eq!(sup_mask & 0x0002, 0); // DVI-I CRT excluded until DAC modeset is implemented
+        assert_ne!(sup_mask, 0x1ff); // native DP + CRT bits excluded
 
         let mut io = MockEdidI2c::new(0, EIZO_S2431W_EDID);
         let mut delay = |_us: u32| {};

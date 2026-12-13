@@ -6859,6 +6859,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			hs->hw_detach_pending ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0;
+	if (commit->primary_dma_addr != 0 && !commit->primary_mem)
+		return -EOPNOTSUPP;
+
 	will_flip = commit->primary_mem &&
 		    commit->primary_mem->rm_ctxdma_handle != 0 &&
 		    commit->fb_width > 0 && commit->fb_height > 0;

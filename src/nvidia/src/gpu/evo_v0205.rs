@@ -163,7 +163,7 @@ impl PreGspDisplayTopology {
             self.sor_assign[s] = 0;
             s += 1;
         }
-        self.initialized = self.supported_display_mask() != 0;
+        self.initialized = true;
     }
 
     /// Updates active display/head tracking after an EVO head enable or detach completes.
@@ -210,14 +210,14 @@ impl PreGspDisplayTopology {
     }
 
     /// Returns the bitmask of physical outputs supported by the pre-GSP PMGR I2C/TMDS path.
-    /// Native DisplayPort (pending DP AUX) and analog CRT/DAC outputs (pending DAC modeset)
-    /// are excluded so KMS only advertises outputs that EVO TMDS modeset can actually drive.
+    /// Only TMDS outputs (DVI/HDMI and TMDS siblings of DP++) are advertised so KMS never
+    /// exposes native DP, analog CRT/DAC, LVDS, or WFD outputs that EVO TMDS modeset rejects.
     pub fn supported_display_mask(&self) -> u32 {
         let mut mask = 0u32;
         let mut i = 0usize;
         while i < self.board.outputs.output_count() && i < 32 {
             if let Some(out) = self.board.outputs.get(i) {
-                if !out.is_wfd() && !out.is_dp() && !out.is_crt() {
+                if out.is_tmds() {
                     mask |= 1u32 << i;
                 }
             }
@@ -1480,49 +1480,91 @@ impl EvoRuntimeState {
         }
     }
 
-    /// Removes any memory/ctxdma/channel matching `(h_client, h_object)`.
-    /// Returns `(freed_ch, freed_ctxdma)` so callers can quiesce any freed hardware channel first
-    /// and then clear matching hash buckets once PRAMIN zeroing succeeds.
-    pub fn free_object_handles(
-        &mut self,
-        h_client: u32,
-        h_object: u32,
-    ) -> (Option<EvoChannelEntry>, Option<u32>) {
-        let mut i = 0;
-        while i < EVO_MAX_MEM_HANDLES {
-            if self.mems[i].in_use
-                && self.mems[i].h_client == h_client
-                && self.mems[i].h_memory == h_object
-            {
-                self.mems[i].in_use = false;
+    pub fn has_hash_refs_for_ctxdma(&self, h_client: u32, h_ctxdma: u32) -> bool {
+        let mut b = 0usize;
+        while b < EVO_HASH_ENTRIES {
+            let hs = self.hash_slots[b];
+            if hs.in_use && hs.h_client == h_client && hs.h_ctxdma == h_ctxdma {
+                return true;
+            }
+            b += 1;
+        }
+        false
+    }
+
+    pub fn has_hash_refs_for_channel(&self, h_client: u32, chn_num: u8) -> bool {
+        let mut b = 0usize;
+        while b < EVO_HASH_ENTRIES {
+            let hs = self.hash_slots[b];
+            if hs.in_use && hs.h_client == h_client && hs.chn_num == chn_num {
+                return true;
+            }
+            b += 1;
+        }
+        false
+    }
+
+    pub fn has_ctxdma_refs_for_mem(&self, h_client: u32, h_memory: u32) -> bool {
+        let mut i = 0usize;
+        while i < EVO_MAX_CTXDMA_HANDLES {
+            let c = self.ctxdmas[i];
+            if c.in_use && c.h_client == h_client && c.h_memory == h_memory {
+                return true;
             }
             i += 1;
         }
-        let mut freed_ctx = None;
+        false
+    }
+
+    /// Removes any memory/ctxdma/channel matching `(h_client, h_object)` once all hardware
+    /// hash references have been cleared; keeps any ContextDMA descriptor or channel slot
+    /// reserved while hash references still point to it.
+    pub fn release_object_handles_if_unreferenced(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+    ) -> bool {
+        let mut owned = false;
+        let mut i = 0;
+        while i < EVO_MAX_CHANNELS {
+            if self.channels[i].in_use
+                && self.channels[i].h_client == h_client
+                && self.channels[i].h_channel == h_object
+            {
+                owned = true;
+                if !self.has_hash_refs_for_channel(h_client, self.channels[i].chn_num as u8) {
+                    self.channels[i].in_use = false;
+                }
+            }
+            i += 1;
+        }
         i = 0;
         while i < EVO_MAX_CTXDMA_HANDLES {
             if self.ctxdmas[i].in_use
                 && self.ctxdmas[i].h_client == h_client
                 && self.ctxdmas[i].h_ctxdma == h_object
             {
-                self.ctxdmas[i].in_use = false;
-                freed_ctx = Some(h_object);
+                owned = true;
+                if !self.has_hash_refs_for_ctxdma(h_client, h_object) {
+                    self.ctxdmas[i].in_use = false;
+                }
             }
             i += 1;
         }
-        let mut freed_ch = None;
         i = 0;
-        while i < EVO_MAX_CHANNELS {
-            if self.channels[i].in_use
-                && self.channels[i].h_client == h_client
-                && self.channels[i].h_channel == h_object
+        while i < EVO_MAX_MEM_HANDLES {
+            if self.mems[i].in_use
+                && self.mems[i].h_client == h_client
+                && self.mems[i].h_memory == h_object
             {
-                freed_ch = Some(self.channels[i]);
-                self.channels[i].in_use = false;
+                owned = true;
+                if !self.has_ctxdma_refs_for_mem(h_client, h_object) {
+                    self.mems[i].in_use = false;
+                }
             }
             i += 1;
         }
-        (freed_ch, freed_ctx)
+        owned
     }
 }
 
@@ -1692,12 +1734,13 @@ mod tests {
 
         // Physical mask excludes output 9 (WFD writeback), keeping outputs 0..=8 (0x1ff).
         assert_eq!(topo.physical_display_mask(), 0x1ff);
-        // Supported pre-GSP EVO mask excludes native DP (no DP AUX yet) and analog CRT (no DAC modeset yet).
+        // Supported pre-GSP EVO mask advertises only TMDS outputs (bits 0, 3, 5, 6, 8 = 0x169),
+        // excluding CRT (bit 1), native DP (bits 2, 4, 7), and WFD (bit 9).
         let sup_mask = topo.supported_display_mask();
-        assert_eq!(sup_mask & !0x1ff, 0);
+        assert_eq!(sup_mask, 0x169);
         assert_ne!(sup_mask & 0x0001, 0); // DVI-I TMDS
         assert_eq!(sup_mask & 0x0002, 0); // DVI-I CRT excluded until DAC modeset is implemented
-        assert_ne!(sup_mask, 0x1ff); // native DP + CRT bits excluded
+        assert_eq!(sup_mask & ((1 << 2) | (1 << 4) | (1 << 7)), 0); // native DP bits excluded
 
         let mut io = MockEdidI2c::new(0, EIZO_S2431W_EDID);
         let mut delay = |_us: u32| {};
@@ -1848,35 +1891,37 @@ mod tests {
         );
         assert_eq!(idx::u32(&assign_query, 0x28), 1);
 
-        // Active SOR exclusivity (#17): GM200 outputs 2 (bit 2, 0x04) and 4 (bit 4, 0x10)
-        // share or_mask 0x4. Activate output 2 on SOR 2, then assign output 4 -> must pick a
-        // free crossbar SOR rather than clobbering active SOR 2!
-        let mut assign_out2 = [0u8; 80];
-        idx::put_u32(&mut assign_out2, 4, 1 << 2);
+        // Active SOR exclusivity (#17): GM200 supported TMDS outputs 3 (bit 3, 0x08) and
+        // 5 (bit 5, 0x20) share or_mask 0x4. Activate output 3 on SOR 2, then assign output 5 ->
+        // must pick a free crossbar SOR rather than clobbering active SOR 2!
+        assert_ne!(sup_mask & (1 << 3), 0);
+        assert_ne!(sup_mask & (1 << 5), 0);
+        let mut assign_out3 = [0u8; 80];
+        idx::put_u32(&mut assign_out3, 4, 1 << 3);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
-                &mut assign_out2,
+                &mut assign_out3,
                 None::<&mut MockEdidI2c>,
                 &mut delay,
             ),
             Some(NV_OK)
         );
-        assert_eq!(topo.sor_assign[2], 1 << 2);
-        topo.set_head_active(1, 1 << 2, true);
-        let mut assign_out4 = [0u8; 80];
-        idx::put_u32(&mut assign_out4, 4, 1 << 4);
+        assert_eq!(topo.sor_assign[2], 1 << 3);
+        topo.set_head_active(1, 1 << 3, true);
+        let mut assign_out5 = [0u8; 80];
+        idx::put_u32(&mut assign_out5, 4, 1 << 5);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
-                &mut assign_out4,
+                &mut assign_out5,
                 None::<&mut MockEdidI2c>,
                 &mut delay,
             ),
             Some(NV_OK)
         );
-        assert_eq!(topo.sor_assign[2], 1 << 2); // active owner preserved!
-        assert!(topo.sor_assign.iter().any(|&d| d == (1 << 4)));
+        assert_eq!(topo.sor_assign[2], 1 << 3); // active owner preserved!
+        assert!(topo.sor_assign.iter().any(|&d| d == (1 << 5)));
         // Detaching head 1 releases SOR 2 ownership.
         topo.set_head_active(1, 0, false);
         assert_eq!(topo.sor_assign[2], 0);
@@ -2073,28 +2118,56 @@ mod tests {
         assert_eq!(h_off1, u64::from(evo_hash_index(0xc1d2_0001, 1, 0)) * 8);
         let (b2, _pb2, h_off2, _h_ent2) = rt.bind_ctxdma(2, 0xc1d0_0020, 0xc1d2_0001, 1).unwrap();
 
-        // Freeing client 1's ContextDMA finds only client 1's bucket; software slot stays intact
-        // until clear_hash_bucket confirms PRAMIN zeroing, leaving client 2 untouched.
+        // Freeing client 1's ContextDMA keeps its descriptor slot reserved while its hash bucket
+        // is still uncleared, and releases it immediately once clear_hash_bucket confirms zeroing.
         let mut found = [(0usize, 0u64); 16];
-        let (freed_ch, freed_ctx) = rt.free_object_handles(1, 0xc1d2_0001);
-        assert!(freed_ch.is_none());
-        assert_eq!(freed_ctx, Some(0xc1d2_0001));
-        let (cnt, _) = rt.find_hash_buckets(1, freed_ctx, None, 0, &mut found);
+        let (cnt, _) = rt.find_hash_buckets(1, Some(0xc1d2_0001), None, 0, &mut found);
         assert_eq!(cnt, 1);
         assert_eq!(found[0], (b1, h_off1));
-        assert!(rt.hash_slots[b1].in_use); // still retryable before clear_hash_bucket
+        assert!(rt.release_object_handles_if_unreferenced(1, 0xc1d2_0001));
+        assert!(rt.ctxdmas[_s1].in_use); // still reserved while hash bucket b1 is uncleared
+        assert!(rt.hash_slots[b1].in_use);
         rt.clear_hash_bucket(b1);
         assert!(!rt.hash_slots[b1].in_use);
+        assert!(rt.release_object_handles_if_unreferenced(1, 0xc1d2_0001));
+        assert!(!rt.ctxdmas[_s1].in_use); // released once hash clear confirmed
         assert!(rt.hash_slots[b2].in_use);
 
-        // Freeing client 2's channel before its ContextDMA still finds client 2's bound hash slot.
-        let (freed_ch2, freed_ctx2) = rt.free_object_handles(2, 0xc1d0_0020);
-        let ch2 = freed_ch2.expect("freed base0 channel");
-        assert!(freed_ctx2.is_none());
-        let (cnt2, _) = rt.find_hash_buckets(2, None, Some(ch2.chn_num as u8), 0, &mut found);
+        // Freeing client 2's channel keeps its channel reservation active while b2 is uncleared,
+        // and releases it once b2 is confirmed cleared.
+        let ch2_num = base0_info.chn_num as u8;
+        let (cnt2, _) = rt.find_hash_buckets(2, None, Some(ch2_num), 0, &mut found);
         assert_eq!(cnt2, 1);
         assert_eq!(found[0], (b2, h_off2));
+        assert!(rt.release_object_handles_if_unreferenced(2, 0xc1d0_0020));
+        assert_eq!(
+            rt.reserve_channel(1, 0xc1d0_0098, 0x927c, 0, base0_info),
+            Err(NvStatus::STATE_IN_USE.0)
+        );
         rt.clear_hash_bucket(b2);
         assert!(!rt.hash_slots[b2].in_use);
+        assert!(rt.release_object_handles_if_unreferenced(2, 0xc1d0_0020));
+        assert!(rt.reserve_channel(1, 0xc1d0_0098, 0x927c, 0, base0_info).is_ok());
+    }
+
+    #[test]
+    fn empty_evo_topology_stays_authoritative_and_returns_zero_supported_mask() {
+        let mut topo = PreGspDisplayTopology::empty();
+        topo.finalize_init(0x0000_0800, ArchFamily::Maxwell2, 2);
+        assert!(topo.initialized);
+        assert_eq!(topo.supported_display_mask(), 0);
+        let mut sup = [0xffu8; 12];
+        idx::put_u32(&mut sup, 0, 0);
+        let mut delay = |_us: u32| {};
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED_DISPLAYS,
+                &mut sup,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&sup, 4), 0);
     }
 }

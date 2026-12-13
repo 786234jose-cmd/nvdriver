@@ -3524,13 +3524,23 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
 	    nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U) {
 		struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
-		u64 mod = new_state->fb->modifier;
+		u64 mod = nv_fb->has_modifier ?
+			  new_state->fb->modifier : DRM_FORMAT_MOD_INVALID;
 		u32 pitch = new_state->fb->pitches[0];
-		bool is_bl = (mod == 0ULL) ? false :
-			     (((mod >> 56) == 0x03ULL) ?
-			      ((mod & 0x10ULL) != 0ULL) :
-			      (nv_fb->nv_gem && nv_fb->nv_gem->kms_mem ?
-			       (nv_fb->nv_gem->kms_mem->block_linear != 0) : false));
+		bool is_bl;
+
+		/* EVO primary scanout requires a KMS memory object with a bound ContextDMA
+		 * (single-segment PRIME DMA-BUF FBs and page-backed fallbacks without a
+		 * ContextDMA cannot be flipped on EVO Core ISO). */
+		if (!nv_fb->nv_gem || nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF ||
+		    !nv_fb->nv_gem->kms_mem ||
+		    nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U)
+			return -EINVAL;
+
+		is_bl = (mod == 0ULL) ? false :
+			(((mod >> 56) == 0x03ULL) ?
+			 ((mod & 0x10ULL) != 0ULL) :
+			 (nv_fb->nv_gem->kms_mem->block_linear != 0));
 
 		if (is_bl) {
 			if (pitch < 64U || (pitch & 0x3fU) != 0U || (pitch >> 6) > 0x1fffU)

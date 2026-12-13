@@ -1133,13 +1133,18 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
             let slot = &mut *base.add(s_idx);
             if slot.rt.active && !slot.pci.is_null() {
                 let pci = slot.pci;
-                // Quiesce any matching hardware channel BEFORE removing software ownership.
+                // Quiesce any matching hardware channel BEFORE clearing hash entries or
+                // releasing software ownership.
                 let mut ch_quiesce_failed = false;
+                let mut matched_chn_mask = 0u64;
                 let mut i = 0usize;
                 while i < slot.rt.channels.len() {
                     let ch = slot.rt.channels[i];
                     if ch.in_use && ch.h_client == h_client && ch.h_channel == h_object {
                         owned = true;
+                        if ch.chn_num < 64 {
+                            matched_chn_mask |= 1u64 << ch.chn_num;
+                        }
                         if !quiesce_channel(pci, ch.chnctl_reg, ch.chn_num, ch.chn_num == 0, ch.is_dma)
                         {
                             ch_quiesce_failed = true;
@@ -1152,18 +1157,14 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
                     s_idx += 1;
                     continue;
                 }
-                let (freed_ch, freed_ctx) = slot.rt.free_object_handles(h_client, h_object);
-                if freed_ch.is_some() || freed_ctx.is_some() {
-                    owned = true;
-                }
-                let chn_opt = freed_ch.map(|ch| ch.chn_num as u8);
-                // Always scan hash_slots by `h_object` as well so retries after a prior PRAMIN
-                // clear failure can still find and clear quarantined buckets.
+                // Clear all matching hash buckets in PRAMIN BEFORE releasing ContextDMA
+                // descriptor slots or channel reservations, so a failed PRAMIN clear keeps
+                // descriptors and channel numbers quarantined against reuse until retry succeeds.
                 let mut b = 0usize;
                 while b < slot.rt.hash_slots.len() {
                     let hs = slot.rt.hash_slots[b];
                     let matches_ctx = hs.h_ctxdma == h_object;
-                    let matches_chn = chn_opt.is_some_and(|chn| hs.chn_num == chn);
+                    let matches_chn = hs.chn_num < 64 && (matched_chn_mask & (1u64 << hs.chn_num)) != 0;
                     if hs.in_use && hs.h_client == h_client && (matches_ctx || matches_chn) {
                         owned = true;
                         if pramin_write_words(pci, slot.rt.instmem_phys + (b as u64) * 8, &zero)
@@ -1175,6 +1176,9 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
                         }
                     }
                     b += 1;
+                }
+                if slot.rt.release_object_handles_if_unreferenced(h_client, h_object) {
+                    owned = true;
                 }
             }
             s_idx += 1;
@@ -1209,15 +1213,13 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
                     if slot.rt.channels[i].in_use && slot.rt.channels[i].h_client == h_client {
                         owned = true;
                         let ch = slot.rt.channels[i];
-                        if quiesce_channel(
+                        if !quiesce_channel(
                             pci,
                             ch.chnctl_reg,
                             ch.chn_num,
                             ch.chn_num == 0,
                             ch.is_dma,
                         ) {
-                            slot.rt.channels[i].in_use = false;
-                        } else {
                             slot_failed = true;
                             failed = true;
                         }
@@ -1225,8 +1227,9 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
                     i += 1;
                 }
                 if slot_failed {
-                    // Keep hash buckets, ctxdmas, and backing mem records intact while a channel
-                    // may still DMA from them.
+                    // Keep channel reservations (including Core 0), hash buckets, ctxdmas, and
+                    // backing mem records intact until every channel reaches DEALLOC and all
+                    // hash entries are confirmed cleared.
                     s_idx += 1;
                     continue;
                 }
@@ -1245,10 +1248,24 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
                     b += 1;
                 }
                 i = 0;
+                while i < slot.rt.channels.len() {
+                    if slot.rt.channels[i].in_use && slot.rt.channels[i].h_client == h_client {
+                        owned = true;
+                        let chn = slot.rt.channels[i].chn_num as u8;
+                        if !slot.rt.has_hash_refs_for_channel(h_client, chn) {
+                            slot.rt.channels[i].in_use = false;
+                        }
+                    }
+                    i += 1;
+                }
+                i = 0;
                 while i < slot.rt.ctxdmas.len() {
                     if slot.rt.ctxdmas[i].in_use && slot.rt.ctxdmas[i].h_client == h_client {
                         owned = true;
-                        slot.rt.ctxdmas[i].in_use = false;
+                        let h_ctx = slot.rt.ctxdmas[i].h_ctxdma;
+                        if !slot.rt.has_hash_refs_for_ctxdma(h_client, h_ctx) {
+                            slot.rt.ctxdmas[i].in_use = false;
+                        }
                     }
                     i += 1;
                 }
@@ -1256,7 +1273,10 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
                 while i < slot.rt.mems.len() {
                     if slot.rt.mems[i].in_use && slot.rt.mems[i].h_client == h_client {
                         owned = true;
-                        slot.rt.mems[i].in_use = false;
+                        let h_mem = slot.rt.mems[i].h_memory;
+                        if !slot.rt.has_ctxdma_refs_for_mem(h_client, h_mem) {
+                            slot.rt.mems[i].in_use = false;
+                        }
                     }
                     i += 1;
                 }
@@ -1516,6 +1536,7 @@ pub(crate) unsafe fn service_supervisor(
     gpu_id: u32,
     head: u32,
     sor: u32,
+    dpy_id: u32,
     pclk_khz: u32,
     enable_word: u32,
 ) -> i32 {
@@ -1539,9 +1560,13 @@ pub(crate) unsafe fn service_supervisor(
         } else {
             None
         };
-        let assigned_dpy = slot.topo.sor_assign[sor as usize];
+        let target_dpy = if dpy_id != 0 {
+            dpy_id
+        } else {
+            slot.topo.sor_assign[sor as usize]
+        };
         let (pad_macro, sor_proto) = if let Some((out_idx, out)) =
-            slot.topo.board.output_for_dpy_id(assigned_dpy)
+            slot.topo.board.output_for_dpy_id(target_dpy)
         {
             let pm = if out.entry.or_mask != 0 {
                 out.entry.or_mask.trailing_zeros()
@@ -1567,9 +1592,12 @@ pub(crate) unsafe fn service_supervisor(
         };
         let mut rc = -110i32;
         while iter < 10000 {
-            let Ok(sv) = rd32_checked(pci, REG_PDISP_DSI_RM_INTR_SV) else {
-                rc = -5;
-                break;
+            let sv = match rd32_checked(pci, REG_PDISP_DSI_RM_INTR_SV) {
+                Ok(v) if v != u32::MAX => v,
+                _ => {
+                    rc = -5;
+                    break;
+                }
             };
             if (sv & 0x1) != 0 {
                 // SV1: pre-modeset preparation
@@ -1597,6 +1625,19 @@ pub(crate) unsafe fn service_supervisor(
                 wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x4);
                 resume_supervisor(pci);
             } else {
+                // Check for a Core exception BEFORE accepting ring completion so an idle ring
+                // cannot mask a detected Core exception or dead-device BAR0 read.
+                let exc = match rd32_checked(pci, 0x61009c) {
+                    Ok(v) if v != u32::MAX => v,
+                    _ => {
+                        rc = -5;
+                        break;
+                    }
+                };
+                if (exc & 0x1) != 0 {
+                    rc = -5;
+                    break;
+                }
                 // Check if Core channel has drained (GET == PUT) and no SV pending.
                 // For head enable (`enable_mode == 1`), require both SV2 (VPLL/SOR programming)
                 // and SV3 (completion) so we never report success without programming clocks.
@@ -1607,6 +1648,10 @@ pub(crate) unsafe fn service_supervisor(
                     rc = -5;
                     break;
                 };
+                if put == u32::MAX || get == u32::MAX {
+                    rc = -5;
+                    break;
+                }
                 let done = if enable_mode == 1 {
                     put == get && (sv_seen & 0x6) == 0x6
                 } else {
@@ -1616,25 +1661,28 @@ pub(crate) unsafe fn service_supervisor(
                     rc = 0;
                     break;
                 }
-                if rd32_checked(pci, 0x61009c).is_ok_and(|v| (v & 0x1) != 0) {
-                    break;
-                }
                 delay_us(50);
             }
             iter += 1;
         }
         if rc == -110 {
-            if let (Ok(put), Ok(get)) = (
-                rd32_checked(pci, REG_PDISP_USER_BASE),
-                rd32_checked(pci, REG_PDISP_USER_BASE + 4),
-            ) {
-                let done = if enable_mode == 1 {
-                    put == get && (sv_seen & 0x6) == 0x6
-                } else {
-                    put == get && (sv_seen & 0x4) != 0
-                };
-                if done {
-                    rc = 0;
+            let exc_ok = rd32_checked(pci, 0x61009c)
+                .is_ok_and(|v| v != u32::MAX && (v & 0x1) == 0);
+            if exc_ok {
+                if let (Ok(put), Ok(get)) = (
+                    rd32_checked(pci, REG_PDISP_USER_BASE),
+                    rd32_checked(pci, REG_PDISP_USER_BASE + 4),
+                ) {
+                    if put != u32::MAX && get != u32::MAX {
+                        let done = if enable_mode == 1 {
+                            put == get && (sv_seen & 0x6) == 0x6
+                        } else {
+                            put == get && (sv_seen & 0x4) != 0
+                        };
+                        if done {
+                            rc = 0;
+                        }
+                    }
                 }
             }
         }
@@ -1642,8 +1690,8 @@ pub(crate) unsafe fn service_supervisor(
             if enable_mode == 1 {
                 slot.topo.set_head_active(
                     head,
-                    if assigned_dpy != 0 {
-                        assigned_dpy
+                    if target_dpy != 0 {
+                        target_dpy
                     } else {
                         1u32 << head
                     },

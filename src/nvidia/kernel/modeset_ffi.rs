@@ -347,8 +347,6 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_gpu(gpu_id: u32) -> bool {
     unsafe {
         let (removed, remove_fn) = {
             let _guard = LockGuard::acquire();
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::evo_display::unregister_pre_gsp_display(gpu_id);
             let removed = reg_mut().unregister_gpu(gpu_id);
             let remove_fn = if removed {
                 reg_mut().callbacks().map_or(0, |cb| cb.remove)
@@ -360,6 +358,11 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_gpu(gpu_id: u32) -> bool {
         if remove_fn != 0 {
             let cb: extern "C" fn(u32) = core::mem::transmute(remove_fn);
             cb(gpu_id);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            crate::evo_display::unregister_pre_gsp_display(gpu_id);
         }
         removed
     }
@@ -1585,17 +1588,18 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
     gpu_id: u32,
     head: u32,
     sor: u32,
+    dpy_id: u32,
     pclk_khz: u32,
     enable: u32,
 ) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         let _guard = LockGuard::acquire();
-        crate::evo_display::service_supervisor(gpu_id, head, sor, pclk_khz, enable)
+        crate::evo_display::service_supervisor(gpu_id, head, sor, dpy_id, pclk_khz, enable)
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = (gpu_id, head, sor, pclk_khz, enable);
+        let _ = (gpu_id, head, sor, dpy_id, pclk_khz, enable);
         -19
     }
 }

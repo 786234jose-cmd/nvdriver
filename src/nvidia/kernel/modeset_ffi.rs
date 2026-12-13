@@ -673,9 +673,11 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
 #[inline(never)]
 unsafe fn try_handle_disp_ctrl(
     h_client: u32,
+    h_object: u32,
     cmd: u32,
     params_ptr: *mut u8,
     params_size: u32,
+    allow_local_fallback: bool,
 ) -> Option<u32> {
     unsafe {
         if (cmd >> 16) != 0x0073 {
@@ -687,26 +689,36 @@ unsafe fn try_handle_disp_ctrl(
         let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let gpu_id_hint = {
-                let _node_guard = RmapiNodeLockGuard::acquire();
-                crate::rmapi_node::query_client_gpu_id(h_client)
-            };
-            if let Some(status) = crate::evo_display::try_handle_nv0073_ctrl(gpu_id_hint, cmd, buf) {
-                return Some(status);
+            // Resolve target GPU strictly from the addressed `h_object` (DispCommon) rather than
+            // guessing from the first device under `h_client`.
+            if let Some(gid) = crate::evo_display::gpu_for_disp_object(h_client, h_object) {
+                if let Some(status) =
+                    crate::evo_display::try_handle_nv0073_ctrl(Some(gid), cmd, buf)
+                {
+                    return Some(status);
+                }
+            } else if allow_local_fallback {
+                if let Some(status) = crate::evo_display::try_handle_nv0073_ctrl(None, cmd, buf) {
+                    return Some(status);
+                }
             }
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            let _ = h_client;
+            let _ = (h_client, h_object);
         }
-        disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
+        if allow_local_fallback {
+            disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
+        } else {
+            None
+        }
     }
 }
 
 /// Handles Display RM class allocation (`DispCommon`, `DispSfUser`, Core/Window/WindowImm/
 /// Cursor/Overlay channels) via `nv_rs_modeset_op` (`RM_ALLOC` = `0x15`).
 #[inline(never)]
-unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
+unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> Option<u32> {
     unsafe {
         // NVOS21_PARAMETERS at ops_cmd + 8:
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
@@ -724,13 +736,28 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // generic RM table; otherwise the client would hold two objects under
         // one handle and a later FREE would retire only the display one.
         // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
-        let (duplicate, gpu_id_hint) = {
+        let (duplicate, parent_gpu_id) = {
             let _node_guard = RmapiNodeLockGuard::acquire();
             let dup = crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some();
-            let gid = crate::rmapi_node::query_object_gpu_id(h_client, h_object_parent)
-                .or_else(|| crate::rmapi_node::query_client_gpu_id(h_client));
+            let gid = crate::rmapi_node::query_object_gpu_id(h_client, h_object_parent);
             (dup, gid)
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        let target_gpu_id =
+            parent_gpu_id.or_else(|| crate::evo_display::gpu_for_disp_object(h_client, h_object_parent));
+        #[cfg(nv_rs_edu_guest)]
+        let target_gpu_id = parent_gpu_id;
+
+        #[cfg(not(nv_rs_edu_guest))]
+        let target_is_evo = target_gpu_id.is_some_and(|gid| crate::evo_display::has_gpu(gid));
+        #[cfg(nv_rs_edu_guest)]
+        let target_is_evo = false;
+
+        // On mixed GSP + EVO hosts, forward GSP-targeted display allocations to GSP-RM while
+        // still handling EVO-targeted allocations locally.
+        if !target_is_evo && !allow_local_fallback {
+            return None;
+        }
         if duplicate {
             return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
         }
@@ -748,7 +775,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     if let Some(evo_rc) = crate::evo_display::alloc_channel(
-                        gpu_id_hint,
+                        target_gpu_id,
                         h_client,
                         h_object_new,
                         h_class,
@@ -760,10 +787,15 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
                             return Some(evo_rc);
                         }
                     }
+                    if target_is_evo {
+                        if let Some(gid) = target_gpu_id {
+                            crate::evo_display::register_disp_object(h_client, h_object_new, gid);
+                        }
+                    }
                 }
                 #[cfg(nv_rs_edu_guest)]
                 {
-                    let _ = (gpu_id_hint, h_pb_ctx);
+                    let _ = (target_gpu_id, h_pb_ctx);
                 }
                 NV_OK
             }
@@ -959,85 +991,86 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         // Set when this op frees the RM client root; the client's local display
         // slots must be retired after the generic free succeeds.
         let mut retire_client = 0u32;
-        // On live GSP-RM GPUs (Turing–Blackwell desktop), route Display RM allocs,
-        // NV0073 controls, and frees directly through execute_kernel_rmapi_op -> GSP-RM
-        // so GSP firmware drives real physical connectors, EDID, SORs, and heads.
-        if !has_live_gsp_display() {
-            match RmKernelOp::from_u32(op_raw) {
-                Some(RmKernelOp::Control) => {
-                    // NVOS54_PARAMETERS at ops_cmd + 8:
-                    // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
-                    // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
-                    let nvos54 = (ops_cmd as *mut u8).add(8);
-                    let h_client = *(nvos54 as *const u32);
-                    let cmd = *(nvos54.add(0x08) as *const u32);
-                    let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
-                    let params_size = *(nvos54.add(0x18) as *const u32);
-                    if let Some(status) = try_handle_disp_ctrl(h_client, cmd, params_ptr, params_size) {
-                        *(nvos54.add(0x1c) as *mut u32) = status;
-                        return;
-                    }
+        // Route per-object EVO display controls/allocs/frees even when another GPU on the same
+        // host runs GSP-RM, while forwarding GSP-targeted display objects directly to GSP-RM.
+        let allow_local_fallback = !has_live_gsp_display();
+        match RmKernelOp::from_u32(op_raw) {
+            Some(RmKernelOp::Control) => {
+                // NVOS54_PARAMETERS at ops_cmd + 8:
+                // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
+                // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
+                let nvos54 = (ops_cmd as *mut u8).add(8);
+                let h_client = *(nvos54 as *const u32);
+                let h_object = *(nvos54.add(0x04) as *const u32);
+                let cmd = *(nvos54.add(0x08) as *const u32);
+                let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
+                let params_size = *(nvos54.add(0x18) as *const u32);
+                if let Some(status) = try_handle_disp_ctrl(
+                    h_client,
+                    h_object,
+                    cmd,
+                    params_ptr,
+                    params_size,
+                    allow_local_fallback,
+                ) {
+                    *(nvos54.add(0x1c) as *mut u32) = status;
+                    return;
                 }
-                Some(RmKernelOp::Alloc) => {
-                    // NVOS64_PARAMETERS at ops_cmd + 8 (48 bytes, status at +0x28).
-                    let nvos64 = (ops_cmd as *mut u8).add(8);
-                    if let Some(status) = try_handle_disp_alloc(nvos64) {
-                        *(nvos64.add(0x28) as *mut u32) = status;
-                        return;
-                    }
-                    // The generic allocator only sees its own table. A generic
-                    // allocation to a handle a display object already owns
-                    // would create a second object under one handle; answer
-                    // the same way the generic duplicate check does.
-                    let h_client = *(nvos64 as *const u32);
-                    let h_object_new = *(nvos64.add(0x08) as *const u32);
-                    if disp_mut().owns_channel_object_for(h_client, h_object_new) {
-                        *(nvos64.add(0x28) as *mut u32) =
-                            nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
-                        return;
-                    }
+            }
+            Some(RmKernelOp::Alloc) => {
+                // NVOS64_PARAMETERS at ops_cmd + 8 (48 bytes, status at +0x28).
+                let nvos64 = (ops_cmd as *mut u8).add(8);
+                if let Some(status) = try_handle_disp_alloc(nvos64, allow_local_fallback) {
+                    *(nvos64.add(0x28) as *mut u32) = status;
+                    return;
                 }
-                Some(RmKernelOp::DupObject) => {
-                    // NVOS55_PARAMETERS at ops_cmd + 8:
-                    // +0x00 hClient, +0x08 hObject, +0x18 status. A duplicate
-                    // into a handle a display object owns is the same collision.
-                    let nvos55 = (ops_cmd as *mut u8).add(8);
-                    let h_client = *(nvos55 as *const u32);
-                    let h_object = *(nvos55.add(0x08) as *const u32);
-                    if disp_mut().owns_channel_object_for(h_client, h_object) {
-                        *(nvos55.add(0x18) as *mut u32) =
-                            nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
-                        return;
-                    }
+                // The generic allocator only sees its own table. A generic
+                // allocation to a handle a display object already owns
+                // would create a second object under one handle; answer
+                // the same way the generic duplicate check does.
+                let h_client = *(nvos64 as *const u32);
+                let h_object_new = *(nvos64.add(0x08) as *const u32);
+                if disp_mut().owns_channel_object_for(h_client, h_object_new) {
+                    *(nvos64.add(0x28) as *mut u32) =
+                        nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+                    return;
                 }
-                Some(RmKernelOp::Free) => {
-                    // NVOS00_PARAMETERS at ops_cmd + 8:
-                    // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
-                    let nvos00 = (ops_cmd as *mut u8).add(8);
-                    let h_client = *(nvos00 as *const u32);
-                    let h_object_old = *(nvos00.add(0x08) as *const u32);
-                    // `kms_close_device` frees the client root (hOld == hClient),
-                    // not each display child. Remember the teardown so the
-                    // client's slots do not leak after a successful free.
-                    if h_client != 0 && h_object_old == h_client {
-                        retire_client = h_client;
-                    }
-                    // Scope the free to the requesting client exactly: a
-                    // handle owned by another client must take the RM path,
-                    // not be refused here, and the internal handle-only owner
-                    // sentinel never matches a real client. free_object_for
-                    // retires memoryless slots. A backed slot
-                    // is refused: this head has no token-release path, and
-                    // detaching it would discard the only record of its
-                    // backing. Leave it in place for the owner (RM memory
-                    // free / close drain) and report the refusal instead of
-                    // falling through to GSP-RM.
-                    #[cfg(not(nv_rs_edu_guest))]
-                    if h_client != 0 && h_object_old == h_client {
-                        crate::evo_display::free_client(h_client);
-                    } else {
-                        crate::evo_display::free_object(h_client, h_object_old);
-                    }
+            }
+            Some(RmKernelOp::DupObject) if allow_local_fallback => {
+                // NVOS55_PARAMETERS at ops_cmd + 8:
+                // +0x00 hClient, +0x08 hObject, +0x18 status. A duplicate
+                // into a handle a display object owns is the same collision.
+                let nvos55 = (ops_cmd as *mut u8).add(8);
+                let h_client = *(nvos55 as *const u32);
+                let h_object = *(nvos55.add(0x08) as *const u32);
+                if disp_mut().owns_channel_object_for(h_client, h_object) {
+                    *(nvos55.add(0x18) as *mut u32) =
+                        nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+                    return;
+                }
+            }
+            Some(RmKernelOp::Free) => {
+                // NVOS00_PARAMETERS at ops_cmd + 8:
+                // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
+                let nvos00 = (ops_cmd as *mut u8).add(8);
+                let h_client = *(nvos00 as *const u32);
+                let h_object_old = *(nvos00.add(0x08) as *const u32);
+                // `kms_close_device` frees the client root (hOld == hClient),
+                // not each display child. Remember the teardown so the
+                // client's slots do not leak after a successful free.
+                if h_client != 0 && h_object_old == h_client {
+                    retire_client = h_client;
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                let evo_owned = if h_client != 0 && h_object_old == h_client {
+                    crate::evo_display::free_client(h_client)
+                } else {
+                    crate::evo_display::free_object(h_client, h_object_old)
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let evo_owned = false;
+
+                if allow_local_fallback || evo_owned {
                     if disp_mut().free_object_for(h_client, h_object_old) {
                         *(nvos00.add(0x0c) as *mut u32) = NV_OK;
                         return;
@@ -1048,8 +1081,8 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                         return;
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();

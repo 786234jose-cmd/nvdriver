@@ -167,11 +167,13 @@ impl PreGspDisplayTopology {
     }
 
     /// Updates active display/head tracking after an EVO head enable or detach completes.
+    /// Releases SOR ownership when a head detaches and no other active head owns that display.
     pub fn set_head_active(&mut self, head: u32, dpy_id: u32, active: bool) {
         let h = head as usize;
         if h >= self.head_dpy.len() {
             return;
         }
+        let prev_dpy = self.head_dpy[h];
         self.head_dpy[h] = if active { dpy_id } else { 0 };
         let mut head_mask = 0u32;
         let mut disp_mask = 0u32;
@@ -185,6 +187,21 @@ impl PreGspDisplayTopology {
         }
         self.active_head_mask = head_mask;
         self.active_mask = disp_mask;
+        if !active && prev_dpy != 0 && (disp_mask & prev_dpy) == 0 {
+            let mut s = 0usize;
+            while s < self.sor_assign.len() {
+                if self.sor_assign[s] == prev_dpy {
+                    self.sor_assign[s] = 0;
+                }
+                s += 1;
+            }
+        }
+    }
+
+    /// Returns `true` when the board's DCB version supports the SOR crossbar (`0x41`, `_nv000055rm`).
+    #[inline]
+    pub const fn has_sor_crossbar(&self) -> bool {
+        self.board.outputs.dcb_version == 0x41
     }
 
     /// Returns the bitmask of all physical connector outputs (excluding virtual WFD writeback).
@@ -343,7 +360,7 @@ impl PreGspDisplayTopology {
                     cap_b1_bit0: true,
                     cap_b1_bit1: true,
                     cap_b1_bit2: true,
-                    cap_b1_bit3: true,
+                    cap_b1_bit3: self.has_sor_crossbar(), // OBJDISP +0x1916 CROSS_BAR_SUPPORTED (DCB 0x41 only)
                     cap_b1_bit4: true,
                     cap_b1_bit5: true,
                     cap_b1_bit6_inverted: false,
@@ -512,7 +529,18 @@ impl PreGspDisplayTopology {
                 idx::zero(&mut params[..sz]);
                 idx::put_u32(params, 0, sub_device);
                 idx::put_u32(params, 4, display_id);
-                let or_index = if out.entry.or_mask != 0 {
+                let mut assigned_sor = None;
+                let mut s = 0usize;
+                while s < self.sor_assign.len() {
+                    if self.sor_assign[s] == display_id {
+                        assigned_sor = Some(s as u32);
+                        break;
+                    }
+                    s += 1;
+                }
+                let or_index = if let Some(sor) = assigned_sor {
+                    sor
+                } else if out.entry.or_mask != 0 {
                     out.entry.or_mask.trailing_zeros()
                 } else {
                     0
@@ -564,29 +592,88 @@ impl PreGspDisplayTopology {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 let display_id = idx::u32(params, 4);
-                let exclude_mask = idx::u32(params, 8);
+                // `_nv025237rm`: `sorExcludeMask` is a u8 at +0x08; zero both lists and
+                // `reservedSorMask` (+0x48) up front.
+                let exclude_mask = u32::from(params[8]) & 0x0f;
+                idx::zero(&mut params[0x0c..80]);
+
+                if display_id == 0 {
+                    let mut s = 0usize;
+                    while s < 4 {
+                        let off = 0x28 + s * 8;
+                        let dpy = self.sor_assign[s];
+                        idx::put_u32(params, off, dpy);
+                        idx::put_u32(params, off + 4, u32::from(dpy != 0));
+                        s += 1;
+                    }
+                    return Some(NV_OK);
+                }
+                if !self.has_sor_crossbar() {
+                    return Some(NV_ERR_NOT_SUPPORTED);
+                }
                 let Some((_, out)) = self.board.output_for_dpy_id(display_id) else {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 };
                 if out.is_crt() || out.is_wfd() || out.entry.or_mask == 0 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                let avail = u32::from(out.entry.or_mask) & !exclude_mask & 0x0f;
-                if avail == 0 {
-                    return Some(NV_ERR_INSUFFICIENT_RESOURCES);
-                }
-                let sor = avail.trailing_zeros() as usize;
-                self.sor_assign[sor] = display_id;
+                // Build bitmask of SORs currently owned by another active display.
+                let mut busy_sor_mask = 0u32;
+                let mut existing_sor = None;
                 let mut s = 0usize;
                 while s < 4 {
-                    let off = 0x28 + s * 8;
-                    if s == sor {
-                        idx::put_u32(params, off, display_id);
-                        idx::put_u32(params, off + 4, 1); // primary SOR
-                    } else {
-                        idx::put_u32(params, off, 0);
-                        idx::put_u32(params, off + 4, 0);
+                    let owner = self.sor_assign[s];
+                    if owner == display_id {
+                        existing_sor = Some(s);
+                    } else if owner != 0 && (self.active_mask & owner) != 0 {
+                        busy_sor_mask |= 1u32 << s;
                     }
+                    s += 1;
+                }
+                // Keep existing SOR if still allowed; otherwise prefer DCB `or_mask` bit first,
+                // then any free crossbar SOR 0..4 not excluded or owned by another active head.
+                let free_mask = 0x0f & !exclude_mask & !busy_sor_mask;
+                let chosen = if let Some(s) = existing_sor {
+                    if (exclude_mask & (1u32 << s)) == 0 {
+                        Some(s)
+                    } else {
+                        let pref = free_mask & u32::from(out.entry.or_mask);
+                        if pref != 0 {
+                            Some(pref.trailing_zeros() as usize)
+                        } else if free_mask != 0 {
+                            Some(free_mask.trailing_zeros() as usize)
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    let pref = free_mask & u32::from(out.entry.or_mask);
+                    if pref != 0 {
+                        Some(pref.trailing_zeros() as usize)
+                    } else if free_mask != 0 {
+                        Some(free_mask.trailing_zeros() as usize)
+                    } else {
+                        None
+                    }
+                };
+                let Some(sor) = chosen else {
+                    return Some(NV_ERR_INSUFFICIENT_RESOURCES);
+                };
+                // Clear any previous SOR slot held by this display_id before assigning `sor`.
+                s = 0;
+                while s < 4 {
+                    if self.sor_assign[s] == display_id && s != sor {
+                        self.sor_assign[s] = 0;
+                    }
+                    s += 1;
+                }
+                self.sor_assign[sor] = display_id;
+                s = 0;
+                while s < 4 {
+                    let off = 0x28 + s * 8;
+                    let dpy = self.sor_assign[s];
+                    idx::put_u32(params, off, dpy);
+                    idx::put_u32(params, off + 4, u32::from(dpy != 0));
                     s += 1;
                 }
                 Some(NV_OK)
@@ -1359,34 +1446,41 @@ impl EvoRuntimeState {
         }
     }
 
-    /// Clears up to `out.len()` occupied hash buckets owned by `h_client` matching `h_ctxdma`
-    /// and/or `chn_num`, writing their byte offsets into `out` and returning the count drained.
-    pub fn drain_hash_buckets(
-        &mut self,
+    /// Finds up to `out.len()` occupied hash buckets owned by `h_client` matching `h_ctxdma`
+    /// and/or `chn_num`, writing `(bucket_idx, byte_offset)` into `out` WITHOUT clearing software
+    /// state until hardware PRAMIN zeroing is confirmed via `clear_hash_bucket`.
+    pub fn find_hash_buckets(
+        &self,
         h_client: u32,
         h_ctxdma: Option<u32>,
         chn_num: Option<u8>,
-        out: &mut [u64; 16],
-    ) -> usize {
-        let mut cleared = 0usize;
-        let mut b = 0;
-        while b < EVO_HASH_ENTRIES && cleared < out.len() {
+        start_bucket: usize,
+        out: &mut [(usize, u64); 16],
+    ) -> (usize, usize) {
+        let mut found = 0usize;
+        let mut b = start_bucket;
+        while b < EVO_HASH_ENTRIES && found < out.len() {
             let slot = self.hash_slots[b];
             let matches_ctx = h_ctxdma.is_some_and(|ctx| slot.h_ctxdma == ctx);
             let matches_chn = chn_num.is_some_and(|chn| slot.chn_num == chn);
             if slot.in_use && slot.h_client == h_client && (matches_ctx || matches_chn) {
-                self.hash_slots[b] = EvoHashSlot::empty();
-                out[cleared] = (b as u64) * 8;
-                cleared += 1;
+                out[found] = (b, (b as u64) * 8);
+                found += 1;
             }
             b += 1;
         }
-        cleared
+        (found, b)
+    }
+
+    pub fn clear_hash_bucket(&mut self, bucket: usize) {
+        if bucket < EVO_HASH_ENTRIES {
+            self.hash_slots[bucket] = EvoHashSlot::empty();
+        }
     }
 
     /// Removes any memory/ctxdma/channel matching `(h_client, h_object)`.
     /// Returns `(freed_ch, freed_ctxdma)` so callers can quiesce any freed hardware channel first
-    /// and then drain all matching hash buckets via `drain_hash_buckets`.
+    /// and then clear matching hash buckets once PRAMIN zeroing succeeds.
     pub fn free_object_handles(
         &mut self,
         h_client: u32,
@@ -1431,7 +1525,7 @@ impl EvoRuntimeState {
 }
 
 const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
-const NV_ERR_STATE_IN_USE: u32 = 0x59;
+const NV_ERR_STATE_IN_USE: u32 = nv_rs_abi::NvStatus::STATE_IN_USE.0;
 
 #[cfg(test)]
 mod tests {
@@ -1728,7 +1822,7 @@ mod tests {
 
         let mut assign_excl = [0u8; 80];
         idx::put_u32(&mut assign_excl, 4, 1);
-        idx::put_u32(&mut assign_excl, 8, 0x0f); // exclude all SORs
+        assign_excl[8] = 0x0f; // exclude all SORs (u8 at +8)
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
@@ -1738,6 +1832,89 @@ mod tests {
             ),
             Some(NV_ERR_INSUFFICIENT_RESOURCES)
         );
+
+        // displayId == 0 reports current sorAssignList and returns NV_OK.
+        let mut assign_query = [0u8; 80];
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_query,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&assign_query, 0x28), 1);
+
+        // Active SOR exclusivity (#17): GM200 outputs 2 (bit 2, 0x04) and 4 (bit 4, 0x10)
+        // share or_mask 0x4. Activate output 2 on SOR 2, then assign output 4 -> must pick a
+        // free crossbar SOR rather than clobbering active SOR 2!
+        let mut assign_out2 = [0u8; 80];
+        idx::put_u32(&mut assign_out2, 4, 1 << 2);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_out2,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(topo.sor_assign[2], 1 << 2);
+        topo.set_head_active(1, 1 << 2, true);
+        let mut assign_out4 = [0u8; 80];
+        idx::put_u32(&mut assign_out4, 4, 1 << 4);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_out4,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(topo.sor_assign[2], 1 << 2); // active owner preserved!
+        assert!(topo.sor_assign.iter().any(|&d| d == (1 << 4)));
+        // Detaching head 1 releases SOR 2 ownership.
+        topo.set_head_active(1, 0, false);
+        assert_eq!(topo.sor_assign[2], 0);
+
+        // GET_CAPS_V2 sets CROSS_BAR_SUPPORTED (b1 bit 3 = 0x08) on DCB 0x41, clears on 0x40,
+        // and DFP_ASSIGN_SOR returns NV_ERR_NOT_SUPPORTED on DCB 0x40.
+        let mut caps = [0u8; 2];
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CAPS_V2,
+                &mut caps,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_ne!(caps[1] & 0x08, 0);
+        topo.board.outputs.dcb_version = 0x40;
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CAPS_V2,
+                &mut caps,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(caps[1] & 0x08, 0);
+        let mut assign_v40 = [0u8; 80];
+        idx::put_u32(&mut assign_v40, 4, 1);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_v40,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_ERR_NOT_SUPPORTED)
+        );
+        topo.board.outputs.dcb_version = 0x41;
 
         // SET_MONITOR_POWER validates 20-byte struct length and reports NOT_SUPPORTED.
         let mut pwr_short = [0u8; 12];
@@ -1880,35 +2057,42 @@ mod tests {
         let core_info = evo_channel_info(0x957d, 0).unwrap();
         let base0_info = evo_channel_info(0x927c, 0).unwrap();
         assert!(rt.reserve_channel(1, 0xc1d0_0010, 0x957d, 0, core_info).is_ok());
-        // Second handle targeting the same hardware chn_num (Core = 0) must be rejected.
+        // Second handle targeting the same hardware chn_num (Core = 0) must be rejected with ABI STATE_IN_USE.
         assert_eq!(
             rt.reserve_channel(2, 0xc1d0_0099, 0x957d, 0, core_info),
-            Err(NV_ERR_STATE_IN_USE)
+            Err(NvStatus::STATE_IN_USE.0)
         );
         // Different hardware channel (Base0 = 1) for client 2 succeeds.
         assert!(rt.reserve_channel(2, 0xc1d0_0020, 0x927c, 0, base0_info).is_ok());
 
-        let (_b1, _pb1, h_off1, h_ent1) = rt.bind_ctxdma(1, 0xc1d0_0010, 0xc1d2_0001, 1).unwrap();
+        let (b1, _pb1, h_off1, h_ent1) = rt.bind_ctxdma(1, 0xc1d0_0010, 0xc1d2_0001, 1).unwrap();
         assert_eq!(h_ent1[0], 0xc1d2_0001);
         assert_eq!(h_ent1[1], 1 | (0x80 << 14));
         assert_eq!(h_off1, u64::from(evo_hash_index(0xc1d2_0001, 1, 0)) * 8);
-        let (_b2, _pb2, h_off2, _h_ent2) = rt.bind_ctxdma(2, 0xc1d0_0020, 0xc1d2_0001, 1).unwrap();
+        let (b2, _pb2, h_off2, _h_ent2) = rt.bind_ctxdma(2, 0xc1d0_0020, 0xc1d2_0001, 1).unwrap();
 
-        // Freeing client 1's ContextDMA clears only client 1's hash bucket, leaving client 2 intact.
-        let mut cleared = [0u64; 16];
+        // Freeing client 1's ContextDMA finds only client 1's bucket; software slot stays intact
+        // until clear_hash_bucket confirms PRAMIN zeroing, leaving client 2 untouched.
+        let mut found = [(0usize, 0u64); 16];
         let (freed_ch, freed_ctx) = rt.free_object_handles(1, 0xc1d2_0001);
         assert!(freed_ch.is_none());
         assert_eq!(freed_ctx, Some(0xc1d2_0001));
-        let cnt = rt.drain_hash_buckets(1, freed_ctx, None, &mut cleared);
+        let (cnt, _) = rt.find_hash_buckets(1, freed_ctx, None, 0, &mut found);
         assert_eq!(cnt, 1);
-        assert_eq!(cleared[0], h_off1);
+        assert_eq!(found[0], (b1, h_off1));
+        assert!(rt.hash_slots[b1].in_use); // still retryable before clear_hash_bucket
+        rt.clear_hash_bucket(b1);
+        assert!(!rt.hash_slots[b1].in_use);
+        assert!(rt.hash_slots[b2].in_use);
 
-        // Freeing client 2's channel before its ContextDMA still drains client 2's bound hash slot.
+        // Freeing client 2's channel before its ContextDMA still finds client 2's bound hash slot.
         let (freed_ch2, freed_ctx2) = rt.free_object_handles(2, 0xc1d0_0020);
         let ch2 = freed_ch2.expect("freed base0 channel");
         assert!(freed_ctx2.is_none());
-        let cnt2 = rt.drain_hash_buckets(2, None, Some(ch2.chn_num as u8), &mut cleared);
+        let (cnt2, _) = rt.find_hash_buckets(2, None, Some(ch2.chn_num as u8), 0, &mut found);
         assert_eq!(cnt2, 1);
-        assert_eq!(cleared[0], h_off2);
+        assert_eq!(found[0], (b2, h_off2));
+        rt.clear_hash_bucket(b2);
+        assert!(!rt.hash_slots[b2].in_use);
     }
 }

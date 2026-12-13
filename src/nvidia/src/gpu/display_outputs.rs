@@ -72,6 +72,7 @@ pub struct BoardOutputs {
     outputs: [Option<DisplayOutput>; MAX_BOARD_OUTPUTS],
     count: usize,
     distinct_connectors: usize,
+    pub dcb_version: u8,
 }
 
 impl BoardOutputs {
@@ -81,6 +82,7 @@ impl BoardOutputs {
             outputs: [None; MAX_BOARD_OUTPUTS],
             count: 0,
             distinct_connectors: 0,
+            dcb_version: 0,
         }
     }
 
@@ -156,6 +158,7 @@ impl BoardOutputs {
             .ok_or(NV_ERR_INVALID_OFFSET)?;
 
         let mut out = Self::headless();
+        out.dcb_version = image[dcb_offset as usize];
         let mut seen_conn_mask: u16 = 0;
 
         for i in 0..entry_count {
@@ -251,6 +254,7 @@ impl BoardDisplayInfo {
     pub fn reset_empty(&mut self) {
         self.outputs.count = 0;
         self.outputs.distinct_connectors = 0;
+        self.outputs.dcb_version = 0;
         self.ccb_present = false;
         let mut i = 0usize;
         while i < MAX_BOARD_OUTPUTS {
@@ -549,6 +553,7 @@ where
     let i2c_ptr = le::idx::u32(&hdr, 8) as usize;
     let gpio_ptr = le::idx::u32(&hdr, 16) as usize;
     let conn_ptr = le::idx::u32(&hdr, 36) as usize;
+    info.outputs.dcb_version = raw_hdr[0];
 
     // Parse connector table (`conn_ptr`): absent (`0`) or disabled (`ver == 0`) is valid;
     // any present table whose header or advertised extent does not fit fails cleanly (`None`).

@@ -564,6 +564,16 @@ static const u32 nv_rs_primary_formats[] = {
 	DRM_FORMAT_RGB565,
 };
 
+static const u32 nv_rs_evo_primary_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_ABGR2101010,
+	DRM_FORMAT_XBGR2101010,
+	DRM_FORMAT_RGB565,
+};
+
 static const u32 nv_rs_cursor_formats[] = {
 	DRM_FORMAT_ARGB8888,
 };
@@ -3504,12 +3514,32 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 				    nv_rs_drm_atomic_state_t *state)
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
 	struct drm_crtc_state *crtc_state;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
+	    nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U) {
+		struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
+		u64 mod = new_state->fb->modifier;
+		u32 pitch = new_state->fb->pitches[0];
+		bool is_bl = (mod == 0ULL) ? false :
+			     (((mod >> 56) == 0x03ULL) ?
+			      ((mod & 0x10ULL) != 0ULL) :
+			      (nv_fb->nv_gem && nv_fb->nv_gem->kms_mem ?
+			       (nv_fb->nv_gem->kms_mem->block_linear != 0) : false));
+
+		if (is_bl) {
+			if (pitch < 64U || (pitch & 0x3fU) != 0U || (pitch >> 6) > 0x1fffU)
+				return -EINVAL;
+		} else {
+			if (pitch < 256U || (pitch & 0xffU) != 0U || (pitch >> 8) > 0x1fffU)
+				return -EINVAL;
+		}
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
@@ -4346,13 +4376,16 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		boot = 0;
 	for (order = 0; order < nv_dev->num_heads; order++) {
 		u32 crtc_mask = BIT(order);
+		bool is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
 
 		i = !order ? boot : (order <= boot ? order - 1U : order);
 
 		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
 					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_primary_formats,
-					       ARRAY_SIZE(nv_rs_primary_formats),
+					       is_evo ? nv_rs_evo_primary_formats
+						      : nv_rs_primary_formats,
+					       is_evo ? ARRAY_SIZE(nv_rs_evo_primary_formats)
+						      : ARRAY_SIZE(nv_rs_primary_formats),
 					       nv_dev->modifiers,
 					       DRM_PLANE_TYPE_PRIMARY, NULL);
 		if (ret)

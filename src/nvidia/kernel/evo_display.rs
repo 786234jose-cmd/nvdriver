@@ -43,16 +43,39 @@ static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
     EvoGpuSlot::empty(),
     EvoGpuSlot::empty(),
 ];
+static mut EVO_DISP_OBJS: [EvoDispObj; MAX_EVO_DISP_OBJS] = [EvoDispObj::empty(); MAX_EVO_DISP_OBJS];
 
 const MAX_EVO_GPUS: usize = 4;
+const MAX_EVO_DISP_OBJS: usize = 64;
 const EVO_HW_CLIENT_ID: u32 = 1;
 const MAX_BAR1_IDENTITY_BYTES: u64 = 256 * 1024 * 1024;
 const NV_ERR_GENERIC: u32 = 0xffff;
+
+#[derive(Clone, Copy)]
+struct EvoDispObj {
+    in_use: bool,
+    h_client: u32,
+    h_object: u32,
+    gpu_id: u32,
+}
+
+impl EvoDispObj {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            h_client: 0,
+            h_object: 0,
+            gpu_id: 0,
+        }
+    }
+}
 
 struct EvoGpuSlot {
     topo: PreGspDisplayTopology,
     rt: EvoRuntimeState,
     pci: *mut c_void,
+    bar1_attempted: bool,
+    bar1_identity_bytes: u64,
 }
 
 impl EvoGpuSlot {
@@ -61,6 +84,8 @@ impl EvoGpuSlot {
             topo: PreGspDisplayTopology::empty(),
             rt: EvoRuntimeState::empty(),
             pci: ptr::null_mut(),
+            bar1_attempted: false,
+            bar1_identity_bytes: 0,
         }
     }
 
@@ -226,10 +251,14 @@ unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) {
 unsafe fn setup_maxwell_bar1(
     pci: *mut c_void,
     rt: &mut EvoRuntimeState,
+    bar1_attempted: &mut bool,
+    bar1_identity_bytes: &mut u64,
     vram_bytes: u64,
     bar1_size: u64,
 ) {
     unsafe {
+        *bar1_attempted = true;
+        *bar1_identity_bytes = 0;
         let mapped = bar1_size.min(MAX_BAR1_IDENTITY_BYTES);
         if vram_bytes < 0x2000_0000 || mapped < 0x0800_0000 {
             return;
@@ -307,13 +336,20 @@ unsafe fn setup_maxwell_bar1(
 
         // Bind BAR1 instance block and poll NV_PBUS_BIND_STATUS.
         wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_bind_vidmem(inst_phys));
+        let mut bind_ok = false;
         let mut tries = 0u32;
         while tries < 1000 {
             if (rd32(pci, REG_PBUS_BIND_STATUS) & 0x3) == 0 {
+                bind_ok = true;
                 break;
             }
             delay_us(10);
             tries += 1;
+        }
+        if !bind_ok {
+            let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
+            wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
+            return;
         }
 
         // Flush Maxwell MMU TLB for BAR1 PDB.
@@ -323,18 +359,26 @@ unsafe fn setup_maxwell_bar1(
             mmu_invalidate_pdb_vidmem(pdb_phys),
         );
         wr32(pci, REG_PFB_PRI_MMU_INVALIDATE, MMU_INVALIDATE_BAR1);
+        let mut inv_ok = false;
         tries = 0;
         while tries < 1000 {
             if (rd32(pci, REG_PFB_PRI_MMU_CTRL) & MMU_CTRL_INVALIDATE_DONE) != 0 {
+                inv_ok = true;
                 break;
             }
             delay_us(10);
             tries += 1;
         }
+        if !inv_ok {
+            let cur = rd32(pci, REG_PBUS_BAR1_BLOCK);
+            wr32(pci, REG_PBUS_BAR1_BLOCK, bar1_block_unbind(cur));
+            return;
+        }
 
         rt.bar1_bound = true;
         rt.bar1_inst_phys = inst_phys;
         rt.bar1_pdb_phys = pdb_phys;
+        *bar1_identity_bytes = mapped;
     }
 }
 
@@ -628,6 +672,8 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         slot.topo.reset();
         slot.rt.reset();
         slot.pci = ptr::null_mut();
+        slot.bar1_attempted = false;
+        slot.bar1_identity_bytes = 0;
         let ok = read_prom_dcb_board_info_into(&mut slot.topo.board, |addr| {
             let mut val = 0u32;
             let _ = nv_rs_pci_read32(pci, addr, &mut val);
@@ -635,15 +681,31 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         });
         if ok {
             slot.topo.finalize_init(gpu_id, family, u32::from(prof.max_heads));
-            slot.pci = pci;
             // Maxwell1/Maxwell2 (0x110..=0x12f) use GMMU V1 BAR1 + EVO v02_04/v02_05 PDISP.
             if (0x110..=0x12f).contains(&arch) {
-                setup_maxwell_bar1(pci, &mut slot.rt, vram_bytes, bar1_size);
+                setup_maxwell_bar1(
+                    pci,
+                    &mut slot.rt,
+                    &mut slot.bar1_attempted,
+                    &mut slot.bar1_identity_bytes,
+                    vram_bytes,
+                    bar1_size,
+                );
                 init_evo_pdisp(pci, &mut slot.rt, vram_bytes);
                 if slot.rt.instmem_phys != 0 {
                     slot.rt.active = true;
                     slot.rt.gpu_id = gpu_id;
                 }
+            }
+            // Only claim the slot if either topology or EVO runtime initialized so
+            // `unregister_pre_gsp_display(gpu_id)` can always find and release it.
+            if slot.topo.initialized || slot.rt.active {
+                slot.pci = pci;
+            } else {
+                slot.topo.reset();
+                slot.rt.reset();
+                slot.bar1_attempted = false;
+                slot.bar1_identity_bytes = 0;
             }
         }
     }
@@ -656,6 +718,14 @@ pub(crate) unsafe fn configure_pre_gsp_display(
 #[inline(never)]
 pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
     unsafe {
+        let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
+        let mut o = 0usize;
+        while o < MAX_EVO_DISP_OBJS {
+            if (*objs.add(o)).in_use && (*objs.add(o)).gpu_id == gpu_id {
+                *objs.add(o) = EvoDispObj::empty();
+            }
+            o += 1;
+        }
         let Some(slot) = slot_for_gpu_mut(gpu_id) else {
             return;
         };
@@ -677,7 +747,102 @@ pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
         if slot.topo.initialized && slot.topo.gpu_id == gpu_id {
             slot.topo.reset();
         }
+        slot.bar1_attempted = false;
+        slot.bar1_identity_bytes = 0;
         slot.pci = ptr::null_mut();
+    }
+}
+
+/// Returns `Some(mapped_bytes)` when EVO runtime attempted Maxwell BAR1 binding for `gpu_id`
+/// (`Some(0)` if BAR1 bind/invalidate failed), or `None` for non-EVO GPUs.
+#[inline]
+pub(crate) unsafe fn bar1_identity_window(gpu_id: u32) -> Option<u64> {
+    unsafe {
+        let slot = slot_for_gpu_mut(gpu_id)?;
+        if slot.bar1_attempted {
+            Some(if slot.rt.bar1_bound {
+                slot.bar1_identity_bytes
+            } else {
+                0
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns true if `gpu_id` has an active EVO pre-GSP topology or hardware runtime slot.
+#[inline]
+pub(crate) unsafe fn has_gpu(gpu_id: u32) -> bool {
+    unsafe {
+        slot_for_gpu_mut(gpu_id)
+            .is_some_and(|s| (s.topo.initialized || s.rt.active) && !s.pci.is_null())
+    }
+}
+
+/// Records ownership of an EVO display RM object (`DispCommon`, `Disp`, or display channel)
+/// so subsequent `Control`/`Alloc`/`Free` ops resolve the exact target `gpu_id`.
+#[inline(never)]
+pub(crate) unsafe fn register_disp_object(h_client: u32, h_object: u32, gpu_id: u32) {
+    unsafe {
+        let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
+        let mut free_idx = None;
+        let mut i = 0usize;
+        while i < MAX_EVO_DISP_OBJS {
+            let e = &mut *objs.add(i);
+            if e.in_use && e.h_client == h_client && e.h_object == h_object {
+                e.gpu_id = gpu_id;
+                return;
+            }
+            if !e.in_use && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            i += 1;
+        }
+        if let Some(idx) = free_idx {
+            *objs.add(idx) = EvoDispObj {
+                in_use: true,
+                h_client,
+                h_object,
+                gpu_id,
+            };
+        }
+    }
+}
+
+/// Resolves the `gpu_id` owning `(h_client, h_object)` in the EVO display object table.
+#[inline(never)]
+pub(crate) unsafe fn gpu_for_disp_object(h_client: u32, h_object: u32) -> Option<u32> {
+    unsafe {
+        let objs = ptr::addr_of!(EVO_DISP_OBJS) as *const EvoDispObj;
+        let mut i = 0usize;
+        while i < MAX_EVO_DISP_OBJS {
+            let e = &*objs.add(i);
+            if e.in_use && e.h_client == h_client && e.h_object == h_object {
+                return Some(e.gpu_id);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// Removes a single `(h_client, h_object)` record from `EVO_DISP_OBJS`, returning true if present.
+#[inline(never)]
+pub(crate) unsafe fn unregister_disp_object(h_client: u32, h_object: u32) -> bool {
+    unsafe {
+        let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
+        let mut removed = false;
+        let mut i = 0usize;
+        while i < MAX_EVO_DISP_OBJS {
+            let e = &mut *objs.add(i);
+            if e.in_use && e.h_client == h_client && e.h_object == h_object {
+                *e = EvoDispObj::empty();
+                removed = true;
+            }
+            i += 1;
+        }
+        removed
     }
 }
 
@@ -861,6 +1026,7 @@ pub(crate) unsafe fn alloc_channel(
             quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma);
         }
 
+        let mut ready = false;
         if let Some(ctx) = dma_ctx {
             let stride = info.chn_num * 0x10;
             wr32(
@@ -883,9 +1049,11 @@ pub(crate) unsafe fn alloc_channel(
                 if info.is_core {
                     // Wait for IDLE (0x0a), WRTIDLE (0x0b), EMPTY (0x0c), or FLUSHED (0x0d) — NOT BUSY (0x0e).
                     if (0x0a..=0x0d).contains(&st) {
+                        ready = true;
                         break;
                     }
                 } else if st == 0x05 {
+                    ready = true;
                     break;
                 }
                 delay_us(20);
@@ -897,65 +1065,93 @@ pub(crate) unsafe fn alloc_channel(
             let mut tries = 0u32;
             while tries < 1000 {
                 if (rd32(pci, info.chnctl_reg) & 0x80) != 0 {
+                    ready = true;
                     break;
                 }
                 delay_us(10);
                 tries += 1;
             }
         }
-        let _ = ch_slot;
+        if !ready {
+            quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma);
+            let quiesced = if info.is_dma {
+                ((rd32(pci, info.chnctl_reg) >> 16) & 0x1f) == 0
+            } else {
+                (rd32(pci, info.chnctl_reg) & 0x80) == 0
+            };
+            // Release reservation only if hardware reached DEALLOC; otherwise quarantine `chn_num`.
+            if quiesced {
+                slot.rt.unreserve_channel(ch_slot);
+            }
+            return Some(nv_rs_core::rmapi::status::TIMEOUT.0);
+        }
         Some(0)
     }
 }
 
 /// Cleans up EVO hardware channel / hash slots on RM `Free`.
+/// Leaves any hash bucket whose PRAMIN clear fails occupied so retries remain possible.
 #[inline(never)]
-pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) {
+pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> bool {
     unsafe {
+        let mut owned = unregister_disp_object(h_client, h_object);
         let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
         let zero = [0u32; 2];
-        let mut cleared = [0u64; 16];
         let mut s_idx = 0usize;
         while s_idx < MAX_EVO_GPUS {
             let slot = &mut *base.add(s_idx);
             if slot.rt.active && !slot.pci.is_null() {
                 let pci = slot.pci;
                 let (freed_ch, freed_ctx) = slot.rt.free_object_handles(h_client, h_object);
+                if freed_ch.is_some() || freed_ctx.is_some() {
+                    owned = true;
+                }
                 // Quiesce any freed hardware channel BEFORE clearing its bound hash entries.
                 if let Some(ch) = freed_ch {
                     quiesce_channel(pci, ch.chnctl_reg, ch.chn_num, ch.chn_num == 0, ch.is_dma);
                 }
                 let chn_opt = freed_ch.map(|ch| ch.chn_num as u8);
-                if freed_ctx.is_some() || chn_opt.is_some() {
-                    loop {
-                        let cnt = slot.rt.drain_hash_buckets(
-                            h_client,
-                            freed_ctx,
-                            chn_opt,
-                            &mut cleared,
-                        );
-                        if cnt == 0 {
-                            break;
-                        }
-                        let mut i = 0usize;
-                        while i < cnt {
-                            let _ = pramin_write_words(pci, slot.rt.instmem_phys + cleared[i], &zero);
-                            i += 1;
+                // Always scan hash_slots by `h_object` as well so retries after a prior PRAMIN
+                // clear failure can still find and clear quarantined buckets.
+                let mut b = 0usize;
+                while b < slot.rt.hash_slots.len() {
+                    let hs = slot.rt.hash_slots[b];
+                    let matches_ctx = hs.h_ctxdma == h_object;
+                    let matches_chn = chn_opt.is_some_and(|chn| hs.chn_num == chn);
+                    if hs.in_use && hs.h_client == h_client && (matches_ctx || matches_chn) {
+                        owned = true;
+                        if pramin_write_words(pci, slot.rt.instmem_phys + (b as u64) * 8, &zero)
+                            .is_ok()
+                        {
+                            slot.rt.clear_hash_bucket(b);
                         }
                     }
+                    b += 1;
                 }
             }
             s_idx += 1;
         }
+        owned
     }
 }
 
 /// Cleans up all EVO handles and channels owned by `h_client` when the RM client closes.
 #[inline(never)]
-pub(crate) unsafe fn free_client(h_client: u32) {
+pub(crate) unsafe fn free_client(h_client: u32) -> bool {
     unsafe {
         if h_client == 0 {
-            return;
+            return false;
+        }
+        let mut owned = false;
+        let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
+        let mut o = 0usize;
+        while o < MAX_EVO_DISP_OBJS {
+            let e = &mut *objs.add(o);
+            if e.in_use && e.h_client == h_client {
+                *e = EvoDispObj::empty();
+                owned = true;
+            }
+            o += 1;
         }
         let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
         let zero = [0u32; 2];
@@ -967,6 +1163,7 @@ pub(crate) unsafe fn free_client(h_client: u32) {
                 let mut i = 0;
                 while i < slot.rt.channels.len() {
                     if slot.rt.channels[i].in_use && slot.rt.channels[i].h_client == h_client {
+                        owned = true;
                         quiesce_channel(
                             pci,
                             slot.rt.channels[i].chnctl_reg,
@@ -981,17 +1178,19 @@ pub(crate) unsafe fn free_client(h_client: u32) {
                 let mut b = 0;
                 while b < slot.rt.hash_slots.len() {
                     if slot.rt.hash_slots[b].in_use && slot.rt.hash_slots[b].h_client == h_client {
-                        slot.rt.hash_slots[b].in_use = false;
-                        slot.rt.hash_slots[b].h_client = 0;
-                        slot.rt.hash_slots[b].h_ctxdma = 0;
-                        slot.rt.hash_slots[b].chn_num = 0;
-                        let _ = pramin_write_words(pci, slot.rt.instmem_phys + (b as u64) * 8, &zero);
+                        owned = true;
+                        if pramin_write_words(pci, slot.rt.instmem_phys + (b as u64) * 8, &zero)
+                            .is_ok()
+                        {
+                            slot.rt.clear_hash_bucket(b);
+                        }
                     }
                     b += 1;
                 }
                 i = 0;
                 while i < slot.rt.ctxdmas.len() {
                     if slot.rt.ctxdmas[i].in_use && slot.rt.ctxdmas[i].h_client == h_client {
+                        owned = true;
                         slot.rt.ctxdmas[i].in_use = false;
                     }
                     i += 1;
@@ -999,6 +1198,7 @@ pub(crate) unsafe fn free_client(h_client: u32) {
                 i = 0;
                 while i < slot.rt.mems.len() {
                     if slot.rt.mems[i].in_use && slot.rt.mems[i].h_client == h_client {
+                        owned = true;
                         slot.rt.mems[i].in_use = false;
                     }
                     i += 1;
@@ -1006,6 +1206,7 @@ pub(crate) unsafe fn free_client(h_client: u32) {
             }
             s_idx += 1;
         }
+        owned
     }
 }
 
@@ -1062,9 +1263,17 @@ unsafe fn program_vpll(pci: *mut c_void, head: u32, target: EvoVpllCoeffs) {
     }
 }
 
-/// Programs Maxwell GM200 SOR `sor` (`0..4`) single-link TMDS clock, PLL, power, and lane seq.
+/// Programs Maxwell GM200 SOR `sor` (`0..4`) TMDS clock, PLL, crossbar route, power, and lane seq.
+/// `pad_macro` (`0..4`) selects the DCB pad macro (`or_mask.trailing_zeros()`), and `sor_proto`
+/// (`1=SINGLE_TMDS_A`, `2=SINGLE_TMDS_B`, `5=DUAL_TMDS`) selects which sublink(s) are routed.
 #[inline(never)]
-unsafe fn program_sor_tmds(pci: *mut c_void, sor: u32, pclk_khz: u32) {
+unsafe fn program_sor_tmds(
+    pci: *mut c_void,
+    sor: u32,
+    pad_macro: u32,
+    sor_proto: u32,
+    pclk_khz: u32,
+) {
     unsafe {
         let base = sor * 0x800;
         let rem_sor = REG_PDISP_CLK_REM_SOR0 + base;
@@ -1074,6 +1283,9 @@ unsafe fn program_sor_tmds(pci: *mut c_void, sor: u32, pclk_khz: u32) {
         let pll2_reg = REG_PDISP_SOR0_PLL2 + base;
         let pll3_reg = REG_PDISP_SOR0_PLL3 + base;
         let lane_seq = REG_PDISP_SOR0_LANE_SEQ_CTL + base;
+        let dual_link = sor_proto == 5 || (sor_proto == 0 && pclk_khz > 165_000);
+        let use_link_a = sor_proto != 2;
+        let use_link_b = sor_proto == 2 || dual_link;
 
         // GM200 TMDS SOR OnInt2 drive current, pre-emphasis, pad power-on, and analog PLL
         // (`0x61c00c..0x61c018`, verified against GM200 VBIOS IED OnInt2 and `_nv056929rm`/`_nv025760rm`).
@@ -1098,27 +1310,37 @@ unsafe fn program_sor_tmds(pci: *mut c_void, sor: u32, pclk_khz: u32) {
         wr32(pci, pad_ctl, 0x3800_0220);
 
         // Enable SOR TMDS clock (`0x612300`): `BYPASS_NONE` (`bits[17:16]=0`, `_nv022680rm`) +
-        // `FEEDBACK_DIV=10` (TMDS, `_nv057153rm`) + normal clock enable (`0x40`, dual-link > 165 MHz sets bit 25).
-        let rem_val = if pclk_khz > 165_000 {
-            0x02a8_0040
-        } else {
-            0x00a8_0040
-        };
+        // `FEEDBACK_DIV=10` (TMDS, `_nv057153rm`) + normal clock enable (`0x40`, dual-link sets bit 25).
+        let rem_val = if dual_link { 0x02a8_0040 } else { 0x00a8_0040 };
         wr32(pci, rem_sor, rem_val);
-        // `NV_PDISP_CLK_REM_LINK_CTRL(link)` (`0x612308 + link * 0x80`, `_nv024560rm`/`_nv022900rm`):
-        // each SOR owns two links (`sor * 2` and `sor * 2 + 1`, stride `0x100` per SOR).
+        // `NV_PDISP_CLK_REM_LINK_CTRL(link)` (`0x612308 + link * 0x80`, `_nv024560rm`/`_nv024628rm`):
+        // each pad macro owns two links (`pad_macro * 2` = sublink A, `pad_macro * 2 + 1` = sublink B).
         // Bits `[3:0]` program the GM200 SOR crossbar (`sor + 1`), bit 4 selects sublink (0=A, 1=B).
-        let link0 = 0x612308 + sor * 0x100;
-        let link1 = 0x612388 + sor * 0x100;
-        let l0 = (rd32(pci, link0) & 0xffff_f0e0) | 0x0000_0800 | (sor + 1);
-        let l1 = (rd32(pci, link1) & 0xffff_f0e0)
-            | 0x0000_0800
-            | if pclk_khz > 165_000 { (sor + 1) | 0x10 } else { 0 };
-        wr32(pci, link0, l0);
-        wr32(pci, link1, l1);
+        let macro_idx = pad_macro.min(3);
+        let link0 = 0x612308 + macro_idx * 0x100;
+        let link1 = 0x612388 + macro_idx * 0x100;
+        if use_link_a {
+            let l0 = (rd32(pci, link0) & 0xffff_f0e0) | 0x0000_0800 | (sor + 1);
+            wr32(pci, link0, l0);
+        }
+        if use_link_b {
+            let l1 = (rd32(pci, link1) & 0xffff_f0e0) | 0x0000_0800 | (sor + 1) | 0x10;
+            wr32(pci, link1, l1);
+        } else if use_link_a {
+            // Single-link A on this pad macro: clear sublink B crossbar route only if it
+            // previously pointed at this SOR so another output on sublink B is not disturbed.
+            let cur_l1 = rd32(pci, link1);
+            if (cur_l1 & 0x0f) == (sor + 1) {
+                wr32(pci, link1, (cur_l1 & 0xffff_f0e0) | 0x0000_0800);
+            }
+        }
         delay_us(100);
-        wr32(pci, link0, (rd32(pci, link0) & 0xffff_0fff) | 0x0000_4000);
-        wr32(pci, link1, (rd32(pci, link1) & 0xffff_0fff) | 0x0000_4000);
+        if use_link_a {
+            wr32(pci, link0, (rd32(pci, link0) & 0xffff_0fff) | 0x0000_4000);
+        }
+        if use_link_b {
+            wr32(pci, link1, (rd32(pci, link1) & 0xffff_0fff) | 0x0000_4000);
+        }
 
         // Wait for SOR sequencer idle (`NV_PDISP_SOR_SEQ_CTL` `0x61c030` bit 28 == 0, `_nv057213rm`).
         let seq_ctl = 0x61c030 + base;
@@ -1211,8 +1433,12 @@ unsafe fn resume_supervisor(pci: *mut c_void) {
 }
 
 /// Synchronously pumps EVO v02_05 Supervisor interrupts SV1 -> SV2 -> SV3 after a Core `UPDATE`.
-/// `enable_mode`: `0` = flip/ISO-only SV service (keep active state), `1` = head enable (program
-/// VPLL + SOR TMDS and mark head active), `2` = head disable/detach (mark head inactive).
+/// `enable_word`:
+/// - bits `[7:0]` (`enable_mode`): `0` = flip/ISO-only SV service (keep active state),
+///   `1` = head enable (program VPLL + SOR TMDS and mark head active; requires SV2+SV3),
+///   `2` = head disable/detach (mark head inactive).
+/// - bits `[15:8]` (`sor_proto`): optional `NV957D` SOR protocol (`1=SINGLE_TMDS_A`,
+///   `2=SINGLE_TMDS_B`, `5=DUAL_TMDS`); falls back to DCB output protocol when 0.
 /// Returns `0` on completion, `-22` (`-EINVAL`) for out-of-range pixel clocks, or `-110` (`-ETIMEDOUT`).
 #[inline(never)]
 pub(crate) unsafe fn service_supervisor(
@@ -1220,7 +1446,7 @@ pub(crate) unsafe fn service_supervisor(
     head: u32,
     sor: u32,
     pclk_khz: u32,
-    enable_mode: u32,
+    enable_word: u32,
 ) -> i32 {
     unsafe {
         if head >= 4 || sor >= 4 {
@@ -1232,6 +1458,8 @@ pub(crate) unsafe fn service_supervisor(
         if !slot.rt.active || slot.pci.is_null() {
             return -19;
         }
+        let enable_mode = enable_word & 0xff;
+        let proto_hint = (enable_word >> 8) & 0xff;
         let vpll_target = if enable_mode == 1 {
             match EvoVpllCoeffs::try_compute(pclk_khz) {
                 Some(c) => Some(c),
@@ -1239,6 +1467,24 @@ pub(crate) unsafe fn service_supervisor(
             }
         } else {
             None
+        };
+        let assigned_dpy = slot.topo.sor_assign[sor as usize];
+        let (pad_macro, sor_proto) = if let Some((out_idx, out)) =
+            slot.topo.board.output_for_dpy_id(assigned_dpy)
+        {
+            let pm = if out.entry.or_mask != 0 {
+                out.entry.or_mask.trailing_zeros()
+            } else {
+                sor
+            };
+            let p = if proto_hint != 0 {
+                proto_hint
+            } else {
+                slot.topo.board.or_protocol_for_output(out_idx)
+            };
+            (pm, p)
+        } else {
+            (sor, if proto_hint != 0 { proto_hint } else { 1 })
         };
         let pci = slot.pci;
         let mut sv_seen = 0u32;
@@ -1261,7 +1507,7 @@ pub(crate) unsafe fn service_supervisor(
                 sv_seen |= 0x2;
                 if let Some(vpll) = vpll_target {
                     program_vpll(pci, head, vpll);
-                    program_sor_tmds(pci, sor, pclk_khz);
+                    program_sor_tmds(pci, sor, pad_macro, sor_proto, pclk_khz);
                 }
                 wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2);
                 resume_supervisor(pci);
@@ -1278,11 +1524,16 @@ pub(crate) unsafe fn service_supervisor(
                 resume_supervisor(pci);
             } else {
                 // Check if Core channel has drained (GET == PUT) and no SV pending.
-                // Once SV1 or SV2 has fired, always wait for SV3 (bit 2) before returning
-                // so the supervisor state machine never stays halted at SV3.
+                // For head enable (`enable_mode == 1`), require both SV2 (VPLL/SOR programming)
+                // and SV3 (completion) so we never report success without programming clocks.
                 let put = rd32(pci, REG_PDISP_USER_BASE);
                 let get = rd32(pci, REG_PDISP_USER_BASE + 4);
-                if put == get && ((sv_seen & 0x4) != 0 || (sv_seen == 0 && iter >= idle_iters)) {
+                let done = if enable_mode == 1 {
+                    put == get && (sv_seen & 0x6) == 0x6
+                } else {
+                    put == get && ((sv_seen & 0x4) != 0 || (sv_seen == 0 && iter >= idle_iters))
+                };
+                if done {
                     rc = 0;
                     break;
                 }
@@ -1296,15 +1547,26 @@ pub(crate) unsafe fn service_supervisor(
         if rc != 0 {
             let put = rd32(pci, REG_PDISP_USER_BASE);
             let get = rd32(pci, REG_PDISP_USER_BASE + 4);
-            if put == get && (sv_seen & 0x4) != 0 {
+            let done = if enable_mode == 1 {
+                put == get && (sv_seen & 0x6) == 0x6
+            } else {
+                put == get && (sv_seen & 0x4) != 0
+            };
+            if done {
                 rc = 0;
             }
         }
         if rc == 0 {
             if enable_mode == 1 {
-                let dpy_id = slot.topo.sor_assign[sor as usize];
-                slot.topo
-                    .set_head_active(head, if dpy_id != 0 { dpy_id } else { 1u32 << head }, true);
+                slot.topo.set_head_active(
+                    head,
+                    if assigned_dpy != 0 {
+                        assigned_dpy
+                    } else {
+                        1u32 << head
+                    },
+                    true,
+                );
             } else if enable_mode == 2 {
                 slot.topo.set_head_active(head, 0, false);
             }

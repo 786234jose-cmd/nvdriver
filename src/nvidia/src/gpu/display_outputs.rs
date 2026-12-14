@@ -448,7 +448,8 @@ impl BoardDisplayInfo {
         (idx as u8).min(5)
     }
 
-    /// Returns the bitmask of outputs flagged as boot devices in DCB 4.x.
+    /// Returns the bitmask of outputs with DCB 4.x bit 22 (`boot_device`: "boot device removed",
+    /// not active boot displays; `GET_BOOT_DISPLAYS` uses `active_mask & sup_mask` instead).
     pub fn boot_display_mask(&self) -> u32 {
         let mut mask = 0u32;
         let mut i = 0usize;

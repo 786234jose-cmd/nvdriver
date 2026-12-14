@@ -2804,6 +2804,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 userd_eligible,
             )?;
+            let gm200_clock_saved = if profile.id == ChipId::Gm200 {
+                lease.lock_register_io().ok().and_then(|mut g| {
+                    nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks(&mut g, |us| {
+                        nv_rs_os_busy_us(us);
+                    })
+                })
+            } else {
+                None
+            };
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -2867,6 +2876,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             let mut restore_err: Option<i32> = None;
+            if let Some(saved) = gm200_clock_saved {
+                if let Ok(mut g) = lease.lock_register_io() {
+                    nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(&mut g, saved, |us| {
+                        nv_rs_os_busy_us(us);
+                    });
+                }
+            }
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
                     Ok(mut g) => {

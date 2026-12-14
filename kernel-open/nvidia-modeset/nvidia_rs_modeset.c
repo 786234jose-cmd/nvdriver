@@ -1651,6 +1651,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			if (st == 0) {
 				dev->core_ch_ready = true;
 				if (kms_is_evo(dev)) {
+					core_init_ok = true;
 					dev->hw_channels_ready = true;
 				} else {
 					/* Program the core window bounds the engine needs before

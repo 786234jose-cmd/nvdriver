@@ -85,9 +85,11 @@ pub struct PreGspDisplayTopology {
     pub num_heads: u32,
     pub active_head_mask: u32,
     pub head_dpy: [u32; 4],
+    pub head_pending_detach_dpy: [u32; 4],
     pub board: BoardDisplayInfo,
     pub connected_mask: u32,
     pub active_mask: u32,
+    pub pending_detach_mask: u32,
     pub hdmi_enabled_mask: u32,
     pub sor_assign: [u32; 4],
     edids: [CachedEdidSlot; MAX_BOARD_OUTPUTS],
@@ -103,9 +105,11 @@ impl PreGspDisplayTopology {
             num_heads: 0,
             active_head_mask: 0,
             head_dpy: [0; 4],
+            head_pending_detach_dpy: [0; 4],
             board: BoardDisplayInfo::empty(),
             connected_mask: 0,
             active_mask: 0,
+            pending_detach_mask: 0,
             hdmi_enabled_mask: 0,
             sor_assign: [0; 4],
             edids: [CachedEdidSlot::empty(); MAX_BOARD_OUTPUTS],
@@ -124,11 +128,13 @@ impl PreGspDisplayTopology {
         let mut h = 0usize;
         while h < self.head_dpy.len() {
             self.head_dpy[h] = 0;
+            self.head_pending_detach_dpy[h] = 0;
             h += 1;
         }
         self.board.reset_empty();
         self.connected_mask = 0;
         self.active_mask = 0;
+        self.pending_detach_mask = 0;
         self.hdmi_enabled_mask = 0;
         let mut s = 0usize;
         while s < self.sor_assign.len() {
@@ -153,10 +159,12 @@ impl PreGspDisplayTopology {
         let mut h = 0usize;
         while h < self.head_dpy.len() {
             self.head_dpy[h] = 0;
+            self.head_pending_detach_dpy[h] = 0;
             h += 1;
         }
         self.connected_mask = 0;
         self.active_mask = 0;
+        self.pending_detach_mask = 0;
         self.hdmi_enabled_mask = 0;
         let mut s = 0usize;
         while s < 4 {
@@ -166,59 +174,70 @@ impl PreGspDisplayTopology {
         self.initialized = true;
     }
 
+    fn recompute_head_masks(&mut self) {
+        let mut head_mask = 0u32;
+        let mut disp_mask = 0u32;
+        let mut pending_mask = 0u32;
+        let mut i = 0usize;
+        while i < self.head_dpy.len() {
+            if self.head_dpy[i] != 0 {
+                head_mask |= 1u32 << i;
+                disp_mask |= self.head_dpy[i];
+            }
+            pending_mask |= self.head_pending_detach_dpy[i];
+            i += 1;
+        }
+        self.active_head_mask = head_mask;
+        self.active_mask = disp_mask;
+        self.pending_detach_mask = pending_mask;
+    }
+
+    fn release_unowned_sor(&mut self, dpy_id: u32) {
+        let owned_mask = self.active_mask | self.pending_detach_mask;
+        if dpy_id == 0 || (owned_mask & dpy_id) != 0 {
+            return;
+        }
+        let mut s = 0usize;
+        while s < self.sor_assign.len() {
+            if self.sor_assign[s] == dpy_id {
+                self.sor_assign[s] = 0;
+            }
+            s += 1;
+        }
+    }
+
     /// Updates active display/head tracking after an EVO head enable or detach completes.
-    /// Releases SOR ownership when a head detaches and no other active head owns that display.
+    /// Releases SOR ownership when a head detaches (including after a failed in-place enable
+    /// whose display identity was retained in `head_pending_detach_dpy`) and no other head
+    /// actively or pending-detach owns that display.
     pub fn set_head_active(&mut self, head: u32, dpy_id: u32, active: bool) {
         let h = head as usize;
         if h >= self.head_dpy.len() {
             return;
         }
         let prev_dpy = self.head_dpy[h];
+        let prev_pending = self.head_pending_detach_dpy[h];
         self.head_dpy[h] = if active { dpy_id } else { 0 };
-        let mut head_mask = 0u32;
-        let mut disp_mask = 0u32;
-        let mut i = 0usize;
-        while i < self.head_dpy.len() {
-            if self.head_dpy[i] != 0 {
-                head_mask |= 1u32 << i;
-                disp_mask |= self.head_dpy[i];
-            }
-            i += 1;
-        }
-        self.active_head_mask = head_mask;
-        self.active_mask = disp_mask;
-        if !active && prev_dpy != 0 && (disp_mask & prev_dpy) == 0 {
-            let mut s = 0usize;
-            while s < self.sor_assign.len() {
-                if self.sor_assign[s] == prev_dpy {
-                    self.sor_assign[s] = 0;
-                }
-                s += 1;
-            }
-        }
+        self.head_pending_detach_dpy[h] = 0;
+        self.recompute_head_masks();
+        self.release_unowned_sor(prev_dpy);
+        self.release_unowned_sor(prev_pending);
     }
 
-    /// Marks `head` inactive in `active_head_mask` / `active_mask` without releasing its
-    /// SOR assignment (used when an in-place SV2 enable fails so `GET_ACTIVE` agrees with
-    /// KMS while preserving SOR state for recovery/detach).
+    /// Marks `head` inactive in `active_head_mask` / `active_mask` while retaining its
+    /// display identity in `head_pending_detach_dpy` / `pending_detach_mask` so `GET_ACTIVE`
+    /// agrees with KMS, `DFP_ASSIGN_SOR` keeps the head's SOR reserved against reuse, and
+    /// a subsequent confirmed detach releases that SOR cleanly.
     pub fn clear_head_active_keep_sor(&mut self, head: u32) {
         let h = head as usize;
         if h >= self.head_dpy.len() {
             return;
         }
-        self.head_dpy[h] = 0;
-        let mut head_mask = 0u32;
-        let mut disp_mask = 0u32;
-        let mut i = 0usize;
-        while i < self.head_dpy.len() {
-            if self.head_dpy[i] != 0 {
-                head_mask |= 1u32 << i;
-                disp_mask |= self.head_dpy[i];
-            }
-            i += 1;
+        if self.head_dpy[h] != 0 {
+            self.head_pending_detach_dpy[h] = self.head_dpy[h];
+            self.head_dpy[h] = 0;
         }
-        self.active_head_mask = head_mask;
-        self.active_mask = disp_mask;
+        self.recompute_head_masks();
     }
 
     /// Returns `true` when the board's DCB version supports the SOR crossbar (`0x41`, `_nv000055rm`).
@@ -642,7 +661,8 @@ impl PreGspDisplayTopology {
                 if out.is_crt() || out.is_wfd() || out.entry.or_mask == 0 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                // Build bitmask of SORs currently owned by another active display.
+                // Build bitmask of SORs currently owned by another active or pending-detach display.
+                let reserved_mask = self.active_mask | self.pending_detach_mask;
                 let mut busy_sor_mask = 0u32;
                 let mut existing_sor = None;
                 let mut s = 0usize;
@@ -650,7 +670,7 @@ impl PreGspDisplayTopology {
                     let owner = self.sor_assign[s];
                     if owner == display_id {
                         existing_sor = Some(s);
-                    } else if owner != 0 && (self.active_mask & owner) != 0 {
+                    } else if owner != 0 && (reserved_mask & owner) != 0 {
                         busy_sor_mask |= 1u32 << s;
                     }
                     s += 1;
@@ -1960,6 +1980,57 @@ mod tests {
         // Detaching head 1 releases SOR 2 ownership.
         topo.set_head_active(1, 0, false);
         assert_eq!(topo.sor_assign[2], 0);
+
+        // Failed in-place enable (`clear_head_active_keep_sor`) clears GET_ACTIVE / active_mask
+        // while keeping SOR 2 reserved against reuse by output 5 until confirmed detach clears it.
+        let mut assign_out3_retry = [0u8; 80];
+        idx::put_u32(&mut assign_out3_retry, 4, 1 << 3);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_out3_retry,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(topo.sor_assign[2], 1 << 3);
+        topo.set_head_active(0, 1 << 3, true);
+        topo.clear_head_active_keep_sor(0);
+        assert_eq!(topo.active_head_mask, 0);
+        assert_eq!(topo.active_mask, 0);
+        assert_eq!(topo.pending_detach_mask, 1 << 3);
+        assert_eq!(topo.sor_assign[2], 1 << 3);
+        // Output 5 also prefers SOR 2, but SOR 2 stays reserved while head 0 is pending detach.
+        let mut assign_out5_pending = [0u8; 80];
+        idx::put_u32(&mut assign_out5_pending, 4, 1 << 5);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut assign_out5_pending,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(topo.sor_assign[2], 1 << 3);
+        assert!(topo.sor_assign.iter().enumerate().any(|(s, &d)| s != 2 && d == (1 << 5)));
+        // Confirmed detach of head 0 releases SOR 2 so DFP_ASSIGN_SOR(displayId == 0) clears it.
+        topo.set_head_active(0, 0, false);
+        assert_eq!(topo.pending_detach_mask, 0);
+        assert_eq!(topo.sor_assign[2], 0);
+        let mut query_sors = [0u8; 80];
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
+                &mut query_sors,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&query_sors, 0x28 + 2 * 8), 0);
+        assert_eq!(idx::u32(&query_sors, 0x28 + 2 * 8 + 4), 0);
 
         // GET_CAPS_V2 sets CROSS_BAR_SUPPORTED (b1 bit 3 = 0x08) on DCB 0x41, clears on 0x40,
         // and DFP_ASSIGN_SOR returns NV_ERR_NOT_SUPPORTED on DCB 0x40.

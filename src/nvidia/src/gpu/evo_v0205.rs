@@ -5,13 +5,13 @@
 //! (`nv-kernel.o_binary` & `nv-modeset-kernel.o_binary`).
 
 use crate::gpu::chip_arch::ArchFamily;
-use crate::gpu::display::DisplayProfile;
 use crate::gpu::display::display_channels::{
     ctrl, DispSystemCapsFlags, Nv0073DfpGetInfoParams, Nv0073GetConnectorDataParams,
     Nv0073GetEdidV2Header, Nv0073GetNumHeadsParams, Nv0073GetSupportedDisplaysParams,
     Nv0073GetSupportedParams, Nv0073OrGetInfoParams, Nv0073SpecificGetTypeParams,
     Nv0073SpecificSetHdmiEnableParams, NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, NV_OK,
 };
+use crate::gpu::display::DisplayProfile;
 use crate::gpu::display_outputs::{BoardDisplayInfo, DisplayOutput, MAX_BOARD_OUTPUTS};
 use crate::gpu::pmgr_i2c::{self, EDID_BLOCK_BYTES, PMGR_I2C_MAX_PORTS};
 use crate::gpu::registers::RegisterIo;
@@ -272,7 +272,7 @@ impl PreGspDisplayTopology {
     pub fn cached_edid(&self, idx: usize) -> Option<&[u8]> {
         let slot = self.edids.get(idx)?;
         let len = usize::from(slot.len);
-        if len >= EDID_BLOCK_BYTES && len <= MAX_CACHED_EDID_BYTES {
+        if (EDID_BLOCK_BYTES..=MAX_CACHED_EDID_BYTES).contains(&len) {
             Some(&slot.data[..len])
         } else {
             None
@@ -450,7 +450,9 @@ impl PreGspDisplayTopology {
                 if params.len() < 8 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                idx::put_u32(params, 4, self.board.boot_display_mask() & sup_mask);
+                // DCB bit 22 is "boot device removed" and unused by stock DCB code (`_nv021843rm`);
+                // report currently active supported displays rather than DCB bit 22.
+                idx::put_u32(params, 4, self.active_mask & sup_mask);
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE => {
@@ -644,8 +646,10 @@ impl PreGspDisplayTopology {
                 if display_id == 0 {
                     let mut s = 0usize;
                     while s < 4 {
-                        let off = 0x28 + s * 8;
                         let dpy = self.sor_assign[s];
+                        // Populate both `sorAssignList` (+0x18) and `sorAssignListWithTag` (+0x28).
+                        idx::put_u32(params, 0x18 + s * 4, dpy);
+                        let off = 0x28 + s * 8;
                         idx::put_u32(params, off, dpy);
                         idx::put_u32(params, off + 4, u32::from(dpy != 0));
                         s += 1;
@@ -715,8 +719,9 @@ impl PreGspDisplayTopology {
                 self.sor_assign[sor] = display_id;
                 s = 0;
                 while s < 4 {
-                    let off = 0x28 + s * 8;
                     let dpy = self.sor_assign[s];
+                    idx::put_u32(params, 0x18 + s * 4, dpy);
+                    let off = 0x28 + s * 8;
                     idx::put_u32(params, off, dpy);
                     idx::put_u32(params, off + 4, u32::from(dpy != 0));
                     s += 1;
@@ -930,7 +935,12 @@ pub const fn evo_hash_index(h_ctxdma: u32, client: u32, chn_num: u32) -> u32 {
 /// Encodes an 8-byte EVO v02_05 hash table entry (`_nv037470rm` / `_nv037460rm`).
 /// `inst_32b_idx` is the ContextDMA offset inside Display Instance Memory in 32-byte units (`byte_off >> 5`).
 #[inline]
-pub const fn evo_hash_entry(h_ctxdma: u32, client: u32, chn_num: u32, inst_32b_idx: u32) -> [u32; 2] {
+pub const fn evo_hash_entry(
+    h_ctxdma: u32,
+    client: u32,
+    chn_num: u32,
+    inst_32b_idx: u32,
+) -> [u32; 2] {
     let w0 = h_ctxdma;
     let w1 = (client & 0x3fff) | ((inst_32b_idx << 14) & 0x07ff_c000) | (chn_num << 27);
     [w0, w1]
@@ -1409,9 +1419,7 @@ impl EvoRuntimeState {
             let b = (start + probe) & (EVO_HASH_ENTRIES - 1);
             let slot = self.hash_slots[b];
             if slot.in_use {
-                if slot.h_client == h_client
-                    && slot.chn_num == chn_u8
-                    && slot.h_ctxdma == h_ctxdma
+                if slot.h_client == h_client && slot.chn_num == chn_u8 && slot.h_ctxdma == h_ctxdma
                 {
                     chosen = Some(b);
                     break;
@@ -1471,8 +1479,7 @@ impl EvoRuntimeState {
                 if self.channels[i].chn_num == info.chn_num {
                     return Err(NV_ERR_STATE_IN_USE);
                 }
-                if self.channels[i].h_client == h_client
-                    && self.channels[i].h_channel == h_channel
+                if self.channels[i].h_client == h_client && self.channels[i].h_channel == h_channel
                 {
                     return Err(NV_ERR_STATE_IN_USE);
                 }
@@ -1574,11 +1581,7 @@ impl EvoRuntimeState {
     /// Removes any memory/ctxdma/channel matching `(h_client, h_object)` once all hardware
     /// hash references have been cleared; keeps any ContextDMA descriptor or channel slot
     /// reserved while hash references still point to it.
-    pub fn release_object_handles_if_unreferenced(
-        &mut self,
-        h_client: u32,
-        h_object: u32,
-    ) -> bool {
+    pub fn release_object_handles_if_unreferenced(&mut self, h_client: u32, h_object: u32) -> bool {
         let mut owned = false;
         let mut i = 0;
         while i < EVO_MAX_CHANNELS {
@@ -1757,12 +1760,8 @@ mod tests {
                         self.drive_sda_low = self.bit_idx == 8
                             && (self.phase == 2 || (self.cur_byte >> 1) == pmgr_i2c::DDC_EDID_ADDR);
                     }
-                    3 => {
-                        if self.bit_idx < 8 {
-                            self.drive_sda_low = ((self.cur_byte >> (7 - self.bit_idx)) & 1) == 0;
-                        } else {
-                            self.drive_sda_low = false;
-                        }
+                    3 if self.bit_idx < 8 => {
+                        self.drive_sda_low = ((self.cur_byte >> (7 - self.bit_idx)) & 1) == 0;
                     }
                     _ => {
                         self.drive_sda_low = false;
@@ -1963,7 +1962,20 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(topo.sor_assign[2], 1 << 3);
+        assert_eq!(idx::u32(&assign_out3, 0x18 + 2 * 4), 1 << 3);
+        assert_eq!(idx::u32(&assign_out3, 0x28 + 2 * 8), 1 << 3);
         topo.set_head_active(1, 1 << 3, true);
+        let mut boot_dpys = [0u8; 8];
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SYSTEM_GET_BOOT_DISPLAYS,
+                &mut boot_dpys,
+                None::<&mut MockEdidI2c>,
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&boot_dpys, 4), 1 << 3);
         let mut assign_out5 = [0u8; 80];
         idx::put_u32(&mut assign_out5, 4, 1 << 5);
         assert_eq!(
@@ -1976,7 +1988,7 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(topo.sor_assign[2], 1 << 3); // active owner preserved!
-        assert!(topo.sor_assign.iter().any(|&d| d == (1 << 5)));
+        assert!(topo.sor_assign.contains(&(1 << 5)));
         // Detaching head 1 releases SOR 2 ownership.
         topo.set_head_active(1, 0, false);
         assert_eq!(topo.sor_assign[2], 0);
@@ -2014,7 +2026,11 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(topo.sor_assign[2], 1 << 3);
-        assert!(topo.sor_assign.iter().enumerate().any(|(s, &d)| s != 2 && d == (1 << 5)));
+        assert!(topo
+            .sor_assign
+            .iter()
+            .enumerate()
+            .any(|(s, &d)| s != 2 && d == (1 << 5)));
         // Confirmed detach of head 0 releases SOR 2 so DFP_ASSIGN_SOR(displayId == 0) clears it.
         topo.set_head_active(0, 0, false);
         assert_eq!(topo.pending_detach_mask, 0);
@@ -2193,10 +2209,24 @@ mod tests {
         // channel-close hash draining.
         let mut rt = EvoRuntimeState::empty();
         assert!(rt
-            .register_mem(1, 0xc1d1_0001, 0x0020_0000, 0x0090_0000, EvoAperture::VidMem, 0)
+            .register_mem(
+                1,
+                0xc1d1_0001,
+                0x0020_0000,
+                0x0090_0000,
+                EvoAperture::VidMem,
+                0
+            )
             .is_ok());
         assert!(rt
-            .register_mem(2, 0xc1d1_0001, 0x0040_0000, 0x0090_0000, EvoAperture::VidMem, 0)
+            .register_mem(
+                2,
+                0xc1d1_0001,
+                0x0040_0000,
+                0x0090_0000,
+                EvoAperture::VidMem,
+                0
+            )
             .is_ok());
         let (_s1, _p1, off, d) = rt
             .alloc_ctxdma(1, 0xc1d2_0001, 0xc1d1_0001, 0, 0x008f_ffff)
@@ -2209,14 +2239,18 @@ mod tests {
 
         let core_info = evo_channel_info(0x957d, 0).unwrap();
         let base0_info = evo_channel_info(0x927c, 0).unwrap();
-        assert!(rt.reserve_channel(1, 0xc1d0_0010, 0x957d, 0, core_info).is_ok());
+        assert!(rt
+            .reserve_channel(1, 0xc1d0_0010, 0x957d, 0, core_info)
+            .is_ok());
         // Second handle targeting the same hardware chn_num (Core = 0) must be rejected with ABI STATE_IN_USE.
         assert_eq!(
             rt.reserve_channel(2, 0xc1d0_0099, 0x957d, 0, core_info),
             Err(NvStatus::STATE_IN_USE.0)
         );
         // Different hardware channel (Base0 = 1) for client 2 succeeds.
-        assert!(rt.reserve_channel(2, 0xc1d0_0020, 0x927c, 0, base0_info).is_ok());
+        assert!(rt
+            .reserve_channel(2, 0xc1d0_0020, 0x927c, 0, base0_info)
+            .is_ok());
 
         let (b1, _pb1, h_off1, h_ent1) = rt.bind_ctxdma(1, 0xc1d0_0010, 0xc1d2_0001, 1).unwrap();
         assert_eq!(h_ent1[0], 0xc1d2_0001);
@@ -2253,7 +2287,9 @@ mod tests {
         rt.clear_hash_bucket(b2);
         assert!(!rt.hash_slots[b2].in_use);
         assert!(rt.release_object_handles_if_unreferenced(2, 0xc1d0_0020));
-        assert!(rt.reserve_channel(1, 0xc1d0_0098, 0x927c, 0, base0_info).is_ok());
+        assert!(rt
+            .reserve_channel(1, 0xc1d0_0098, 0x927c, 0, base0_info)
+            .is_ok());
     }
 
     #[test]
@@ -2282,7 +2318,9 @@ mod tests {
         let mut rt = EvoRuntimeState::empty();
         rt.active = true;
         let core_info = evo_channel_info(0x957d, 0).unwrap();
-        let _ = rt.reserve_channel(1, 0xc1d0_0001, 0x957d, 0, core_info).unwrap();
+        let _ = rt
+            .reserve_channel(1, 0xc1d0_0001, 0x957d, 0, core_info)
+            .unwrap();
         rt.register_mem(1, 0x2001, 0x0010_0000, 0x10_0000, EvoAperture::VidMem, 0)
             .unwrap();
         let h1 = 0x3001u32;

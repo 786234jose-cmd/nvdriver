@@ -877,8 +877,9 @@ pub(crate) unsafe fn configure_pre_gsp_display(
             return;
         }
         let family = family_from_boot0(boot0);
-        let boot42_impl = (boot0 >> 20) & 0xf;
-        let prof = DisplayProfile::for_chip(family, boot42_impl);
+        let boot42_arch = (arch & 0x1f0) >> 4;
+        let boot42_impl = arch & 0xf;
+        let prof = DisplayProfile::for_chip(family, boot42_arch, boot42_impl);
         let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
             return;
         };
@@ -1609,6 +1610,7 @@ unsafe fn program_sor_tmds(
     pad_macro: u32,
     sor_proto: u32,
     pclk_khz: u32,
+    has_sor_crossbar: bool,
 ) -> Result<(), i32> {
     unsafe {
         let base = sor * 0x800;
@@ -1654,53 +1656,56 @@ unsafe fn program_sor_tmds(
         let rem_val = if dual_link { 0x02a8_0040 } else { 0x00a8_0040 };
         wr32_checked(pci, rem_sor, rem_val).map_err(|_| -5)?;
         // `NV_PDISP_CLK_REM_LINK_CTRL(link)` (`0x612308 + link * 0x80`, `_nv024560rm`/`_nv024628rm`):
-        // each pad macro owns two links (`pad_macro * 2` = sublink A, `pad_macro * 2 + 1` = sublink B).
-        // Bits `[3:0]` program the GM200 SOR crossbar (`sor + 1`), bit 4 selects sublink (0=A, 1=B).
-        let macro_idx = pad_macro.min(3);
-        let link0 = 0x612308 + macro_idx * 0x100;
-        let link1 = 0x612388 + macro_idx * 0x100;
-        let mut cleared_l1 = false;
-        if use_link_a {
-            let cur_l0 = rd32_checked(pci, link0).map_err(|_| -5)?;
-            if cur_l0 == u32::MAX {
-                return Err(-5);
+        // only program the SOR crossbar route on DCB 4.1 boards (`has_sor_crossbar`), avoiding
+        // crossbar writes on DCB 4.0 (Maxwell1) where stock does not assign SOR crossbar routes.
+        if has_sor_crossbar {
+            let macro_idx = pad_macro.min(3);
+            let link0 = 0x612308 + macro_idx * 0x100;
+            let link1 = 0x612388 + macro_idx * 0x100;
+            let mut cleared_l1 = false;
+            if use_link_a {
+                let cur_l0 = rd32_checked(pci, link0).map_err(|_| -5)?;
+                if cur_l0 == u32::MAX {
+                    return Err(-5);
+                }
+                let l0 = (cur_l0 & 0xffff_f0e0) | 0x0000_0800 | (sor + 1);
+                wr32_checked(pci, link0, l0).map_err(|_| -5)?;
             }
-            let l0 = (cur_l0 & 0xffff_f0e0) | 0x0000_0800 | (sor + 1);
-            wr32_checked(pci, link0, l0).map_err(|_| -5)?;
-        }
-        if use_link_b {
-            let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
-            if cur_l1 == u32::MAX {
-                return Err(-5);
+            if use_link_b {
+                let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
+                if cur_l1 == u32::MAX {
+                    return Err(-5);
+                }
+                let l1 = (cur_l1 & 0xffff_f0e0) | 0x0000_0800 | (sor + 1) | 0x10;
+                wr32_checked(pci, link1, l1).map_err(|_| -5)?;
+            } else if use_link_a {
+                // Single-link A on this pad macro: clear sublink B crossbar route only if it
+                // previously pointed at this SOR so another output on sublink B is not disturbed.
+                let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
+                if cur_l1 == u32::MAX {
+                    return Err(-5);
+                }
+                if (cur_l1 & 0x0f) == (sor + 1) {
+                    wr32_checked(pci, link1, (cur_l1 & 0xffff_f0e0) | 0x0000_0800)
+                        .map_err(|_| -5)?;
+                    cleared_l1 = true;
+                }
             }
-            let l1 = (cur_l1 & 0xffff_f0e0) | 0x0000_0800 | (sor + 1) | 0x10;
-            wr32_checked(pci, link1, l1).map_err(|_| -5)?;
-        } else if use_link_a {
-            // Single-link A on this pad macro: clear sublink B crossbar route only if it
-            // previously pointed at this SOR so another output on sublink B is not disturbed.
-            let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
-            if cur_l1 == u32::MAX {
-                return Err(-5);
+            delay_us(100);
+            if use_link_a {
+                let cur_l0 = rd32_checked(pci, link0).map_err(|_| -5)?;
+                if cur_l0 == u32::MAX {
+                    return Err(-5);
+                }
+                wr32_checked(pci, link0, (cur_l0 & 0xffff_0fff) | 0x0000_4000).map_err(|_| -5)?;
             }
-            if (cur_l1 & 0x0f) == (sor + 1) {
-                wr32_checked(pci, link1, (cur_l1 & 0xffff_f0e0) | 0x0000_0800).map_err(|_| -5)?;
-                cleared_l1 = true;
+            if use_link_b || cleared_l1 {
+                let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
+                if cur_l1 == u32::MAX {
+                    return Err(-5);
+                }
+                wr32_checked(pci, link1, (cur_l1 & 0xffff_0fff) | 0x0000_4000).map_err(|_| -5)?;
             }
-        }
-        delay_us(100);
-        if use_link_a {
-            let cur_l0 = rd32_checked(pci, link0).map_err(|_| -5)?;
-            if cur_l0 == u32::MAX {
-                return Err(-5);
-            }
-            wr32_checked(pci, link0, (cur_l0 & 0xffff_0fff) | 0x0000_4000).map_err(|_| -5)?;
-        }
-        if use_link_b || cleared_l1 {
-            let cur_l1 = rd32_checked(pci, link1).map_err(|_| -5)?;
-            if cur_l1 == u32::MAX {
-                return Err(-5);
-            }
-            wr32_checked(pci, link1, (cur_l1 & 0xffff_0fff) | 0x0000_4000).map_err(|_| -5)?;
         }
 
         // Wait for SOR sequencer idle (`NV_PDISP_SOR_SEQ_CTL` `0x61c030` bit 28 == 0, `_nv057213rm`).
@@ -1894,6 +1899,7 @@ pub(crate) unsafe fn service_supervisor(
         } else {
             (sor, if proto_hint != 0 { proto_hint } else { 1 })
         };
+        let has_sor_crossbar = slot.topo.has_sor_crossbar();
         let pci = slot.pci;
         let mut sv_seen = 0u32;
         let mut sv2_err: Option<i32> = None;
@@ -1922,9 +1928,9 @@ pub(crate) unsafe fn service_supervisor(
                 // while still acknowledging & resuming SV2 so the supervisor never hangs.
                 sv_seen |= 0x2;
                 if let Some(vpll) = vpll_target {
-                    if let Err(e) = program_vpll(pci, head, vpll)
-                        .and_then(|()| program_sor_tmds(pci, sor, pad_macro, sor_proto, pclk_khz))
-                    {
+                    if let Err(e) = program_vpll(pci, head, vpll).and_then(|()| {
+                        program_sor_tmds(pci, sor, pad_macro, sor_proto, pclk_khz, has_sor_crossbar)
+                    }) {
                         sv2_err = Some(e);
                     }
                 }

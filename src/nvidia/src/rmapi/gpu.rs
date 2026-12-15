@@ -8248,6 +8248,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .map_or(0, |e| e.space_id)
     }
 
+    pub fn space_big_page_of(&self, client: u32, handle: u32) -> Option<u32> {
+        self.find_space_entry(client, handle)
+            .map(|e| match e.space {
+                Constructed::New(va) | Constructed::DeviceDefault(va) => va.big_page,
+            })
+    }
+
     pub fn space_handle_with(
         &self,
         space_id: u64,

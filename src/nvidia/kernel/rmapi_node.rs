@@ -4644,6 +4644,12 @@ pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
     unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.space_id_of(client, handle))
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_rm_space_big_page(client: u32, handle: u32) -> Option<u32> {
+    unsafe { RMAPI_NODE_PTR.as_ref() }
+        .and_then(|node| node.classes.space_big_page_of(client, handle))
+}
+
 /// Returns `true` when `gpu_id` uses Maxwell 2-level MMU v1 page tables.
 /// Checks `RMAPI_NODE_PTR`'s registered GPU facts (synchronized under the
 /// caller's RM API lock) so it never races with `LIVE_ENGINES` activation and
@@ -4678,6 +4684,11 @@ pub(crate) unsafe fn uvm_gpu_uses_mmu_v1(_gpu_id: u32) -> bool {
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_gpu_uses_mmu_v1_big_128k(_gpu_id: u32) -> bool {
     false
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_rm_space_big_page(_client: u32, _handle: u32) -> Option<u32> {
+    None
 }
 
 #[cfg(not(nv_rs_edu_guest))]

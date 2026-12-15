@@ -3341,17 +3341,32 @@ pub(crate) unsafe fn update_live_telemetry(
                         mclk_state = nv_rs_core::gpu::telemetry_validity::State::Valid;
                     }
                     Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable) => {
+                        if matches!(profile.map(|p| p.id), Some(ChipId::Gm200)) {
+                            f.live_mclk_khz = 0;
+                            f.live_mclk_observed = false;
+                        }
                         mclk_state = nv_rs_core::gpu::telemetry_validity::State::Failed;
                         invalidate_hwmon_mem_clk = true;
                     }
                     Ok(None) => {
-                        // Readable but undecodable: a failed read stays suppressed until a
-                        // successful sample, otherwise the architecture seed is served.
-                        mclk_state = nv_rs_core::gpu::telemetry_validity::undecodable_sample_state(
-                            f.mclk_state,
-                        );
-                        invalidate_hwmon_mem_clk = mclk_state
-                            == nv_rs_core::gpu::telemetry_validity::State::Failed;
+                        if matches!(profile.map(|p| p.id), Some(ChipId::Gm200)) {
+                            // GM200 passes `0` when DRAM is not confirmed on the verified
+                            // OneSrc bypass: if live PLL decoding also fails, invalidate the
+                            // stored sample so neither `GpuFacts` nor `mem_clock_mhz` stays stale.
+                            f.live_mclk_khz = 0;
+                            f.live_mclk_observed = false;
+                            mclk_state = nv_rs_core::gpu::telemetry_validity::State::Failed;
+                            invalidate_hwmon_mem_clk = true;
+                        } else {
+                            // Readable but undecodable: a failed read stays suppressed until a
+                            // successful sample, otherwise the architecture seed is served.
+                            mclk_state =
+                                nv_rs_core::gpu::telemetry_validity::undecodable_sample_state(
+                                    f.mclk_state,
+                                );
+                            invalidate_hwmon_mem_clk = mclk_state
+                                == nv_rs_core::gpu::telemetry_validity::State::Failed;
+                        }
                     }
                 }
             } else if boot_id.boot0_arch == 0x140 && boot_id.boot0_impl == 0 {

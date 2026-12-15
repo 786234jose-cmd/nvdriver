@@ -111,6 +111,9 @@ pub struct KernelGpu {
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
+    // Retained GM200 pre-boost clock snapshot bound to this live GPU owner so worker
+    // restarts can retry incomplete restores without risking cross-device replay.
+    retained_gm200_clocks: Cell<Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks>>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -950,6 +953,35 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retained_gm200_clocks(
+        &self,
+    ) -> Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks> {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_clocks
+                .get()
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retain_gm200_clocks(
+        &mut self,
+        saved: nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks,
+    ) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_clocks
+                .set(Some(saved));
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn clear_retained_gm200_clocks(&mut self) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_clocks
+                .set(None);
+        }
+    }
     pub(crate) fn retained_gv100_pmu_volt(&self) -> Option<PendingPmuVoltRestore> {
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
@@ -1191,6 +1223,7 @@ impl KernelGpu {
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_gv100_idle_pcie_gen: Cell::new(None),
+                retained_gm200_clocks: Cell::new(None),
             })
         }
     }
@@ -1342,6 +1375,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_idle_pcie_gen),
                 self.retained_gv100_idle_pcie_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).retained_gm200_clocks),
+                self.retained_gm200_clocks,
             );
         }
     }

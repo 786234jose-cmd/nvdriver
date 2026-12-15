@@ -111,6 +111,10 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
                                     bool *coherent_out);
 void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent);
+int nv_rs_uvm_alloc_pt_block_for_dev(void *dev_ptr, u32 bytes, u64 *dma_out,
+                                     void **cpu_out, bool *coherent_out);
+void nv_rs_uvm_free_pt_block_for_dev(void *dev_ptr, u32 bytes, void *cpu_ptr,
+                                     u64 dma_addr, bool coherent);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
@@ -127,6 +131,17 @@ void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                      const u64 *vals, u32 count);
 void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent, u32 first_offset, u32 count);
+void nv_rs_uvm_write64_block_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                     bool coherent, u32 table_bytes, u32 offset,
+                                     u64 val);
+void nv_rs_uvm_write64_batch_block_for_dev(void *dev_ptr, void *cpu_ptr,
+                                           u64 dma_addr, bool coherent,
+                                           u32 table_bytes, u32 first_offset,
+                                           const u64 *vals, u32 count);
+void nv_rs_uvm_zero64_batch_block_for_dev(void *dev_ptr, void *cpu_ptr,
+                                          u64 dma_addr, bool coherent,
+                                          u32 table_bytes, u32 first_offset,
+                                          u32 count);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
@@ -298,6 +313,86 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
         }
     } else {
         free_page((unsigned long)cpu_ptr);
+    }
+}
+
+int nv_rs_uvm_alloc_pt_block_for_dev(void *dev_ptr, u32 bytes, u64 *dma_out,
+                                     void **cpu_out, bool *coherent_out)
+{
+    struct device *dev = dev_ptr;
+    struct page *page;
+    dma_addr_t dma = 0;
+    void *cpu;
+    unsigned int order;
+
+    if (!dma_out || !cpu_out || !coherent_out ||
+        bytes < PAGE_SIZE || bytes > (256 * 1024) || (bytes & (bytes - 1)) != 0)
+        return -EINVAL;
+    if (bytes == PAGE_SIZE)
+        return nv_rs_uvm_alloc_pt_page_for_dev(dev_ptr, dma_out, cpu_out, coherent_out);
+
+    *coherent_out = false;
+    order = get_order(bytes);
+    if (dev) {
+        u64 mask = dma_get_mask(dev);
+        u64 limit = dev->bus_dma_limit ? min(mask, dev->bus_dma_limit) : mask;
+
+        if (!is_swiotlb_force_bounce(dev) && limit > DMA_BIT_MASK(32)) {
+            page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN, order);
+            if (page) {
+                if ((u64)PFN_PHYS(page_to_pfn(page)) + bytes - 1 <= limit) {
+                    dma = dma_map_page(dev, page, 0, bytes, DMA_TO_DEVICE);
+                    if (!dma_mapping_error(dev, dma)) {
+                        *dma_out = (u64)dma;
+                        *cpu_out = page_address(page);
+                        *coherent_out = false;
+                        return 0;
+                    }
+                }
+                __free_pages(page, order);
+            }
+        }
+
+        cpu = dma_alloc_coherent(dev, bytes, &dma, GFP_KERNEL | __GFP_NOWARN);
+        if (!cpu)
+            return -ENOMEM;
+        memset(cpu, 0, bytes);
+        *dma_out = (u64)dma;
+        *cpu_out = cpu;
+        *coherent_out = true;
+        return 0;
+    }
+
+    page = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN, order);
+    if (!page)
+        return -ENOMEM;
+    *dma_out = (u64)PFN_PHYS(page_to_pfn(page));
+    *cpu_out = page_address(page);
+    return 0;
+}
+
+void nv_rs_uvm_free_pt_block_for_dev(void *dev_ptr, u32 bytes, void *cpu_ptr,
+                                     u64 dma_addr, bool coherent)
+{
+    struct device *dev = dev_ptr;
+    unsigned int order;
+
+    if (!cpu_ptr)
+        return;
+    if (bytes <= PAGE_SIZE) {
+        nv_rs_uvm_free_pt_page_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent);
+        return;
+    }
+    order = get_order(bytes);
+    if (dev) {
+        if (coherent) {
+            dma_free_coherent(dev, bytes, cpu_ptr, (dma_addr_t)dma_addr);
+        } else {
+            dma_unmap_page(dev, (dma_addr_t)dma_addr, bytes, DMA_TO_DEVICE);
+            __free_pages(virt_to_page(cpu_ptr), order);
+        }
+    } else {
+        free_pages((unsigned long)cpu_ptr, order);
     }
 }
 
@@ -560,12 +655,14 @@ void nv_rs_uvm_free_pt_page(void *cpu_ptr)
     free_page((unsigned long)cpu_ptr);
 }
 
-void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
-                               bool coherent, u32 offset, u64 val)
+void nv_rs_uvm_write64_block_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                     bool coherent, u32 table_bytes, u32 offset,
+                                     u64 val)
 {
     struct device *dev = dev_ptr;
 
-    if (!cpu_ptr || offset > PAGE_SIZE - sizeof(u64))
+    if (!cpu_ptr || table_bytes < sizeof(u64) ||
+        offset > table_bytes - sizeof(u64) || (offset & (sizeof(u64) - 1)) != 0)
         return;
     if (dev && !coherent)
         dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + offset),
@@ -577,19 +674,27 @@ void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                    sizeof(u64), DMA_TO_DEVICE);
 }
 
-static void nv_rs_uvm_store64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
-                                            bool coherent, u32 first_offset,
-                                            const u64 *vals, u32 count)
+void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               bool coherent, u32 offset, u64 val)
+{
+    nv_rs_uvm_write64_block_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                    PAGE_SIZE, offset, val);
+}
+
+static void nv_rs_uvm_store64_batch_block_for_dev(void *dev_ptr, void *cpu_ptr,
+                                                  u64 dma_addr, bool coherent,
+                                                  u32 table_bytes, u32 first_offset,
+                                                  const u64 *vals, u32 count)
 {
     struct device *dev = dev_ptr;
     size_t bytes;
     u64 *dst;
     u32 i;
 
-    if (!cpu_ptr || count == 0 || count > PAGE_SIZE / sizeof(u64))
+    if (!cpu_ptr || count == 0 || count > table_bytes / sizeof(u64))
         return;
     bytes = (size_t)count * sizeof(u64);
-    if (first_offset > PAGE_SIZE - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
+    if (first_offset > table_bytes - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
         return;
     if (dev && !coherent)
         dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + first_offset),
@@ -609,21 +714,39 @@ static void nv_rs_uvm_store64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dm
                                    bytes, DMA_TO_DEVICE);
 }
 
+void nv_rs_uvm_write64_batch_block_for_dev(void *dev_ptr, void *cpu_ptr,
+                                           u64 dma_addr, bool coherent,
+                                           u32 table_bytes, u32 first_offset,
+                                           const u64 *vals, u32 count)
+{
+    if (!vals)
+        return;
+    nv_rs_uvm_store64_batch_block_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                          table_bytes, first_offset, vals, count);
+}
+
+void nv_rs_uvm_zero64_batch_block_for_dev(void *dev_ptr, void *cpu_ptr,
+                                          u64 dma_addr, bool coherent,
+                                          u32 table_bytes, u32 first_offset,
+                                          u32 count)
+{
+    nv_rs_uvm_store64_batch_block_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                          table_bytes, first_offset, NULL, count);
+}
+
 void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                      bool coherent, u32 first_offset,
                                      const u64 *vals, u32 count)
 {
-    if (!vals)
-        return;
-    nv_rs_uvm_store64_batch_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
-                                    first_offset, vals, count);
+    nv_rs_uvm_write64_batch_block_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                          PAGE_SIZE, first_offset, vals, count);
 }
 
 void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent, u32 first_offset, u32 count)
 {
-    nv_rs_uvm_store64_batch_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
-                                    first_offset, NULL, count);
+    nv_rs_uvm_zero64_batch_block_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                         PAGE_SIZE, first_offset, count);
 }
 
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)

@@ -4645,16 +4645,39 @@ pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
 }
 
 /// Returns `true` when `gpu_id` uses Maxwell 2-level MMU v1 page tables.
-/// `uvm_node::SysmemPageTree` only constructs 5-level V2/V3 page tables, so
-/// Maxwell UVM VA-space registration rejects cleanly with `NOT_SUPPORTED`
-/// instead of installing an incompatible PDE3 root into the hardware MMU.
 /// Checks `RMAPI_NODE_PTR`'s registered GPU facts (synchronized under the
-/// caller's RM API lock) so the guard still fires after runtime engine stop.
+/// caller's RM API lock) so it never races with `LIVE_ENGINES` activation and
+/// stays accurate across runtime stop.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_gpu_uses_mmu_v1(gpu_id: u32) -> bool {
     unsafe { RMAPI_NODE_PTR.as_ref() }
         .and_then(|node| node.gpus.facts(gpu_id))
         .is_some_and(|f| matches!(f.arch()[0], 0x110 | 0x120))
+}
+
+/// Returns `true` when `gpu_id` is a Maxwell Gen1 (`GM10x`) GPU whose MMU v1 uses
+/// 128 KiB big pages (64 KiB PDB, 256 KiB 4 KiB small page tables) rather than
+/// Maxwell Gen2 (`GM20x`) per-VAS 64 KiB big pages (128 KiB PDB, 128 KiB small PT).
+/// Reads `RMAPI_NODE_PTR`'s registered GPU facts under the caller's RM API lock so
+/// it never races with `LIVE_ENGINES` activation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_gpu_uses_mmu_v1_big_128k(gpu_id: u32) -> bool {
+    unsafe { RMAPI_NODE_PTR.as_ref() }
+        .and_then(|node| node.gpus.facts(gpu_id))
+        .is_some_and(|f| {
+            let [arch, imp, _] = f.arch();
+            matches!(arch, 0x110 | 0x120) && !(arch == 0x120 && matches!(imp, 0 | 4 | 6))
+        })
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_gpu_uses_mmu_v1(_gpu_id: u32) -> bool {
+    false
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_gpu_uses_mmu_v1_big_128k(_gpu_id: u32) -> bool {
+    false
 }
 
 #[cfg(not(nv_rs_edu_guest))]

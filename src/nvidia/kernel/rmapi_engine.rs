@@ -1718,6 +1718,18 @@ fn inst_pdb_value(root: UvmPageDirectoryRoot) -> u64 {
     (root.phys & !0xfff) | 0xc00 | (u64::from(!root.vidmem) << 1)
 }
 
+fn inst_pdb_value_v1(root: UvmPageDirectoryRoot, per_vas_big_page: bool) -> u64 {
+    let mut lo = (root.phys as u32) & !0xfff;
+    if per_vas_big_page {
+        lo |= 0x800; // NV_RAMIN_BIG_PAGE_SIZE_64KB (GM20x per-VAS big page)
+    }
+    if !root.vidmem {
+        lo |= 0x6; // TARGET_SYS_MEM_COHERENT (2) | VOLATILE_TRUE (4)
+    }
+    let hi = ((root.phys >> 32) as u32) & 0xff;
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
 #[derive(Clone, Copy)]
 struct SavedInstPdb {
     addr_200: u64,
@@ -8929,6 +8941,21 @@ impl LiveEngine {
         }
     }
 
+    pub(crate) fn is_maxwell_per_vas_big_page(&self) -> bool {
+        matches!(
+            self.arch_mode,
+            EngineArchMode::Maxwell(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206)
+        )
+    }
+
+    fn inst_pdb_value_for_root(&self, root: UvmPageDirectoryRoot) -> u64 {
+        if self.arch_mode.is_maxwell() {
+            inst_pdb_value_v1(root, self.is_maxwell_per_vas_big_page())
+        } else {
+            inst_pdb_value(root)
+        }
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub fn uvm_set_registered_page_directory(
@@ -8945,7 +8972,9 @@ impl LiveEngine {
         if external && !existing && !self.external_pd_roots.reserve_one() {
             return status::NO_MEMORY;
         }
-        let copy_pde3_src = (new.vidmem && external && new != old).then_some(default.phys);
+        let copy_pde3_src =
+            (!self.arch_mode.is_maxwell() && new.vidmem && external && new != old)
+                .then_some(default.phys);
         let st = self.uvm_set_page_directory(va_space, old, new, copy_pde3_src, recovery_pde3, channel_insts);
         if st == status::OK {
             self.external_pd_roots.retain_unordered(|r| r.va_space != va_space);
@@ -9023,6 +9052,7 @@ impl LiveEngine {
                 Err(st) => return st,
             };
         }
+        let maxwell = self.arch_mode.is_maxwell();
         let mut saved_insts = AutoKernelVec::<SavedInstPdb>::new();
         if !saved_insts.0.reserve_total(channel_insts.len()) {
             return status::NO_MEMORY;
@@ -9036,10 +9066,14 @@ impl LiveEngine {
                 Ok(_) => return status::INVALID_STATE,
                 Err(st) => return st,
             };
-            let old_2a0 = match self.pramin_read64_checked(addr_2a0) {
-                Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
-                Ok(_) => return status::INVALID_STATE,
-                Err(st) => return st,
+            let old_2a0 = if maxwell {
+                0
+            } else {
+                match self.pramin_read64_checked(addr_2a0) {
+                    Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
+                    Ok(_) => return status::INVALID_STATE,
+                    Err(st) => return st,
+                }
             };
             if saved_insts
                 .0
@@ -9067,7 +9101,7 @@ impl LiveEngine {
                 }
             }
         }
-        let pdb_val = inst_pdb_value(new);
+        let pdb_val = self.inst_pdb_value_for_root(new);
         if migration_err.is_none() {
             for (idx, saved) in saved_insts.0.as_slice().iter().enumerate() {
                 match self.pramin_write64_checked(saved.addr_200, pdb_val) {
@@ -9080,7 +9114,9 @@ impl LiveEngine {
                         break;
                     }
                 }
-                if let Err((st, _)) = self.pramin_write64_checked(saved.addr_2a0, pdb_val) {
+                if !maxwell
+                    && let Err((st, _)) = self.pramin_write64_checked(saved.addr_2a0, pdb_val)
+                {
                     migration_err = Some(st);
                     break;
                 }
@@ -9111,9 +9147,10 @@ impl LiveEngine {
                     {
                         rollback_ok = false;
                     }
-                    if self
-                        .pramin_write64_checked(saved.addr_2a0, saved.old_2a0)
-                        .is_err()
+                    if !maxwell
+                        && self
+                            .pramin_write64_checked(saved.addr_2a0, saved.old_2a0)
+                            .is_err()
                     {
                         rollback_ok = false;
                     }
@@ -9214,11 +9251,14 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
         }
-        let pdb = inst_pdb_value(migration.old);
+        let maxwell = self.arch_mode.is_maxwell();
+        let pdb = self.inst_pdb_value_for_root(migration.old);
         for &inst in channel_insts {
             let (addr_200, addr_2a0) = inst_pdb_addrs(inst).ok_or(status::INVALID_ARGUMENT)?;
             self.pramin_write64_checked(addr_200, pdb).map_err(|(st, _)| st)?;
-            self.pramin_write64_checked(addr_2a0, pdb).map_err(|(st, _)| st)?;
+            if !maxwell {
+                self.pramin_write64_checked(addr_2a0, pdb).map_err(|(st, _)| st)?;
+            }
         }
         self.restore_migration_destination(migration)?;
         self.flush_bus_checked()?;
@@ -14435,10 +14475,7 @@ impl Engine for LiveEngine {
     }
 
     fn uses_mmu_v1_per_vas_big_page(&self, _gpu: u32) -> bool {
-        matches!(
-            self.arch_mode,
-            EngineArchMode::Maxwell(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206)
-        )
+        self.is_maxwell_per_vas_big_page()
     }
 
     fn map_default_sysmem(
@@ -29820,5 +29857,47 @@ mod tests {
         eng.vram_floor = leg_floor;
         assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
         assert_eq!(eng.internal_window_used_bytes(), 0);
+    }
+
+    #[test]
+    fn maxwell_uvm_set_page_directory_uses_v1_pdb_and_skips_subcontext_slot() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+
+        let inst = 0x10_0000u64;
+        let old = video_root(0x20_0000);
+        let new = system_root(0x1_2345_6000);
+        let sentinel_2a0 = 0xdead_beef_cafe_babeu64;
+        mock.with(|m| {
+            m.write64(inst + 0x200, inst_pdb_value_v1(old, true));
+            m.write64(inst + 0x2a0, sentinel_2a0);
+        });
+
+        assert_eq!(
+            eng.uvm_set_page_directory(1, old, new, None, old.phys, &[inst]),
+            status::OK
+        );
+        // GM200 sysmem PDB: bit 11 (per-VAS 64K) | bit 2 (VOL) | bit 1 (SYS_COH), NO bit 10 (VER2).
+        assert_eq!(
+            mock.with(|m| m.read64(inst + 0x200)),
+            0x0000_0001_2345_6806
+        );
+        // Maxwell RAMIN has no Volta subcontext table at +0x2a0.
+        assert_eq!(mock.with(|m| m.read64(inst + 0x2a0)), sentinel_2a0);
+
+        // GM10x omits bit 11 (128 KiB big-page mode).
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        assert_eq!(
+            eng.inst_pdb_value_for_root(new),
+            0x0000_0001_2345_6006
+        );
+        assert_eq!(
+            eng.inst_pdb_value_for_root(old),
+            0x0000_0000_0020_0000
+        );
+        eng.clear_and_free();
     }
 }

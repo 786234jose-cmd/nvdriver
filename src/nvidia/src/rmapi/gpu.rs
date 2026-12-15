@@ -6230,7 +6230,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let pte_arch = if turing_plus {
             memory::PteArch::TuringPlus
         } else {
-            memory::PteArch::Gm200ToVolta
+            memory::PteArch::PascalToVolta
         };
         self.alloc_scrubbed_video_for_pte_arch(engine, gpu, reply, region, pte_arch)
     }
@@ -10147,7 +10147,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 facts.video,
                 memory::PteArch::from_arch(facts.arch()[0], facts.is_gv100()),
             ),
-            _ => (None, memory::PteArch::PreGm200),
+            _ => (None, memory::PteArch::PascalToVolta),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -10266,7 +10266,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let pte_arch = self
             .gpus
             .facts_mut(device.gpu_id)
-            .map_or(memory::PteArch::PreGm200, |f| {
+            .map_or(memory::PteArch::PascalToVolta, |f| {
                 memory::PteArch::from_arch(f.arch()[0], f.is_gv100())
             });
         let mut reply = [0u8; memory::PARAMS];
@@ -10484,7 +10484,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let pte_arch = self
             .gpus
             .facts_mut(device.gpu_id)
-            .map_or(memory::PteArch::PreGm200, |f| {
+            .map_or(memory::PteArch::PascalToVolta, |f| {
                 memory::PteArch::from_arch(f.arch()[0], f.is_gv100())
             });
         let gsp_reserved = if is_gsp_rm {

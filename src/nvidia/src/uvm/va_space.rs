@@ -173,7 +173,17 @@ impl GpuProperties {
     pub const fn for_arch_impl(id: u8, uuid: [u8; 16], arch: u32, implementation: u32) -> Self {
         let mut props = Self::volta(id, uuid);
         match arch {
-            0x110 | 0x120 => {
+            0x110 => {
+                props.va_bits = 40;
+                props.max_channel_va = 1 << 40;
+                props.page_sizes = 0x1000 | 0x2_0000;
+                props.scoped_atomics_supported = false;
+                props.replayable_faults_supported = false;
+            }
+            0x120 => {
+                props.va_bits = 40;
+                props.max_channel_va = 1 << 40;
+                props.page_sizes = 0x1000 | 0x1_0000;
                 props.scoped_atomics_supported = false;
                 props.replayable_faults_supported = false;
             }

@@ -2844,7 +2844,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             };
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
+            let gm200_mclk_override = gm200_clock_saved
+                .map(|s| s.fallback_mclk_khz())
+                .unwrap_or(0);
+            crate::rmapi_node::update_live_telemetry(
+                pci,
+                gm200_mclk_override,
+                None,
+                init_power_mw,
+                None,
+            );
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             let mut park_err: Option<i32> = None;
             loop {
@@ -2861,7 +2870,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 LegacyIna3221Poll::Unavailable { .. } => None,
                             }
                         });
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                        crate::rmapi_node::update_live_telemetry(
+                            pci,
+                            gm200_mclk_override,
+                            None,
+                            hw_power_mw,
+                            None,
+                        );
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
@@ -2877,10 +2892,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             let mut restore_err: Option<i32> = None;
             if let Some(saved) = gm200_clock_saved {
-                if let Ok(mut g) = lease.lock_register_io() {
-                    nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(&mut g, saved, |us| {
-                        nv_rs_os_busy_us(us);
-                    });
+                match lease.lock_register_io() {
+                    Ok(mut g) => {
+                        if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                            &mut g,
+                            saved,
+                            |us| {
+                                nv_rs_os_busy_us(us);
+                            },
+                        )
+                        .is_err()
+                        {
+                            restore_err = Some(-5);
+                        }
+                    }
+                    Err(err) => {
+                        restore_err = Some(err);
+                    }
                 }
             }
             if profile.id.is_pascal() {

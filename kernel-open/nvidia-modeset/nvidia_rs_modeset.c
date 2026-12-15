@@ -2680,12 +2680,19 @@ static bool kms_free_memory_entry_try(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
-		if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
-			u32 ctx_st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE,
-							entry->mem.rm_ctxdma_handle);
-			if (ctx_st != 0U && ctx_st != 0x57U /* NV_ERR_OBJECT_NOT_FOUND */)
-				return false;
-			entry->mem.rm_ctxdma_handle = 0;
+		if (dev && dev->h_client) {
+			u32 h_ctx = entry->mem.rm_ctxdma_handle ?
+				    entry->mem.rm_ctxdma_handle :
+				    entry->unconfirmed_ctxdma_handle;
+
+			if (h_ctx) {
+				u32 ctx_st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE,
+								h_ctx);
+				if (ctx_st != 0U && ctx_st != 0x57U /* NV_ERR_OBJECT_NOT_FOUND */)
+					return false;
+				entry->mem.rm_ctxdma_handle = 0;
+				entry->unconfirmed_ctxdma_handle = 0;
+			}
 		}
 		kms_release_entry_rm_handles(dev, entry, true);
 		kms_destroy_mem_entry_sync(entry);
@@ -2696,12 +2703,18 @@ static bool kms_free_memory_entry_try(struct nv_rs_kms_device *dev,
 		vunmap(entry->mem.kmap_addr);
 		entry->mem.kmap_addr = NULL;
 	}
-	if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
-		u32 ctx_st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE,
-						entry->mem.rm_ctxdma_handle);
-		if (ctx_st != 0U && ctx_st != 0x57U /* NV_ERR_OBJECT_NOT_FOUND */)
-			return false;
-		entry->mem.rm_ctxdma_handle = 0;
+	if (dev && dev->h_client) {
+		u32 h_ctx = entry->mem.rm_ctxdma_handle ?
+			    entry->mem.rm_ctxdma_handle :
+			    entry->unconfirmed_ctxdma_handle;
+
+		if (h_ctx) {
+			u32 ctx_st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+			if (ctx_st != 0U && ctx_st != 0x57U /* NV_ERR_OBJECT_NOT_FOUND */)
+				return false;
+			entry->mem.rm_ctxdma_handle = 0;
+			entry->unconfirmed_ctxdma_handle = 0;
+		}
 	}
 	kms_release_sysmem_dma(entry);
 	/* Release KMS page references before dropping the RM allocation retention / handle
@@ -7171,6 +7184,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x470U, params);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U,
 					commit->primary_mem->rm_ctxdma_handle);
+		} else {
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, 0U);
 		}
 		/* Disable HW cursor (_nv002821kms: 0x01000000) and set NV957D viewport
 		 * (_nv000373kms 0x4b0=point_in(0), _nv000369kms 0x4b8=size_in(vp),
@@ -7265,6 +7280,31 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = wh;
 		hs->hw_evo_storage = storage;
+	} else if (hs->hw_active && (hs->hw_evo_wh != 0U || hs->hw_evo_storage != 0U)) {
+		/* Primary plane disabled while CRTC stays active: clear HEAD_SET_CONTEXT_DMA_ISO
+		 * and confirm completion so EVO cannot keep scanning freed VRAM. */
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 32U)) {
+			pr_warn_ratelimited("nvidia_rs_modeset: EVO ISO detach pb full put=0x%x get=0x%x dpca=0x%08x\n",
+					    dev->core_put, readl(core_ctrl + 4U),
+					    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
+			return -EBUSY;
+		}
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+			int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
+								 commit->dpy_id, 0U, 0U);
+			if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+				pr_warn_ratelimited("nvidia_rs_modeset: EVO ISO detach stall rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
+						    sv_rc, dev->core_put, readl(core_ctrl + 4U),
+						    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
+				hs->hw_detach_pending = true;
+				return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+			}
+		}
+		hs->hw_evo_wh = 0U;
+		hs->hw_evo_storage = 0U;
 	}
 	return 0;
 }
@@ -13135,6 +13175,38 @@ static void __exit nv_rs_modeset_exit(void)
 			if (s->win_pb[i].os_handle)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
+		}
+		if (!list_empty(&s->pending_mem_list)) {
+			if (nv_rs_modeset_dma_gpu_stop_confirmed(s->gpu_id)) {
+				kms_release_retained_mem_list(s->gpu_id, &s->pending_mem_list);
+			} else {
+				struct nv_rs_kms_mem_entry *entry, *tmp;
+
+				/* Hardware may still scan the underlying VRAM/sysmem backing while
+				 * the client free is unconfirmed: release CPU mappings and the KMS
+				 * slab records so nothing leaks on module unload while leaving
+				 * hardware-referenced backing intact until GPU teardown. */
+				list_for_each_entry_safe(entry, tmp, &s->pending_mem_list, link) {
+					list_del_init(&entry->link);
+					if (entry->mem.bar1_cookie)
+						kms_zap_mem_bar1_revokers(&entry->mem);
+					if (entry->mem.kmap_addr) {
+						if (entry->mem.is_vidmem)
+							iounmap((void __iomem __force *)entry->mem.kmap_addr);
+						else
+							vunmap(entry->mem.kmap_addr);
+						entry->mem.kmap_addr = NULL;
+					}
+					if (entry->mem.bar1_cookie) {
+						nv_rs_modeset_bar1_unmap(s->gpu_id,
+									 entry->mem.bar1_cookie);
+						entry->mem.bar1_cookie = 0;
+						entry->mem.bar1_phys = 0;
+					}
+					kms_destroy_mem_entry_sync(entry);
+					kfree(entry);
+				}
+			}
 		}
 		kfree(s);
 	}

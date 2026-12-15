@@ -1065,7 +1065,7 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     return;
                 }
             }
-            Some(RmKernelOp::DupObject) if allow_local_fallback => {
+            Some(RmKernelOp::DupObject) => {
                 // NVOS55_PARAMETERS at ops_cmd + 8:
                 // +0x00 hClient, +0x08 hObject, +0x18 status. A duplicate
                 // into a handle a display object owns is the same collision.

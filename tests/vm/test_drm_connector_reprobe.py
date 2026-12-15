@@ -15,7 +15,7 @@ MOCK = r'''
 typedef unsigned int u32;
 enum drm_connector_status { connector_status_connected, connector_status_disconnected };
 struct nv_rs_kms_connector_info { u32 dpy_id, connected, sor_index, type; };
-struct nv_rs_drm_device { void *kms_dev; };
+struct nv_rs_drm_device { void *kms_dev; struct { u32 disp_class; } caps; };
 struct drm_connector { struct nv_rs_drm_device *dev; };
 struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connector_info info; };
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))

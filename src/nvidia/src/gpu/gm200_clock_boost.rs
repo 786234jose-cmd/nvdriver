@@ -144,6 +144,11 @@ impl SavedGm200Clocks {
             0
         }
     }
+
+    /// Returns `true` when any GM200 clock domain still requires teardown restoration.
+    pub const fn needs_restore(&self) -> bool {
+        self.onesrc_restore_needed || self.gpc_restore_needed || self.mclk_restore_needed
+    }
 }
 
 fn rd(io: &mut impl RegisterIo, reg: u32) -> Option<u32> {

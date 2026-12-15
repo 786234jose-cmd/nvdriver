@@ -2806,33 +2806,47 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             if profile.id == ChipId::Gm200 {
                 if let Ok(mut g) = lease.lock_register_io() {
-                    // If an earlier stop failed to restore GM200 clocks on this live GPU owner,
-                    // retry restoring the retained pre-boost baseline before attempting a new boost.
+                    // If an earlier stop failed to restore GM200 clocks, qualify identity and
+                    // retry restoring the retained pre-boost baseline before any new boost.
                     let mut ready_for_boost = true;
-                    if let Some(mut pending) = g.retained_gm200_clocks() {
-                        if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
-                            &mut g,
-                            &mut pending,
-                            |us| {
-                                nv_rs_os_busy_us(us);
-                            },
-                        )
-                        .is_ok()
-                        {
-                            g.clear_retained_gm200_clocks();
-                        } else {
-                            g.retain_gm200_clocks(pending);
+                    match g.try_load_retained_gm200_clocks() {
+                        Err(()) => {
+                            // A pending snapshot exists at this BDF, but device identity could
+                            // not be read yet: preserve the snapshot and skip boosting.
                             ready_for_boost = false;
                         }
+                        Ok(Some(mut pending)) => {
+                            if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                                &mut g,
+                                &mut pending,
+                                |us| {
+                                    nv_rs_os_busy_us(us);
+                                },
+                            )
+                            .is_ok()
+                            {
+                                g.clear_retained_gm200_clocks();
+                            } else {
+                                g.retain_gm200_clocks(pending);
+                                ready_for_boost = false;
+                            }
+                        }
+                        Ok(None) => {}
                     }
-                    if ready_for_boost {
+                    if ready_for_boost && g.reserve_gm200_clock_recovery() {
                         if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks(
                             &mut g,
                             |us| {
                                 nv_rs_os_busy_us(us);
                             },
                         ) {
-                            g.retain_gm200_clocks(saved);
+                            if saved.needs_restore() {
+                                g.retain_gm200_clocks(saved);
+                            } else {
+                                g.clear_retained_gm200_clocks();
+                            }
+                        } else {
+                            g.clear_retained_gm200_clocks();
                         }
                     }
                 }

@@ -964,6 +964,53 @@ impl LockedGpuRegisters {
         }
     }
     #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn try_load_retained_gm200_clocks(
+        &mut self,
+    ) -> Result<Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks>, ()> {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            if let Some(saved) = (*gpu).retained_gm200_clocks.get() {
+                return Ok(Some(saved));
+            }
+            if !has_any_retained_gm200_clocks() {
+                return Ok(None);
+            }
+            let Some(id) = (*gpu).pci_identity else {
+                return Ok(None);
+            };
+            let dsn = if (*gpu).pci_dsn != 0 {
+                (*gpu).pci_dsn
+            } else {
+                nv_rs_pci_dsn((*gpu).pci.as_ptr())
+            };
+            let silicon_uuid = read_or_cached_gv100_silicon_uuid(gpu);
+            match load_retained_gm200_clocks_verified(id, dsn, silicon_uuid, (*gpu).boot.boot0) {
+                Gm200LoadResult::Matched(saved) => {
+                    (*gpu).retained_gm200_clocks.set(Some(saved));
+                    Ok(Some(saved))
+                }
+                Gm200LoadResult::UnverifiedPending => Err(()),
+                Gm200LoadResult::None => Ok(None),
+            }
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn reserve_gm200_clock_recovery(&mut self) -> bool {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            let Some(id) = (*gpu).pci_identity else {
+                return false;
+            };
+            let dsn = if (*gpu).pci_dsn != 0 {
+                (*gpu).pci_dsn
+            } else {
+                nv_rs_pci_dsn((*gpu).pci.as_ptr())
+            };
+            let silicon_uuid = read_or_cached_gv100_silicon_uuid(gpu);
+            reserve_gm200_clocks_for_identity(id, dsn, silicon_uuid, (*gpu).boot.boot0)
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn retain_gm200_clocks(
         &mut self,
         saved: nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks,
@@ -972,8 +1019,22 @@ impl LockedGpuRegisters {
             let gpu = self.registers.gpu.raw.as_ptr();
             // Cache silicon fuse UUID while BAR0 is healthy so close_resources can still
             // verify device identity on boards without PCIe DSN (e.g. GTX 980 Ti).
-            let _ = read_or_cached_gv100_silicon_uuid(gpu);
+            let silicon_uuid = read_or_cached_gv100_silicon_uuid(gpu);
             (*gpu).retained_gm200_clocks.set(Some(saved));
+            if let Some(id) = (*gpu).pci_identity {
+                let dsn = if (*gpu).pci_dsn != 0 {
+                    (*gpu).pci_dsn
+                } else {
+                    nv_rs_pci_dsn((*gpu).pci.as_ptr())
+                };
+                let _ = retain_gm200_clocks_for_identity(
+                    id,
+                    dsn,
+                    silicon_uuid,
+                    (*gpu).boot.boot0,
+                    saved,
+                );
+            }
         }
     }
     #[cfg(not(nv_rs_edu_guest))]
@@ -1465,7 +1526,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         #[cfg(not(nv_rs_edu_guest))]
         if has_any_retained_gm200_clocks() {
             let silicon_uuid = read_or_cached_gv100_silicon_uuid(storage);
-            if let Some(retained_gm200) =
+            if let Gm200LoadResult::Matched(retained_gm200) =
                 load_retained_gm200_clocks_verified(id, dsn, silicon_uuid, boot0)
             {
                 if (*storage).retained_gm200_clocks.get().is_none() {
@@ -1843,6 +1904,7 @@ struct RetainedGm200Slot {
     dsn: u64,
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
+    module_pinned: bool,
     saved: Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks>,
 }
 
@@ -1852,8 +1914,18 @@ const EMPTY_RETAINED_GM200: RetainedGm200Slot = RetainedGm200Slot {
     dsn: 0,
     silicon_uuid: None,
     boot0: 0,
+    module_pinned: false,
     saved: None,
 };
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+enum Gm200LoadResult {
+    None,
+    Matched(nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks),
+    UnverifiedPending,
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 struct RetainedGm200Table(UnsafeCell<[RetainedGm200Slot; 32]>);
@@ -1895,12 +1967,76 @@ fn has_any_retained_gm200_clocks() -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn retain_gm200_clocks_for_identity(
+fn reserve_gm200_clocks_for_identity_with_hooks(
+    id: PciIdentity,
+    dsn: u64,
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    module_get: fn() -> bool,
+) -> bool {
+    let verified_uuid = silicon_uuid.filter(|u| *u != [0u8; 16]);
+    if dsn == 0 && verified_uuid.is_none() {
+        return false;
+    }
+    let key = gp100_bdf_key(id);
+    let _guard = Gm200RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.bdf_key == key {
+            if !slot.module_pinned {
+                if !module_get() {
+                    return false;
+                }
+                slot.module_pinned = true;
+            }
+            slot.dsn = dsn;
+            slot.silicon_uuid = verified_uuid;
+            slot.boot0 = boot0;
+            return true;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if slot.bdf_key == 0 {
+            if !module_get() {
+                return false;
+            }
+            slot.bdf_key = key;
+            slot.dsn = dsn;
+            slot.silicon_uuid = verified_uuid;
+            slot.boot0 = boot0;
+            slot.module_pinned = true;
+            slot.saved = None;
+            RETAINED_GM200_COUNT.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn reserve_gm200_clocks_for_identity(
+    id: PciIdentity,
+    dsn: u64,
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+) -> bool {
+    reserve_gm200_clocks_for_identity_with_hooks(
+        id,
+        dsn,
+        silicon_uuid,
+        boot0,
+        real_gv100_module_get,
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retain_gm200_clocks_for_identity_with_hooks(
     id: PciIdentity,
     dsn: u64,
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
     saved: nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks,
+    module_get: fn() -> bool,
 ) -> bool {
     if !saved.needs_restore() {
         return true;
@@ -1914,6 +2050,12 @@ fn retain_gm200_clocks_for_identity(
     let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
     for slot in slots.iter_mut() {
         if slot.bdf_key == key {
+            if !slot.module_pinned {
+                if !module_get() {
+                    return false;
+                }
+                slot.module_pinned = true;
+            }
             slot.dsn = dsn;
             slot.silicon_uuid = verified_uuid;
             slot.boot0 = boot0;
@@ -1923,10 +2065,14 @@ fn retain_gm200_clocks_for_identity(
     }
     for slot in slots.iter_mut() {
         if slot.bdf_key == 0 {
+            if !module_get() {
+                return false;
+            }
             slot.bdf_key = key;
             slot.dsn = dsn;
             slot.silicon_uuid = verified_uuid;
             slot.boot0 = boot0;
+            slot.module_pinned = true;
             slot.saved = Some(saved);
             RETAINED_GM200_COUNT.fetch_add(1, Ordering::AcqRel);
             return true;
@@ -1935,50 +2081,123 @@ fn retain_gm200_clocks_for_identity(
     false
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn retain_gm200_clocks_for_identity(
+    id: PciIdentity,
+    dsn: u64,
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    saved: nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks,
+) -> bool {
+    retain_gm200_clocks_for_identity_with_hooks(
+        id,
+        dsn,
+        silicon_uuid,
+        boot0,
+        saved,
+        real_gv100_module_get,
+    )
+}
+
 /// Imports a retained GM200 clock snapshot ONLY when the newly probed device matches
 /// `PMC_BOOT_0` and a verified device identity (matching non-zero PCIe DSN or matching
-/// non-zero BAR0 silicon fuse UUID). Mismatched or unverified devices retire the stale
-/// BDF record so a replacement GPU can never replay the wrong clocks.
+/// non-zero BAR0 silicon fuse UUID). When identity is temporarily unavailable (e.g. a
+/// failed fuse read on a board without PCIe DSN), preserves the pending record and its
+/// module pin for retry. Retires the stale BDF record only when valid observations
+/// confirm a replacement device.
+#[cfg(not(nv_rs_edu_guest))]
+fn load_retained_gm200_clocks_verified_with_hooks(
+    id: PciIdentity,
+    dsn: u64,
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    module_put: fn(),
+) -> Gm200LoadResult {
+    let key = gp100_bdf_key(id);
+    let verified_uuid = silicon_uuid.filter(|u| *u != [0u8; 16]);
+    let boot0_valid = boot0 != 0 && boot0 != u32::MAX && (boot0 >> 20) != 0xbad;
+    let (result, need_put) = {
+        let _guard = Gm200RetentionGuard::lock();
+        let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
+        let mut out = (Gm200LoadResult::None, false);
+        for slot in slots.iter_mut() {
+            if slot.bdf_key == key {
+                let Some(saved) = slot.saved else {
+                    break;
+                };
+                let dsn_match = slot.dsn != 0 && dsn != 0 && slot.dsn == dsn;
+                let uuid_match = slot.silicon_uuid.is_some()
+                    && verified_uuid.is_some()
+                    && slot.silicon_uuid == verified_uuid;
+                if boot0_valid && slot.boot0 == boot0 && (dsn_match || uuid_match) {
+                    out = (Gm200LoadResult::Matched(saved), false);
+                    break;
+                }
+                let confirmed_replacement = (boot0_valid && slot.boot0 != boot0)
+                    || (slot.dsn != 0 && dsn != 0 && slot.dsn != dsn)
+                    || (slot.silicon_uuid.is_some()
+                        && verified_uuid.is_some()
+                        && slot.silicon_uuid != verified_uuid);
+                if confirmed_replacement {
+                    let was_pinned = slot.module_pinned;
+                    *slot = EMPTY_RETAINED_GM200;
+                    RETAINED_GM200_COUNT.fetch_sub(1, Ordering::AcqRel);
+                    out = (Gm200LoadResult::None, was_pinned);
+                } else {
+                    out = (Gm200LoadResult::UnverifiedPending, false);
+                }
+                break;
+            }
+        }
+        out
+    };
+    if need_put {
+        module_put();
+    }
+    result
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn load_retained_gm200_clocks_verified(
     id: PciIdentity,
     dsn: u64,
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
-) -> Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks> {
+) -> Gm200LoadResult {
+    load_retained_gm200_clocks_verified_with_hooks(
+        id,
+        dsn,
+        silicon_uuid,
+        boot0,
+        real_gv100_module_put,
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_retained_gm200_clocks_for_identity_with_hooks(id: PciIdentity, module_put: fn()) {
     let key = gp100_bdf_key(id);
-    let verified_uuid = silicon_uuid.filter(|u| *u != [0u8; 16]);
-    let _guard = Gm200RetentionGuard::lock();
-    let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
-    for slot in slots.iter_mut() {
-        if slot.bdf_key == key {
-            let dsn_match = slot.dsn != 0 && dsn != 0 && slot.dsn == dsn;
-            let uuid_match = slot.silicon_uuid.is_some()
-                && verified_uuid.is_some()
-                && slot.silicon_uuid == verified_uuid;
-            if slot.boot0 == boot0 && (dsn_match || uuid_match) {
-                return slot.saved;
+    let need_put = {
+        let _guard = Gm200RetentionGuard::lock();
+        let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
+        let mut was_pinned = false;
+        for slot in slots.iter_mut() {
+            if slot.bdf_key == key {
+                was_pinned = slot.module_pinned;
+                *slot = EMPTY_RETAINED_GM200;
+                RETAINED_GM200_COUNT.fetch_sub(1, Ordering::AcqRel);
+                break;
             }
-            *slot = EMPTY_RETAINED_GM200;
-            RETAINED_GM200_COUNT.fetch_sub(1, Ordering::AcqRel);
-            return None;
         }
+        was_pinned
+    };
+    if need_put {
+        module_put();
     }
-    None
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 fn clear_retained_gm200_clocks_for_identity(id: PciIdentity) {
-    let key = gp100_bdf_key(id);
-    let _guard = Gm200RetentionGuard::lock();
-    let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
-    for slot in slots.iter_mut() {
-        if slot.bdf_key == key {
-            *slot = EMPTY_RETAINED_GM200;
-            RETAINED_GM200_COUNT.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
-    }
+    clear_retained_gm200_clocks_for_identity_with_hooks(id, real_gv100_module_put);
 }
 
 #[derive(Clone, Copy)]
@@ -3954,33 +4173,83 @@ mod pm_tests {
         let dsn = 0x1122_3344_5566_7788u64;
         let uuid = [0xab; 16];
         let boot0 = 0x1200_00a1u32;
-        clear_retained_gm200_clocks_for_identity(id);
+        static MOD_PINS: AtomicU32 = AtomicU32::new(0);
+        fn mock_get() -> bool {
+            MOD_PINS.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn mock_put() {
+            MOD_PINS.fetch_sub(1, Ordering::SeqCst);
+        }
+        MOD_PINS.store(0, Ordering::SeqCst);
+        clear_retained_gm200_clocks_for_identity_with_hooks(id, mock_put);
 
-        // Unverified (dsn == 0 and no fuse UUID) refuses retention so close_resources fails closed.
-        assert!(!retain_gm200_clocks_for_identity(id, 0, None, boot0, saved));
+        // Unverified (dsn == 0 and no fuse UUID) refuses reservation/retention.
+        assert!(!reserve_gm200_clocks_for_identity_with_hooks(id, 0, None, boot0, mock_get));
+        assert!(!retain_gm200_clocks_for_identity_with_hooks(
+            id, 0, None, boot0, saved, mock_get
+        ));
         assert!(!has_any_retained_gm200_clocks());
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 0);
 
-        // Verified via fuse UUID (dsn == 0, matching GTX 980 Ti hardware) retains & reloads.
-        assert!(retain_gm200_clocks_for_identity(id, 0, Some(uuid), boot0, saved));
+        // Reserve acquires one module pin; retain reuses it without double-pinning.
+        assert!(reserve_gm200_clocks_for_identity_with_hooks(
+            id,
+            0,
+            Some(uuid),
+            boot0,
+            mock_get
+        ));
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
+        assert!(retain_gm200_clocks_for_identity_with_hooks(
+            id,
+            0,
+            Some(uuid),
+            boot0,
+            saved,
+            mock_get
+        ));
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
         assert!(has_any_retained_gm200_clocks());
-        assert_eq!(
-            load_retained_gm200_clocks_verified(id, 0, Some(uuid), boot0),
-            Some(saved)
-        );
-        // Mismatched fuse UUID rejects and retires the stale record.
-        assert_eq!(
-            load_retained_gm200_clocks_verified(id, 0, Some([0xcd; 16]), boot0),
-            None
-        );
-        assert!(!has_any_retained_gm200_clocks());
 
-        // Verified via PCIe DSN retains, reloads, and clears cleanly.
-        assert!(retain_gm200_clocks_for_identity(id, dsn, None, boot0, saved));
+        // Unavailable identity (transient failed fuse read) preserves the pending snapshot & pin.
         assert_eq!(
-            load_retained_gm200_clocks_verified(id, dsn, None, boot0),
-            Some(saved)
+            load_retained_gm200_clocks_verified_with_hooks(id, 0, None, boot0, mock_put),
+            Gm200LoadResult::UnverifiedPending
         );
-        clear_retained_gm200_clocks_for_identity(id);
+        assert!(has_any_retained_gm200_clocks());
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
+
+        // Once fuse read recovers, the matching die reloads the preserved snapshot.
+        assert_eq!(
+            load_retained_gm200_clocks_verified_with_hooks(id, 0, Some(uuid), boot0, mock_put),
+            Gm200LoadResult::Matched(saved)
+        );
+        // Confirmed replacement device (different fuse UUID) retires the stale record & pin.
+        assert_eq!(
+            load_retained_gm200_clocks_verified_with_hooks(
+                id,
+                0,
+                Some([0xcd; 16]),
+                boot0,
+                mock_put
+            ),
+            Gm200LoadResult::None
+        );
         assert!(!has_any_retained_gm200_clocks());
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 0);
+
+        // Verified via PCIe DSN retains, reloads, and clears cleanly with balanced module pin.
+        assert!(retain_gm200_clocks_for_identity_with_hooks(
+            id, dsn, None, boot0, saved, mock_get
+        ));
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            load_retained_gm200_clocks_verified_with_hooks(id, dsn, None, boot0, mock_put),
+            Gm200LoadResult::Matched(saved)
+        );
+        clear_retained_gm200_clocks_for_identity_with_hooks(id, mock_put);
+        assert!(!has_any_retained_gm200_clocks());
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 0);
     }
 }

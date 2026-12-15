@@ -103,14 +103,16 @@ pub enum Gm200RestoreError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedGm200Clocks {
     pub ltc_boosted: bool,
+    pub onesrc_restore_needed: bool,
     pub gpc_pll_active: bool,
+    pub gpc_src_restore_needed: bool,
     pub gpc_restore_needed: bool,
     pub mclk_boosted: bool,
-    /// True when `MCLK` was moved off boot `REFMPLL` (either boosted or left on `OneSrc`
-    /// fallback after a double lock timeout) and still requires restoration at teardown.
+    /// True when `MCLK` was moved off boot `REFMPLL` (either boosted, left on `OneSrc`
+    /// fallback, or left after an unconfirmed handoff/restore) and still requires restoration.
     pub mclk_restore_needed: bool,
-    /// True when `MCLK` is currently running on the verified `405 MHz` `OneSrc` bypass
-    /// because both boosted and immediate rollback `REFMPLL` lock attempts failed.
+    /// True ONLY when `MCLK` is confirmed running on the verified `405 MHz` `OneSrc` bypass
+    /// (`FBIO_MODE_SWITCH == 0x10000` and `(DRAMCLK_BYPASS_CTRL & 3) == 1`).
     pub mclk_on_bypass_fallback: bool,
     orig_gpc_pll: u32,
     orig_gpc_coeff: u32,
@@ -148,6 +150,41 @@ fn wr(io: &mut impl RegisterIo, reg: u32, val: u32) -> bool {
     io.write32(reg, val).is_ok()
 }
 
+fn wr_verify(io: &mut impl RegisterIo, reg: u32, val: u32) -> bool {
+    wr(io, reg, val) && rd(io, reg) == Some(val)
+}
+
+fn is_mclk_on_onesrc(io: &mut impl RegisterIo) -> bool {
+    rd(io, FBIO_MODE_SWITCH) == Some(0x0001_0000)
+        && rd(io, DRAMCLK_BYPASS_CTRL).is_some_and(|v| (v & 3) == 1)
+}
+
+fn set_and_verify_onesrc_step(
+    io: &mut impl RegisterIo,
+    ltc_boosted: bool,
+    step: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> bool {
+    let mut ok = wr(io, GPC_ALT_DIV, step);
+    if ltc_boosted {
+        ok &= wr(io, LTC_ALT_DIV, step);
+    }
+    ok &= wr(io, XBAR_ALT_DIV, step);
+    ok &= wr(io, SYS_ALT_DIV, step);
+    ok &= rd(io, GPC_ALT_DIV) == Some(step);
+    if ltc_boosted {
+        ok &= rd(io, LTC_ALT_DIV) == Some(step);
+    }
+    ok &= rd(io, XBAR_ALT_DIV) == Some(step);
+    ok &= rd(io, SYS_ALT_DIV) == Some(step);
+    delay_us(20);
+    ok
+}
+
+fn return_gpc_to_onesrc(io: &mut impl RegisterIo) -> bool {
+    wr_verify(io, GPC_ALT_SRC, 3) && wr_verify(io, SEL_VCO, 0)
+}
+
 fn switch_mclk_to_onesrc(
     io: &mut impl RegisterIo,
     orig_7310: u32,
@@ -179,7 +216,7 @@ fn switch_mclk_to_onesrc(
     {
         return false;
     }
-    let switched = rd(io, FBIO_MODE_SWITCH) == Some(0x0001_0000);
+    let switched = is_mclk_on_onesrc(io);
     delay_us(10);
     switched
 }
@@ -200,11 +237,29 @@ fn switch_mclk_to_refmpll(
         return false;
     }
     let bypass_ok = rd(io, DRAMCLK_BYPASS_CTRL) == Some(orig_73f0);
+    let src_ok = rd(io, DRAMCLK_ALT_SRC) == Some(orig_7360);
     let fbio_ok = rd(io, FBIO_MODE_SWITCH) == Some(0x0000_0011);
     delay_us(20);
-    bypass_ok && fbio_ok
+    bypass_ok && src_ok && fbio_ok
 }
 
+fn restore_mclk_alt_regs(
+    io: &mut impl RegisterIo,
+    orig_7300: u32,
+    orig_7310: u32,
+    orig_7360: u32,
+    orig_7380: u32,
+    orig_73f0: u32,
+) -> bool {
+    wr_verify(io, DRAMCLK_BYPASS_CTRL, orig_73f0)
+        && wr_verify(io, DRAMCLK_ALT_SRC, orig_7360)
+        && wr_verify(io, DRAMCLK_ALT_SWITCH, orig_7300)
+        && wr_verify(io, DRAMCLK_ALT_LDIV, orig_7310)
+        && wr_verify(io, DRAMCLK_ALT_MODE, orig_7380)
+        && rd(io, FBIO_MODE_SWITCH) == Some(0x0000_0011)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn program_refmpll(
     io: &mut impl RegisterIo,
     base_cfg: u32,
@@ -234,14 +289,11 @@ fn program_refmpll(
     if !ready {
         return false;
     }
-    if !wr(io, REFMPLL_SSD0, ssd0)
-        || !wr(io, REFMPLL_SSD1, ssd1)
-        || !wr(io, REFMPLL_COEFF, coeff)
-        || !wr(io, REFMPLL_MODE, mode)
+    if !wr_verify(io, REFMPLL_SSD0, ssd0)
+        || !wr_verify(io, REFMPLL_SSD1, ssd1)
+        || !wr_verify(io, REFMPLL_COEFF, coeff)
+        || !wr_verify(io, REFMPLL_MODE, mode)
     {
-        return false;
-    }
-    if rd(io, REFMPLL_COEFF) != Some(coeff) || rd(io, REFMPLL_MODE) != Some(mode) {
         return false;
     }
     if !wr(
@@ -262,8 +314,66 @@ fn program_refmpll(
         }
         delay_us(1);
     }
-    let step_ok = wr(io, REFMPLL_CFG2_STEP, step_orig & 0xfff3_ffff);
-    locked && step_ok && rd(io, REFMPLL_COEFF) == Some(coeff)
+    let step_ok = wr_verify(io, REFMPLL_CFG2_STEP, step_orig & 0xfff3_ffff);
+    locked
+        && step_ok
+        && rd(io, REFMPLL_COEFF) == Some(coeff)
+        && rd(io, REFMPLL_MODE) == Some(mode)
+        && rd(io, REFMPLL_SSD0) == Some(ssd0)
+        && rd(io, REFMPLL_SSD1) == Some(ssd1)
+}
+
+/// Shared checked MCLK restoration used by both boost rollback and teardown.
+///
+/// Requires DRAM to be confirmed on `OneSrc` before reprogramming `REFMPLL`.
+/// Returns `(restored_ok, confirmed_on_onesrc_bypass)`.
+#[allow(clippy::too_many_arguments)]
+fn restore_boot_refmpll_checked(
+    io: &mut impl RegisterIo,
+    orig_7300: u32,
+    orig_7310: u32,
+    orig_7360: u32,
+    orig_7380: u32,
+    orig_73f0: u32,
+    orig_refm_cfg: u32,
+    orig_refm_coeff: u32,
+    orig_refm_step: u32,
+    orig_refm_mode: u32,
+    orig_refm_ssd0: u32,
+    orig_refm_ssd1: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> (bool, bool) {
+    let on_onesrc = if is_mclk_on_onesrc(io) {
+        true
+    } else {
+        switch_mclk_to_onesrc(io, orig_7310, orig_73f0, delay_us)
+    };
+    if !on_onesrc {
+        // Never reprogram REFMPLL while DRAM's OneSrc handoff is unconfirmed.
+        return (false, false);
+    }
+    let base_cfg = orig_refm_cfg & !PLL_ACTIVE_MASK;
+    let pll_ok = program_refmpll(
+        io,
+        base_cfg,
+        orig_refm_coeff,
+        orig_refm_mode,
+        orig_refm_step,
+        orig_refm_ssd0,
+        orig_refm_ssd1,
+        delay_us,
+    ) && wr_verify(io, REFMPLL_CFG2_STEP, orig_refm_step);
+    if !pll_ok {
+        return (false, is_mclk_on_onesrc(io));
+    }
+    if !switch_mclk_to_refmpll(io, orig_73f0, orig_7360, delay_us) {
+        // Reverse handoff failed partway: attempt to re-establish confirmed OneSrc bypass
+        // rather than leaving FBIO_MODE_SWITCH at an intermediate value.
+        let bypass_ok = switch_mclk_to_onesrc(io, orig_7310, orig_73f0, delay_us);
+        return (false, bypass_ok);
+    }
+    let alt_ok = restore_mclk_alt_regs(io, orig_7300, orig_7310, orig_7360, orig_7380, orig_73f0);
+    (alt_ok, false)
 }
 
 fn disable_and_restore_gpc_pll(
@@ -287,8 +397,8 @@ fn disable_and_restore_gpc_pll(
     if !inactive {
         return false;
     }
-    wr(io, GPC_COEFF, orig_gpc_coeff)
-        && wr(io, GPC_DVFS1, orig_gpc_dvfs1)
+    wr_verify(io, GPC_COEFF, orig_gpc_coeff)
+        && wr_verify(io, GPC_DVFS1, orig_gpc_dvfs1)
         && wr(io, GPC_PLL, orig_gpc_pll)
         && rd(io, GPC_PLL)
             .is_some_and(|v| (v & PLL_ACTIVE_MASK) == (orig_gpc_pll & PLL_ACTIVE_MASK))
@@ -350,27 +460,59 @@ pub fn boost_gm200_clocks(
         return None;
     }
 
-    // 1. Step OneSrc bypass domains from 405 MHz -> 540 MHz -> 810 MHz.
+    // 1. Step OneSrc bypass domains from 405 MHz -> 540 MHz -> 810 MHz, confirming every
+    //    touched divider at 540 MHz before advancing to 810 MHz.
     let ltc_boosted = ltc_src == 3 && ltc_div == ONESRC_DIV_405;
-    for step in [ONESRC_DIV_540, ONESRC_DIV_810] {
-        let _ = wr(io, GPC_ALT_DIV, step);
-        if ltc_boosted {
-            let _ = wr(io, LTC_ALT_DIV, step);
+    let mut onesrc_restore_needed = true;
+    let mut gpc_pll_active = false;
+    let mut gpc_src_restore_needed = false;
+    let mut gpc_restore_needed = false;
+    let mut mclk_boosted = false;
+    let mut mclk_restore_needed = false;
+    let mut mclk_on_bypass_fallback = false;
+
+    if !set_and_verify_onesrc_step(io, ltc_boosted, ONESRC_DIV_540, &mut delay_us) {
+        if set_and_verify_onesrc_step(io, ltc_boosted, ONESRC_DIV_405, &mut delay_us) {
+            return None;
         }
-        let _ = wr(io, XBAR_ALT_DIV, step);
-        let _ = wr(io, SYS_ALT_DIV, step);
-        let _ = rd(io, GPC_ALT_DIV);
-        delay_us(20);
+        // OneSrc dividers could not be confirmed back at 405 MHz: retain snapshot so
+        // teardown retries restoration, without stepping to 810 MHz or touching PLLs.
+        return Some(SavedGm200Clocks {
+            ltc_boosted,
+            onesrc_restore_needed,
+            gpc_pll_active,
+            gpc_src_restore_needed,
+            gpc_restore_needed,
+            mclk_boosted,
+            mclk_restore_needed,
+            mclk_on_bypass_fallback,
+            orig_gpc_pll,
+            orig_gpc_coeff,
+            orig_gpc_dvfs1,
+            orig_7300,
+            orig_7310,
+            orig_7360,
+            orig_7380,
+            orig_73f0,
+            orig_refm_cfg,
+            orig_refm_coeff,
+            orig_refm_step,
+            orig_refm_mode,
+            orig_refm_ssd0,
+            orig_refm_ssd1,
+        });
     }
+    let onesrc_810_ok = set_and_verify_onesrc_step(io, ltc_boosted, ONESRC_DIV_810, &mut delay_us);
 
     // 2. Lock GPCPLL in non-adaptive integer mode at 1012.5 MHz 1x (2025 MHz 2x).
-    let mut gpc_pll_active = false;
-    let mut gpc_restore_needed = false;
-
-    if ref_src == 3 && ref_div == GPC_REF_DIV_405 && (orig_gpc_pll & PLL_ACTIVE_MASK) == 0 {
-        let prog_ok = wr(io, GPC_DVFS1, orig_gpc_dvfs1 & 0x8000_ffff)
-            && wr(io, GPC_COEFF, GPC_COEFF_1012_MHZ)
-            && rd(io, GPC_COEFF) == Some(GPC_COEFF_1012_MHZ)
+    if onesrc_810_ok
+        && ref_src == 3
+        && ref_div == GPC_REF_DIV_405
+        && (orig_gpc_pll & PLL_ACTIVE_MASK) == 0
+    {
+        let target_dvfs1 = orig_gpc_dvfs1 & 0x8000_ffff;
+        let prog_ok = wr_verify(io, GPC_DVFS1, target_dvfs1)
+            && wr_verify(io, GPC_COEFF, GPC_COEFF_1012_MHZ)
             && wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE);
         let mut locked = false;
         if prog_ok {
@@ -382,36 +524,37 @@ pub fn boost_gm200_clocks(
                 delay_us(1);
             }
         }
+        let mut gpc_mux_touched = false;
         if locked
             && wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE | PLL_SYNC)
             && rd(io, GPC_PLL).is_some_and(|v| (v & PLL_ACTIVE_MASK) == PLL_ACTIVE_MASK)
             && rd(io, GPC_COEFF) == Some(GPC_COEFF_1012_MHZ)
+            && rd(io, GPC_DVFS1) == Some(target_dvfs1)
         {
-            if wr(io, SEL_VCO, GPC_MUX_BIT)
-                && rd(io, SEL_VCO).is_some_and(|v| (v & GPC_MUX_BIT) == GPC_MUX_BIT)
+            gpc_mux_touched = true;
+            if wr_verify(io, SEL_VCO, GPC_MUX_BIT) && wr_verify(io, GPC_ALT_SRC, SOURCE_PLL_BIT | 3)
             {
-                if wr(io, GPC_ALT_SRC, SOURCE_PLL_BIT | 3)
-                    && rd(io, GPC_ALT_SRC) == Some(SOURCE_PLL_BIT | 3)
-                {
-                    gpc_pll_active = true;
-                    gpc_restore_needed = true;
-                } else {
-                    let _ = wr(io, GPC_ALT_SRC, 3);
-                    let _ = wr(io, SEL_VCO, 0);
-                }
-            } else {
-                let _ = wr(io, SEL_VCO, 0);
+                gpc_pll_active = true;
+                gpc_restore_needed = true;
             }
         }
         if !gpc_pll_active {
-            let _ = wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE);
-            if !disable_and_restore_gpc_pll(
-                io,
-                orig_gpc_pll,
-                orig_gpc_coeff,
-                orig_gpc_dvfs1,
-                &mut delay_us,
-            ) {
+            // Confirm GPC source is back on OneSrc BEFORE disabling GPCPLL so we never
+            // disable a PLL that GPC may still be selecting.
+            let src_safe = !gpc_mux_touched || return_gpc_to_onesrc(io);
+            if src_safe {
+                let _ = wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE);
+                if !disable_and_restore_gpc_pll(
+                    io,
+                    orig_gpc_pll,
+                    orig_gpc_coeff,
+                    orig_gpc_dvfs1,
+                    &mut delay_us,
+                ) {
+                    gpc_restore_needed = true;
+                }
+            } else {
+                gpc_src_restore_needed = true;
                 gpc_restore_needed = true;
             }
         }
@@ -420,10 +563,6 @@ pub fn boost_gm200_clocks(
     // 3. Reprogram REFMPLL from 405 MHz -> 486 MHz (+20%) via OneSrc 405 MHz bypass.
     // Require exact boot REFMPLL selector (`(orig_73f0 & 3) == 2`) so teardown restores
     // `DRAMCLK_BYPASS_CTRL` verbatim.
-    let mut mclk_boosted = false;
-    let mut mclk_restore_needed = false;
-    let mut mclk_on_bypass_fallback = false;
-
     if orig_73f4 == 0x0000_0011
         && (orig_73f0 & 3) == 2
         && orig_7320 == 0
@@ -447,45 +586,48 @@ pub fn boost_gm200_clocks(
                 mclk_boosted = true;
                 mclk_restore_needed = true;
             } else {
-                // Ensure DRAM is on OneSrc before attempting boot REFMPLL rollback if the
-                // reverse handoff failed partway.
-                let _ = switch_mclk_to_onesrc(io, orig_7310, orig_73f0, &mut delay_us);
-                if program_refmpll(
+                // Shared checked rollback: requires a confirmed OneSrc handoff before
+                // reprogramming boot REFMPLL, and only marks `mclk_on_bypass_fallback`
+                // when DRAM is actually confirmed on OneSrc 405 MHz.
+                let (restored_ok, confirmed_bypass) = restore_boot_refmpll_checked(
                     io,
-                    base_cfg,
+                    orig_7300,
+                    orig_7310,
+                    orig_7360,
+                    orig_7380,
+                    orig_73f0,
+                    orig_refm_cfg,
                     orig_refm_coeff,
-                    orig_refm_mode,
                     orig_refm_step,
+                    orig_refm_mode,
                     orig_refm_ssd0,
                     orig_refm_ssd1,
                     &mut delay_us,
-                ) && wr(io, REFMPLL_CFG2_STEP, orig_refm_step)
-                    && switch_mclk_to_refmpll(io, orig_73f0, orig_7360, &mut delay_us)
-                {
-                    let _ = wr(io, DRAMCLK_ALT_SWITCH, orig_7300);
-                    let _ = wr(io, DRAMCLK_ALT_LDIV, orig_7310);
-                    let _ = wr(io, DRAMCLK_ALT_MODE, orig_7380);
-                } else {
-                    // Both boost and immediate rollback failed: DRAM remains safely on
-                    // OneSrc 405 MHz, and teardown must retry restoring boot REFMPLL.
+                );
+                if !restored_ok {
                     mclk_restore_needed = true;
-                    mclk_on_bypass_fallback = true;
+                    mclk_on_bypass_fallback = confirmed_bypass;
                 }
             }
         } else {
-            // Handoff to OneSrc did not confirm; restore any touched DRAMCLK alt registers
-            // without modifying REFMPLL.
-            let _ = wr(io, DRAMCLK_BYPASS_CTRL, orig_73f0);
-            let _ = wr(io, DRAMCLK_ALT_SRC, orig_7360);
-            let _ = wr(io, DRAMCLK_ALT_SWITCH, orig_7300);
-            let _ = wr(io, DRAMCLK_ALT_LDIV, orig_7310);
-            let _ = wr(io, DRAMCLK_ALT_MODE, orig_7380);
+            // Initial OneSrc handoff did not confirm (may have partially updated
+            // FBIO_MODE_SWITCH or alt regs). Restore the boot route without modifying the
+            // untouched boot REFMPLL; if cleanup cannot confirm, keep MCLK recovery pending.
+            let route_ok = switch_mclk_to_refmpll(io, orig_73f0, orig_7360, &mut delay_us)
+                && restore_mclk_alt_regs(io, orig_7300, orig_7310, orig_7360, orig_7380, orig_73f0);
+            if !route_ok {
+                mclk_restore_needed = true;
+                mclk_on_bypass_fallback = is_mclk_on_onesrc(io);
+            }
         }
     }
 
+    onesrc_restore_needed = true;
     Some(SavedGm200Clocks {
         ltc_boosted,
+        onesrc_restore_needed,
         gpc_pll_active,
+        gpc_src_restore_needed,
         gpc_restore_needed,
         mclk_boosted,
         mclk_restore_needed,
@@ -520,31 +662,21 @@ pub fn restore_gm200_clocks(
     let mut first_err: Option<Gm200RestoreError> = None;
 
     if saved.mclk_restore_needed {
-        let on_onesrc = if saved.mclk_on_bypass_fallback
-            && rd(io, FBIO_MODE_SWITCH) == Some(0x0001_0000)
-            && rd(io, DRAMCLK_BYPASS_CTRL).is_some_and(|v| (v & 3) == 1)
-        {
-            true
-        } else {
-            switch_mclk_to_onesrc(io, saved.orig_7310, saved.orig_73f0, &mut delay_us)
-        };
-        let base_cfg = saved.orig_refm_cfg & !PLL_ACTIVE_MASK;
-        let mclk_ok = on_onesrc
-            && program_refmpll(
-                io,
-                base_cfg,
-                saved.orig_refm_coeff,
-                saved.orig_refm_mode,
-                saved.orig_refm_step,
-                saved.orig_refm_ssd0,
-                saved.orig_refm_ssd1,
-                &mut delay_us,
-            )
-            && wr(io, REFMPLL_CFG2_STEP, saved.orig_refm_step)
-            && switch_mclk_to_refmpll(io, saved.orig_73f0, saved.orig_7360, &mut delay_us)
-            && wr(io, DRAMCLK_ALT_SWITCH, saved.orig_7300)
-            && wr(io, DRAMCLK_ALT_LDIV, saved.orig_7310)
-            && wr(io, DRAMCLK_ALT_MODE, saved.orig_7380);
+        let (mclk_ok, _bypass) = restore_boot_refmpll_checked(
+            io,
+            saved.orig_7300,
+            saved.orig_7310,
+            saved.orig_7360,
+            saved.orig_7380,
+            saved.orig_73f0,
+            saved.orig_refm_cfg,
+            saved.orig_refm_coeff,
+            saved.orig_refm_step,
+            saved.orig_refm_mode,
+            saved.orig_refm_ssd0,
+            saved.orig_refm_ssd1,
+            &mut delay_us,
+        );
         let _ = rd(io, FBIO_MODE_SWITCH);
         if !mclk_ok {
             first_err.get_or_insert(Gm200RestoreError::MclkRestoreIncomplete);
@@ -553,12 +685,8 @@ pub fn restore_gm200_clocks(
 
     if saved.gpc_restore_needed {
         let mut gpc_ok = true;
-        if saved.gpc_pll_active {
-            gpc_ok = wr(io, GPC_ALT_SRC, 3)
-                && rd(io, GPC_ALT_SRC) == Some(3)
-                && wr(io, SEL_VCO, 0)
-                && rd(io, SEL_VCO) == Some(0)
-                && wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE);
+        if saved.gpc_pll_active || saved.gpc_src_restore_needed {
+            gpc_ok = return_gpc_to_onesrc(io) && wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE);
         }
         if gpc_ok {
             gpc_ok = disable_and_restore_gpc_pll(
@@ -574,19 +702,14 @@ pub fn restore_gm200_clocks(
         }
     }
 
-    let mut onesrc_ok = true;
-    for step in [ONESRC_DIV_540, ONESRC_DIV_405] {
-        onesrc_ok &= wr(io, GPC_ALT_DIV, step);
-        if saved.ltc_boosted {
-            onesrc_ok &= wr(io, LTC_ALT_DIV, step);
+    if saved.onesrc_restore_needed {
+        let step540_ok =
+            set_and_verify_onesrc_step(io, saved.ltc_boosted, ONESRC_DIV_540, &mut delay_us);
+        let step405_ok =
+            set_and_verify_onesrc_step(io, saved.ltc_boosted, ONESRC_DIV_405, &mut delay_us);
+        if !step540_ok || !step405_ok {
+            first_err.get_or_insert(Gm200RestoreError::OneSrcRestoreIncomplete);
         }
-        onesrc_ok &= wr(io, XBAR_ALT_DIV, step);
-        onesrc_ok &= wr(io, SYS_ALT_DIV, step);
-        onesrc_ok &= rd(io, GPC_ALT_DIV) == Some(step);
-        delay_us(20);
-    }
-    if !onesrc_ok {
-        first_err.get_or_insert(Gm200RestoreError::OneSrcRestoreIncomplete);
     }
 
     match first_err {
@@ -608,10 +731,17 @@ mod tests {
         fail_gpc_lock: bool,
         stick_gpc_active: bool,
         ignore_gpc_coeff_write: bool,
+        ignore_gpc_dvfs1_write: bool,
+        ignore_gpc_alt_src_revert: bool,
+        ignore_xbar_div_write: bool,
+        ignore_dram_ldiv_restore: bool,
         fail_refm_boost_lock: bool,
         fail_refm_all_locks: bool,
         ignore_refm_coeff_write: bool,
         ignore_bypass_ctrl_write: bool,
+        fail_fbio_after_writes: Option<u32>,
+        fbio_write_count: u32,
+        refm_iddq_writes: u32,
     }
 
     impl MockGm200Regs {
@@ -657,10 +787,17 @@ mod tests {
                 fail_gpc_lock: false,
                 stick_gpc_active: false,
                 ignore_gpc_coeff_write: false,
+                ignore_gpc_dvfs1_write: false,
+                ignore_gpc_alt_src_revert: false,
+                ignore_xbar_div_write: false,
+                ignore_dram_ldiv_restore: false,
                 fail_refm_boost_lock: false,
                 fail_refm_all_locks: false,
                 ignore_refm_coeff_write: false,
                 ignore_bypass_ctrl_write: false,
+                fail_fbio_after_writes: None,
+                fbio_write_count: 0,
+                refm_iddq_writes: 0,
             }
         }
 
@@ -693,6 +830,27 @@ mod tests {
             if offset == GPC_COEFF && self.ignore_gpc_coeff_write {
                 return Ok(());
             }
+            if offset == GPC_DVFS1 && self.ignore_gpc_dvfs1_write {
+                return Ok(());
+            }
+            if offset == GPC_ALT_SRC && self.ignore_gpc_alt_src_revert && value == 3 {
+                return Ok(());
+            }
+            if offset == XBAR_ALT_DIV && self.ignore_xbar_div_write {
+                return Ok(());
+            }
+            if offset == DRAMCLK_ALT_LDIV && self.ignore_dram_ldiv_restore && value == 0x8710_0002 {
+                return Ok(());
+            }
+            if offset == FBIO_MODE_SWITCH {
+                self.fbio_write_count = self.fbio_write_count.saturating_add(1);
+                if self
+                    .fail_fbio_after_writes
+                    .is_some_and(|n| self.fbio_write_count > n)
+                {
+                    return Err(NvStatus(0x22));
+                }
+            }
             let stored = match offset {
                 GPC_PLL => {
                     if self.stick_gpc_active {
@@ -709,6 +867,7 @@ mod tests {
                         || (self.fail_refm_boost_lock
                             && self.get(REFMPLL_COEFF) == Some(REFMPLL_COEFF_486_MHZ));
                     if (value & PLL_IDDQ) != 0 {
+                        self.refm_iddq_writes = self.refm_iddq_writes.saturating_add(1);
                         self.set(FBPA_PLL_STATUS, prev_status);
                         value & !PLL_LOCKED
                     } else if (value & PLL_ENABLE) != 0 && !refm_lock_blocked {
@@ -894,5 +1053,78 @@ mod tests {
         let snap2 = fault_io.regs;
         assert_eq!(boost_gm200_clocks(&mut fault_io, |_| {}), None);
         assert_eq!(fault_io.regs, snap2);
+    }
+
+    #[test]
+    fn onesrc_step_and_restore_verify_every_domain() {
+        // Dropping XBAR 540 MHz write aborts before 810 MHz and rolls back GPC/LTC/SYS to 405 MHz.
+        let mut io = MockGm200Regs::idle_p8();
+        let boot_snap = io.regs;
+        io.ignore_xbar_div_write = true;
+        assert_eq!(boost_gm200_clocks(&mut io, |_| {}), None);
+        assert_eq!(io.regs, boot_snap);
+
+        // Dropping XBAR restore write must report OneSrcRestoreIncomplete (not Ok(())).
+        let mut io2 = MockGm200Regs::idle_p8();
+        let saved = boost_gm200_clocks(&mut io2, |_| {}).unwrap();
+        io2.ignore_xbar_div_write = true;
+        assert_eq!(
+            restore_gm200_clocks(&mut io2, saved, |_| {}),
+            Err(Gm200RestoreError::OneSrcRestoreIncomplete)
+        );
+        assert_eq!(io2.get(XBAR_ALT_DIV), Some(ONESRC_DIV_810));
+    }
+
+    #[test]
+    fn rollback_and_teardown_confirm_handoffs_and_programming() {
+        // 1. Dropped GPC_COEFF restore write during teardown must fail with GpcRestoreIncomplete.
+        let mut io_gpc = MockGm200Regs::idle_p8();
+        let saved = boost_gm200_clocks(&mut io_gpc, |_| {}).unwrap();
+        io_gpc.ignore_gpc_coeff_write = true;
+        assert_eq!(
+            restore_gm200_clocks(&mut io_gpc, saved, |_| {}),
+            Err(Gm200RestoreError::GpcRestoreIncomplete)
+        );
+
+        // 2. Partial initial FBIO_MODE_SWITCH handoff (fails after first write 0x10011) must
+        // roll FBIO back to 0x11 without reprogramming REFMPLL.
+        let mut io_fbio = MockGm200Regs::idle_p8();
+        io_fbio.fail_fbio_after_writes = Some(1);
+        let saved_fbio = boost_gm200_clocks(&mut io_fbio, |_| {}).unwrap();
+        assert!(!saved_fbio.mclk_boosted);
+        assert!(saved_fbio.mclk_restore_needed);
+        assert!(!saved_fbio.mclk_on_bypass_fallback);
+        assert_eq!(saved_fbio.fallback_mclk_khz(), 0);
+        assert_eq!(io_fbio.refm_iddq_writes, 0);
+        // Once FBIO writes recover, teardown restores exact boot state.
+        io_fbio.fail_fbio_after_writes = None;
+        assert_eq!(
+            restore_gm200_clocks(&mut io_fbio, saved_fbio, |_| {}),
+            Ok(())
+        );
+        assert_eq!(io_fbio.get(FBIO_MODE_SWITCH), Some(0x0000_0011));
+
+        // 3. Reverse handoff failure during boost rollback must NOT reprogram REFMPLL when the
+        // return-to-OneSrc handoff also fails, and must not claim 405 MHz bypass fallback.
+        let mut io_rev = MockGm200Regs::idle_p8();
+        // Initial OneSrc handoff uses 3 FBIO writes; reverse handoff fails after its 1st write (4th total),
+        // and rollback's OneSrc handoff also fails (writes > 4 fail).
+        io_rev.fail_fbio_after_writes = Some(4);
+        let saved_rev = boost_gm200_clocks(&mut io_rev, |_| {}).unwrap();
+        assert!(!saved_rev.mclk_boosted);
+        assert!(saved_rev.mclk_restore_needed);
+        assert!(!saved_rev.mclk_on_bypass_fallback);
+        assert_eq!(saved_rev.fallback_mclk_khz(), 0);
+        // Only the initial boost programmed REFMPLL (1 IDDQ write); rollback did NOT reprogram it.
+        assert_eq!(io_rev.refm_iddq_writes, 1);
+
+        // 4. Dropped DRAMCLK_ALT_LDIV restore write must report MclkRestoreIncomplete.
+        let mut io_ldiv = MockGm200Regs::idle_p8();
+        let saved_ldiv = boost_gm200_clocks(&mut io_ldiv, |_| {}).unwrap();
+        io_ldiv.ignore_dram_ldiv_restore = true;
+        assert_eq!(
+            restore_gm200_clocks(&mut io_ldiv, saved_ldiv, |_| {}),
+            Err(Gm200RestoreError::MclkRestoreIncomplete)
+        );
     }
 }

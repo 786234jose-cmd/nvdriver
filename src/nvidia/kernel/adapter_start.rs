@@ -2806,9 +2806,33 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             let gm200_clock_saved = if profile.id == ChipId::Gm200 {
                 lease.lock_register_io().ok().and_then(|mut g| {
-                    nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks(&mut g, |us| {
-                        nv_rs_os_busy_us(us);
-                    })
+                    // If an earlier stop failed to restore GM200 clocks, retry restoring
+                    // the retained pre-boost baseline first before attempting a new boost.
+                    if let Some(pending) = load_retained_gm200_clocks(pci) {
+                        if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                            &mut g,
+                            pending,
+                            |us| {
+                                nv_rs_os_busy_us(us);
+                            },
+                        )
+                        .is_ok()
+                        {
+                            clear_retained_gm200_clocks(pci);
+                        } else {
+                            return Some(pending);
+                        }
+                    }
+                    let boosted = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks(
+                        &mut g,
+                        |us| {
+                            nv_rs_os_busy_us(us);
+                        },
+                    );
+                    if let Some(saved) = boosted {
+                        retain_gm200_clocks(pci, saved);
+                    }
+                    boosted
                 })
             } else {
                 None
@@ -2891,7 +2915,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             let mut restore_err: Option<i32> = None;
-            if let Some(saved) = gm200_clock_saved {
+            let gm200_to_restore = load_retained_gm200_clocks(pci).or(gm200_clock_saved);
+            if let Some(saved) = gm200_to_restore {
                 match lease.lock_register_io() {
                     Ok(mut g) => {
                         if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
@@ -2901,12 +2926,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 nv_rs_os_busy_us(us);
                             },
                         )
-                        .is_err()
+                        .is_ok()
                         {
+                            clear_retained_gm200_clocks(pci);
+                        } else {
+                            retain_gm200_clocks(pci, saved);
                             restore_err = Some(-5);
                         }
                     }
                     Err(err) => {
+                        retain_gm200_clocks(pci, saved);
                         restore_err = Some(err);
                     }
                 }
@@ -3197,6 +3226,95 @@ fn clear_retained_gddr5x_baseline(pci: *mut core::ffi::c_void) {
             return;
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RetainedGm200ClockTable {
+    lock: core::sync::atomic::AtomicBool,
+    slots: core::cell::UnsafeCell<
+        [(u64, Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks>); 8],
+    >,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe impl Sync for RetainedGm200ClockTable {}
+
+#[cfg(not(nv_rs_edu_guest))]
+static RETAINED_GM200_CLOCKS: RetainedGm200ClockTable = RetainedGm200ClockTable {
+    lock: core::sync::atomic::AtomicBool::new(false),
+    slots: core::cell::UnsafeCell::new([(0, None); 8]),
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+fn with_retained_gm200_clocks<R>(
+    f: impl FnOnce(&mut [(u64, Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks>); 8]) -> R,
+) -> R {
+    use core::sync::atomic::Ordering;
+    while RETAINED_GM200_CLOCKS
+        .lock
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let out = unsafe { f(&mut *RETAINED_GM200_CLOCKS.slots.get()) };
+    RETAINED_GM200_CLOCKS.lock.store(false, Ordering::Release);
+    out
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retain_gm200_clocks(
+    pci: *mut core::ffi::c_void,
+    snap: nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks,
+) {
+    let key = gddr5x_pci_key(pci);
+    with_retained_gm200_clocks(|slots| {
+        for (k, _) in slots.iter() {
+            if *k == key {
+                // Preserve the original pre-boost baseline if already retained.
+                return;
+            }
+        }
+        for (k, v) in slots.iter_mut() {
+            if *k == 0 {
+                *k = key;
+                *v = Some(snap);
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn load_retained_gm200_clocks(
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks> {
+    let key = gddr5x_pci_key(pci);
+    with_retained_gm200_clocks(|slots| {
+        for (k, v) in slots.iter() {
+            if *k == key {
+                return *v;
+            }
+        }
+        None
+    })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn clear_retained_gm200_clocks(pci: *mut core::ffi::c_void) {
+    let key = gddr5x_pci_key(pci);
+    with_retained_gm200_clocks(|slots| {
+        for (k, v) in slots.iter_mut() {
+            if *k == key {
+                *k = 0;
+                *v = None;
+                return;
+            }
+        }
+    });
 }
 
 enum Gddr5xApplyOutcome {

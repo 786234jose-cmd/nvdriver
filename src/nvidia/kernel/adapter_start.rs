@@ -2962,6 +2962,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         restore_err = Some(err);
                     }
                 }
+                // Refresh stored clock telemetry after releasing the register guard so passive
+                // readers see the restored (or fallback-routed) clock rather than the pre-restore
+                // boosted sample.
+                crate::rmapi_node::update_live_telemetry(
+                    pci,
+                    sample_gm200_mclk_override(lease),
+                    None,
+                    None,
+                    None,
+                );
             }
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {

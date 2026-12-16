@@ -7186,12 +7186,23 @@ unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64, u64, u64, bool)> {
+unsafe fn modeset_vram_window(
+    node: &mut Node,
+    gpu_id: u32,
+) -> Option<(u64, u64, u64, u64, bool, nv_rs_core::rmapi::memory::PteArch)> {
     let (bar1_phys_base, bar1_mapped) = unsafe { modeset_bar1_window(node, gpu_id)? };
-    let is_turing_plus = node
-        .gpus
-        .facts_mut(gpu_id)
-        .is_some_and(|f| ((f.boot0 >> 20) & 0x1ff) >= 0x160);
+    let (is_turing_plus, pte_arch) = node.gpus.facts_mut(gpu_id).map_or(
+        (
+            false,
+            nv_rs_core::rmapi::memory::PteArch::from_turing_plus(false),
+        ),
+        |f| {
+            (
+                ((f.boot0 >> 20) & 0x1ff) >= 0x160,
+                nv_rs_core::rmapi::memory::PteArch::from_arch(f.arch()[0], f.is_gv100()),
+            )
+        },
+    );
     if let Some(g) = crate::ga10x::get(gpu_id) {
         return Some((
             g.mem.client_base,
@@ -7199,6 +7210,7 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
             bar1_phys_base,
             bar1_mapped,
             is_turing_plus,
+            pte_arch,
         ));
     }
     let video = node.gpus.facts_mut(gpu_id)?.video?;
@@ -7208,6 +7220,7 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
         bar1_phys_base,
         bar1_mapped,
         is_turing_plus,
+        pte_arch,
     ))
 }
 
@@ -7259,7 +7272,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
         let Some(node) = live_rmapi_node_mut() else {
             return -19; // -ENODEV
         };
-        let Some((heap_base, client_last, bar1_phys_base, bar1_mapped, is_turing_plus)) =
+        let Some((heap_base, client_last, bar1_phys_base, bar1_mapped, is_turing_plus, pte_arch)) =
             modeset_vram_window(node, gpu_id)
         else {
             return -19; // -ENODEV
@@ -7325,13 +7338,13 @@ pub(crate) unsafe fn modeset_vram_alloc(
         };
         let granted = {
             let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            match gpu::grant_client_video(
+            match gpu::grant_client_video_for_pte_arch(
                 &mut node.classes.memory,
                 engine,
                 gpu_id,
                 block,
                 &region,
-                is_turing_plus,
+                pte_arch,
             ) {
                 Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video)) => video,
                 Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => {

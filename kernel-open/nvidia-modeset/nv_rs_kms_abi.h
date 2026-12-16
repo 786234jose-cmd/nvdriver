@@ -314,6 +314,7 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	u32 (*take_indirect_detached_heads)(struct nv_rs_kms_device *dev);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,

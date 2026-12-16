@@ -604,31 +604,31 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
             // preserve VBIOS SOR0 sequencer microcode & VPLL/SOR pad config, pulse
             // NV_PMC_ENABLE.PDISP (bit 30), restore sequencer/pad registers, and re-verify
             // all EVO channels are quiesced before touching Display Instance Memory.
-            let Ok(saved_vpll_cfg2) = rd32_checked(pci, 0x61414c) else {
+            let Ok(saved_vpll_cfg2) = rd32_valid(pci, 0x61414c) else {
                 return;
             };
-            let Ok(saved_seq_ctl) = rd32_checked(pci, 0x61c030) else {
+            let Ok(saved_seq_ctl) = rd32_valid(pci, 0x61c030) else {
                 return;
             };
-            let Ok(saved_pll0) = rd32_checked(pci, REG_PDISP_SOR0_PLL0) else {
+            let Ok(saved_pll0) = rd32_valid(pci, REG_PDISP_SOR0_PLL0) else {
                 return;
             };
-            let Ok(saved_pll1) = rd32_checked(pci, REG_PDISP_SOR0_PLL1) else {
+            let Ok(saved_pll1) = rd32_valid(pci, REG_PDISP_SOR0_PLL1) else {
                 return;
             };
-            let Ok(saved_pll2) = rd32_checked(pci, REG_PDISP_SOR0_PLL2) else {
+            let Ok(saved_pll2) = rd32_valid(pci, REG_PDISP_SOR0_PLL2) else {
                 return;
             };
-            let Ok(saved_pll3) = rd32_checked(pci, REG_PDISP_SOR0_PLL3) else {
+            let Ok(saved_pll3) = rd32_valid(pci, REG_PDISP_SOR0_PLL3) else {
                 return;
             };
-            let Ok(saved_lane_seq) = rd32_checked(pci, REG_PDISP_SOR0_LANE_SEQ_CTL) else {
+            let Ok(saved_lane_seq) = rd32_valid(pci, REG_PDISP_SOR0_LANE_SEQ_CTL) else {
                 return;
             };
             let mut seq_inst = [0u32; 16];
             let mut k = 0usize;
             while k < 16 {
-                let Ok(word) = rd32_checked(pci, 0x61c040 + (k as u32) * 4) else {
+                let Ok(word) = rd32_valid(pci, 0x61c040 + (k as u32) * 4) else {
                     return;
                 };
                 seq_inst[k] = word;

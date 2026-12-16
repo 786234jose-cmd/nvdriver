@@ -877,6 +877,7 @@ struct nv_rs_kms_head_state {
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
+	bool hw_disable_pending;         /* DRM requested disable and EVO detach failed */
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
 	u32  hw_pending_cleanup_dpy_mask;/* Attempted displays needing DSC teardown retry */
 	bool hw_dsc_enabled;
@@ -973,6 +974,7 @@ struct nv_rs_kms_device {
 	struct list_head retained_mem_list;
 	struct nv_rs_modeset_dma_buf notify_pb;
 	struct list_head pending_free_mem_list;
+	u32 indirect_detached_head_mask;
 	u64 detach_clear_gen;
 	u64 bar1_revoke_epoch;
 	struct ida fb_slot_ida;
@@ -7130,12 +7132,15 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		if (hs->hw_active || hs->hw_detach_pending) {
 			if (!kms_hw_detach_head_core(dev, head)) {
 				hs->hw_detach_pending = true;
+				hs->hw_disable_pending = true;
 				return -EBUSY;
 			}
 		}
 		hs->hw_active = false;
 		mutex_lock(&nv_rs_kms_lock);
 		hs->hw_detach_pending = false;
+		hs->hw_disable_pending = false;
+		dev->indirect_detached_head_mask &= ~BIT(head);
 		mutex_unlock(&nv_rs_kms_lock);
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = 0;
@@ -7145,6 +7150,12 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 		return 0;
 	}
+
+	/* DRM wants this head enabled; clear any stale pending-disable flag. */
+	mutex_lock(&nv_rs_kms_lock);
+	hs->hw_disable_pending = false;
+	dev->indirect_detached_head_mask &= ~BIT(head);
+	mutex_unlock(&nv_rs_kms_lock);
 
 	needs_modeset = !hs->hw_active ||
 			hs->hw_detach_pending ||
@@ -7170,22 +7181,26 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	}
 
 	/* Before enabling or updating this head (including a connector move from
-	 * another head whose disable previously failed), retire any other head's
-	 * unconfirmed detach so SOR handoff and device-wide ContextDMA frees are
-	 * never left blocked behind a stale hw_detach_pending flag. */
+	 * another head whose DRM disable previously failed), retire any other head's
+	 * unconfirmed DRM disable so SOR handoff and device-wide ContextDMA frees
+	 * are never left blocked behind a stale hw_detach_pending flag. Independently
+	 * enabled heads whose flip/enable failed do not have hw_disable_pending set
+	 * and are left intact for their own recovery. */
 	for (oh = 0; oh < NV_RS_KMS_MAX_HEADS; oh++) {
 		struct nv_rs_kms_head_state *ohs;
 
 		if (oh == head)
 			continue;
 		ohs = &dev->heads[oh];
-		if (!ohs->hw_detach_pending)
+		if (!ohs->hw_detach_pending || !ohs->hw_disable_pending)
 			continue;
 		if (!kms_hw_detach_head_core(dev, oh))
 			return -EBUSY;
 		ohs->hw_active = false;
 		mutex_lock(&nv_rs_kms_lock);
 		ohs->hw_detach_pending = false;
+		ohs->hw_disable_pending = false;
+		dev->indirect_detached_head_mask |= BIT(oh);
 		mutex_unlock(&nv_rs_kms_lock);
 		ohs->hw_disable_cleanup_pending = false;
 		ohs->hw_dpy_id = 0;
@@ -8756,6 +8771,19 @@ static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
 	nv_rs_gpu_nice_set_drm_master(gpu_id, pid, start_time);
 }
 
+static u32 kms_take_indirect_detached_heads(struct nv_rs_kms_device *dev)
+{
+	u32 mask;
+
+	if (!dev)
+		return 0U;
+	mutex_lock(&nv_rs_kms_lock);
+	mask = dev->indirect_detached_head_mask;
+	dev->indirect_detached_head_mask = 0U;
+	mutex_unlock(&nv_rs_kms_lock);
+	return mask;
+}
+
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size)
 {
@@ -8801,6 +8829,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
 	out_ops->prepare_scanout         = kms_prepare_scanout;
 	out_ops->set_drm_master          = kms_set_drm_master;
+	out_ops->take_indirect_detached_heads = kms_take_indirect_detached_heads;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);

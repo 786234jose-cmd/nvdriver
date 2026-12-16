@@ -69,7 +69,41 @@ struct TableCase {
     used: &'static [u64],
 }
 
+struct TargetCase {
+    /// Index into TABLE_CASES: the entry table the case starts from.
+    table: usize,
+    mem_type: u32,
+    features: u64,
+    flags: u32,
+    timing_filled: u8,
+    fb_8cf1: u8,
+    boot_strap: u32,
+    /// Target +0x194.
+    requested: u32,
+    gpu_mask: u64,
+    strap_masks: [u64; 4],
+    limits: [u32; 4],
+    khz: u32,
+    record: u8,
+    /// Entry slots fb +0x89a0 / +0x89a8 point at before the calls.
+    last: [u32; 2],
+    seed: u32,
+    first: u32,
+    second: u32,
+    /// fb +0x89a0 / +0x89a8 after, as byte offsets into the block (0xffffffff: null).
+    last_after: [u32; 2],
+    target: &'static str,
+}
+
 include!("vbios_memclk_vectors.rs");
+
+/// Must match `reg_value()` in tools/generate_vbios_memclk_oracle.py.
+fn reg_value(seed: u32, addr: u32) -> u32 {
+    let mut x = addr.wrapping_mul(0x9e37_79b1) ^ seed;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85eb_ca6b);
+    x ^ (x >> 13)
+}
 
 /// Must match `fnv64()` in tools/generate_vbios_memclk_oracle.py.
 fn fnv64(data: &[u8]) -> u64 {
@@ -127,7 +161,7 @@ fn entry_fill_matches_the_original_on_every_oracle_case() {
         let mut entry = [0xa5u8; ENTRY_BYTES];
         let result = fill_entry(&image, pointers, c[4], inputs, &mut entry);
         let expected = if case.status == V10 {
-            TIMING_V10_UNPORTED.0
+            UNPORTED.0
         } else {
             case.status
         };
@@ -196,7 +230,7 @@ fn timing_fill_matches_the_original_on_every_oracle_case() {
         entry[0xc0] = 2;
         let result = run_timing(spec, &mut entry);
         let expected = if case.status == V10 {
-            TIMING_V10_UNPORTED.0
+            UNPORTED.0
         } else {
             case.status
         };
@@ -324,45 +358,51 @@ fn every_entry_outcome_is_covered() {
     }
 }
 
+/// The entry block and state `build_entries` produces for a table case.
+fn build_case(case: &TableCase) -> (Vec<u8>, MemclkState) {
+    let image = lcg_image(case.size, case.seed, case.patches);
+    let pointers = TablePointers {
+        memclk: case.memclk_ptr,
+        timing: 0x500,
+        limit: 0xffff,
+        shift: 0,
+    };
+    let inputs = |strap_arg: u32| EntryInputs {
+        strap_arg: strap_arg as u8,
+        strap: case
+            .map
+            .get(strap_arg as usize)
+            .copied()
+            .unwrap_or(u32::MAX),
+        vbios_2c9: case.flags & 1 != 0,
+        vbios_2d7: false,
+        timing: TimingInputs {
+            type_2: case.types.get(strap_arg as usize) == Some(&2),
+            extended: case.flags & 8 != 0,
+        },
+    };
+    let mut block = std::vec![0u8; case.straps.max(1) as usize * STRAP_BLOCK_BYTES];
+    let mut state = MemclkState {
+        features: case.features,
+        ..MemclkState::default()
+    };
+    build_entries(
+        &image,
+        pointers,
+        case.straps,
+        &inputs,
+        &mut block,
+        &mut state,
+    );
+    (block, state)
+}
+
 #[test]
 fn table_build_matches_the_original_on_every_oracle_case() {
     assert!(TABLE_CASES.len() >= 30);
     for (n, case) in TABLE_CASES.iter().enumerate() {
         assert_eq!(case.status, 0, "case {n}: the original always returns 0");
-        let image = lcg_image(case.size, case.seed, case.patches);
-        let pointers = TablePointers {
-            memclk: case.memclk_ptr,
-            timing: 0x500,
-            limit: 0xffff,
-            shift: 0,
-        };
-        let inputs = |strap_arg: u32| EntryInputs {
-            strap_arg: strap_arg as u8,
-            strap: case
-                .map
-                .get(strap_arg as usize)
-                .copied()
-                .unwrap_or(u32::MAX),
-            vbios_2c9: case.flags & 1 != 0,
-            vbios_2d7: false,
-            timing: TimingInputs {
-                type_2: case.types.get(strap_arg as usize) == Some(&2),
-                extended: case.flags & 8 != 0,
-            },
-        };
-        let mut block = std::vec![0u8; case.straps.max(1) as usize * STRAP_BLOCK_BYTES];
-        let mut state = MemclkState {
-            features: case.features,
-            ..MemclkState::default()
-        };
-        build_entries(
-            &image,
-            pointers,
-            case.straps,
-            &inputs,
-            &mut block,
-            &mut state,
-        );
+        let (block, state) = build_case(case);
         let got = (
             state.header_word8,
             state.features,
@@ -377,5 +417,69 @@ fn table_build_matches_the_original_on_every_oracle_case() {
             .collect();
         assert_eq!(used, case.used, "case {n} used entries");
         assert_eq!(fnv64(&block), case.hash, "case {n} whole block");
+    }
+}
+
+#[test]
+fn target_matches_the_original_on_every_oracle_case() {
+    assert!(TARGET_CASES.len() >= 150);
+    for (n, case) in TARGET_CASES.iter().enumerate() {
+        let (block, built) = build_case(&TABLE_CASES[case.table]);
+        let strap_fbpa_mask =
+            |strap: u32| case.strap_masks.get(strap as usize).copied().unwrap_or(0);
+        let strap_mhz_limit = |strap: u32| case.limits.get(strap as usize).map_or(0, |&l| l as u16);
+        let fb = TargetInputs {
+            mem_type: case.mem_type,
+            features: case.features,
+            flags: case.flags,
+            count: built.count,
+            timing_filled: case.timing_filled != 0,
+            fb_8cf1: case.fb_8cf1 != 0,
+            straps: TABLE_CASES[case.table].straps,
+            boot_strap: case.boot_strap,
+            gpu_fbpa_mask: case.gpu_mask,
+            strap_fbpa_mask: &strap_fbpa_mask,
+            strap_mhz_limit: &strap_mhz_limit,
+        };
+        let mut regs = |addr: u32| reg_value(case.seed, addr);
+        let slot = |k: u32| Some(k as usize * ENTRY_BYTES);
+        let mut last = LastEntries {
+            boot: slot(case.last[0]),
+            other: slot(case.last[1]),
+        };
+        let mut target = [0u8; TARGET_BYTES];
+        crate::le::idx::put_u32(&mut target, 0x194, case.requested);
+        let first = target_entry(
+            &block,
+            &fb,
+            &mut regs,
+            &mut last,
+            case.khz,
+            case.record != 0,
+            &mut target,
+        );
+        assert_eq!(status(&first), case.first, "case {n} _nv044293rm");
+        let second = if first.is_ok() {
+            status(&target_mode_registers(
+                &block,
+                &fb,
+                &mut regs,
+                &last,
+                &mut target,
+            ))
+        } else {
+            NOT_RUN
+        };
+        assert_eq!(second, case.second, "case {n} _nv044286rm");
+        let after = [last.boot, last.other].map(|at| at.map_or(u32::MAX, |at| at as u32));
+        assert_eq!(after, case.last_after, "case {n} last entries");
+        let want = unhex(case.target);
+        for (at, (&got, &want)) in target.iter().zip(want.iter()).enumerate() {
+            assert_eq!(
+                got, want,
+                "case {n} target byte {at:#x} (type {:#x})",
+                case.mem_type
+            );
+        }
     }
 }

@@ -16,7 +16,15 @@
     "_nv060165rm",
     "_nv045883rm",
     "_nv000182rm",
-    "_nv045475rm"
+    "_nv045475rm",
+    "_nv044293rm",
+    "_nv044286rm",
+    "_nv045096rm",
+    "_nv045575rm",
+    "_nv045583rm",
+    "_nv044291rm",
+    "_nv045566rm",
+    "_nv044288rm"
   ],
   "scripted": [
     "_nv049086rm",
@@ -28,5 +36,6 @@
   "cases": 86,
   "timing_cases": 40,
   "entry_cases": 209,
-  "table_cases": 34
+  "table_cases": 34,
+  "target_cases": 160
 }

@@ -30,6 +30,12 @@
 //! - `_nv045883rm` ([`build_entries`]): every entry for every strap, sorted by frequency, and the
 //!   feature mask, with the strap mapping (`_nv000237rm`) supplied by the caller.
 //!
+//! - `_nv045096rm` ([`entry_for_khz`]): the entry used for a frequency.
+//! - GM200's switch target: framebuffer HAL slot 0x5d8 `_nv044293rm` ([`target_entry`], with
+//!   slot 0x5e0 `_nv044291rm`) and slot 0x5f0 `_nv044286rm` ([`target_mode_registers`], with
+//!   slots 0x5e8 `_nv045566rm` and 0x638 `_nv044288rm`); FB register reads go through the
+//!   caller, per-FBPA ones as `_nv045575rm` picks the FBPA.
+//!
 //! Image reads go through [`rom_bit::bios_read`](super::rom_bit::bios_read) (`_nv000068rm`). Not reproduced: `_nv060179rm`'s
 //! refusal (0x6d) while the VBIOS object's +0x50 flag is set, a state the caller owns.
 
@@ -44,9 +50,10 @@ pub const ENTRY_WORDS: usize = 9;
 pub const STRAP_WORDS: usize = 26;
 
 const NOT_SUPPORTED: NvStatus = NvStatus(0x56);
-/// This module's own status for a version 0x10 timing table, whose reader (`_nv013083rm`) is not
-/// reproduced. Not 0x56: `_nv045883rm` gives up on the whole table on 0x56 from an entry.
-pub const TIMING_V10_UNPORTED: NvStatus = NvStatus(0x40);
+/// This module's own status for a path whose original is not reproduced: a version 0x10 timing
+/// table (`_nv013083rm`), the memory type 0xc timing step (`_nv044279rm`). Not 0x56:
+/// `_nv045883rm` gives up on the whole table on 0x56 from an entry.
+pub const UNPORTED: NvStatus = NvStatus(0x40);
 const GENERIC: NvStatus = NvStatus(0xffff);
 
 /// `_nv060038rm`: the table's offset in the image from the BIT pointer. A pointer past `limit`
@@ -279,14 +286,14 @@ pub fn timing_table_offset(pointer: u32, limit: u32, shift: u32) -> Result<u32, 
 
 /// The header of the timing table at `offset` (`_nv000298rm` up to its entry read). Version 0x20
 /// is read; version 0x10 goes to stock's `_nv013083rm`, which this module does not reproduce, and
-/// is refused here with [`TIMING_V10_UNPORTED`]. Other versions, and a version 0x20 header
+/// is refused here with [`UNPORTED`]. Other versions, and a version 0x20 header
 /// shorter than 6 bytes, are refused with 0xffff as the original does.
 pub fn read_timing_header(image: &[u8], offset: u32) -> Result<TimingHeader, NvStatus> {
     let mut fields = [0u32; 6];
     bios_read(b"2b", image, offset, &mut fields)?;
     match fields[0] {
         0x20 => {}
-        0x10 => return Err(TIMING_V10_UNPORTED),
+        0x10 => return Err(UNPORTED),
         _ => return Err(GENERIC),
     }
     if fields[1] < 6 {
@@ -424,14 +431,14 @@ pub fn fill_timing(
 }
 
 /// Word access to an entry: word `i` is at byte `4 * i`, as the original indexes it.
-struct Words<'a>(&'a mut [u8; ENTRY_BYTES]);
+struct Words<'a, const N: usize = ENTRY_BYTES>(&'a mut [u8; N]);
 
-impl Words<'_> {
+impl<const N: usize> Words<'_, N> {
     fn get(&self, i: usize) -> u32 {
         crate::le::idx::u32(self.0, 4 * i)
     }
     fn set(&mut self, i: usize, value: u32) {
-        put_u32(self.0, 4 * i, value);
+        crate::le::idx::put_u32(self.0, 4 * i, value);
     }
     fn or_if(&mut self, i: usize, test: bool, mask: u32) {
         if test {
@@ -1034,6 +1041,661 @@ fn entry_features(block: &[u8], at: usize, first: usize) -> u64 {
     put(w2 & 0x0100_0000 != 0, 0x800_0000_0000_0000);
     put(u32(e, 0x60) != 0, 0x1000_0000_0000_0000);
     m
+}
+
+/// Bytes of the switch target the GM200 target builders fill (`_nv044293rm` / `_nv044286rm`
+/// write up to +0x1a4; the caller's structure is larger).
+pub const TARGET_BYTES: usize = 0x1a8;
+
+/// Memory types (fb +0x4384) in stock's set 0x51c100: GDDR5 (8), 0xe, 0xf, 0x10, 0x14, 0x16.
+fn in_set_51c100(mem_type: u32) -> bool {
+    mem_type < 0x17 && (0x51_c100u32 >> mem_type) & 1 != 0
+}
+
+/// `pdep`: the low bits of `bits` placed, in order, at the set bits of `mask`.
+fn deposit(mut bits: u32, mask: u32) -> u32 {
+    let mut out = 0;
+    let mut rest = mask;
+    while rest != 0 {
+        let low = rest.isolate_lowest_one();
+        if bits & 1 != 0 {
+            out |= low;
+        }
+        bits >>= 1;
+        rest &= !low;
+    }
+    out
+}
+
+/// What the GM200 target builders read from the framebuffer and GPU objects.
+pub struct TargetInputs<'a> {
+    /// fb +0x4384.
+    pub mem_type: u32,
+    /// fb +0x4388.
+    pub features: u64,
+    /// fb +0x4390.
+    pub flags: u32,
+    /// fb +0x4394.
+    pub count: u32,
+    /// fb +0x8cd2.
+    pub timing_filled: bool,
+    /// fb +0x8cf1.
+    pub fb_8cf1: bool,
+    /// fb +0x8a80.
+    pub straps: u32,
+    /// fb +0x8a84: the strap the board booted with.
+    pub boot_strap: u32,
+    /// The GPU object's FBPA mask (its +0x3a0 method).
+    pub gpu_fbpa_mask: u64,
+    /// Per strap: the FBPA mask (first word of the strap's 0x28-byte record at fb +0x8a78).
+    pub strap_fbpa_mask: &'a dyn Fn(u32) -> u64,
+    /// Per strap: u16 at fb +0x89cc + strap * 0x24, in MHz (`_nv044291rm`).
+    pub strap_mhz_limit: &'a dyn Fn(u32) -> u16,
+}
+
+/// fb +0x89a0 / +0x89a8: the entry last chosen for the boot strap and for any other strap, as a
+/// byte offset into the entry block. `_nv044286rm` reads the one for the target's strap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LastEntries {
+    pub boot: Option<usize>,
+    pub other: Option<usize>,
+}
+
+/// `_nv045096rm`: the byte offset, in `block`, of the entry stock uses for `khz` on `strap`: the
+/// first of the `count` used entries whose frequency is above `khz - 1000` (u32 arithmetic), else
+/// the last one. `None` when no entry is used.
+pub fn entry_for_khz(block: &[u8], count: u32, strap: u32, khz: u32) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let first = strap as usize * ENTRIES_PER_STRAP;
+    let mut at = 0;
+    for slot in first..first + count as usize {
+        at = slot * ENTRY_BYTES;
+        if khz.wrapping_sub(1000) < crate::le::idx::u32(block, at) {
+            break;
+        }
+    }
+    Some(at)
+}
+
+/// A register read: `regs(address)`.
+type Regs<'r> = &'r mut dyn FnMut(u32) -> u32;
+
+/// `_nv045575rm`: register `offset` of the first FBPA both the GPU and `strap` have (0..16),
+/// 0 when there is none.
+fn fbpa_read(fb: &TargetInputs<'_>, regs: Regs<'_>, offset: u32, strap: u32) -> u32 {
+    let mask = fb.gpu_fbpa_mask & (fb.strap_fbpa_mask)(strap);
+    match (0..16u32).find(|i| mask >> i & 1 != 0) {
+        Some(i) => regs((i + 0x110) * 0x1000 + (offset & 0xfff)),
+        None => 0,
+    }
+}
+
+/// A broadcast FB register (`_nv045583rm` mode 0).
+fn fb_read(regs: Regs<'_>, offset: u32) -> u32 {
+    regs(0x10_f000 + (offset & 0xfff))
+}
+
+/// `_nv044293rm`, GM200's framebuffer HAL slot 0x5d8: the target's fields for `khz` from the entry
+/// table and the current FB registers. The target's strap is read from +0x194. `record`
+/// (the original's last argument == 1) keeps the chosen entry in `last`.
+pub fn target_entry(
+    block: &[u8],
+    fb: &TargetInputs<'_>,
+    regs: Regs<'_>,
+    last: &mut LastEntries,
+    khz: u32,
+    record: bool,
+    target: &mut [u8; TARGET_BYTES],
+) -> Result<(), NvStatus> {
+    let mut t = Words(target);
+    let wide = khz > 500_000 && in_set_51c100(fb.mem_type);
+    let requested = t.get(0x194 / 4);
+    let strap = if fb.straps == 1 || fb.straps <= requested {
+        if record {
+            last.boot = None;
+        }
+        fb.boot_strap
+    } else {
+        if record {
+            if requested == fb.boot_strap {
+                last.boot = None;
+            } else {
+                last.other = None;
+            }
+        }
+        requested
+    };
+    t.set(0x68 / 4, fb.features as u32);
+    t.set(0x6c / 4, (fb.features >> 32) as u32);
+    t.set(0x70 / 4, fb.flags);
+    t.set(0x34 / 4, fbpa_read(fb, regs, 0x300, strap));
+    let v = if in_set_51c100(fb.mem_type) {
+        fbpa_read(fb, regs, 0x330, strap)
+    } else {
+        fb_read(regs, 0x304)
+    };
+    t.set(0x38 / 4, v);
+    let at = entry_for_khz(block, fb.count, strap, khz).ok_or(NvStatus(0x4a))?;
+    let e = &block[at..at + ENTRY_BYTES];
+    let ew = |o: usize| crate::le::idx::u32(e, o);
+    t.set(0x74 / 4, ew(4));
+    t.set(0x78 / 4, ew(8));
+    if fb.mem_type == 0x10 && ew(8) & 0x2_0000 != 0 {
+        return Err(NvStatus(0x29));
+    }
+    for (to, from) in [
+        (0x88, 0x36),
+        (0x8c, 0x37),
+        (0x90, 0x38),
+        (0x94, 0x39),
+        (0x98, 0x3a),
+    ] {
+        t.set(to / 4, u32::from(e[from]));
+    }
+    t.set(0xb8 / 4, u32::from(e[0x5c]));
+    t.set(0xbc / 4, ew(0x60));
+    let f = fb.features;
+    if f & 0x4000_0000 != 0 {
+        t.set(0xc0 / 4, u32::from(e[0x3c]));
+    }
+    if f & 0x10_0000 != 0 {
+        t.set(0xc4 / 4, u32::from(e[0x3d]));
+    }
+    if f >> 54 & 1 != 0 {
+        t.set(0xa0 / 4, u32::from(e[0x3f]));
+    }
+    t.set(0xa4 / 4, ew(0x48));
+    t.set(0xa8 / 4, ew(0x4c));
+    t.set(0xb4 / 4, ew(0x44));
+    if fb.fb_8cf1 {
+        t.set(0xac / 4, u32::from(e[0x50]));
+    }
+    t.set(0xb0 / 4, ew(0x58));
+    if record {
+        if fb.boot_strap == strap {
+            last.boot = Some(at);
+        } else {
+            last.other = Some(at);
+        }
+    }
+    if f == 0 {
+        return Ok(());
+    }
+    if f & 0x800 != 0 {
+        let v = fbpa_read(fb, regs, 0x300, strap);
+        let m = fb.mem_type;
+        let field = match m {
+            7 | 0xc => u32::from(v & 3 == 0) + 2,
+            6 | 8 | 0xe..=0x10 => 3,
+            0xb => {
+                if fb.flags & 8 != 0 {
+                    // Read and discarded by the original.
+                    fb_read(regs, 0x320);
+                    v & 7
+                } else {
+                    v & 3
+                }
+            }
+            // 2, 3, 10, and (logged) every other type.
+            _ => v & 7,
+        };
+        t.set(0x24 / 4, field);
+        t.set(0x28 / 4, u32::from(e[0x12]));
+        t.set(0x2c / 4, u32::from(e[0x10]));
+    }
+    t.byte(0x168, u32::from(e[0x1e]));
+    t.byte(0x169, u32::from(e[0x1f]));
+    for (to, from) in [
+        (0x16c, 0x20),
+        (0x114, 0x24),
+        (0x118, 0x25),
+        (0x11c, 0x21),
+        (0x144, 0xac),
+        (0x148, 0xad),
+        (0x14c, 0xae),
+    ] {
+        t.set(to / 4, u32::from(e[from]));
+    }
+    let mut v = fb_read(regs, 0x224);
+    if fb.mem_type == 7 || fb.mem_type == 0xc {
+        v = v & 0xffe0_ffff | u32::from(e[0x21] & 0x1f) << 16;
+    }
+    t.set(0xcc / 4, v);
+    if !fb.timing_filled {
+        timing_from_registers(fb, regs, e, strap, wide, &mut t);
+    } else {
+        t.set(0xd4 / 4, ew(0x64));
+        t.set(0xd8 / 4, ew(0x68));
+        t.set(0xdc / 4, ew(0x6c));
+        t.set(0xe0 / 4, ew(0x70));
+        if wide {
+            // `_nv044291rm`, GM200's framebuffer HAL slot 0x5e0.
+            let limit = u32::from((fb.strap_mhz_limit)(strap)).wrapping_mul(1000);
+            if limit != 0 && khz <= limit {
+                t.set(0xe0 / 4, t.get(0xe0 / 4) & 0x00ff_ffff);
+            }
+        }
+        if fb.mem_type == 0xc {
+            return Err(UNPORTED);
+        }
+        for k in 0..7 {
+            t.set(0xe4 / 4 + k, ew(0x74 + 4 * k));
+        }
+        t.set(0x30 / 4, u32::from(e[0x22]));
+        t.set(0x154 / 4, u32::from(e[0x15]));
+        for k in 0..8 {
+            t.set(0x120 / 4 + k, u32::from(e[0x26 + k]));
+        }
+    }
+    t.set(0x100 / 4, fb_read(regs, 0x250));
+    Ok(())
+}
+
+/// `_nv044293rm`'s fields from the FB registers when no timing table entry was filled.
+fn timing_from_registers(
+    fb: &TargetInputs<'_>,
+    regs: Regs<'_>,
+    e: &[u8],
+    strap: u32,
+    wide: bool,
+    t: &mut Words<'_, TARGET_BYTES>,
+) {
+    let b = |o: usize| u32::from(e[o]);
+    t.set(0x154 / 4, b(0x15));
+    let v = fb_read(regs, 0x290);
+    t.set(0xd0 / 4, v);
+    t.set(
+        0xd4 / 4,
+        b(0x14) << 8 | b(0x13) | v & 0x8000_0000 | (b(0x15) & 0x7f) << 17 | (b(0x16) & 0x7f) << 24,
+    );
+    if (v >> 8) & 0x1ff < b(0x14) {
+        t.set(0xd0 / 4, v & 0xfffe_00ff | b(0x14) << 8);
+    }
+    let v = fbpa_read(fb, regs, 0x294, strap);
+    let mut x = b(0x12);
+    if !in_set_51c100(fb.mem_type) && fb.features & 1 != 0 && t.get(0x74 / 4) & 1 == 0 {
+        x += 0x7f;
+    }
+    let mut u = v & 0xffff_ff80 | x & 0x7f;
+    if fb.features & 0x1000_0000 == 0 {
+        t.set(0x30 / 4, (v >> 7) & 0x7f);
+    } else {
+        t.set(0x30 / 4, b(0x22));
+        u = v & 0xffff_c000 | x & 0x7f | (b(0x22) & 0x7f) << 7;
+    }
+    t.set(
+        0xd8 / 4,
+        u & 0xfc00_3fff | (b(0x17) & 0x3f) << 14 | (b(0x18) & 0x3f) << 20,
+    );
+    let v = fb_read(regs, 0x298);
+    let mut v = (u32::from(!wide) | v & 0xffff_fff0) & 0xffff_ff0f;
+    if !wide {
+        v |= 0x10;
+    }
+    t.set(
+        0xdc / 4,
+        v & 0xff80_801f | (b(0x11) & 0x7f) << 8 | (b(0x10) & 0x7f) << 16,
+    );
+    let v = fb_read(regs, 0x29c);
+    t.set(
+        0xe0 / 4,
+        (b(0x24) & 0xf) << 5 | b(0x1a) & 0x1f | v & 0xfffe_0000 | b(0x23) << 9,
+    );
+    let v = fb_read(regs, 0x2a0);
+    t.set(0xe4 / 4, (b(0x19) & 0x3f) << 15 | v & 0xffe0_7fff);
+    t.set(0xe8 / 4, fb_read(regs, 0x2a4));
+    t.set(0xec / 4, fb_read(regs, 0x2a8));
+}
+
+/// `_nv044286rm`, GM200's framebuffer HAL slot 0x5f0: the DRAM mode register values of the
+/// target (+0x34..+0x60), after [`target_entry`]. Reads the entry `last` holds for the target's
+/// strap where the features need it; the original dereferences a null entry there, refused here
+/// with 0x3d.
+pub fn target_mode_registers(
+    block: &[u8],
+    fb: &TargetInputs<'_>,
+    regs: Regs<'_>,
+    last: &LastEntries,
+    target: &mut [u8; TARGET_BYTES],
+) -> Result<(), NvStatus> {
+    let mut t = Words(target);
+    let strap = t.get(0x194 / 4);
+    let chosen = if strap == fb.boot_strap {
+        last.boot
+    } else {
+        last.other
+    };
+    let entry = |o: usize| -> Result<u32, NvStatus> {
+        chosen
+            .map(|at| u32::from(block[at + o]))
+            .ok_or(NvStatus(0x3d))
+    };
+    // `_nv045566rm`, GM200's framebuffer HAL slot 0x5e8.
+    let (a, b_reg) = if fb.mem_type.wrapping_sub(0xe) < 2 || fb.mem_type == 8 {
+        (fbpa_read(fb, regs, 0x330, strap), 0x334)
+    } else {
+        (fb_read(regs, 0x304), 0x320)
+    };
+    t.set(0x38 / 4, a | 0x10_0000);
+    t.set(0x50 / 4, fb_read(regs, b_reg) | 0x20_0000);
+    let v = t.get(0x38 / 4);
+    for k in 0..5 {
+        t.set(0x3c / 4 + k, v);
+    }
+    let v = t.get(0x50 / 4);
+    for k in 0..3 {
+        t.set(0x54 / 4 + k, v);
+    }
+    let v = fb_read(regs, 0x200);
+    t.byte(0x84, (v >> 2) & 1);
+    let f = fb.features;
+    if f == 0 {
+        return Ok(());
+    }
+    let m = fb.mem_type;
+    let g = |t: &Words<'_, TARGET_BYTES>, o: usize| t.get(o / 4);
+    // (c, r4, r8, mask, 0x638 argument), as the original keeps them for the steps below.
+    let (c, r4, r8, mask, arg);
+    match m {
+        8 | 0xe..=0x10 => {
+            if f & 0x800 != 0 {
+                let low = g(&t, 0x30) & 7;
+                let cl = g(&t, 0x28).wrapping_sub(5);
+                let wr = g(&t, 0x2c);
+                let mut v = (cl & 0xf) << 3 | low;
+                if m == 0x10 {
+                    v |= if wr < 0x15 {
+                        wr.wrapping_sub(4).wrapping_mul(0x100) & 0xf00
+                    } else {
+                        wr.wrapping_sub(0x14).wrapping_mul(0x80) & 0xf00
+                    };
+                } else {
+                    v |= (wr.wrapping_sub(4) & 0xf) << 8;
+                }
+                t.set(0x34 / 4, v);
+            }
+            (c, r4, r8, mask, arg) = (0x30, 0, 0xc, 3, 0x80);
+        }
+        6 => {
+            if f & 0x800 != 0 {
+                let v = (g(&t, 0x30) & 7) << 9
+                    | g(&t, 0x28).wrapping_mul(8) & 0x78
+                    | g(&t, 0x2c) >> 1 & 7;
+                t.set(0x34 / 4, v);
+            }
+            (c, r4, r8, mask, arg) = (0, 0, 0xc, 3, 0x80);
+        }
+        7 | 0xc => {
+            let r8_value = if m == 0xc {
+                t.set(0x1a4 / 4, fb_read(regs, 0x324));
+                t.set(0x150 / 4, fb_read(regs, 0x340));
+                0x700
+            } else {
+                0x244
+            };
+            r8 = r8_value;
+            (c, r4, mask, arg) = mode_registers_ddr(&mut t, m, f, chosen, block)?;
+        }
+        2 => {
+            if f & 0x800 != 0 {
+                let v = g(&t, 0x34) & 0xffff_ff88 | g(&t, 0x24) & 7 | (g(&t, 0x28) & 7) << 4;
+                t.set(0x34 / 4, v);
+            }
+            (c, r4, r8, mask, arg) = (0, 0, 0, 0x42, 1);
+        }
+        3 => {
+            if f & 0x800 != 0 {
+                let v = g(&t, 0x34) & 0xffff_f188
+                    | g(&t, 0x24) & 7
+                    | (g(&t, 0x28) & 7) << 4
+                    | g(&t, 0x2c).wrapping_sub(1).wrapping_mul(0x200) & 0xe00;
+                t.set(0x34 / 4, v);
+            }
+            (c, r4, r8, mask, arg) = (0, 0, 0x44, 2, 1);
+        }
+        0xb | 10 => {
+            let (cc, rr, scatter) = mode_registers_gddr3(&mut t, m, f, fb.flags);
+            if let Some(bits) = scatter {
+                let u = deposit(bits, 0xb0);
+                t.set(0x48 / 4, g(&t, 0x48) & 0xffff_ff4f | u);
+                t.set(0x4c / 4, g(&t, 0x4c) & 0xffff_ff4f | u);
+            }
+            (c, r4, r8, mask, arg) = (cc, rr, 0xc, 3, 0x40);
+        }
+        _ => return Err(GENERIC),
+    }
+    // `_nv044288rm`, GM200's framebuffer HAL slot 0x638.
+    if f & 1 != 0 {
+        let off = g(&t, 0x74) & 1 != 0;
+        let v4c = g(&t, 0x4c);
+        match m {
+            7 | 0xc => {
+                if !off {
+                    for o in [0x40, 0x44, 0x48] {
+                        t.set(o / 4, g(&t, o) | arg);
+                    }
+                    t.set(0x4c / 4, arg | v4c);
+                } else {
+                    for o in [0x44, 0x48] {
+                        t.set(o / 4, g(&t, o) & !arg);
+                    }
+                    t.set(0x4c / 4, !arg & v4c);
+                }
+            }
+            8 | 0xe..=0x10 => {
+                if off {
+                    t.set(0x4c / 4, arg | v4c);
+                } else {
+                    t.set(0x48 / 4, g(&t, 0x48) & !arg);
+                    t.set(0x4c / 4, !arg & v4c);
+                }
+            }
+            _ => {
+                if off {
+                    t.set(0x4c / 4, !arg & v4c);
+                } else {
+                    t.set(0x48 / 4, g(&t, 0x48) | arg);
+                    t.set(0x4c / 4, arg | v4c);
+                }
+            }
+        }
+    }
+    if f & 0x400 != 0 {
+        let u = deposit(entry(0x1b)?, mask);
+        if m == 2 {
+            t.set(0x48 / 4, g(&t, 0x48) & !mask | u);
+        }
+        t.set(0x4c / 4, u | !mask & g(&t, 0x4c));
+    }
+    if f & 0x80 != 0 {
+        if g(&t, 0x74) & 0x80 == 0 {
+            t.set(0x4c / 4, g(&t, 0x4c) & !r4);
+        } else {
+            t.set(0x48 / 4, g(&t, 0x48) | r4);
+            t.set(0x4c / 4, g(&t, 0x4c) | r4);
+        }
+    }
+    if f & 0x1_0000 != 0 {
+        let x = entry(0x1d)?;
+        let u = deposit(x, c);
+        if in_set_51c100(m) {
+            if x != 3 {
+                for o in [0x3c, 0x40, 0x44, 0x48] {
+                    t.set(o / 4, g(&t, o) & !c | u);
+                }
+            }
+            t.set(0x4c / 4, g(&t, 0x4c) & !c | u);
+        }
+    }
+    if f & 0x8000 == 0 {
+        return Ok(());
+    }
+    let x = entry(0x1c)?;
+    let picked = if r8 == 0 { 0 } else { deposit(x, r8) };
+    t.set(0x60 / 4, picked);
+    if picked != 0 {
+        for o in [0x3c, 0x40, 0x44, 0x48, 0x4c] {
+            t.set(o / 4, g(&t, o) & !r8 | picked);
+        }
+    } else {
+        t.set(0x4c / 4, g(&t, 0x4c) & !r8);
+    }
+    if m == 7 || m == 0xc {
+        for o in [0x3c, 0x40, 0x44, 0x48] {
+            t.set(o / 4, g(&t, o) & !r8);
+        }
+    }
+    if fb.flags & 0x100 != 0 {
+        t.set(0x50 / 4, 0);
+        if picked != 0 {
+            for o in [0x58, 0x54, 0x5c] {
+                t.set(o / 4, g(&t, o) & !c);
+            }
+        } else {
+            t.set(0x54 / 4, 0);
+            t.set(0x58 / 4, 0);
+            t.set(0x5c / 4, g(&t, 0x5c) | c);
+        }
+    }
+    Ok(())
+}
+
+/// `_nv044286rm` for memory types 7 and 0xc: returns (c, r4, mask, 0x638 argument).
+fn mode_registers_ddr(
+    t: &mut Words<'_, TARGET_BYTES>,
+    m: u32,
+    f: u64,
+    chosen: Option<usize>,
+    block: &[u8],
+) -> Result<(u32, u32, u32, u32), NvStatus> {
+    if f & 0x800 == 0 {
+        return Ok((0, 0, 0, 1));
+    }
+    let wr = t.get(0x2c / 4);
+    let odd = u32::from(t.get(0x24 / 4) != 3) * 2;
+    let code = if m == 0xc {
+        match wr {
+            0x15.. => 0xb,
+            0x13..=0x14 => 10,
+            0x11..=0x12 => 9,
+            0xf..=0x10 => 8,
+            0xd..=0xe => 7,
+            0xb..=0xc => 6,
+            _ => u32::from(wr == 10) * 5,
+        }
+    } else {
+        match wr {
+            0x10.. => 0,
+            0xe..=0xf => 7,
+            0xb..=0xd => 6,
+            9..=0xa => 5,
+            _ => wr.wrapping_sub(4),
+        }
+    };
+    let cl = t.get(0x28 / 4);
+    let kept = t.get(0x34 / 4) & 0xffff_f188;
+    t.set(0x34 / 4, kept);
+    if m == 0xc {
+        let (low, high) = match cl.wrapping_sub(9) {
+            d @ 0..8 => ((d * 4) & 4, (d >> 1) << 4),
+            _ => match cl {
+                0x12 => (0, 0x40),
+                0x14 => (4, 0x40),
+                0x16 => (0, 0x50),
+                0x18 => (4, 0x50),
+                _ => (0, 0x60),
+            },
+        };
+        t.set(
+            0x34 / 4,
+            code.wrapping_sub(5).wrapping_mul(0x200) & 0xe00 | odd | low | kept | high,
+        );
+    } else {
+        t.set(
+            0x34 / 4,
+            odd | cl.wrapping_sub(4).wrapping_mul(0x10) & 0x70
+                | kept
+                | cl.wrapping_sub(4) >> 1 & 4
+                | (code & 7) << 9,
+        );
+    }
+    if let Some(at) = chosen {
+        if f >> 28 & 1 != 0 {
+            let b = u32::from(block[at + 0x22]);
+            let u = if m == 0xc {
+                match b.wrapping_sub(9) {
+                    d @ 0..4 => d * 8,
+                    _ => match b {
+                        0xe => 0x20,
+                        0x10 => 0x28,
+                        0x12 => 0x30,
+                        _ => 0x38,
+                    },
+                }
+            } else {
+                deposit(b.wrapping_sub(5), 0x38)
+            };
+            for o in [0x58, 0x5c] {
+                t.set(o / 4, t.get(o / 4) & 0xffff_ffc7 | u);
+            }
+        }
+    }
+    Ok((0, 0, 0, 1))
+}
+
+/// `_nv044286rm` for memory types 0xb and 10: returns (c, r4, the bits to scatter into mask 0xb0
+/// of +0x48/+0x4c when the original does).
+fn mode_registers_gddr3(
+    t: &mut Words<'_, TARGET_BYTES>,
+    m: u32,
+    f: u64,
+    flags: u32,
+) -> (u32, u32, Option<u32>) {
+    let (c, r4) = if m == 0xb { (0x80, 0x200) } else { (0, 0) };
+    if f & 0x800 == 0 {
+        return (c, r4, None);
+    }
+    let cl = t.get(0x28 / 4);
+    let wr = t.get(0x2c / 4);
+    let base = (t.get(0x30 / 4) & 7) << 9;
+    if m == 10 {
+        t.set(0x34 / 4, (cl & 7) << 4 | base | t.get(0x24 / 4) & 7);
+        return (c, r4, Some(if wr < 9 { wr.wrapping_sub(3) & 7 } else { 7 }));
+    }
+    if flags & 8 != 0 {
+        t.set(0x34 / 4, t.get(0x24 / 4) & 7 | base | (cl & 7) << 4);
+        let (lo, hi) = (t.get(0x58 / 4), t.get(0x5c / 4));
+        if cl < 0xf && wr < 0xc {
+            t.set(0x58 / 4, lo & !1);
+            t.set(0x5c / 4, hi & !1);
+        } else {
+            t.set(0x58 / 4, lo | 1);
+            t.set(0x5c / 4, hi | 1);
+        }
+        return (c, r4, Some(wr.wrapping_sub(3) & 7));
+    }
+    let cl_bits = if cl < 0xc {
+        (cl & 7) << 4
+    } else {
+        cl.wrapping_sub(0xc).wrapping_mul(0x10) & 0x70 | 4
+    };
+    t.set(0x34 / 4, t.get(0x24 / 4) & 3 | base | cl_bits);
+    let bits = if flags & 0x10 == 0 {
+        match wr {
+            0..0xc => wr.wrapping_sub(3) & 7,
+            0xc..0xe => 1,
+            _ => 3,
+        }
+    } else {
+        match wr {
+            0..0xb => wr.wrapping_sub(3) & 7,
+            0xb..0xd => 0,
+            _ => 1,
+        }
+    };
+    (c, r4, Some(bits))
 }
 
 #[cfg(test)]

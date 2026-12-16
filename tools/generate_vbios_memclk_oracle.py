@@ -65,7 +65,18 @@ NAMES = [
     "_nv045883rm",
     "_nv000182rm",
     "_nv045475rm",
+    "_nv044293rm",
+    "_nv044286rm",
+    "_nv045096rm",
+    "_nv045575rm",
+    "_nv045583rm",
+    "_nv044291rm",
+    "_nv045566rm",
+    "_nv044288rm",
 ]
+TARGET = DATA + 0x70000
+STRAP_RECORDS = DATA + 0x78000
+FBPA_METHOD = STOP + 0x200
 OBJ = DATA + 0x48000
 FB_ENTRIES = 0x43A0
 FB = DATA + 0x40000
@@ -331,6 +342,50 @@ def table_specs() -> list[dict]:
     return out
 
 
+def reg_value(seed: int, addr: int) -> int:
+    """Must match `reg_value()` in vbios_memclk_tests.rs."""
+    x = ((addr * 0x9E3779B1) ^ seed) & 0xFFFFFFFF
+    x ^= x >> 15
+    x = (x * 0x85EBCA6B) & 0xFFFFFFFF
+    x ^= x >> 13
+    return x
+
+
+def target_specs() -> list[dict]:
+    """Switch-target cases: a table from table_specs()'s builder, then fb overrides."""
+    import random
+    rng = random.Random(0x5EED)
+    out = []
+    tables = [t for t in table_specs() if t["memclk_ptr"] and t["size"] == 0x800 and t["straps"]]
+    for n in range(160):
+        table = tables[n % len(tables)]
+        mem_type = [8, 8, 8, 0xE, 0xF, 0x10, 2, 3, 6, 7, 0xB, 10, 0xC, 0, 9][n % 15]
+        dense = rng.random() < 0.7
+        features = rng.getrandbits(64) if dense else rng.getrandbits(64) & rng.getrandbits(64)
+        if n % 23 == 0:
+            features = 0
+        timing_filled = rng.random() < 0.5 and mem_type != 0xC
+        out.append({
+            "table": table,
+            "mem_type": mem_type,
+            "features": features,
+            "flags": rng.choice([0, 1, 8, 0x10, 0x18, 0x101, 0x109]),
+            "timing_filled": int(timing_filled),
+            "fb_8cf1": rng.randrange(2),
+            "boot_strap": rng.randrange(max(table["straps"], 1)),
+            "requested": rng.randrange(4),
+            "gpu_mask": rng.choice([0xFFFF, 0x0F0F, 0x00F0, 0, 0x8000]),
+            "strap_masks": [rng.choice([0xFFFF, 0x0FF0, 0xF000, 0, 0x0002]) for _ in range(4)],
+            "limits": [rng.choice([0, 1500, 3000, 3600, 0xFFFF]) for _ in range(4)],
+            "khz": rng.choice([0, 999, 1000, 405000, 500000, 500001, 810000, 1502000, 3004000,
+                               3505000, 0xFFFFFFFF]),
+            "record": rng.randrange(2),
+            "last": [rng.randrange(4) for _ in range(2)],
+            "seed": rng.getrandbits(32),
+        })
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--check", action="store_true", help="Verify vectors and report; write nothing.")
@@ -344,7 +399,8 @@ def main(argv: list[str] | None = None) -> int:
     parsed = parse_elf64_rm_object(discover_rm_object(options.rm_object))
     syms = parsed["defined"]
     text, rodata = link_rom_functions(
-        parsed, NAMES, text_base=TEXT, rodata_base=RODATA, thunk_rax_addr=STOP + 0x100
+        parsed, NAMES, text_base=TEXT, rodata_base=RODATA, thunk_rax_addr=STOP + 0x100,
+        thunks={"__x86_indirect_thunk_r10": STOP + 0x180},
     )
     uc = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
     uc.mem_map(TEXT, (len(text) + 4095) & ~4095)
@@ -355,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
     uc.mem_map(STACK, 0x10000)
     uc.mem_map(STOP, 4096)
     uc.mem_write(STOP + 0x100, b"\x90")
+    uc.mem_write(FBPA_METHOD, b"\x90")
+    uc.mem_write(STOP + 0x180, b"\x90")
 
     def address(n: str) -> int:
         return TEXT + syms[n]["st_value"]
@@ -384,6 +442,7 @@ def main(argv: list[str] | None = None) -> int:
     v10 = address("_nv013083rm")
     thunk = STOP + 0x100
     free = address("_nv052701rm")
+    reg_read = address("_nv053907rm")
     current = {"strap": 0, "map": None, "next": HEAP}
 
     def hook(emu, pc, _size, _user):
@@ -410,6 +469,12 @@ def main(argv: list[str] | None = None) -> int:
             ret(V10)
         elif pc == thunk:
             emu.reg_write(x86.UC_X86_REG_RIP, emu.reg_read(x86.UC_X86_REG_RAX))
+        elif pc == STOP + 0x180:
+            emu.reg_write(x86.UC_X86_REG_RIP, emu.reg_read(x86.UC_X86_REG_R10))
+        elif pc == FBPA_METHOD:
+            ret(current["fbpa"])
+        elif pc == reg_read:
+            ret(reg_value(current["reg_seed"], emu.reg_read(x86.UC_X86_REG_RCX) & 0xFFFFFFFF))
         elif pc == strap_map:
             strap, status = current["strap"], 0
             if current["map"] is not None:
@@ -570,6 +635,66 @@ def main(argv: list[str] | None = None) -> int:
                                      struct.unpack("<I", uc.mem_read(FB + 0x4390, 4))[0], count,
                                      uc.mem_read(FB + 0x8CD2, 1)[0]]})
 
+    def build_table(spec: dict) -> None:
+        uc.mem_write(DATA, bytes(0x200000))
+        current["next"] = HEAP
+        uc.mem_write(STACK, bytes(0x10000))
+        uc.mem_write(IMAGE, lcg_image(spec["size"], spec["seed"], spec["patches"]))
+        w64(GPU + 0x20C8, VBIOS)
+        w64(GPU + 0x1EC0, FB)
+        w64(GPU + 0x1ED0, OBJ)
+        uc.mem_write(OBJ + 0x420, b"\x01")
+        w32(FB + 0x8A80, spec["straps"])
+        w64(VBIOS + 0x2E8, IMAGE)
+        w32(VBIOS + 0x2F0, spec["size"])
+        w32(VBIOS + 0x3F4, spec["memclk_ptr"])
+        w32(VBIOS + 0x3F0, TIMING)
+        w32(VBIOS + 0x1250, 0xFFFF)
+        uc.mem_write(VBIOS + 0x2C9, bytes([spec["flags"] & 1]))
+        w64(FB + 0x5B0, address("_nv045972rm"))
+        w64(FB + 0x758, address("_nv045475rm"))
+        w64(FB + 0x4388, spec["features"])
+        for k, t in enumerate(spec["types"]):
+            uc.mem_write(FB + 0x89C5 + k * 0x24, bytes([t]))
+        uc.mem_write(FB + 0x8CE2, bytes([(spec["flags"] >> 3) & 1]))
+        current["map"] = spec["map"]
+        call("_nv045883rm", GPU, FB)
+        current["map"] = None
+
+    target_rows = []
+    for spec in target_specs():
+        build_table(spec["table"])
+        w64(FB + 0x5D8, address("_nv044293rm"))
+        w64(FB + 0x5E0, address("_nv044291rm"))
+        w64(FB + 0x5E8, address("_nv045566rm"))
+        w64(FB + 0x638, address("_nv044288rm"))
+        w64(FB + 0x6D0, address("_nv045583rm"))
+        w64(GPU + 0x3A0, FBPA_METHOD)
+        w32(FB + 0x4384, spec["mem_type"])
+        w64(FB + 0x4388, spec["features"])
+        w32(FB + 0x4390, spec["flags"])
+        uc.mem_write(FB + 0x8CD2, bytes([spec["timing_filled"]]))
+        uc.mem_write(FB + 0x8CF1, bytes([spec["fb_8cf1"]]))
+        w32(FB + 0x8A84, spec["boot_strap"])
+        w64(FB + 0x8A78, STRAP_RECORDS)
+        for k in range(4):
+            w64(STRAP_RECORDS + k * 0x28, spec["strap_masks"][k])
+            uc.mem_write(FB + 0x89CC + k * 0x24, struct.pack("<H", spec["limits"][k]))
+        for k, slot in enumerate(spec["last"]):
+            w64(FB + 0x89A0 + 8 * k, FB + FB_ENTRIES + slot * 0xE0)
+        current["fbpa"] = spec["gpu_mask"]
+        current["reg_seed"] = spec["seed"]
+        uc.mem_write(TARGET, bytes(0x200))
+        w32(TARGET + 0x194, spec["requested"])
+        first = call("_nv044293rm", GPU, FB, TARGET, spec["khz"], spec["record"])
+        second = call("_nv044286rm", GPU, FB, TARGET) if first == 0 else NOT_RUN
+        last = []
+        for k in range(2):
+            ptr = struct.unpack("<Q", uc.mem_read(FB + 0x89A0 + 8 * k, 8))[0]
+            last.append(0xFFFFFFFF if ptr == 0 else ptr - (FB + FB_ENTRIES))
+        target_rows.append({**spec, "first": first, "second": second, "last_after": last,
+                            "target": bytes(uc.mem_read(TARGET, 0x1A8)).hex()})
+
     def arr(xs: list[int]) -> str:
         return "[" + ", ".join(f"{x:#x}" for x in xs) + "]"
 
@@ -592,6 +717,22 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(
             f"    TimingCase {{ spec: {arr(r['spec'])}, status: {r['status']:#x}, flag: {r['flag']}, "
             f"entry: {arr(r['entry'])}, subs: &{arr(r['subs'])} }},"
+        )
+    lines.append("];")
+    lines.append("// Original _nv044293rm then _nv044286rm (GM200 slots 0x5d8, 0x5f0) on tables built by")
+    lines.append("// _nv045883rm (TABLE_CASES[table]), with framebuffer overrides.")
+    lines.append("const TARGET_CASES: &[TargetCase] = &[")
+    all_tables = table_specs()
+    for r in target_rows:
+        t = all_tables.index(next(x for x in all_tables if x["seed"] == r["table"]["seed"]))
+        lines.append(
+            f"    TargetCase {{ table: {t}, mem_type: {r['mem_type']:#x}, features: {r['features']:#x}, "
+            f"flags: {r['flags']:#x}, timing_filled: {r['timing_filled']}, fb_8cf1: {r['fb_8cf1']}, "
+            f"boot_strap: {r['boot_strap']}, requested: {r['requested']}, gpu_mask: {r['gpu_mask']:#x}, "
+            f"strap_masks: {arr(r['strap_masks'])}, limits: {arr(r['limits'])}, khz: {r['khz']:#x}, "
+            f"record: {r['record']}, last: {arr(r['last'])}, seed: {r['seed']:#x}, "
+            f"first: {r['first']:#x}, second: {r['second']:#x}, last_after: {arr(r['last_after'])}, "
+            f"target: \"{r['target']}\" }},"
         )
     lines.append("];")
     lines.append("// Original _nv045883rm (GM200) on synthetic images: the whole entry table.")
@@ -634,12 +775,14 @@ def main(argv: list[str] | None = None) -> int:
             "timing_cases": len(timing_rows),
             "entry_cases": len(entry_rows),
             "table_cases": len(table_rows),
+            "target_cases": len(target_rows),
         },
         options.check,
         "VBIOS memory clock table report",
     )
     print(len(rows), "memory clock table cases,", len(timing_rows), "timing cases,",
-          len(entry_rows), "entry cases,", len(table_rows), "table cases")
+          len(entry_rows), "entry cases,", len(table_rows), "table cases,",
+          len(target_rows), "target cases")
     return 0
 
 

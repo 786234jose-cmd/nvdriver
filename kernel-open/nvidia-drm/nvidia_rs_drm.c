@@ -459,6 +459,7 @@ struct nv_rs_drm_device {
 	struct mutex suspend_lock;
 	nv_rs_drm_atomic_state_t *suspend_state;
 	struct delayed_work evo_resume_work;
+	struct work_struct evo_hotplug_work;
 	bool evo_rebuild_pending;
 	u32 evo_rebuild_retries;
 	u32 evo_resume_retries;
@@ -4145,7 +4146,7 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 			pr_err("nvidia_rs_drm: head %u EVO display restore hardware commit failed after %u attempts (%d); saved display configuration could not be restored\n",
 			       nv_crtc->head, attempt, rc);
 			if (modeset && nv_dev->dev)
-				drm_kms_helper_hotplug_event(nv_dev->dev);
+				schedule_work(&nv_dev->evo_hotplug_work);
 		} else {
 			pr_warn_ratelimited("nvidia_rs_drm: head %u EVO flip recovery exhausted (%d)\n",
 					    nv_crtc->head, rc);
@@ -5204,9 +5205,12 @@ static void nv_rs_drm_release(struct drm_device *dev)
 			nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
 			nv_rs_crtc_set_active_fb(&nv_dev->crtcs[i], NULL);
 		}
+		cancel_work_sync(&nv_dev->evo_hotplug_work);
 		drm_kms_helper_poll_fini(dev);
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
+	} else {
+		cancel_work_sync(&nv_dev->evo_hotplug_work);
 	}
 	dev->dev_private = NULL;
 	if (nv_dev->plat_dev)
@@ -5295,6 +5299,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
 		nv_rs_drm_release_active_fbs(found);
+		cancel_work_sync(&found->evo_hotplug_work);
 	}
 
 	mutex_lock(&nv_rs_drm_list_lock);
@@ -5304,6 +5309,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);
 static void nv_rs_drm_evo_resume_work_fn(struct work_struct *work);
+static void nv_rs_drm_evo_hotplug_work_fn(struct work_struct *work);
 
 static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
@@ -5360,6 +5366,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	mutex_init(&nv_dev->master_lock);
 	mutex_init(&nv_dev->suspend_lock);
 	INIT_DELAYED_WORK(&nv_dev->evo_resume_work, nv_rs_drm_evo_resume_work_fn);
+	INIT_WORK(&nv_dev->evo_hotplug_work, nv_rs_drm_evo_hotplug_work_fn);
 	mutex_init(&nv_dev->evo_poll_lock);
 	atomic_set(&nv_dev->master_pid, 0);
 	atomic64_set(&nv_dev->master_start_time, 0);
@@ -5703,6 +5710,19 @@ static void nv_rs_drm_evo_resume_work_fn(struct work_struct *work)
 	nv_rs_drm_try_restore_suspend_state(nv_dev);
 }
 
+/* Dispatches hotplug notification outside CRTC `recovery_work` so synchronous
+ * fbdev console commits cannot deadlock waiting on `cancel_delayed_work_sync`. */
+static void nv_rs_drm_evo_hotplug_work_fn(struct work_struct *work)
+{
+	struct nv_rs_drm_device *nv_dev =
+		container_of(work, struct nv_rs_drm_device, evo_hotplug_work);
+
+	if (!modeset || !nv_dev->dev || READ_ONCE(nv_dev->removing) ||
+	    READ_ONCE(nv_dev->suspended))
+		return;
+	drm_kms_helper_hotplug_event(nv_dev->dev);
+}
+
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 {
 	struct drm_device *devs[NV_RS_KMS_MAX_GPUS];
@@ -5761,6 +5781,7 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
 				nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
 		}
+		cancel_work_sync(&nv_dev->evo_hotplug_work);
 		if (devs[idx])
 			drm_dev_put(devs[idx]);
 	}

@@ -398,6 +398,7 @@ struct nv_rs_drm_crtc {
 	struct drm_pending_vblank_event *pending_event;
 	struct drm_framebuffer *active_fb;
 	bool disable_detach_pending;
+	u64 disable_detach_seq;
 	struct drm_framebuffer *recovery_fb;
 	struct nv_rs_kms_head_commit recovery_commit;
 	bool recovery_active;
@@ -3924,12 +3925,14 @@ static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
 
 static void nv_rs_drm_release_indirect_detached_fbs(struct nv_rs_drm_device *nv_dev)
 {
+	u64 detached_seqs[NV_RS_KMS_MAX_HEADS] = { 0 };
 	u32 mask, h;
 
 	if (!nv_dev || !nv_dev->kms_dev || !nv_dev->dev ||
 	    !nv_kms.take_indirect_detached_heads)
 		return;
-	mask = nv_kms.take_indirect_detached_heads(nv_dev->kms_dev);
+	mask = nv_kms.take_indirect_detached_heads(nv_dev->kms_dev, detached_seqs,
+						   NV_RS_KMS_MAX_HEADS);
 	for (h = 0; h < nv_dev->num_heads && mask; h++) {
 		if (mask & BIT(h)) {
 			struct nv_rs_drm_crtc *other = &nv_dev->crtcs[h];
@@ -3937,7 +3940,8 @@ static void nv_rs_drm_release_indirect_detached_fbs(struct nv_rs_drm_device *nv_
 			unsigned long flags;
 
 			spin_lock_irqsave(&nv_dev->dev->event_lock, flags);
-			if (other->disable_detach_pending) {
+			if (other->disable_detach_pending &&
+			    other->disable_detach_seq == detached_seqs[h]) {
 				other->disable_detach_pending = false;
 				old_fb = other->active_fb;
 				other->active_fb = NULL;
@@ -4071,20 +4075,23 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	if (nv_dev->kms_dev) {
 		int tries;
 
-		/* Mark disable_detach_pending BEFORE commit_head so if a concurrent
-		 * head commit or recovery worker indirectly detaches this head right
-		 * after commit_head returns -EBUSY, it sees the flag and releases
-		 * active_fb instead of discarding the indirect detach notification. */
+		/* Mark disable_detach_pending and stamp a monotonic per-head disable_seq
+		 * BEFORE commit_head so a concurrent indirect detach can release only the
+		 * active_fb belonging to this exact disable attempt, never a newer one. */
+		u64 disable_seq = 0ULL;
+
 		if (is_phys_evo) {
 			unsigned long flags;
 
 			spin_lock_irqsave(&crtc->dev->event_lock, flags);
+			disable_seq = ++nv_crtc->disable_detach_seq;
 			nv_crtc->disable_detach_pending = true;
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		}
 		memset(&commit, 0, sizeof(commit));
 		commit.head = nv_crtc->head;
 		commit.enable = 0;
+		commit.disable_seq = disable_seq;
 		for (tries = 0; tries < 3; tries++) {
 			disable_rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
 			if (disable_rc != -EBUSY)

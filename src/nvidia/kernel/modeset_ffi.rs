@@ -1493,17 +1493,23 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let rc = if let Some(evo_rc) = crate::evo_display::register_mem(
-            gpu_id, h_client, h_memory, h_class, phys_addr, size, pte_kind,
-        ) {
-            evo_rc
+        let (mut rc, evo_inserted) = if let Some((evo_rc, inserted)) =
+            crate::evo_display::register_mem(
+                gpu_id, h_client, h_memory, h_class, phys_addr, size, pte_kind,
+            )
+        {
+            (evo_rc, inserted)
         } else {
-            crate::gsp_route::modeset_gsp_register_mem(
-                gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
+            (
+                crate::gsp_route::modeset_gsp_register_mem(
+                    gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind,
+                    flags,
+                ),
+                false,
             )
         };
         if rc == 0 && (h_class == 0 || h_class == 0x0040) {
-            let _ = crate::rmapi_node::register_modeset_video_mem(
+            let reg_rc = crate::rmapi_node::register_modeset_video_mem(
                 h_client,
                 h_device,
                 h_memory,
@@ -1512,6 +1518,12 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
                 size,
                 pte_kind as u8,
             );
+            if reg_rc != 0 {
+                if evo_inserted {
+                    crate::evo_display::unregister_mem(gpu_id, h_client, h_memory);
+                }
+                rc = reg_rc;
+            }
         }
         rc
     }

@@ -770,41 +770,76 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
         // Program EVO class register `NV_PDISP_CLASS` (`0x61000c`, `_nv024775rm`) from
         // `NV_PDISP_CLASSES(0)` (`0x610000`, e.g. `0x9570` on GM200) and clear VBIOS bit
         // `0x610488[0]` (`_nv022694rm`) so freshly reset PDISP channels initialize cleanly.
-        let class_id = rd32(pci, 0x610000) & 0xffff;
+        let Ok(classes0) = rd32_valid(pci, 0x610000) else {
+            return;
+        };
+        let class_id = classes0 & 0xffff;
         if class_id != 0 {
-            let cur_cls = rd32(pci, 0x61000c);
+            let Ok(cur_cls) = rd32_valid(pci, 0x61000c) else {
+                return;
+            };
             if (cur_cls & 0xffff) != class_id || (cur_cls & 0x0100_0000) != 0 {
+                let mut cls_ready = false;
                 let mut tries = 0u32;
                 while tries < 1000 {
-                    if (rd32(pci, 0x61000c) & 0x8000_0000) != 0 {
+                    let Ok(v) = rd32_valid(pci, 0x61000c) else {
+                        return;
+                    };
+                    if (v & 0x8000_0000) != 0 {
+                        cls_ready = true;
                         break;
                     }
                     delay_us(10);
                     tries += 1;
                 }
-                wr32(
+                if !cls_ready {
+                    return;
+                }
+                if wr32_checked(
                     pci,
                     0x61000c,
                     (cur_cls & 0xbeff_0000) | class_id | 0x4000_0000,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
+                let mut trig_done = false;
                 tries = 0;
                 while tries < 1000 {
-                    if (rd32(pci, 0x61000c) & 0x4000_0000) == 0 {
+                    let Ok(v) = rd32_valid(pci, 0x61000c) else {
+                        return;
+                    };
+                    if (v & 0x4000_0000) == 0 {
+                        trig_done = true;
                         break;
                     }
                     delay_us(10);
                     tries += 1;
                 }
+                if !trig_done {
+                    return;
+                }
             }
         }
-        let mut vbios_ctl = rd32(pci, 0x610488);
+        let Ok(mut vbios_ctl) = rd32_valid(pci, 0x610488) else {
+            return;
+        };
         if (vbios_ctl & 1) != 0 {
             let mut tries = 0u32;
             while (vbios_ctl & 1) != 0 && tries < 1000 {
-                wr32(pci, 0x610488, vbios_ctl & !1);
+                if wr32_checked(pci, 0x610488, vbios_ctl & !1).is_err() {
+                    return;
+                }
                 delay_us(10);
-                vbios_ctl = rd32(pci, 0x610488);
+                let Ok(next_ctl) = rd32_valid(pci, 0x610488) else {
+                    return;
+                };
+                vbios_ctl = next_ctl;
                 tries += 1;
+            }
+            if (vbios_ctl & 1) != 0 {
+                return;
             }
         }
 
@@ -953,6 +988,14 @@ unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
         let needs_channel_quiesce =
             slot.rt.active || slot.rt.has_any_channel() || slot.quiesce_pending;
         let needs_hw_quiesce = needs_channel_quiesce || slot.rt.bar1_bound;
+        if needs_hw_quiesce && pci.is_null() {
+            // A prior unregister already released the removed PCI lease while retaining
+            // channel/BAR1 quarantine on `owner_gpu_id`; do not discard that quarantine on
+            // a subsequent unregister call (e.g. `deactivate_runtime` after modeset unregister).
+            slot.rt.active = false;
+            publish_slot_bar1(slot);
+            return;
+        }
         let mut all_quiesced = true;
         if needs_hw_quiesce && !pci.is_null() {
             if nv_rs_pci_is_removed(pci) {
@@ -1307,6 +1350,8 @@ pub(crate) unsafe fn unregister_disp_object(h_client: u32, h_object: u32) -> boo
 }
 
 /// Registers a VRAM (`0x0040`/`0`) or DMA-coherent sysmem (`0x003e`) surface in EVO runtime.
+/// Registers an EVO VRAM or sysmem handle. Returns `Some((status, inserted_new))` when handled
+/// by an active EVO slot, or `None` when `gpu_id` is not an active EVO GPU.
 #[inline(never)]
 pub(crate) unsafe fn register_mem(
     gpu_id: u32,
@@ -1316,7 +1361,7 @@ pub(crate) unsafe fn register_mem(
     phys_addr: u64,
     size: u64,
     pte_kind: u32,
-) -> Option<u32> {
+) -> Option<(u32, bool)> {
     unsafe {
         let slot = slot_for_gpu_mut(gpu_id)?;
         if !slot.rt.active || slot.pci.is_null() {
@@ -1331,8 +1376,19 @@ pub(crate) unsafe fn register_mem(
             .rt
             .register_mem(h_client, h_memory, phys_addr, size, target, pte_kind as u8)
         {
-            Ok(()) => Some(0),
-            Err(e) => Some(e),
+            Ok(inserted) => Some((0, inserted)),
+            Err(e) => Some((e, false)),
+        }
+    }
+}
+
+/// Removes a provisional EVO memory record inserted by `register_mem` if paired generic RM
+/// registration fails.
+#[inline(never)]
+pub(crate) unsafe fn unregister_mem(gpu_id: u32, h_client: u32, h_memory: u32) {
+    unsafe {
+        if let Some(slot) = slot_for_gpu_mut(gpu_id) {
+            slot.rt.unregister_mem(h_client, h_memory);
         }
     }
 }
@@ -1574,8 +1630,22 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
         let mut s_idx = 0usize;
         while s_idx < MAX_EVO_GPUS {
             let slot = &mut *base.add(s_idx);
-            if slot.rt.active && !slot.pci.is_null() {
+            if slot.owner_gpu_id.is_some()
+                && (slot.rt.active
+                    || slot.rt.has_retained_handles_for_object(h_client, h_object))
+            {
                 let pci = slot.pci;
+                // Fail closed when the PCI lease was already released after surprise removal or
+                // reports removed: hardware quiescence cannot be confirmed through active BAR0,
+                // so retain the quarantined records and report `failed = true` to RM/KMS.
+                if pci.is_null() || nv_rs_pci_is_removed(pci) {
+                    if slot.rt.has_retained_handles_for_object(h_client, h_object) {
+                        owned = true;
+                        failed = true;
+                    }
+                    s_idx += 1;
+                    continue;
+                }
                 // Quiesce any matching hardware channel BEFORE clearing hash entries or
                 // releasing software ownership.
                 let mut ch_quiesce_failed = false;
@@ -1648,8 +1718,21 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
         let mut s_idx = 0usize;
         while s_idx < MAX_EVO_GPUS {
             let slot = &mut *base.add(s_idx);
-            if slot.rt.active && !slot.pci.is_null() {
+            if slot.owner_gpu_id.is_some()
+                && (slot.rt.active || slot.rt.has_retained_handles_for_client(h_client))
+            {
                 let pci = slot.pci;
+                // Fail closed when the PCI lease was released after removal or reports removed:
+                // retained channels/hashes cannot be confirmed quiesced via BAR0, so keep them
+                // quarantined and report `failed = true` instead of returning a clean Free.
+                if pci.is_null() || nv_rs_pci_is_removed(pci) {
+                    if slot.rt.has_retained_handles_for_client(h_client) {
+                        owned = true;
+                        failed = true;
+                    }
+                    s_idx += 1;
+                    continue;
+                }
                 let mut slot_failed = false;
                 let mut i = 0;
                 while i < slot.rt.channels.len() {
@@ -2265,26 +2348,25 @@ pub(crate) unsafe fn service_supervisor(
                 }
             }
         }
+        let submitted_dpy = if target_dpy != 0 {
+            target_dpy
+        } else {
+            1u32 << head
+        };
         if rc == 0 {
             if let Some(err) = sv_err {
                 if enable_mode == 1 {
-                    slot.topo.clear_head_active_keep_sor(head);
+                    slot.topo.clear_head_active_keep_sor(head, submitted_dpy, sor);
                 }
                 return err;
             }
             if enable_mode == 1 {
-                slot.topo.set_head_active(
-                    head,
-                    if target_dpy != 0 {
-                        target_dpy
-                    } else {
-                        1u32 << head
-                    },
-                    true,
-                );
+                slot.topo.set_head_active(head, submitted_dpy, true);
             } else if enable_mode == 2 {
                 slot.topo.set_head_active(head, 0, false);
             }
+        } else if enable_mode == 1 {
+            slot.topo.clear_head_active_keep_sor(head, submitted_dpy, sor);
         }
         rc
     }

@@ -218,6 +218,7 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	u64 disable_seq;      /* Per-head DRM disable sequence matching indirect detach */
 };
 
 struct nv_rs_kms_device;
@@ -314,7 +315,8 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
-	u32 (*take_indirect_detached_heads)(struct nv_rs_kms_device *dev);
+	u32 (*take_indirect_detached_heads)(struct nv_rs_kms_device *dev,
+					    u64 *out_seqs, u32 max_heads);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,

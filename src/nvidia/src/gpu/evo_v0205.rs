@@ -192,14 +192,15 @@ impl PreGspDisplayTopology {
         self.pending_detach_mask = pending_mask;
     }
 
-    fn release_unowned_sor(&mut self, dpy_id: u32) {
+    fn release_unowned_sor(&mut self, dpy_mask: u32) {
         let owned_mask = self.active_mask | self.pending_detach_mask;
-        if dpy_id == 0 || (owned_mask & dpy_id) != 0 {
+        let release_mask = dpy_mask & !owned_mask;
+        if release_mask == 0 {
             return;
         }
         let mut s = 0usize;
         while s < self.sor_assign.len() {
-            if self.sor_assign[s] == dpy_id {
+            if self.sor_assign[s] != 0 && (self.sor_assign[s] & release_mask) != 0 {
                 self.sor_assign[s] = 0;
             }
             s += 1;
@@ -224,18 +225,27 @@ impl PreGspDisplayTopology {
         self.release_unowned_sor(prev_pending);
     }
 
-    /// Marks `head` inactive in `active_head_mask` / `active_mask` while retaining its
-    /// display identity in `head_pending_detach_dpy` / `pending_detach_mask` so `GET_ACTIVE`
-    /// agrees with KMS, `DFP_ASSIGN_SOR` keeps the head's SOR reserved against reuse, and
-    /// a subsequent confirmed detach releases that SOR cleanly.
-    pub fn clear_head_active_keep_sor(&mut self, head: u32) {
+    /// Marks `head` inactive in `active_head_mask` / `active_mask` while retaining both any
+    /// previous active display and the newly submitted `(submitted_dpy, sor)` in
+    /// `head_pending_detach_dpy` / `pending_detach_mask` so `GET_ACTIVE` omits the failed
+    /// display, `DFP_ASSIGN_SOR` keeps its SOR reserved against reassignment even when the
+    /// head had no prior active display, and a subsequent confirmed detach releases it cleanly.
+    pub fn clear_head_active_keep_sor(&mut self, head: u32, submitted_dpy: u32, sor: u32) {
         let h = head as usize;
         if h >= self.head_dpy.len() {
             return;
         }
-        if self.head_dpy[h] != 0 {
-            self.head_pending_detach_dpy[h] = self.head_dpy[h];
-            self.head_dpy[h] = 0;
+        let prev_dpy = self.head_dpy[h];
+        self.head_dpy[h] = 0;
+        let pending = prev_dpy | submitted_dpy;
+        if pending != 0 {
+            self.head_pending_detach_dpy[h] |= pending;
+        }
+        if (sor as usize) < self.sor_assign.len()
+            && self.sor_assign[sor as usize] == 0
+            && submitted_dpy != 0
+        {
+            self.sor_assign[sor as usize] = submitted_dpy;
         }
         self.recompute_head_masks();
     }
@@ -1247,6 +1257,8 @@ impl EvoRuntimeState {
         }
     }
 
+    /// Registers or updates `(h_client, h_memory)` in the EVO runtime memory table.
+    /// Returns `Ok(true)` if a new record was inserted, `Ok(false)` if an existing record was updated.
     pub fn register_mem(
         &mut self,
         h_client: u32,
@@ -1255,7 +1267,7 @@ impl EvoRuntimeState {
         size: u64,
         target: EvoAperture,
         pte_kind: u8,
-    ) -> Result<(), u32> {
+    ) -> Result<bool, u32> {
         let mut free_slot = None;
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
@@ -1267,7 +1279,7 @@ impl EvoRuntimeState {
                 self.mems[i].size = size;
                 self.mems[i].target = target;
                 self.mems[i].pte_kind = pte_kind;
-                return Ok(());
+                return Ok(false);
             }
             if !self.mems[i].in_use && free_slot.is_none() {
                 free_slot = Some(i);
@@ -1286,7 +1298,60 @@ impl EvoRuntimeState {
             target,
             pte_kind,
         };
-        Ok(())
+        Ok(true)
+    }
+
+    /// Removes a newly inserted `(h_client, h_memory)` record when paired generic registration fails.
+    pub fn unregister_mem(&mut self, h_client: u32, h_memory: u32) {
+        let mut i = 0;
+        while i < EVO_MAX_MEM_HANDLES {
+            if self.mems[i].in_use
+                && self.mems[i].h_client == h_client
+                && self.mems[i].h_memory == h_memory
+            {
+                self.mems[i].in_use = false;
+            }
+            i += 1;
+        }
+    }
+
+    pub fn has_retained_handles_for_client(&self, h_client: u32) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.in_use && c.h_client == h_client)
+            || self
+                .hash_slots
+                .iter()
+                .any(|h| h.in_use && h.h_client == h_client)
+            || self
+                .ctxdmas
+                .iter()
+                .any(|c| c.in_use && c.h_client == h_client)
+            || self.mems.iter().any(|m| m.in_use && m.h_client == h_client)
+    }
+
+    pub fn has_retained_handles_for_object(&self, h_client: u32, h_object: u32) -> bool {
+        let mut matched_chn_mask = 0u64;
+        for c in &self.channels {
+            if c.in_use && c.h_client == h_client && c.h_channel == h_object {
+                return true;
+            }
+            if c.in_use && c.h_client == h_client && c.chn_num < 64 {
+                matched_chn_mask |= 1u64 << c.chn_num;
+            }
+        }
+        let _ = matched_chn_mask;
+        self.hash_slots
+            .iter()
+            .any(|h| h.in_use && h.h_client == h_client && h.h_ctxdma == h_object)
+            || self
+                .ctxdmas
+                .iter()
+                .any(|c| c.in_use && c.h_client == h_client && c.h_ctxdma == h_object)
+            || self
+                .mems
+                .iter()
+                .any(|m| m.in_use && m.h_client == h_client && m.h_memory == h_object)
     }
 
     pub fn find_mem(&self, h_client: u32, h_memory: u32) -> Option<EvoMemEntry> {
@@ -2008,7 +2073,7 @@ mod tests {
         );
         assert_eq!(topo.sor_assign[2], 1 << 3);
         topo.set_head_active(0, 1 << 3, true);
-        topo.clear_head_active_keep_sor(0);
+        topo.clear_head_active_keep_sor(0, 1 << 3, 2);
         assert_eq!(topo.active_head_mask, 0);
         assert_eq!(topo.active_mask, 0);
         assert_eq!(topo.pending_detach_mask, 1 << 3);

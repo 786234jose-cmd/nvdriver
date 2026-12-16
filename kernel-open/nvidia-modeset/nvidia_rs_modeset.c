@@ -878,6 +878,7 @@ struct nv_rs_kms_head_state {
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
 	bool hw_disable_pending;         /* DRM requested disable and EVO detach failed */
+	u64  hw_disable_seq;             /* DRM disable sequence for pending indirect detach */
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
 	u32  hw_pending_cleanup_dpy_mask;/* Attempted displays needing DSC teardown retry */
 	bool hw_dsc_enabled;
@@ -975,6 +976,7 @@ struct nv_rs_kms_device {
 	struct nv_rs_modeset_dma_buf notify_pb;
 	struct list_head pending_free_mem_list;
 	u32 indirect_detached_head_mask;
+	u64 indirect_detached_head_seq[NV_RS_KMS_MAX_HEADS];
 	u64 detach_clear_gen;
 	u64 bar1_revoke_epoch;
 	struct ida fb_slot_ida;
@@ -6418,10 +6420,11 @@ static void ca_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
  * DP sink DSC / GPU FEC link controls. */
 static bool evo_fourcc_to_hw_fmt(u32 fourcc, u32 *out_fmt)
 {
-	/* Verified from 580.178.04 nv-modeset-kernel.o_binary .rodata+0x27020 (shifted << 8). */
+	/* NV957D_HEAD_SET_PARAMS_FORMAT (shifted << 8): R5G6B5 = 0xe8 (matching
+	 * nvdisp_fourcc_to_hw_fmt and NV9x7D class headers; 0xe9 is A1R5G5B5). */
 	switch (fourcc) {
 	case 0x36314752U: /* DRM_FORMAT_RGB565 */
-		*out_fmt = 0xe9U << 8;
+		*out_fmt = 0xe8U << 8;
 		return true;
 	case 0x34324258U: /* DRM_FORMAT_XBGR8888 */
 	case 0x34324241U: /* DRM_FORMAT_ABGR8888 */
@@ -6806,7 +6809,9 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (kms_is_evo(dev)) {
 		u32 evo_proto = 0U, evo_or_idx = 0U;
 
-		if (mode->pixel_clock_khz < 20000U || mode->pixel_clock_khz > 600000U)
+		/* EVO TMDS programming does not yet configure HDMI 2.0 SCDC scrambling +
+		 * 1/40 bit-clock ratio, so cap validated TMDS clocks at 340,000 kHz. */
+		if (mode->pixel_clock_khz < 20000U || mode->pixel_clock_khz > 340000U)
 			return -EINVAL;
 		rc = kms_query_evo_tmds_proto(dev, dpy_id, mode->pixel_clock_khz,
 					      &evo_proto, &evo_or_idx);
@@ -7145,6 +7150,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			if (!kms_hw_detach_head_core(dev, head)) {
 				hs->hw_detach_pending = true;
 				hs->hw_disable_pending = true;
+				hs->hw_disable_seq = commit->disable_seq;
 				return -EBUSY;
 			}
 		}
@@ -7152,7 +7158,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		mutex_lock(&nv_rs_kms_lock);
 		hs->hw_detach_pending = false;
 		hs->hw_disable_pending = false;
+		hs->hw_disable_seq = 0ULL;
 		dev->indirect_detached_head_mask &= ~BIT(head);
+		dev->indirect_detached_head_seq[head] = 0ULL;
 		mutex_unlock(&nv_rs_kms_lock);
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = 0;
@@ -7166,7 +7174,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	/* DRM wants this head enabled; clear any stale pending-disable flag. */
 	mutex_lock(&nv_rs_kms_lock);
 	hs->hw_disable_pending = false;
+	hs->hw_disable_seq = 0ULL;
 	dev->indirect_detached_head_mask &= ~BIT(head);
+	dev->indirect_detached_head_seq[head] = 0ULL;
 	mutex_unlock(&nv_rs_kms_lock);
 
 	needs_modeset = !hs->hw_active ||
@@ -7212,6 +7222,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		mutex_lock(&nv_rs_kms_lock);
 		ohs->hw_detach_pending = false;
 		ohs->hw_disable_pending = false;
+		dev->indirect_detached_head_seq[oh] = ohs->hw_disable_seq;
+		ohs->hw_disable_seq = 0ULL;
 		dev->indirect_detached_head_mask |= BIT(oh);
 		mutex_unlock(&nv_rs_kms_lock);
 		ohs->hw_disable_cleanup_pending = false;
@@ -8802,15 +8814,24 @@ static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
 	nv_rs_gpu_nice_set_drm_master(gpu_id, pid, start_time);
 }
 
-static u32 kms_take_indirect_detached_heads(struct nv_rs_kms_device *dev)
+static u32 kms_take_indirect_detached_heads(struct nv_rs_kms_device *dev,
+					    u64 *out_seqs, u32 max_heads)
 {
-	u32 mask;
+	u32 mask, h, n;
 
 	if (!dev)
 		return 0U;
 	mutex_lock(&nv_rs_kms_lock);
 	mask = dev->indirect_detached_head_mask;
 	dev->indirect_detached_head_mask = 0U;
+	n = min_t(u32, max_heads, NV_RS_KMS_MAX_HEADS);
+	for (h = 0U; h < n; h++) {
+		if (out_seqs)
+			out_seqs[h] = dev->indirect_detached_head_seq[h];
+		dev->indirect_detached_head_seq[h] = 0ULL;
+	}
+	for (; h < NV_RS_KMS_MAX_HEADS; h++)
+		dev->indirect_detached_head_seq[h] = 0ULL;
 	mutex_unlock(&nv_rs_kms_lock);
 	return mask;
 }

@@ -11,7 +11,7 @@
 //!          entry 1: ...
 //! ```
 //!
-//! Original functions reproduced [A]; each is checked against the original's instructions run in
+//! Original functions reproduced \[A\]; each is checked against the original's instructions run in
 //! Unicorn (`tools/generate_vbios_memclk_oracle.py`, vectors in `vbios_memclk_vectors.rs`):
 //! - `_nv060038rm`: the table offset, moved by the image's shift when it lies past the limit;
 //! - `_nv013082rm`: the header (`"2b"` first, then a layout chosen by version and header size);
@@ -27,7 +27,7 @@
 //! - `_nv000234rm` itself ([`fill_entry`]): one 0xe0-byte memory clock entry from the base and
 //!   strap parts (versions 0x10 and 0x11), then its timing fields.
 //!
-//! Image reads go through [`rom_bit::bios_read`] (`_nv000068rm`). Not reproduced: `_nv060179rm`'s
+//! Image reads go through [`rom_bit::bios_read`](super::rom_bit::bios_read) (`_nv000068rm`). Not reproduced: `_nv060179rm`'s
 //! refusal (0x6d) while the VBIOS object's +0x50 flag is set, a state the caller owns.
 
 use super::rom_bit::bios_read;

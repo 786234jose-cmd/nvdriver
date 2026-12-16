@@ -7114,6 +7114,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 {
 	u32 head = commit->head;
 	u32 hbase = head * 0x300U;
+	u32 oh;
 	void __iomem *core_ctrl = dev->disp_bar0;
 	struct nv_rs_kms_head_state *hs;
 	bool needs_modeset, will_flip;
@@ -7166,6 +7167,32 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			return -EINVAL;
 		if (!evo_pitch_valid(evo_commit_is_block_linear(commit), commit->fb_pitch))
 			return -EINVAL;
+	}
+
+	/* Before enabling or updating this head (including a connector move from
+	 * another head whose disable previously failed), retire any other head's
+	 * unconfirmed detach so SOR handoff and device-wide ContextDMA frees are
+	 * never left blocked behind a stale hw_detach_pending flag. */
+	for (oh = 0; oh < NV_RS_KMS_MAX_HEADS; oh++) {
+		struct nv_rs_kms_head_state *ohs;
+
+		if (oh == head)
+			continue;
+		ohs = &dev->heads[oh];
+		if (!ohs->hw_detach_pending)
+			continue;
+		if (!kms_hw_detach_head_core(dev, oh))
+			return -EBUSY;
+		ohs->hw_active = false;
+		mutex_lock(&nv_rs_kms_lock);
+		ohs->hw_detach_pending = false;
+		mutex_unlock(&nv_rs_kms_lock);
+		ohs->hw_disable_cleanup_pending = false;
+		ohs->hw_dpy_id = 0;
+		ohs->hw_fb_format = 0;
+		ohs->hw_evo_wh = 0;
+		ohs->hw_evo_storage = 0;
+		memset(&ohs->hw_mode, 0, sizeof(ohs->hw_mode));
 	}
 
 	if (needs_modeset) {

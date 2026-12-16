@@ -2435,7 +2435,6 @@ typedef int64_t s64;
 struct list_head {{ struct list_head *next, *prev; }};
 #define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
 static inline void INIT_LIST_HEAD(struct list_head *l) {{ l->next = l; l->prev = l; }}
-static inline bool list_empty(const struct list_head *l) {{ return l->next == l; }}
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
     struct list_head *p = h->prev;
     n->next = h; n->prev = p; p->next = n; h->prev = n;
@@ -2444,7 +2443,6 @@ static inline void list_del_init(struct list_head *e) {{
     if (e->next && e->prev) {{ e->next->prev = e->prev; e->prev->next = e->next; }}
     INIT_LIST_HEAD(e);
 }}
-static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = container_of((head)->next, __typeof__(*pos), member); \\
@@ -2496,9 +2494,7 @@ static inline void list_splice_tail_init(struct list_head *list, struct list_hea
         INIT_LIST_HEAD(list);
     }}
 }}
-static inline void *nv_rs_modeset_mem_park_alloc(void) {{ return calloc(1, 16); }}
 static inline void nv_rs_modeset_mem_park_free(void *p) {{ free(p); }}
-static inline bool nv_rs_modeset_has_unconfirmed_evo_client(u32 g) {{ (void)g; return false; }}
 static inline void kms_release_retained_mem_list(struct list_head *h) {{ (void)h; }}
 static inline void kms_release_pending_mem_list(u32 g, struct list_head *h) {{ (void)g; (void)h; }}
 static inline int nv_rs_modeset_evo_service_sv(u32 g, u32 h, u32 s, u32 d, u32 p, u32 e) {{

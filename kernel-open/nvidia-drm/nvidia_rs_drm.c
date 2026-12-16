@@ -4200,6 +4200,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
+		bool primary_visible = ps && ps->fb && (!is_phys_evo || ps->visible);
 		u32 ci;
 
 		memset(&commit, 0, sizeof(commit));
@@ -4230,7 +4231,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		commit.mode.vsync_end = crtc_state->adjusted_mode.vsync_end;
 		commit.mode.vtotal = crtc_state->adjusted_mode.vtotal;
 		commit.mode.flags = crtc_state->adjusted_mode.flags;
-		if (ps && ps->fb) {
+		if (primary_visible) {
 			struct nv_rs_drm_fb *nv_fb = to_nv_fb(ps->fb);
 
 			commit.fb_width = ps->fb->width;
@@ -4292,7 +4293,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			}
 			if (commit_rc == 0) {
 				if (is_phys_evo)
-					nv_rs_crtc_set_active_fb(nv_crtc, (ps && ps->fb) ? ps->fb : NULL);
+					nv_rs_crtc_set_active_fb(nv_crtc, primary_visible ? ps->fb : NULL);
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
@@ -4310,7 +4311,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (is_phys_evo && commit_rc != 0 && !READ_ONCE(nv_dev->removing) &&
 	    !READ_ONCE(nv_dev->suspended)) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
-		struct drm_framebuffer *new_fb = (ps && ps->fb) ? ps->fb : NULL;
+		struct drm_framebuffer *new_fb = (ps && ps->fb && ps->visible) ? ps->fb : NULL;
 		struct drm_framebuffer *old_fb = NULL;
 		struct drm_pending_vblank_event *old_pending = NULL;
 

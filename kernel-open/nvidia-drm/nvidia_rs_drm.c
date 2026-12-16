@@ -455,7 +455,11 @@ struct nv_rs_drm_device {
 	atomic_t master_pid;
 	atomic64_t master_start_time;
 	bool suspended;
+	struct mutex suspend_lock;
 	nv_rs_drm_atomic_state_t *suspend_state;
+	struct delayed_work evo_resume_work;
+	u32 evo_resume_retries;
+	bool evo_resume_committing;
 	struct mutex evo_poll_lock;
 	struct nv_rs_kms_connector_info evo_poll_conns[NV_RS_KMS_MAX_CONNECTORS];
 	u32 evo_poll_count;
@@ -3449,7 +3453,25 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 			mutex_unlock(&nv_dev->master_lock);
 		}
 	}
-	return drm_atomic_helper_commit(dev, state, nonblock);
+	{
+		int commit_ret = drm_atomic_helper_commit(dev, state, nonblock);
+
+		if (commit_ret == 0 && nv_dev &&
+		    !READ_ONCE(nv_dev->evo_resume_committing) &&
+		    READ_ONCE(nv_dev->suspend_state) != NULL) {
+			nv_rs_drm_atomic_state_t *stale = NULL;
+
+			cancel_delayed_work(&nv_dev->evo_resume_work);
+			mutex_lock(&nv_dev->suspend_lock);
+			stale = nv_dev->suspend_state;
+			nv_dev->suspend_state = NULL;
+			nv_dev->evo_resume_retries = 0;
+			mutex_unlock(&nv_dev->suspend_lock);
+			if (stale)
+				nv_rs_drm_atomic_state_put(stale);
+		}
+		return commit_ret;
+	}
 }
 
 /* With the firmware DP connected every active secondary requires the
@@ -4680,22 +4702,41 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 				}
 				mutex_unlock(&nv_dev->evo_poll_lock);
 			}
-			if (!have_snap &&
-			    nv_kms.query_connectors(nv_dev->kms_dev, conns,
-						    NV_RS_KMS_MAX_CONNECTORS, &count) == 0) {
-				have_snap = true;
-				if (is_evo) {
-					u32 cache_n = count > NV_RS_KMS_MAX_CONNECTORS
-							      ? NV_RS_KMS_MAX_CONNECTORS
-							      : count;
+			if (!have_snap) {
+				int qrc;
 
-					mutex_lock(&nv_dev->evo_poll_lock);
-					memcpy(nv_dev->evo_poll_conns, conns,
-					       cache_n * sizeof(*conns));
-					nv_dev->evo_poll_count = cache_n;
-					nv_dev->evo_poll_jiffies = jiffies;
-					nv_dev->evo_poll_valid = true;
-					mutex_unlock(&nv_dev->evo_poll_lock);
+				if (is_evo && !force && nv_kms.query_connectors_poll)
+					qrc = nv_kms.query_connectors_poll(
+						nv_dev->kms_dev, conns,
+						NV_RS_KMS_MAX_CONNECTORS, &count);
+				else
+					qrc = nv_kms.query_connectors(
+						nv_dev->kms_dev, conns,
+						NV_RS_KMS_MAX_CONNECTORS, &count);
+				if (qrc == 0) {
+					have_snap = true;
+					if (is_evo) {
+						u32 cache_n = count > NV_RS_KMS_MAX_CONNECTORS
+								      ? NV_RS_KMS_MAX_CONNECTORS
+								      : count;
+						bool has_uncertain = false;
+
+						for (i = 0; i < cache_n; i++) {
+							if (conns[i].connected == 2) {
+								has_uncertain = true;
+								break;
+							}
+						}
+						if (!has_uncertain) {
+							mutex_lock(&nv_dev->evo_poll_lock);
+							memcpy(nv_dev->evo_poll_conns, conns,
+							       cache_n * sizeof(*conns));
+							nv_dev->evo_poll_count = cache_n;
+							nv_dev->evo_poll_jiffies = jiffies;
+							nv_dev->evo_poll_valid = true;
+							mutex_unlock(&nv_dev->evo_poll_lock);
+						}
+					}
 				}
 			}
 			if (have_snap) {
@@ -4714,8 +4755,11 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 			kfree(conns);
 		}
 	}
-	return nv_conn->info.connected ? connector_status_connected
-				       : connector_status_disconnected;
+	if (nv_conn->info.connected == 1)
+		return connector_status_connected;
+	if (nv_conn->info.connected == 2)
+		return connector_status_unknown;
+	return connector_status_disconnected;
 }
 
 #ifdef NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST
@@ -4978,9 +5022,11 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 					       ? (DRM_CONNECTOR_POLL_CONNECT |
 						  DRM_CONNECTOR_POLL_DISCONNECT)
 					       : DRM_CONNECTOR_POLL_HPD;
-		nv_conn->base.status = conns[i].connected
+		nv_conn->base.status = conns[i].connected == 1
 					       ? connector_status_connected
-					       : connector_status_disconnected;
+					       : (conns[i].connected == 2
+							  ? connector_status_unknown
+							  : connector_status_disconnected);
 		drm_connector_attach_encoder(&nv_conn->base, &nv_conn->encoder);
 	}
 	nv_dev->num_connectors = conn_count;
@@ -5116,11 +5162,13 @@ static void nv_rs_drm_release(struct drm_device *dev)
 	if (!nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
+	cancel_delayed_work_sync(&nv_dev->evo_resume_work);
+	mutex_lock(&nv_dev->suspend_lock);
 	if (nv_dev->suspend_state) {
 		nv_rs_drm_atomic_state_put(nv_dev->suspend_state);
 		nv_dev->suspend_state = NULL;
 	}
-	dev->dev_private = NULL;
+	mutex_unlock(&nv_dev->suspend_lock);
 	if (nv_dev->mode_config_inited) {
 		u32 i;
 
@@ -5132,6 +5180,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}
+	dev->dev_private = NULL;
 	if (nv_dev->plat_dev)
 		platform_device_unregister(nv_dev->plat_dev);
 	if (nv_dev->pdev)
@@ -5207,10 +5256,13 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
 	if (dev) {
+		cancel_delayed_work_sync(&found->evo_resume_work);
+		mutex_lock(&found->suspend_lock);
 		if (found->suspend_state) {
 			nv_rs_drm_atomic_state_put(found->suspend_state);
 			found->suspend_state = NULL;
 		}
+		mutex_unlock(&found->suspend_lock);
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
@@ -5223,6 +5275,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 }
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);
+static void nv_rs_drm_evo_resume_work_fn(struct work_struct *work);
 
 static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
@@ -5277,6 +5330,8 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	}
 	INIT_LIST_HEAD(&nv_dev->link);
 	mutex_init(&nv_dev->master_lock);
+	mutex_init(&nv_dev->suspend_lock);
+	INIT_DELAYED_WORK(&nv_dev->evo_resume_work, nv_rs_drm_evo_resume_work_fn);
 	mutex_init(&nv_dev->evo_poll_lock);
 	atomic_set(&nv_dev->master_pid, 0);
 	atomic64_set(&nv_dev->master_start_time, 0);
@@ -5483,6 +5538,66 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	nv_rs_drm_destroy_device(found);
 }
 
+static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
+{
+	struct drm_device *dev = nv_dev->dev;
+	nv_rs_drm_atomic_state_t *st;
+	struct drm_modeset_acquire_ctx ctx;
+	int ret = 0;
+
+	if (!dev || !modeset || !nv_dev->mode_config_inited ||
+	    READ_ONCE(nv_dev->suspended) || READ_ONCE(nv_dev->removing))
+		return;
+
+	mutex_lock(&nv_dev->suspend_lock);
+	st = nv_dev->suspend_state;
+	if (!st) {
+		mutex_unlock(&nv_dev->suspend_lock);
+		return;
+	}
+	nv_dev->suspend_state = NULL;
+	mutex_unlock(&nv_dev->suspend_lock);
+
+	WRITE_ONCE(nv_dev->evo_resume_committing, true);
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
+	ret = drm_atomic_helper_commit_duplicated_state(st, &ctx);
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	WRITE_ONCE(nv_dev->evo_resume_committing, false);
+
+	if (ret == 0) {
+		nv_rs_drm_atomic_state_put(st);
+		mutex_lock(&nv_dev->suspend_lock);
+		nv_dev->evo_resume_retries = 0;
+		mutex_unlock(&nv_dev->suspend_lock);
+		return;
+	}
+
+	mutex_lock(&nv_dev->suspend_lock);
+	if (!READ_ONCE(nv_dev->removing) && !READ_ONCE(nv_dev->suspended) &&
+	    !nv_dev->suspend_state && nv_dev->evo_resume_retries < 5U) {
+		nv_dev->evo_resume_retries++;
+		nv_dev->suspend_state = st;
+		pr_warn("nvidia_rs_drm: EVO display restore failed for gpu_id=0x%x (ret=%d, attempt=%u/5); retrying\n",
+			nv_dev->gpu_id, ret, nv_dev->evo_resume_retries);
+		schedule_delayed_work(&nv_dev->evo_resume_work, msecs_to_jiffies(200));
+		mutex_unlock(&nv_dev->suspend_lock);
+		return;
+	}
+	mutex_unlock(&nv_dev->suspend_lock);
+
+	pr_err("nvidia_rs_drm: EVO display restore failed for gpu_id=0x%x (ret=%d); saved display configuration lost\n",
+	       nv_dev->gpu_id, ret);
+	nv_rs_drm_atomic_state_put(st);
+}
+
+static void nv_rs_drm_evo_resume_work_fn(struct work_struct *work)
+{
+	struct nv_rs_drm_device *nv_dev =
+		container_of(work, struct nv_rs_drm_device, evo_resume_work.work);
+
+	nv_rs_drm_try_restore_suspend_state(nv_dev);
+}
+
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 {
 	struct drm_device *devs[NV_RS_KMS_MAX_GPUS];
@@ -5509,16 +5624,32 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 
 		nv_dev = nv_devs[idx];
 		is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
+		WRITE_ONCE(nv_dev->suspended, true);
+		cancel_delayed_work_sync(&nv_dev->evo_resume_work);
 		if (modeset && devs[idx])
 			drm_kms_helper_poll_disable(devs[idx]);
-		if (modeset && is_evo && devs[idx] && nv_dev->mode_config_inited &&
-		    !nv_dev->suspend_state) {
-			nv_rs_drm_atomic_state_t *st = drm_atomic_helper_suspend(devs[idx]);
+		if (modeset && is_evo && devs[idx] && nv_dev->mode_config_inited) {
+			bool need_snap;
 
-			if (!IS_ERR(st))
-				nv_dev->suspend_state = st;
+			mutex_lock(&nv_dev->suspend_lock);
+			need_snap = (nv_dev->suspend_state == NULL);
+			mutex_unlock(&nv_dev->suspend_lock);
+			if (need_snap) {
+				nv_rs_drm_atomic_state_t *st = drm_atomic_helper_suspend(devs[idx]);
+
+				if (!IS_ERR(st)) {
+					mutex_lock(&nv_dev->suspend_lock);
+					if (!nv_dev->suspend_state) {
+						nv_dev->suspend_state = st;
+						nv_dev->evo_resume_retries = 0;
+						st = NULL;
+					}
+					mutex_unlock(&nv_dev->suspend_lock);
+					if (st)
+						nv_rs_drm_atomic_state_put(st);
+				}
+			}
 		}
-		WRITE_ONCE(nv_dev->suspended, true);
 		if (nv_dev->mode_config_inited) {
 			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
 				nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
@@ -5549,19 +5680,12 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 	mutex_unlock(&nv_rs_drm_list_lock);
 
 	for (idx = 0; idx < n; idx++) {
-		nv_rs_drm_atomic_state_t *st;
-
 		nv_dev = nv_devs[idx];
 		mutex_lock(&nv_dev->evo_poll_lock);
 		nv_dev->evo_poll_valid = false;
 		mutex_unlock(&nv_dev->evo_poll_lock);
 		WRITE_ONCE(nv_dev->suspended, false);
-		st = nv_dev->suspend_state;
-		nv_dev->suspend_state = NULL;
-		if (st && modeset && devs[idx] && nv_dev->mode_config_inited)
-			(void)drm_atomic_helper_resume(devs[idx], st);
-		else if (st)
-			nv_rs_drm_atomic_state_put(st);
+		nv_rs_drm_try_restore_suspend_state(nv_dev);
 		if (modeset && devs[idx]) {
 			drm_kms_helper_poll_enable(devs[idx]);
 			drm_kms_helper_hotplug_event(devs[idx]);

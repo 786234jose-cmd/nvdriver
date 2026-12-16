@@ -304,6 +304,7 @@ impl PreGspDisplayTopology {
         query_mask: u32,
     ) -> Result<u32, u32> {
         self.probe_connect_state_inner(regs, delay_us, query_mask, false)
+            .map(|(connected, _)| connected)
     }
 
     #[inline(never)]
@@ -313,11 +314,11 @@ impl PreGspDisplayTopology {
         delay_us: &mut D,
         query_mask: u32,
         fast_presence: bool,
-    ) -> Result<u32, u32> {
+    ) -> Result<(u32, u32), u32> {
         let sup_mask = self.supported_display_mask();
         let target_mask = query_mask & sup_mask;
         if target_mask == 0 {
-            return Ok(0);
+            return Ok((0, 0));
         }
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -331,6 +332,7 @@ impl PreGspDisplayTopology {
         let mut port_edid_len = [0u16; PMGR_I2C_MAX_PORTS as usize];
         let mut updated_mask = 0u32;
         let mut connected_all = 0u32;
+        let mut uncertain_mask = 0u32;
         let mut any_failed = false;
         let mut any_confirmed = false;
 
@@ -406,6 +408,19 @@ impl PreGspDisplayTopology {
 
                 if outcome == PortProbe::Failed {
                     any_failed = true;
+                    // Record queried outputs on this port that have no cached connection so KMS
+                    // treats them as uncertain rather than confirmed disconnected.
+                    let mut out_idx = 0usize;
+                    while out_idx < self.board.outputs.output_count() && out_idx < 32 {
+                        let bit = 1u32 << out_idx;
+                        if (target_mask & bit) != 0
+                            && (self.connected_mask & bit) == 0
+                            && self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8)
+                        {
+                            uncertain_mask |= bit;
+                        }
+                        out_idx += 1;
+                    }
                 } else if outcome == PortProbe::FastConnected {
                     any_confirmed = true;
                 } else {
@@ -450,7 +465,7 @@ impl PreGspDisplayTopology {
         if any_failed && !any_confirmed {
             Err(NV_ERR_NOT_READY)
         } else {
-            Ok(self.connected_mask & target_mask)
+            Ok((self.connected_mask & target_mask, uncertain_mask))
         }
     }
 
@@ -537,21 +552,35 @@ impl PreGspDisplayTopology {
                 }
                 let flags = idx::u32(params, 4);
                 let queried = idx::u32(params, 8);
+                let report_uncertain = (flags & EVO_GET_CONNECT_STATE_FLAG_REPORT_UNCERTAIN) != 0;
                 if let Some(io) = regs {
                     let fast = (flags & EVO_GET_CONNECT_STATE_FLAG_FAST_PRESENCE) != 0;
                     match self.probe_connect_state_inner(io, delay_us, queried, fast) {
-                        Ok(connected) => {
+                        Ok((connected, uncertain)) => {
+                            if report_uncertain {
+                                idx::put_u32(params, 4, uncertain);
+                            }
                             idx::put_u32(params, 8, connected);
-                            idx::put_u32(params, 0x0c, 0);
+                            idx::put_u32(params, 0x0c, if uncertain != 0 { 20 } else { 0 });
                             Some(NV_OK)
                         }
                         Err(status) => {
+                            if report_uncertain {
+                                idx::put_u32(
+                                    params,
+                                    4,
+                                    (queried & sup_mask) & !self.connected_mask,
+                                );
+                            }
                             idx::put_u32(params, 8, queried & self.connected_mask);
                             idx::put_u32(params, 0x0c, 20);
                             Some(status)
                         }
                     }
                 } else {
+                    if report_uncertain {
+                        idx::put_u32(params, 4, 0);
+                    }
                     idx::put_u32(params, 8, queried & self.connected_mask);
                     idx::put_u32(params, 0x0c, 0);
                     Some(NV_OK)
@@ -1028,6 +1057,9 @@ pub const fn evo_hash_entry(
 /// Internal flag on `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` requesting a lightweight
 /// address-ACK presence check for already-connected ports with cached EDIDs during periodic polls.
 pub const EVO_GET_CONNECT_STATE_FLAG_FAST_PRESENCE: u32 = 0x8000_0000;
+/// Internal flag on `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` requesting that `params.flags`
+/// receive the bitmask of queried displays whose DDC probe failed without cached connection state.
+pub const EVO_GET_CONNECT_STATE_FLAG_REPORT_UNCERTAIN: u32 = 0x4000_0000;
 
 /// Picks the preferred free SOR matching `or_mask` first, falling back to the lowest free SOR.
 #[inline]

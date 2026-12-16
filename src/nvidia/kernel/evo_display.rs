@@ -1155,6 +1155,10 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
             return;
         };
+        // Capture an incomplete PDISP capability rebuild flag before the retained-state
+        // cleanup block below can reset `slot.rt`.
+        let prev_caps_pending =
+            slot.owner_gpu_id == Some(gpu_id) && slot.rt.caps_rebuild_pending;
         // If this slot holds retained teardown state from an earlier bind, retire any
         // removed old PCI lease without issuing MMIO through it, and quiesce channels
         // through the live PCI token before reconfiguring. Use `unregister_slot(slot, ...)`
@@ -1213,9 +1217,6 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 publish_slot_bar1(slot);
             }
         }
-        // Preserve an incomplete PDISP capability rebuild flag across same-GPU configure retries.
-        let prev_caps_pending =
-            slot.owner_gpu_id == Some(gpu_id) && slot.rt.caps_rebuild_pending;
         // Reuse the existing owned PCI lease on same-token resume rather than leaking a
         // second reference count increment on `pci`.
         if slot.pci != pci {
@@ -1271,15 +1272,22 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 }
             }
         }
-        // Keep the slot + PCI lease if active EVO runtime, unconfirmed BAR1 teardown, or an
-        // incomplete capability rebuild flag remains owned by `gpu_id`.
+        // Keep the slot + PCI lease if active EVO runtime or unconfirmed BAR1 teardown remains.
+        // If BAR1 bind was attempted and then cleanly unbound on PDISP init failure, release the
+        // PCI lease but keep `owner_gpu_id` and `bar1_attempted` so `bar1_identity_window()`
+        // continues publishing `Some(0)` (never advertising raw unmapped PCI BAR1 as mappable).
         if !(slot.rt.active || slot.rt.bar1_bound) {
             let keep_caps_pending = slot.rt.caps_rebuild_pending;
+            let keep_bar1_attempted = slot.bar1_attempted;
             slot.topo.reset();
             slot.rt.reset();
             slot.rt.caps_rebuild_pending = keep_caps_pending;
-            slot.owner_gpu_id = if keep_caps_pending { Some(gpu_id) } else { None };
-            slot.bar1_attempted = false;
+            slot.owner_gpu_id = if keep_caps_pending || keep_bar1_attempted {
+                Some(gpu_id)
+            } else {
+                None
+            };
+            slot.bar1_attempted = keep_bar1_attempted;
             slot.bar1_identity_bytes = 0;
             slot.pci = ptr::null_mut();
             publish_slot_bar1(slot);

@@ -399,7 +399,7 @@ pub fn i2c_probe_addr<R: RegisterIo, D: FnMut(u32)>(
         Ok(())
     })();
     let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
-    res.and(stop_res)
+    stop_res.and(res)
 }
 
 /// Reads `out.len()` bytes starting at 8-bit `offset` from 7-bit I2C device `addr_7bit`

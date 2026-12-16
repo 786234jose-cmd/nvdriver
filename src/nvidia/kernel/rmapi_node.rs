@@ -3646,10 +3646,22 @@ pub(crate) unsafe fn activate_legacy_runtime(
             let raw_disp_fuse = facts
                 .display_fuse
                 .map(|d| d.fuse)
+                .filter(|&v| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v))
                 .or_else(|| try_rd(0x21c04));
             legacy_opt_display = match raw_disp_fuse {
                 Some(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => v,
-                _ => 1,
+                _ => {
+                    // Record a PRI-fault sentinel when activation skipped display due to an
+                    // unreadable fuse so caps queries report `display_present = 0` while both
+                    // attach refresh and subsequent activations still retry live BAR0 reads.
+                    if facts.display_fuse.is_none() {
+                        facts.display_fuse = Some(nv_rs_core::rmapi::providers::class_db::DisplayFuse {
+                            jtag: 0,
+                            fuse: u32::MAX,
+                        });
+                    }
+                    1
+                }
             };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,

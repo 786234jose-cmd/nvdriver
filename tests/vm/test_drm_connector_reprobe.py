@@ -13,7 +13,7 @@ MOCK = r'''
 #include <stdlib.h>
 #include <string.h>
 typedef unsigned int u32;
-enum drm_connector_status { connector_status_connected, connector_status_disconnected };
+enum drm_connector_status { connector_status_connected, connector_status_disconnected, connector_status_unknown };
 struct nv_rs_kms_connector_info { u32 dpy_id, connected, sor_index, type; };
 #define NV_RS_KMS_MAX_CONNECTORS 2
 static unsigned long jiffies = 1000;
@@ -37,7 +37,7 @@ struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connect
 #define kcalloc(n, s, flags) calloc(n, s)
 #define kfree free
 static struct nv_rs_kms_connector_info listed[NV_RS_KMS_MAX_CONNECTORS];
-static u32 count, calls;
+static u32 count, calls, poll_calls;
 static int query_error;
 static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, u32 *n) {
     assert(dev && count <= capacity);
@@ -46,7 +46,17 @@ static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, 
     *n = count;
     return query_error;
 }
-static const struct { __typeof__(&query) query_connectors; } nv_kms = { query };
+static int query_poll(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, u32 *n) {
+    assert(dev && count <= capacity);
+    poll_calls++;
+    memcpy(out, listed, count * sizeof(*out));
+    *n = count;
+    return query_error;
+}
+static const struct {
+    __typeof__(&query) query_connectors;
+    __typeof__(&query_poll) query_connectors_poll;
+} nv_kms = { query, query_poll };
 '''
 CASES = r'''
 int main(void) {
@@ -68,23 +78,32 @@ int main(void) {
     count = 0;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
 
-    /* Unforced EVO detection (disp_class = 0x9570) must query once and reuse that snapshot
-     * across connectors within the same poll window, while forced detect refreshes. */
+    /* Unforced EVO detection (disp_class = 0x9570) must use query_connectors_poll once and reuse
+     * that snapshot across connectors within the same poll window, while forced detect calls
+     * query_connectors (full EDID refresh). */
     dev.caps.disp_class = 0x9570U;
     listed[0] = (struct nv_rs_kms_connector_info){8, 1, 2, 4};
     listed[1] = (struct nv_rs_kms_connector_info){4, 1, 1, 2};
     count = 2;
     u32 before_calls = calls;
+    u32 before_poll = poll_calls;
     assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected);
-    assert(calls == before_calls + 1);
+    assert(poll_calls == before_poll + 1 && calls == before_calls);
     assert(conn.info.sor_index == 2 && conn.info.type == 4);
     struct nv_rs_drm_connector conn2 = { .base.dev = &dev, .info = {4, 0, 0, 0} };
     assert(nv_rs_conn_detect(&conn2.base, false) == connector_status_connected);
-    assert(calls == before_calls + 1);
+    assert(poll_calls == before_poll + 1 && calls == before_calls);
     assert(conn2.info.sor_index == 1 && conn2.info.type == 2);
-    /* Forced detect always refreshes instead of reusing the cached snapshot. */
+    /* Forced detect always refreshes via full query_connectors instead of fast poll/cache. */
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
-    assert(calls == before_calls + 2);
+    assert(calls == before_calls + 1 && poll_calls == before_poll + 1);
+    /* Uncertain connector status (connected == 2) maps to connector_status_unknown and is not cached. */
+    listed[0] = (struct nv_rs_kms_connector_info){8, 2, 2, 4};
+    jiffies += 1000;
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_unknown);
+    assert(poll_calls == before_poll + 2);
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_unknown);
+    assert(poll_calls == before_poll + 3);
 }
 '''
 

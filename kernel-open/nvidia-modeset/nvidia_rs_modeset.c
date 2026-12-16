@@ -3409,12 +3409,14 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev)
 	return dev->gpu_id == 0 ? dev->num_heads : 1;
 }
 
-static int kms_query_connectors(struct nv_rs_kms_device *dev,
-				struct nv_rs_kms_connector_info *out_conns,
-				u32 max_conns, u32 *out_count)
+static int kms_query_connectors_impl(struct nv_rs_kms_device *dev,
+				     struct nv_rs_kms_connector_info *out_conns,
+				     u32 max_conns, u32 *out_count,
+				     bool fast_presence)
 {
 	u32 supported_mask = 0;
 	u32 connected_mask = 0;
+	u32 uncertain_mask = 0;
 	u32 count = 0;
 	u32 head_mask;
 	u32 bit;
@@ -3461,6 +3463,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			mutex_unlock(&dev->conn_probe_lock);
 			for (retries = 0; retries < 5; retries++) {
 				u32 st;
+				u32 query_mask = conn_state_ok ? uncertain_mask : supported_mask;
 
 				/* Serialize each device's RM GET_CONNECT_STATE sample with its
 				 * publication so observations always follow RM sample order,
@@ -3470,17 +3473,33 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				probe_gen = dev->dsc_teardown_gen;
 				mutex_unlock(&nv_rs_kms_lock);
 				memset(&conn, 0, sizeof(conn));
-				conn.flags = kms_is_evo(dev) ? 0x80000000U : 0U;
-				conn.display_mask = supported_mask;
+				conn.flags = kms_is_evo(dev)
+						     ? (0x40000000U |
+							(fast_presence ? 0x80000000U : 0U))
+						     : 0U;
+				conn.display_mask = query_mask;
 				st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 						    NV0073_CMD_SYSTEM_GET_CONNECT_STATE,
 						    &conn, sizeof(conn));
 				if (st == 0) {
 					u32 disconnected;
+					u32 step_uncertain = kms_is_evo(dev)
+								     ? (conn.flags & query_mask)
+								     : 0U;
 
-					connected_mask = conn.display_mask;
-					conn_state_ok = true;
-					disconnected = supported_mask & ~connected_mask;
+					if (!conn_state_ok) {
+						connected_mask = conn.display_mask;
+						uncertain_mask = step_uncertain;
+						conn_state_ok = true;
+					} else {
+						connected_mask |=
+							(conn.display_mask & query_mask);
+						uncertain_mask =
+							(uncertain_mask & ~query_mask) |
+							step_uncertain;
+					}
+					disconnected = supported_mask &
+						       ~(connected_mask | uncertain_mask);
 					/* Update confirmed disconnect observation and retire stale
 					 * absent-sink AUX bits ONLY if no DSC commit/reuse
 					 * interleaved; preserve source-side GPU FEC cleanup until
@@ -3488,7 +3507,8 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 					mutex_lock(&nv_rs_kms_lock);
 					if (dev->dsc_teardown_gen == probe_gen) {
 						dev->dsc_disconnected_mask =
-							(dev->dsc_disconnected_mask & ~connected_mask) |
+							(dev->dsc_disconnected_mask &
+							 ~(connected_mask | uncertain_mask)) |
 							disconnected;
 						if (disconnected != 0U) {
 							dev->dsc_teardown_sink_mask &= ~disconnected;
@@ -3498,7 +3518,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 					}
 					mutex_unlock(&nv_rs_kms_lock);
 					mutex_unlock(&dev->conn_probe_lock);
-					break;
+					if (uncertain_mask == 0U)
+						break;
+					msleep(conn.retry_time_ms ? min_t(u32, conn.retry_time_ms, 100U) : 20U);
+					continue;
 				}
 				mutex_unlock(&dev->conn_probe_lock);
 				if (st != 0x55U) /* NV_ERR_NOT_READY */
@@ -3530,7 +3553,9 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		/* The encoder mask is immutable after registration. Atomic
 		 * validation applies the current firmware-route restrictions. */
 		c->possible_heads = head_mask;
-		c->connected = (connected_mask & dpy_id) ? 1 : 0;
+		c->connected = (connected_mask & dpy_id)
+				       ? 1
+				       : ((uncertain_mask & dpy_id) ? 2 : 0);
 
 		memset(&tp, 0, sizeof(tp));
 		tp.display_id = dpy_id;
@@ -3585,6 +3610,20 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 
 	*out_count = count;
 	return 0;
+}
+
+static int kms_query_connectors(struct nv_rs_kms_device *dev,
+				struct nv_rs_kms_connector_info *out_conns,
+				u32 max_conns, u32 *out_count)
+{
+	return kms_query_connectors_impl(dev, out_conns, max_conns, out_count, false);
+}
+
+static int kms_query_connectors_poll(struct nv_rs_kms_device *dev,
+				     struct nv_rs_kms_connector_info *out_conns,
+				     u32 max_conns, u32 *out_count)
+{
+	return kms_query_connectors_impl(dev, out_conns, max_conns, out_count, true);
 }
 
 static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -7339,8 +7378,13 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		if (oh == head)
 			continue;
 		ohs = &dev->heads[oh];
-		if (!ohs->hw_detach_pending || !ohs->hw_disable_pending)
+		if (!ohs->hw_detach_pending)
 			continue;
+		if (!ohs->hw_disable_pending) {
+			if (commit->dpy_id != 0U && ohs->hw_dpy_id == commit->dpy_id)
+				return -EBUSY;
+			continue;
+		}
 		if (!kms_hw_detach_head_core(dev, oh)) {
 			/* Only block this head if it is taking over the same output
 			 * still owned by the unquiesced head; healthy unrelated heads
@@ -7518,6 +7562,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			hs->hw_active = false;
 			hs->hw_detach_pending = true;
 			hs->hw_sor = sor;
+			hs->hw_dpy_id = commit->dpy_id;
 			return sv_rc;
 		}
 
@@ -8997,6 +9042,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->close_device            = kms_close_device;
 	out_ops->get_gpu_caps            = kms_get_gpu_caps;
 	out_ops->query_connectors        = kms_query_connectors;
+	out_ops->query_connectors_poll   = kms_query_connectors_poll;
 	out_ops->get_edid                = kms_get_edid;
 	out_ops->alloc_memory            = kms_alloc_memory;
 	out_ops->import_memory           = kms_import_memory;
@@ -11701,7 +11747,7 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 		return -ENOMEM;
 	}
 
-	connected = ci.connected ? 1u : 0u;
+	connected = (ci.connected == 1) ? 1u : 0u;
 	if (force_conn)
 		connected = 1u;
 	if (force_disconn)
@@ -13492,6 +13538,7 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 			dev->notify_ready = false;
 			dev->core_put = 0;
 			dev->indirect_detached_head_mask = 0;
+			dev->detach_clear_gen++;
 			for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
 				dev->win_ready[h] = false;
 				dev->cursor_ready[h] = false;

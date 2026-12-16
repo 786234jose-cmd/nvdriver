@@ -24,6 +24,9 @@
 //!   table (BIT `'P'` pointer at VBIOS object +0x3f0, `_nv060042rm`), version 0x20, with GM200's
 //!   framebuffer HAL slot 0x5b0 (`_nv045972rm`) deriving byte fields from the timing words.
 //!
+//! - `_nv000234rm` itself ([`fill_entry`]): one 0xe0-byte memory clock entry from the base and
+//!   strap parts (versions 0x10 and 0x11), then its timing fields.
+//!
 //! Image reads go through [`rom_bit::bios_read`] (`_nv000068rm`). Not reproduced: `_nv060179rm`'s
 //! refusal (0x6d) while the VBIOS object's +0x50 flag is set, a state the caller owns.
 
@@ -169,6 +172,21 @@ pub fn read_strap(
     index: u32,
     strap: u32,
 ) -> Result<[u32; STRAP_WORDS], NvStatus> {
+    let mut fields = [0u32; STRAP_WORDS];
+    read_strap_into(image, header, table, index, strap, &mut fields)?;
+    Ok(fields)
+}
+
+/// [`read_strap`] into a buffer the caller has preset: words the layout does not cover keep
+/// their value (`_nv000234rm` presets word 11 to 0xff for version 0x10).
+fn read_strap_into(
+    image: &[u8],
+    header: &Header,
+    table: u32,
+    index: u32,
+    strap: u32,
+    fields: &mut [u32; STRAP_WORDS],
+) -> Result<(), NvStatus> {
     if strap >= header.strap_count() {
         return Err(GENERIC);
     }
@@ -179,9 +197,7 @@ pub fn read_strap(
         .wrapping_add(table)
         .wrapping_add(strap.wrapping_mul(header.strap_size()))
         .wrapping_add(index.wrapping_mul(header.stride()));
-    let mut fields = [0u32; STRAP_WORDS];
-    bios_read(format, image, offset, &mut fields)?;
-    Ok(fields)
+    bios_read(format, image, offset, fields)
 }
 
 /// Bytes of one memory clock entry as stock keeps it (`_nv000234rm` clears 0xe0; the framebuffer
@@ -399,6 +415,421 @@ pub fn fill_timing(
         put_u32(entry, 0xa8, count);
     }
     Ok(count)
+}
+
+/// Word access to an entry: word `i` is at byte `4 * i`, as the original indexes it.
+struct Words<'a>(&'a mut [u8; ENTRY_BYTES]);
+
+impl Words<'_> {
+    fn get(&self, i: usize) -> u32 {
+        crate::le::idx::u32(self.0, 4 * i)
+    }
+    fn set(&mut self, i: usize, value: u32) {
+        put_u32(self.0, 4 * i, value);
+    }
+    fn or_if(&mut self, i: usize, test: bool, mask: u32) {
+        if test {
+            self.set(i, self.get(i) | mask);
+        }
+    }
+    fn clear_if(&mut self, i: usize, test: bool, mask: u32) {
+        if test {
+            self.set(i, self.get(i) & !mask);
+        }
+    }
+    /// Sets `mask` when `test`, clears it otherwise.
+    fn put_if(&mut self, i: usize, test: bool, mask: u32) {
+        let w = self.get(i) & !mask;
+        self.set(i, if test { w | mask } else { w });
+    }
+    fn byte(&mut self, at: usize, value: u32) {
+        self.0[at] = value as u8;
+    }
+    fn half(&mut self, at: usize, value: u32) {
+        crate::le::idx::put_u16(self.0, at, value as u16);
+    }
+}
+
+/// Where the tables are, from the VBIOS object (`_nv060038rm` / `_nv060042rm`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TablePointers {
+    /// Memory clock table pointer (VBIOS object +0x3f4).
+    pub memclk: u32,
+    /// Memory timing table pointer (+0x3f0).
+    pub timing: u32,
+    /// Image limit (+0x1250): a pointer past it is moved by `shift` (+0x124c).
+    pub limit: u32,
+    pub shift: u32,
+}
+
+/// Everything else `_nv000234rm` reads besides the image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryInputs {
+    /// The caller's strap argument, kept in the entry at byte +0xc0.
+    pub strap_arg: u8,
+    /// The strap part to read, as the strap mapping (`_nv000237rm`) resolves `strap_arg`.
+    pub strap: u32,
+    /// VBIOS object +0x2c9.
+    pub vbios_2c9: bool,
+    /// VBIOS object +0x2d7: an entry asking for bit 0x800000 of word 2 without bit 0x400000 is
+    /// refused.
+    pub vbios_2d7: bool,
+    /// Framebuffer inputs to the timing fill, for strap `strap_arg`.
+    pub timing: TimingInputs,
+}
+
+/// The timing entry an entry names, once filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimingRef {
+    pub header: TimingHeader,
+    pub table: u32,
+    pub index: u32,
+    /// Sub-entries; read each with [`read_timing_sub`].
+    pub count: u32,
+}
+
+/// `_nv000234rm` for the GM200 framebuffer: memory clock entry `index` for one strap, into the
+/// 0xe0-byte `entry`, then its timing fields (`_nv000298rm`). `Ok(None)`: an entry with no timing
+/// (index 0xff), or an unused entry (frequency 0: word 0 is then 0xffffffff). `Ok(Some(_))`: the
+/// timing entry was filled and every sub-entry read; stock then sets fb +0x8cd2 and keeps the
+/// sub-entries in an allocation, which the caller owns here.
+///
+/// `entry` holds what the original has written when it fails, so a partial fill is visible.
+pub fn fill_entry(
+    image: &[u8],
+    pointers: TablePointers,
+    index: u32,
+    inputs: EntryInputs,
+    entry: &mut [u8; ENTRY_BYTES],
+) -> Result<Option<TimingRef>, NvStatus> {
+    let table = table_offset(pointers.memclk, pointers.limit, pointers.shift)?;
+    let header = read_header(image, table)?;
+    crate::le::idx::zero(entry);
+    let mut w = Words(entry);
+    w.set(1, 0x0200_0f27);
+    w.set(2, 0x0005_0014);
+    if index >= header.entry_count() {
+        return Err(GENERIC);
+    }
+    let mut base = [0u32; ENTRY_WORDS];
+    let mut strap = [0u32; STRAP_WORDS];
+    let timing_index = match header.version() {
+        0x10 => {
+            strap[11] = 0xff;
+            fill_v10(
+                image, &header, table, index, inputs, &mut base, &mut strap, &mut w,
+            )?
+        }
+        0x11 => fill_v11(
+            image, &header, table, index, inputs, &mut base, &mut strap, &mut w,
+        )?,
+        _ => return Err(NOT_SUPPORTED),
+    };
+    let Some(timing_index) = timing_index else {
+        return Ok(None);
+    };
+    w.byte(0xc0, u32::from(inputs.strap_arg));
+    if timing_index == 0xff {
+        return Ok(None);
+    }
+    let timing_table = timing_table_offset(pointers.timing, pointers.limit, pointers.shift)?;
+    let timing = read_timing_header(image, timing_table)?;
+    let count = fill_timing(
+        image,
+        &timing,
+        timing_table,
+        timing_index,
+        inputs.timing,
+        w.0,
+    )?;
+    for sub in 0..count {
+        read_timing_sub(image, &timing, timing_table, timing_index, sub)?;
+    }
+    Ok(Some(TimingRef {
+        header: timing,
+        table: timing_table,
+        index: timing_index,
+        count,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Reads the base and strap parts. `Ok(None)` for an unused entry (word 0 set to 0xffffffff).
+fn read_parts(
+    image: &[u8],
+    header: &Header,
+    table: u32,
+    index: u32,
+    strap: u32,
+    base: &mut [u32; ENTRY_WORDS],
+    straps: &mut [u32; STRAP_WORDS],
+    w: &mut Words<'_>,
+) -> Result<Option<()>, NvStatus> {
+    *base = read_entry(image, header, table, index).map_err(|_| GENERIC)?;
+    if base[1] == 0 {
+        w.set(0, 0xffff_ffff);
+        return Ok(None);
+    }
+    read_strap_into(image, header, table, index, strap, straps).map_err(|_| GENERIC)?;
+    Ok(Some(()))
+}
+
+/// Version 0x10; returns the timing index.
+#[allow(clippy::too_many_arguments)]
+fn fill_v10(
+    image: &[u8],
+    header: &Header,
+    table: u32,
+    index: u32,
+    inputs: EntryInputs,
+    e: &mut [u32; ENTRY_WORDS],
+    s: &mut [u32; STRAP_WORDS],
+    w: &mut Words<'_>,
+) -> Result<Option<u32>, NvStatus> {
+    if read_parts(image, header, table, index, inputs.strap, e, s, w)?.is_none() {
+        return Ok(None);
+    }
+    w.set(0, s[0].wrapping_add(e[1]).wrapping_mul(1000));
+    let u = e[2];
+    w.or_if(1, u & 1 != 0, 0x18);
+    w.or_if(1, u & 2 != 0, 0x0020_0000);
+    w.or_if(1, u & 4 != 0, 0x1000_0000);
+    w.or_if(1, u & 8 != 0, 0x8000);
+    w.or_if(1, u & 0x10 != 0, 0x4000);
+    w.or_if(1, u & 0x20 != 0, 0x2000);
+    w.or_if(1, u & 0x40 != 0, 0x1000);
+    w.or_if(2, u & 0x80 != 0, 0x200);
+    let u = e[5];
+    w.or_if(2, u & 1 != 0, 0x20);
+    w.or_if(2, u & 2 != 0, 0x40);
+    w.or_if(2, u & 4 != 0, 0x8_0000);
+    w.or_if(2, u & 8 != 0, 0x10_0000);
+    let mut word2 = w.get(2);
+    pll_fields(w, e[3], &mut word2);
+    w.set(2, word2);
+    nibbles(w, e[4]);
+    let u = s[2];
+    w.clear_if(1, u & 1 != 0, 2);
+    w.clear_if(1, u & 2 != 0, 0x0200_0000);
+    w.clear_if(1, u & 4 != 0, 0x20);
+    w.clear_if(1, u & 8 != 0, 0x100);
+    w.clear_if(1, u & 0x10 != 0, 4);
+    w.or_if(1, u & 0x20 != 0, 0x40_0000);
+    w.clear_if(1, u & 0x40 != 0, 1);
+    w.or_if(1, u & 0x80 != 0, 0x80);
+    let u = s[3];
+    w.byte(0x3c, u & 0xf);
+    w.or_if(1, u & 0x10 != 0, 0x4000_0000);
+    w.or_if(1, u & 0x20 != 0, 0x1_0000);
+    w.or_if(1, u & 0x40 != 0, 0x8000_0000);
+    let u = s[4];
+    w.byte(0x3d, u & 3);
+    if u & 8 != 0 {
+        w.set(3, (w.get(3) & !0x18) | 0x10);
+    }
+    w.or_if(1, u & 0x10 != 0, 0x0400_0000);
+    w.or_if(1, u & 0x20 != 0, 0x0800_0000);
+    let b = s[11] & 0x3f;
+    w.byte(0x38, if b == 0x3f { 0xff } else { b });
+    let b = s[12] & 0xff;
+    w.byte(0x3a, b >> 4);
+    w.byte(0x39, b & 0xf);
+    w.byte(0x2f, s[5]);
+    w.byte(0x30, s[5]);
+    w.byte(0x31, s[6]);
+    w.byte(0x32, s[7]);
+    w.byte(0x33, s[8]);
+    let b = s[9] & 0xff;
+    w.byte(0x35, b >> 4);
+    w.byte(0x34, b & 0xf);
+    w.byte(0x36, s[10]);
+    w.byte(0x3f, s[13]);
+    Ok(Some(s[1]))
+}
+
+/// The packed field both versions decode the same way (version 0x10 base word 3, version 0x11
+/// base word 4): two 9-bit fields at +0xb0/+0xb2, a 5-bit field at +0xb4, and bits 0..4 of
+/// `word2`.
+fn pll_fields(w: &mut Words<'_>, u: u32, word2: &mut u32) {
+    w.half(0xb0, u & 0x1ff);
+    w.half(0xb2, (u >> 9) & 0x1ff);
+    if u & 0x4_0000 != 0 {
+        *word2 |= 1;
+    }
+    if u & 0x8_0000 != 0 {
+        *word2 |= 2;
+    }
+    w.byte(0xb4, (u >> 20) & 0x1f);
+    if u & 0x0200_0000 == 0 {
+        *word2 &= !4;
+    }
+    if u & 0x0400_0000 != 0 {
+        *word2 |= 8;
+    }
+    if u & 0x0800_0000 == 0 {
+        *word2 &= !0x10;
+    }
+}
+
+/// Six nibbles at +0xb5..+0xba (version 0x10 base word 4, version 0x11 base word 5).
+fn nibbles(w: &mut Words<'_>, u: u32) {
+    w.byte(0xb5, u & 0xf);
+    w.byte(0xb6, (u & 0xff) >> 4);
+    w.byte(0xb7, (u >> 8) & 0xf);
+    w.byte(0xb8, (u >> 12) & 0xf);
+    w.byte(0xb9, (u >> 16) & 0xf);
+    w.byte(0xba, (u >> 20) & 0xf);
+}
+
+/// `_nv060165rm`: a dword at `offset`; an unreadable one is 0 (the image read zeroes it).
+fn dword_at(image: &[u8], offset: u32) -> u32 {
+    let mut v = [0u32; 1];
+    let _ = bios_read(b"d", image, offset, &mut v);
+    v[0]
+}
+
+/// Version 0x11; returns the timing index.
+#[allow(clippy::too_many_arguments)]
+fn fill_v11(
+    image: &[u8],
+    header: &Header,
+    table: u32,
+    index: u32,
+    inputs: EntryInputs,
+    e: &mut [u32; ENTRY_WORDS],
+    s: &mut [u32; STRAP_WORDS],
+    w: &mut Words<'_>,
+) -> Result<Option<u32>, NvStatus> {
+    if read_parts(image, header, table, index, inputs.strap, e, s, w)?.is_none() {
+        return Ok(None);
+    }
+    let h = &header.fields;
+    w.set(0, e[1].wrapping_mul(1000));
+    if h[1] < 0x11 {
+        w.set(0x15, e[2]);
+    } else {
+        // The original only logs a selector at or past the count (h[12], h[14]) and reads anyway.
+        w.set(
+            0x15,
+            dword_at(image, h[11].wrapping_add(((e[6] >> 2) & 3) * 4)),
+        );
+        if h[1] > 0x15 {
+            w.set(0x34, dword_at(image, h[13].wrapping_add((e[8] & 3) * 4)));
+        }
+    }
+    let u = e[3];
+    w.or_if(1, u & 1 != 0, 0x20_0000);
+    w.or_if(1, u & 2 != 0, 0x1000_0000);
+    w.set(0x11, (u >> 2) & 3);
+    w.put_if(1, u & 0x80 != 0, 0x0100_0000);
+    w.clear_if(2, u & 0x10 != 0, 0x1_0000);
+    let v = e[6];
+    let mut z = w.get(2);
+    if u & 0x40 != 0 {
+        z |= 0x40_0000;
+        w.set(2, z);
+    } else if v & 1 != 0 && inputs.vbios_2d7 {
+        return Err(GENERIC);
+    }
+    if v & 1 != 0 {
+        z |= 0x80_0000;
+    }
+    for (bit, mask) in [
+        (0x80, 0x8000_0000u32),
+        (0x10, 0x1000_0000),
+        (0x20, 0x2000_0000),
+    ] {
+        z = if v & bit != 0 { z | mask } else { z & !mask };
+    }
+    if v & 0x40 != 0 {
+        z |= 0x4000_0000;
+    }
+    w.set(0x32, (v >> 1) & 1);
+    w.set(0x31, e[7] & 0xff);
+    pll_fields(w, e[4], &mut z);
+    nibbles(w, e[5]);
+    w.set(0x2f, e[5] >> 24);
+    w.set(2, z | 0x18_0000);
+    let u = s[1];
+    w.clear_if(1, u & 1 != 0, 2);
+    w.clear_if(1, u & 2 != 0, 0x0200_0000);
+    w.clear_if(1, u & 4 != 0, 0x20);
+    w.clear_if(1, u & 8 != 0, 0x100);
+    w.or_if(1, u & 0x10 != 0, 0x40_0000);
+    w.clear_if(1, u & 0x20 != 0, 1);
+    w.or_if(1, u & 0x40 != 0, 0x1_0000);
+    w.or_if(1, u & 0x80 != 0, 0x8000_0000);
+    let u = s[2];
+    w.byte(0x3d, u & 3);
+    w.or_if(1, u & 8 != 0, 0x0400_0000);
+    w.or_if(1, u & 0x10 != 0, 0x0800_0000);
+    w.or_if(1, u & 0x20 != 0, 0x4000_0000);
+    let t = s[7];
+    w.or_if(2, t & 0x10 != 0, 0x4000);
+    w.or_if(2, t & 0x20 != 0, 0x20_0000);
+    w.or_if(2, u & 0x40 != 0, 0x400);
+    w.or_if(2, u & 0x80 != 0, 0x800);
+    w.or_if(2, t & 0x40 != 0, 0x8000);
+    w.clear_if(2, t & 0x80 != 0, 0x4_0000);
+    let u = s[3];
+    w.byte(0x3f, u & 0xf);
+    w.set(0x12, (u >> 4) & 3);
+    w.set(0x13, (u >> 6) & 3);
+    w.clear_if(1, w.get(0x12) == 0 && w.get(0x13) == 0, 4);
+    w.byte(0x37, 0x19);
+    w.byte(0x38, s[4]);
+    w.byte(0x36, s[5]);
+    let b = s[6] & 0xff;
+    w.byte(0x39, b & 0xf);
+    w.byte(0x3b, b & 0x7f);
+    w.byte(0x3a, b >> 4);
+    w.or_if(2, t & 1 != 0, 0x1000);
+    w.or_if(2, t & 2 != 0, 0x2000);
+    // A value of 3 is only logged.
+    w.set(0x16, (t >> 2) & 3);
+    let q = s[8];
+    let strap_size = h[3];
+    if strap_size < 9 {
+        w.byte(0xae, 1);
+        w.half(0xac, 0x100);
+    } else {
+        w.byte(0xac, q & 1);
+        w.byte(0xad, (q >> 1) & 1);
+        w.byte(0xae, (q >> 2) & 3);
+        w.or_if(2, q & 0x20 != 0, 0x0100_0000);
+    }
+    w.or_if(2, q & 0x10 != 0, 0x2_0000);
+    if strap_size > 9 {
+        w.byte(0x5c, s[9]);
+    }
+    let g = h[6];
+    if inputs.vbios_2c9 || g & 1 != 0 {
+        w.set(0x18, u32::from(q & 0x40 == 0) + 1);
+    }
+    w.or_if(2, q & 0x80 != 0, 0x0800_0000);
+    let p = s[10];
+    w.or_if(2, p & 1 != 0, 0x80);
+    w.or_if(2, p & 2 != 0, 0x0200_0000);
+    w.or_if(2, p & 4 != 0, 0x0400_0000);
+    w.or_if(3, p & 8 != 0, 1);
+    w.byte(0x3e, (p >> 4) & 3);
+    w.or_if(3, p & 0x40 != 0, 2);
+    w.or_if(3, p & 0x80 != 0, 4);
+    if strap_size > 0xb {
+        w.byte(0x40, s[11]);
+    }
+    let w3 = w.get(3) & !0x18;
+    if g & 8 == 0 {
+        w.set(3, if s[2] & 4 != 0 { w3 | 0x10 } else { w3 });
+    } else {
+        match (s[23] >> 8) & 3 {
+            0 => w.set(3, w3),
+            1 => w.set(3, w3 | 8),
+            2 => w.set(3, w3 | 0x10),
+            _ => return Err(GENERIC),
+        }
+    }
+    Ok(Some(s[0]))
 }
 
 #[cfg(test)]

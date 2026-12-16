@@ -60,6 +60,8 @@ NAMES = [
     "_nv000298rm",
     "_nv060042rm",
     "_nv045972rm",
+    "_nv000234rm",
+    "_nv060165rm",
 ]
 FB = DATA + 0x40000
 HEAP = DATA + 0x50000
@@ -167,6 +169,92 @@ def timing_specs() -> list[list[int]]:
     add(size=0xE0, table=0x40, index=1, ssize=0x10, scount=4)
     add(pointer=0)
     add(table=0x140, pointer=0x40, limit=0x3F, shift=0x100)
+    return out
+
+
+def lcg_image(size: int, seed: int, patches: list[tuple[int, int]]) -> bytes:
+    """Must match `lcg_image()` in vbios_memclk_tests.rs."""
+    x = seed & 0xFFFFFFFF
+    data = bytearray(size)
+    for i in range(size):
+        x = (x * 1103515245 + 12345) & 0xFFFFFFFF
+        data[i] = (x >> 16) & 0xFF
+    for off, value in patches:
+        if off < size:
+            data[off] = value
+    return bytes(data)
+
+
+MEMCLK = 0x40
+TIMING = 0x500
+DWORDS0 = 0x700
+DWORDS1 = 0x720
+
+
+def entry_specs() -> list[dict]:
+    """Whole-entry cases for _nv000234rm. ctx: [memclk_ptr, timing_ptr, limit, shift, index,
+    strap_arg, strap, flags (1: vbios +0x2c9, 2: +0x2d7, 4: type 2, 8: extended)]."""
+    out = []
+    seed = [0x51]
+
+    def le(off: int, value: int, n: int) -> list[tuple[int, int]]:
+        return [(off + k, (value >> (8 * k)) & 0xFF) for k in range(n)]
+
+    def add(version, hsize, base, ssize, scount=2, ecount=3, index=1, strap=1, strap_arg=3,
+            timing_index=1, h6=0, flags=0, size=0x800, timing=(0x20, 6, 0x44, 0xC, 2, 3),
+            freq_zero=False, memclk_ptr=MEMCLK, timing_ptr=TIMING, counts=(4, 4), seeds=1):
+        for _ in range(seeds):
+            seed[0] += 1
+            p = []
+            p += [(MEMCLK + k, v) for k, v in enumerate((version, hsize, base, ssize, scount, ecount,
+                                                         h6))]
+            if version == 0x11:
+                p += le(MEMCLK + 16, DWORDS0, 4) + [(MEMCLK + 20, counts[0])]
+                p += le(MEMCLK + 21, DWORDS1, 4) + [(MEMCLK + 25, counts[1])]
+            p += [(TIMING + k, v) for k, v in enumerate(timing)]
+            entry = MEMCLK + hsize + index * (base + scount * ssize)
+            if freq_zero:
+                p += [(entry + 2, 0), (entry + 3, 0)]
+            if timing_index is not None:
+                p.append((entry + base + strap * ssize + (1 if version == 0x10 else 0), timing_index))
+            out.append({"size": size, "seed": seed[0], "patches": p,
+                        "ctx": [memclk_ptr, timing_ptr, 0xFFFF, 0, index, strap_arg, strap, flags]})
+
+    for hsize in (8, 0xC):
+        for base in (5, 9, 0xD, 0xE):
+            add(0x10, hsize, base, 0xE, seeds=2)
+    for ssize in (9, 0xA, 0xB, 0xC, 0xD, 0xE):
+        add(0x10, 0xC, 0xE, ssize, seeds=3)
+    for hsize in (0x10, 0x15, 0x1A, 0x1C):
+        for base in (0x11, 0x13, 0x14):
+            add(0x11, hsize, base, 0x34, seeds=2)
+    for ssize in (8, 9, 0xA, 0xB, 0xC, 0x20, 0x34):
+        for h6 in (0, 1, 8, 9):
+            add(0x11, 0x1C, 0x14, ssize, h6=h6, seeds=2)
+    for flags in range(16):
+        add(0x11, 0x1C, 0x14, 0x34, flags=flags, seeds=3)
+        add(0x10, 0xC, 0xE, 0xE, flags=flags)
+    for timing_index in (0, 2, 3, 0xFF, None):
+        add(0x11, 0x1C, 0x14, 0x34, timing_index=timing_index)
+        add(0x10, 0xC, 0xE, 0xE, timing_index=timing_index)
+    for timing in ((0x10, 6, 0x44, 0xC, 2, 3), (0x20, 6, 0x33, 0, 0, 3), (0x21, 6, 0x44, 0xC, 2, 3)):
+        add(0x11, 0x1C, 0x14, 0x34, timing=timing)
+    add(0x11, 0x1C, 0x14, 0x34, counts=(1, 1), seeds=3)
+    add(0x11, 0x1C, 0x14, 0x34, freq_zero=True)
+    add(0x10, 0xC, 0xE, 0xE, freq_zero=True)
+    add(0x11, 0x1C, 0x14, 0x34, strap=2)
+    add(0x10, 0xC, 0xE, 0xE, strap=5)
+    add(0x11, 0x1C, 0x14, 0x34, index=3)
+    add(0x11, 0x1C, 0x14, 0x34, index=0, strap=0)
+    add(0x10, 0xC, 0xE, 0xE, index=2, strap=1)
+    add(0x12, 0x1C, 0x14, 0x34)
+    add(0x11, 0x1C, 0x14, 0x34, memclk_ptr=0)
+    add(0x11, 0x1C, 0x14, 0x34, timing_ptr=0)
+    add(0x11, 0x1C, 0x14, 0x34, size=0xB0)
+    add(0x11, 0x1C, 0x14, 0x34, size=0x110)
+    add(0x10, 0xC, 0xE, 0xE, size=0x80)
+    add(0x11, 0x1C, 0x14, 0x34, size=0x510)
+    add(0x11, 0x1C, 0x14, 0x34, size=0x710)
     return out
 
 
@@ -327,6 +415,34 @@ def main(argv: list[str] | None = None) -> int:
         timing_rows.append({"spec": spec, "status": status, "entry": list(entry), "subs": subs,
                             "flag": flag})
 
+    entry_rows = []
+    for spec in entry_specs():
+        memclk_ptr, timing_ptr, limit, shift, index, strap_arg, strap, flags = spec["ctx"]
+        uc.mem_write(DATA, bytes(0x200000))
+        uc.mem_write(STACK, bytes(0x10000))
+        uc.mem_write(IMAGE, lcg_image(spec["size"], spec["seed"], spec["patches"]))
+        w64(GPU + 0x20C8, VBIOS)
+        w64(GPU + 0x1EC0, FB)
+        w64(VBIOS + 0x2E8, IMAGE)
+        w32(VBIOS + 0x2F0, spec["size"])
+        w32(VBIOS + 0x3F4, memclk_ptr)
+        w32(VBIOS + 0x3F0, timing_ptr)
+        w32(VBIOS + 0x1250, limit)
+        w32(VBIOS + 0x124C, shift)
+        uc.mem_write(VBIOS + 0x2C9, bytes([flags & 1]))
+        uc.mem_write(VBIOS + 0x2D7, bytes([(flags >> 1) & 1]))
+        w64(FB + 0x5B0, address("_nv045972rm"))
+        uc.mem_write(FB + 0x89C5 + strap_arg * 0x24, bytes([2 if flags & 4 else 1]))
+        uc.mem_write(FB + 0x8CE2, bytes([(flags >> 3) & 1]))
+        current["strap"] = strap
+        uc.mem_write(ENTRY, bytes([0xA5]) * 0xE0)
+        status = call("_nv000234rm", GPU, index, strap_arg, ENTRY)
+        entry = bytearray(uc.mem_read(ENTRY, 0xE0))
+        if struct.unpack_from("<Q", entry, 0xA0)[0] == HEAP:
+            entry[0xA0:0xA8] = bytes(8)
+        entry_rows.append({**spec, "status": status, "entry": bytes(entry),
+                           "flag": uc.mem_read(FB + 0x8CD2, 1)[0]})
+
     def arr(xs: list[int]) -> str:
         return "[" + ", ".join(f"{x:#x}" for x in xs) + "]"
 
@@ -351,6 +467,16 @@ def main(argv: list[str] | None = None) -> int:
             f"entry: {arr(r['entry'])}, subs: &{arr(r['subs'])} }},"
         )
     lines.append("];")
+    lines.append("// Original _nv000234rm (GM200 framebuffer) on synthetic images: whole entries.")
+    lines.append("const ENTRY_CASES: &[EntryCase] = &[")
+    for r in entry_rows:
+        patches = ", ".join(f"({o:#x}, {v:#x})" for o, v in r["patches"])
+        lines.append(
+            f"    EntryCase {{ size: {r['size']:#x}, seed: {r['seed']:#x}, patches: &[{patches}], "
+            f"ctx: {arr(r['ctx'])}, status: {r['status']:#x}, flag: {r['flag']}, "
+            f"entry: \"{r['entry'].hex()}\" }},"
+        )
+    lines.append("];")
     write_or_check_text(
         ROOT / "src/nvidia/src/gpu/vbios_memclk_vectors.rs",
         "\n".join(lines) + "\n",
@@ -366,11 +492,13 @@ def main(argv: list[str] | None = None) -> int:
                          "_nv000237rm (strap mapping: returns the case strap)"],
             "cases": len(rows),
             "timing_cases": len(timing_rows),
+            "entry_cases": len(entry_rows),
         },
         options.check,
         "VBIOS memory clock table report",
     )
-    print(len(rows), "memory clock table cases,", len(timing_rows), "timing cases")
+    print(len(rows), "memory clock table cases,", len(timing_rows), "timing cases,",
+          len(entry_rows), "entry cases")
     return 0
 
 

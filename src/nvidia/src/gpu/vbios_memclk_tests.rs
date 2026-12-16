@@ -33,7 +33,92 @@ struct TimingCase {
 /// The oracle's return for a version 0x10 table: its `_nv013083rm` is scripted, not run.
 const V10: u32 = 0x10100;
 
+struct EntryCase {
+    size: usize,
+    seed: u32,
+    patches: &'static [(usize, u8)],
+    /// [memclk_ptr, timing_ptr, limit, shift, index, strap_arg, strap, flags]
+    ctx: [u32; 8],
+    status: u32,
+    flag: u8,
+    /// The 0xe0 bytes after the call (the sub-entry allocation's address at +0xa0 cleared), hex. The oracle
+    /// presets the entry to 0xa5.
+    entry: &'static str,
+}
+
 include!("vbios_memclk_vectors.rs");
+
+/// Must match `lcg_image()` in tools/generate_vbios_memclk_oracle.py.
+fn lcg_image(size: usize, seed: u32, patches: &[(usize, u8)]) -> Vec<u8> {
+    let mut x = seed;
+    let mut data: Vec<u8> = (0..size)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) as u8
+        })
+        .collect();
+    for &(off, value) in patches {
+        if let Some(b) = data.get_mut(off) {
+            *b = value;
+        }
+    }
+    data
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn entry_fill_matches_the_original_on_every_oracle_case() {
+    assert!(ENTRY_CASES.len() > 200);
+    for (n, case) in ENTRY_CASES.iter().enumerate() {
+        let image = lcg_image(case.size, case.seed, case.patches);
+        let c = case.ctx;
+        let pointers = TablePointers {
+            memclk: c[0],
+            timing: c[1],
+            limit: c[2],
+            shift: c[3],
+        };
+        let inputs = EntryInputs {
+            strap_arg: c[5] as u8,
+            strap: c[6],
+            vbios_2c9: c[7] & 1 != 0,
+            vbios_2d7: c[7] & 2 != 0,
+            timing: TimingInputs {
+                type_2: c[7] & 4 != 0,
+                extended: c[7] & 8 != 0,
+            },
+        };
+        let mut entry = [0xa5u8; ENTRY_BYTES];
+        let result = fill_entry(&image, pointers, c[4], inputs, &mut entry);
+        let expected = if case.status == V10 {
+            0x56
+        } else {
+            case.status
+        };
+        assert_eq!(status(&result), expected, "case {n} status");
+        assert_eq!(
+            case.flag,
+            u8::from(matches!(result, Ok(Some(_)))),
+            "case {n} flag"
+        );
+        let want = unhex(case.entry);
+        // Timing base size 0x33: the original copies timing words it never read from its stack
+        // (see `fill_timing`); those bytes are stale stack, not table data.
+        let stale = case.patches.contains(&(0x502, 0x33));
+        for (at, (&got, &want)) in entry.iter().zip(want.iter()).enumerate() {
+            if stale && (at == 0x2e || (0x90..0x9c).contains(&at)) {
+                continue;
+            }
+            assert_eq!(got, want, "case {n} entry byte {at:#x}");
+        }
+    }
+}
 
 /// Must match `timing_image()` in tools/generate_vbios_memclk_oracle.py.
 fn timing_image(spec: &[u32; 14]) -> Vec<u8> {
@@ -196,4 +281,15 @@ fn bios_read_zeroes_what_it_would_fill_when_past_the_image() {
         Ok(())
     );
     assert_eq!(out, [0x0403, 5, 7, 7]);
+}
+
+#[test]
+fn every_entry_outcome_is_covered() {
+    let has = |f: &dyn Fn(&EntryCase) -> bool| ENTRY_CASES.iter().any(f);
+    // Timing filled, no timing (index 0xff or unused entry), and each refusal.
+    assert!(has(&|c| c.status == 0 && c.flag == 1));
+    assert!(has(&|c| c.status == 0 && c.flag == 0));
+    for status in [0xffff, 0x37, 0x56, V10] {
+        assert!(has(&|c| c.status == status), "{status:#x}");
+    }
 }

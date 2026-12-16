@@ -11,7 +11,9 @@
     "_nv000070rm",
     "_nv000298rm",
     "_nv060042rm",
-    "_nv045972rm"
+    "_nv045972rm",
+    "_nv000234rm",
+    "_nv060165rm"
   ],
   "scripted": [
     "_nv049086rm",
@@ -21,5 +23,6 @@
     "_nv000237rm (strap mapping: returns the case strap)"
   ],
   "cases": 86,
-  "timing_cases": 40
+  "timing_cases": 40,
+  "entry_cases": 209
 }

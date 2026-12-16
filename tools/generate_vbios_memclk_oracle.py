@@ -62,7 +62,12 @@ NAMES = [
     "_nv045972rm",
     "_nv000234rm",
     "_nv060165rm",
+    "_nv045883rm",
+    "_nv000182rm",
+    "_nv045475rm",
 ]
+OBJ = DATA + 0x48000
+FB_ENTRIES = 0x43A0
 FB = DATA + 0x40000
 HEAP = DATA + 0x50000
 ENTRY = DATA + 0x60000
@@ -258,6 +263,74 @@ def entry_specs() -> list[dict]:
     return out
 
 
+def fnv64(data: bytes) -> int:
+    """Must match `fnv64()` in vbios_memclk_tests.rs."""
+    h = 0xCBF29CE484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def table_specs() -> list[dict]:
+    """Whole-table cases for _nv045883rm. map: strap argument -> strap part (shorter than the
+    strap count: the mapping refuses the rest)."""
+    out = []
+    seed = [0x900]
+
+    def le(off: int, value: int, n: int) -> list[tuple[int, int]]:
+        return [(off + k, (value >> (8 * k)) & 0xFF) for k in range(n)]
+
+    def add(version=0x11, ecount=8, straps=1, mapping=(0,), scount=3, unused=(), timed=(),
+            features=0, types=(), extended=0, flags_2c9=0, memclk_ptr=MEMCLK, seeds=1,
+            hsize=None, base=None, ssize=None, size=0x800):
+        hsize = hsize or (0x1C if version == 0x11 else 0xC)
+        base = base or (0x14 if version == 0x11 else 0xE)
+        ssize = ssize or (0x34 if version == 0x11 else 0xE)
+        for _ in range(seeds):
+            seed[0] += 1
+            p = [(MEMCLK + k, v) for k, v in enumerate((version, hsize, base, ssize, scount, ecount,
+                                                         0))]
+            if version == 0x11:
+                p += le(MEMCLK + 16, DWORDS0, 4) + [(MEMCLK + 20, 4)]
+                p += le(MEMCLK + 21, DWORDS1, 4) + [(MEMCLK + 25, 4)]
+            p += [(TIMING + k, v) for k, v in enumerate((0x20, 6, 0x44, 0xC, 2, 4))]
+            stride = base + scount * ssize
+            for i in range(min(ecount, 16)):
+                entry = MEMCLK + hsize + i * stride
+                if i in unused:
+                    p += [(entry + 2, 0), (entry + 3, 0)]
+                for k in range(scount):
+                    at = entry + base + k * ssize + (1 if version == 0x10 else 0)
+                    p.append((at, (i + k) % 4 if i in timed else 0xFF))
+            out.append({"size": size, "seed": seed[0], "patches": p, "straps": straps,
+                        "map": list(mapping), "features": features, "types": list(types),
+                        "flags": flags_2c9 | (extended << 3), "memclk_ptr": memclk_ptr})
+
+    add(seeds=3)
+    add(ecount=16, seeds=2)
+    add(ecount=16, unused=(0, 5, 6, 15), seeds=2)
+    add(ecount=5, unused=(4,))
+    add(ecount=3, unused=(0, 1, 2))
+    add(ecount=1)
+    add(ecount=0)
+    add(ecount=20)
+    add(straps=2, mapping=(0, 1), seeds=2)
+    add(straps=3, mapping=(2, 0, 1), ecount=16, unused=(3,), seeds=2)
+    add(straps=2, mapping=(0,), seeds=2)
+    add(straps=2, mapping=(0, 7))
+    add(straps=0)
+    add(timed=(0, 2, 3), straps=2, mapping=(1, 0), types=(1, 2), extended=1, seeds=2)
+    add(features=0x5A5A_0000_0000_0001)
+    add(flags_2c9=1, seeds=2)
+    add(version=0x10, seeds=3)
+    add(version=0x10, ecount=16, unused=(2,), straps=2, mapping=(0, 1), timed=(1,), seeds=2)
+    add(version=0x10, hsize=8, seeds=1)
+    add(memclk_ptr=0)
+    add(version=0x12)
+    add(size=0x120, ecount=8)
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--check", action="store_true", help="Verify vectors and report; write nothing.")
@@ -310,7 +383,8 @@ def main(argv: list[str] | None = None) -> int:
     alloc = address("_nv052687rm")
     v10 = address("_nv013083rm")
     thunk = STOP + 0x100
-    current = {"strap": 0}
+    free = address("_nv052701rm")
+    current = {"strap": 0, "map": None, "next": HEAP}
 
     def hook(emu, pc, _size, _user):
         if pc in getters:
@@ -324,16 +398,27 @@ def main(argv: list[str] | None = None) -> int:
         elif pc in logs:
             ret(0)
         elif pc == alloc:
-            emu.mem_write(HEAP, bytes(0x1000))
-            ret(HEAP)
+            # A bump allocator: distinct zeroed buffers, the first at HEAP.
+            size = emu.reg_read(x86.UC_X86_REG_RDI) & 0xFFFFFFFF
+            at = current["next"]
+            current["next"] = at + max(0x1000, (size + 0xFFF) & ~0xFFF)
+            emu.mem_write(at, bytes(size))
+            ret(at)
+        elif pc == free:
+            ret(0)
         elif pc == v10:
             ret(V10)
         elif pc == thunk:
             emu.reg_write(x86.UC_X86_REG_RIP, emu.reg_read(x86.UC_X86_REG_RAX))
         elif pc == strap_map:
-            w32(emu.reg_read(x86.UC_X86_REG_RDX), current["strap"])
+            strap, status = current["strap"], 0
+            if current["map"] is not None:
+                arg = emu.reg_read(x86.UC_X86_REG_RSI) & 0xFFFFFFFF
+                mapping = current["map"]
+                strap, status = (mapping[arg], 0) if arg < len(mapping) else (0, 0xFFFF)
+            w32(emu.reg_read(x86.UC_X86_REG_RDX), strap)
             w32(emu.reg_read(x86.UC_X86_REG_RCX), 0xFF)
-            ret(0)
+            ret(status)
 
     uc.hook_add(unicorn.UC_HOOK_CODE, hook)
     regs = [x86.UC_X86_REG_RDI, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDX, x86.UC_X86_REG_RCX,
@@ -357,6 +442,7 @@ def main(argv: list[str] | None = None) -> int:
         size, pointer, limit, shift = spec[:4]
         index, strap = spec[11], spec[12]
         uc.mem_write(DATA, bytes(0x200000))
+        current["next"] = HEAP
         uc.mem_write(IMAGE, image(spec))
         w64(GPU + 0x20C8, VBIOS)
         w64(VBIOS + 0x2E8, IMAGE)
@@ -390,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
         size, pointer, limit, shift = spec[:4]
         index, type_2, extended = spec[11], spec[12], spec[13]
         uc.mem_write(DATA, bytes(0x200000))
+        current["next"] = HEAP
         uc.mem_write(STACK, bytes(0x10000))
         uc.mem_write(IMAGE, timing_image(spec))
         w64(GPU + 0x20C8, VBIOS)
@@ -419,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
     for spec in entry_specs():
         memclk_ptr, timing_ptr, limit, shift, index, strap_arg, strap, flags = spec["ctx"]
         uc.mem_write(DATA, bytes(0x200000))
+        current["next"] = HEAP
         uc.mem_write(STACK, bytes(0x10000))
         uc.mem_write(IMAGE, lcg_image(spec["size"], spec["seed"], spec["patches"]))
         w64(GPU + 0x20C8, VBIOS)
@@ -443,6 +531,45 @@ def main(argv: list[str] | None = None) -> int:
         entry_rows.append({**spec, "status": status, "entry": bytes(entry),
                            "flag": uc.mem_read(FB + 0x8CD2, 1)[0]})
 
+    table_rows = []
+    for spec in table_specs():
+        uc.mem_write(DATA, bytes(0x200000))
+        current["next"] = HEAP
+        uc.mem_write(STACK, bytes(0x10000))
+        uc.mem_write(IMAGE, lcg_image(spec["size"], spec["seed"], spec["patches"]))
+        w64(GPU + 0x20C8, VBIOS)
+        w64(GPU + 0x1EC0, FB)
+        w64(GPU + 0x1ED0, OBJ)
+        uc.mem_write(OBJ + 0x420, b"\x01")
+        w32(FB + 0x8A80, spec["straps"])
+        w64(VBIOS + 0x2E8, IMAGE)
+        w32(VBIOS + 0x2F0, spec["size"])
+        w32(VBIOS + 0x3F4, spec["memclk_ptr"])
+        w32(VBIOS + 0x3F0, TIMING)
+        w32(VBIOS + 0x1250, 0xFFFF)
+        uc.mem_write(VBIOS + 0x2C9, bytes([spec["flags"] & 1]))
+        w64(FB + 0x5B0, address("_nv045972rm"))
+        w64(FB + 0x758, address("_nv045475rm"))
+        w64(FB + 0x4388, spec["features"])
+        for k, t in enumerate(spec["types"]):
+            uc.mem_write(FB + 0x89C5 + k * 0x24, bytes([t]))
+        uc.mem_write(FB + 0x8CE2, bytes([(spec["flags"] >> 3) & 1]))
+        current["map"] = spec["map"]
+        status = call("_nv045883rm", GPU, FB)
+        current["map"] = None
+        block = bytearray(uc.mem_read(FB + FB_ENTRIES, max(spec["straps"], 1) * 0xE00))
+        for at in range(0xA0, len(block), 0xE0):
+            if HEAP <= struct.unpack_from("<Q", block, at)[0] < STACK:
+                block[at:at + 8] = bytes(8)
+        count = struct.unpack("<I", uc.mem_read(FB + 0x4394, 4))[0]
+        used = [fnv64(bytes(block[(i + k * 16) * 0xE0:(i + k * 16 + 1) * 0xE0]))
+                for k in range(spec["straps"]) for i in range(count)]
+        table_rows.append({**spec, "status": status, "used": used, "hash": fnv64(bytes(block)),
+                           "state": [struct.unpack("<I", uc.mem_read(FB + 0x8AC4, 4))[0],
+                                     struct.unpack("<Q", uc.mem_read(FB + 0x4388, 8))[0],
+                                     struct.unpack("<I", uc.mem_read(FB + 0x4390, 4))[0], count,
+                                     uc.mem_read(FB + 0x8CD2, 1)[0]]})
+
     def arr(xs: list[int]) -> str:
         return "[" + ", ".join(f"{x:#x}" for x in xs) + "]"
 
@@ -465,6 +592,19 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(
             f"    TimingCase {{ spec: {arr(r['spec'])}, status: {r['status']:#x}, flag: {r['flag']}, "
             f"entry: {arr(r['entry'])}, subs: &{arr(r['subs'])} }},"
+        )
+    lines.append("];")
+    lines.append("// Original _nv045883rm (GM200) on synthetic images: the whole entry table.")
+    lines.append("const TABLE_CASES: &[TableCase] = &[")
+    for r in table_rows:
+        patches = ", ".join(f"({o:#x}, {v:#x})" for o, v in r["patches"])
+        lines.append(
+            f"    TableCase {{ size: {r['size']:#x}, seed: {r['seed']:#x}, patches: &[{patches}], "
+            f"memclk_ptr: {r['memclk_ptr']:#x}, straps: {r['straps']}, map: &{arr(r['map'])}, "
+            f"types: &{arr(r['types'])}, flags: {r['flags']:#x}, features: {r['features']:#x}, "
+            f"status: {r['status']:#x}, state: ({r['state'][0]:#x}, {r['state'][1]:#x}, "
+            f"{r['state'][2]:#x}, {r['state'][3]}, {r['state'][4]}), hash: {r['hash']:#x}, "
+            f"used: &{arr(r['used'])} }},"
         )
     lines.append("];")
     lines.append("// Original _nv000234rm (GM200 framebuffer) on synthetic images: whole entries.")
@@ -493,12 +633,13 @@ def main(argv: list[str] | None = None) -> int:
             "cases": len(rows),
             "timing_cases": len(timing_rows),
             "entry_cases": len(entry_rows),
+            "table_cases": len(table_rows),
         },
         options.check,
         "VBIOS memory clock table report",
     )
     print(len(rows), "memory clock table cases,", len(timing_rows), "timing cases,",
-          len(entry_rows), "entry cases")
+          len(entry_rows), "entry cases,", len(table_rows), "table cases")
     return 0
 
 

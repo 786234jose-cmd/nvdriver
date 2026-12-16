@@ -46,7 +46,37 @@ struct EntryCase {
     entry: &'static str,
 }
 
+struct TableCase {
+    size: usize,
+    seed: u32,
+    patches: &'static [(usize, u8)],
+    memclk_ptr: u32,
+    straps: u32,
+    /// Strap argument -> strap part; arguments past the end are refused by the mapping.
+    map: &'static [u32],
+    /// Memory type byte per strap argument (2: type 2).
+    types: &'static [u32],
+    /// 1: VBIOS object +0x2c9; 8: fb +0x8ce2.
+    flags: u32,
+    /// fb +0x4388 before the call.
+    features: u64,
+    status: u32,
+    /// (header_word8, features, flags, count, timing_filled) after the call.
+    state: (u32, u64, u32, u32, u8),
+    /// FNV-64 of every strap block (allocation addresses at +0xa0 cleared).
+    hash: u64,
+    /// FNV-64 of each used entry, strap by strap.
+    used: &'static [u64],
+}
+
 include!("vbios_memclk_vectors.rs");
+
+/// Must match `fnv64()` in tools/generate_vbios_memclk_oracle.py.
+fn fnv64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
 
 /// Must match `lcg_image()` in tools/generate_vbios_memclk_oracle.py.
 fn lcg_image(size: usize, seed: u32, patches: &[(usize, u8)]) -> Vec<u8> {
@@ -97,7 +127,7 @@ fn entry_fill_matches_the_original_on_every_oracle_case() {
         let mut entry = [0xa5u8; ENTRY_BYTES];
         let result = fill_entry(&image, pointers, c[4], inputs, &mut entry);
         let expected = if case.status == V10 {
-            0x56
+            TIMING_V10_UNPORTED.0
         } else {
             case.status
         };
@@ -166,7 +196,7 @@ fn timing_fill_matches_the_original_on_every_oracle_case() {
         entry[0xc0] = 2;
         let result = run_timing(spec, &mut entry);
         let expected = if case.status == V10 {
-            0x56
+            TIMING_V10_UNPORTED.0
         } else {
             case.status
         };
@@ -291,5 +321,61 @@ fn every_entry_outcome_is_covered() {
     assert!(has(&|c| c.status == 0 && c.flag == 0));
     for status in [0xffff, 0x37, 0x56, V10] {
         assert!(has(&|c| c.status == status), "{status:#x}");
+    }
+}
+
+#[test]
+fn table_build_matches_the_original_on_every_oracle_case() {
+    assert!(TABLE_CASES.len() >= 30);
+    for (n, case) in TABLE_CASES.iter().enumerate() {
+        assert_eq!(case.status, 0, "case {n}: the original always returns 0");
+        let image = lcg_image(case.size, case.seed, case.patches);
+        let pointers = TablePointers {
+            memclk: case.memclk_ptr,
+            timing: 0x500,
+            limit: 0xffff,
+            shift: 0,
+        };
+        let inputs = |strap_arg: u32| EntryInputs {
+            strap_arg: strap_arg as u8,
+            strap: case
+                .map
+                .get(strap_arg as usize)
+                .copied()
+                .unwrap_or(u32::MAX),
+            vbios_2c9: case.flags & 1 != 0,
+            vbios_2d7: false,
+            timing: TimingInputs {
+                type_2: case.types.get(strap_arg as usize) == Some(&2),
+                extended: case.flags & 8 != 0,
+            },
+        };
+        let mut block = std::vec![0u8; case.straps.max(1) as usize * STRAP_BLOCK_BYTES];
+        let mut state = MemclkState {
+            features: case.features,
+            ..MemclkState::default()
+        };
+        build_entries(
+            &image,
+            pointers,
+            case.straps,
+            &inputs,
+            &mut block,
+            &mut state,
+        );
+        let got = (
+            state.header_word8,
+            state.features,
+            state.flags,
+            state.count,
+            u8::from(state.timing_filled),
+        );
+        assert_eq!(got, case.state, "case {n} state");
+        let used: Vec<u64> = (0..case.straps as usize)
+            .flat_map(|k| (0..state.count as usize).map(move |i| (i + k * 16) * ENTRY_BYTES))
+            .map(|at| fnv64(&block[at..at + ENTRY_BYTES]))
+            .collect();
+        assert_eq!(used, case.used, "case {n} used entries");
+        assert_eq!(fnv64(&block), case.hash, "case {n} whole block");
     }
 }

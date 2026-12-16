@@ -27,6 +27,9 @@
 //! - `_nv000234rm` itself ([`fill_entry`]): one 0xe0-byte memory clock entry from the base and
 //!   strap parts (versions 0x10 and 0x11), then its timing fields.
 //!
+//! - `_nv045883rm` ([`build_entries`]): every entry for every strap, sorted by frequency, and the
+//!   feature mask, with the strap mapping (`_nv000237rm`) supplied by the caller.
+//!
 //! Image reads go through [`rom_bit::bios_read`](super::rom_bit::bios_read) (`_nv000068rm`). Not reproduced: `_nv060179rm`'s
 //! refusal (0x6d) while the VBIOS object's +0x50 flag is set, a state the caller owns.
 
@@ -41,6 +44,9 @@ pub const ENTRY_WORDS: usize = 9;
 pub const STRAP_WORDS: usize = 26;
 
 const NOT_SUPPORTED: NvStatus = NvStatus(0x56);
+/// This module's own status for a version 0x10 timing table, whose reader (`_nv013083rm`) is not
+/// reproduced. Not 0x56: `_nv045883rm` gives up on the whole table on 0x56 from an entry.
+pub const TIMING_V10_UNPORTED: NvStatus = NvStatus(0x40);
 const GENERIC: NvStatus = NvStatus(0xffff);
 
 /// `_nv060038rm`: the table's offset in the image from the BIT pointer. A pointer past `limit`
@@ -273,14 +279,14 @@ pub fn timing_table_offset(pointer: u32, limit: u32, shift: u32) -> Result<u32, 
 
 /// The header of the timing table at `offset` (`_nv000298rm` up to its entry read). Version 0x20
 /// is read; version 0x10 goes to stock's `_nv013083rm`, which this module does not reproduce, and
-/// is refused here with 0x56 (this module's own status). Other versions, and a version 0x20 header
+/// is refused here with [`TIMING_V10_UNPORTED`]. Other versions, and a version 0x20 header
 /// shorter than 6 bytes, are refused with 0xffff as the original does.
 pub fn read_timing_header(image: &[u8], offset: u32) -> Result<TimingHeader, NvStatus> {
     let mut fields = [0u32; 6];
     bios_read(b"2b", image, offset, &mut fields)?;
     match fields[0] {
         0x20 => {}
-        0x10 => return Err(NOT_SUPPORTED),
+        0x10 => return Err(TIMING_V10_UNPORTED),
         _ => return Err(GENERIC),
     }
     if fields[1] < 6 {
@@ -830,6 +836,204 @@ fn fill_v11(
         }
     }
     Ok(Some(s[0]))
+}
+
+/// Entries kept per strap (`_nv045883rm` walks table entries 0..16).
+pub const ENTRIES_PER_STRAP: usize = 16;
+/// Bytes of one strap's entries: the framebuffer object keeps strap `k`'s entries at
+/// +0x43a0 + k * 0xe00.
+pub const STRAP_BLOCK_BYTES: usize = ENTRIES_PER_STRAP * ENTRY_BYTES;
+
+/// The framebuffer object fields `_nv045883rm` reads and writes besides the entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemclkState {
+    /// fb +0x8ac4: memory clock table header word 8 (`_nv000182rm`), 0 when the header is
+    /// unreadable.
+    pub header_word8: u32,
+    /// fb +0x4388: the feature mask, accumulated into.
+    pub features: u64,
+    /// fb +0x4390: bit 0 set once the entries are built.
+    pub flags: u32,
+    /// fb +0x4394: entries kept per strap.
+    pub count: u32,
+    /// fb +0x8cd2: set by any timing fill.
+    pub timing_filled: bool,
+}
+
+/// `_nv045883rm` for GM200 (its framebuffer HAL slot 0x758, `_nv045475rm`, does nothing): fills
+/// every memory clock entry for `straps` straps into `block` (`straps` * [`STRAP_BLOCK_BYTES`]),
+/// keeps the used ones in table order at the front of each strap's block, sorts them by
+/// frequency, and builds the feature mask.
+///
+/// `inputs(strap_arg)` gives the per-strap inputs to [`fill_entry`]; a strap the mapping
+/// (`_nv000237rm`) refuses is given as `u32::MAX`, which the strap read refuses the same way.
+/// Stock skips all of this when GPU object +0x92b is set, and afterwards clears fb +0x8cf1 for
+/// some memory types (fb +0x4384); both stay with the caller.
+pub fn build_entries(
+    image: &[u8],
+    pointers: TablePointers,
+    straps: u32,
+    inputs: &dyn Fn(u32) -> EntryInputs,
+    block: &mut [u8],
+    state: &mut MemclkState,
+) {
+    state.header_word8 = table_offset(pointers.memclk, pointers.limit, pointers.shift)
+        .and_then(|table| read_header(image, table))
+        .map_or(0, |h| h.fields[8]);
+    let mut count = 0u32;
+    for index in 0..ENTRIES_PER_STRAP as u32 {
+        let mut used = false;
+        for strap in 0..straps {
+            let entry = slot(block, (count + strap * ENTRIES_PER_STRAP as u32) as usize);
+            match fill_entry(image, pointers, index, inputs(strap), entry) {
+                Err(NOT_SUPPORTED) => return,
+                Err(_) => used = false,
+                Ok(timing) => {
+                    state.timing_filled |= timing.is_some();
+                    used = crate::le::idx::u32(entry, 0) != 0xffff_ffff;
+                }
+            }
+        }
+        count += u32::from(used);
+    }
+    sort_entries(block, straps as usize, count as usize);
+    for i in 0..count as usize {
+        for strap in 0..straps as usize {
+            let at = (i + strap * ENTRIES_PER_STRAP) * ENTRY_BYTES;
+            let first = strap * STRAP_BLOCK_BYTES;
+            state.features |= entry_features(block, at, first);
+            let e = &mut block[at..at + ENTRY_BYTES];
+            let w74 = crate::le::idx::u32(e, 0x74);
+            crate::le::idx::put_u32(e, 0xd4, w74);
+            e[0xd8] = e[0xb5];
+            e[0xd9] = e[0xb6];
+        }
+    }
+    if state.features != 0 {
+        state.features |= 0x2_0000;
+    }
+    state.flags |= 1;
+    state.count = count;
+}
+
+fn slot(block: &mut [u8], slot: usize) -> &mut [u8; ENTRY_BYTES] {
+    let at = slot * ENTRY_BYTES;
+    (&mut block[at..at + ENTRY_BYTES]).try_into().unwrap()
+}
+
+/// Bubble sort of the first `count` entries by frequency (word 0) of strap 0, moving every
+/// strap's entries together; each pass stops at the last swap, as stock's does.
+fn sort_entries(block: &mut [u8], straps: usize, count: usize) {
+    let mut n = count;
+    while n >= 2 {
+        let mut last = 0;
+        for i in 1..n {
+            let lo = crate::le::idx::u32(block, (i - 1) * ENTRY_BYTES);
+            let hi = crate::le::idx::u32(block, i * ENTRY_BYTES);
+            if hi < lo {
+                last = i;
+                for strap in 0..straps {
+                    let a = (i - 1 + strap * ENTRIES_PER_STRAP) * ENTRY_BYTES;
+                    for k in 0..ENTRY_BYTES {
+                        block.swap(a + k, a + ENTRY_BYTES + k);
+                    }
+                }
+            }
+        }
+        n = last;
+    }
+}
+
+/// The feature bits one entry (at byte `at` of `block`) contributes, against its strap's first
+/// entry (at `first`).
+fn entry_features(block: &[u8], at: usize, first: usize) -> u64 {
+    use crate::le::idx::{u16, u32};
+    let e = &block[at..at + ENTRY_BYTES];
+    let f = &block[first..first + ENTRY_BYTES];
+    let w1 = u32(e, 4);
+    let w2 = u32(e, 8);
+    let mut m = 0u64;
+    let mut put = |test: bool, bit: u64| {
+        if test {
+            m |= bit;
+        }
+    };
+    put(w1 & 1 == 0, 1);
+    put(w1 & 2 == 0, 2);
+    put(w1 & 0x0200_0000 == 0, 0x0400_0000);
+    put(w1 & 4 == 0, 4);
+    put(w1 & 8 != 0, 8);
+    put(w1 & 0x10 != 0, 0x10);
+    put(w1 & 0x200 == 0, 0x200);
+    put(w1 & 0x20 == 0, 0x20);
+    put(w1 & 0x80 != 0, 0x80);
+    put(w1 & 0x4000 != 0, 0x4_0000);
+    put(w1 & 0x100 == 0, 0x100);
+    put(w1 & 0x40 != 0, 0x40);
+    put(w1 & 0x20_0000 != 0, 0x80_0000);
+    put(w1 & 0x40_0000 != 0, 0x100_0000);
+    put(w1 & 0x1_0000 != 0, 0x10_0000_0000);
+    put(w1 & 0x8000_0000 != 0, 0x8_0000_0000);
+    for (byte, bit) in [
+        (0x12, 0x800u64),
+        (0x13, 0x1000),
+        (0x17, 0x2000),
+        (0x1a, 0x4000),
+        (0x1b, 0x400),
+        (0x21, 0x0200_0000),
+        (0x22, 0x1000_0000),
+        (0x23, 0x2000_0000),
+        (0x24, 0x2_0000_0000),
+        (0x3c, 0x4000_0000),
+        (0x3d, 0x10_0000),
+        (0x1c, 0x8000),
+        (0x1d, 0x1_0000),
+    ] {
+        put(e[byte] != 0, bit);
+    }
+    put(w1 & 0x8000 != 0, 0x8_0000);
+    put((u32(e, 0xc) ^ u32(f, 0xc)) & 0x18 != 0, 0x20_0000);
+    put(e[0x1e] != 0 || e[0x1f] != 0, 0x40_0000);
+    put(e[0x20] != 0, 0x100_0000_0000);
+    put(w1 & 0x1000_0000 != 0, 0x8000_0000);
+    put(e[0x34] != 0, 0x4_0000_0000);
+    put(w1 & 0x1000 != 0 || e[0x32] != 0, 0x20_0000_0000);
+    put(w1 & 0x0400_0000 != 0, 0x40_0000_0000);
+    put(w1 & 0x0800_0000 != 0, 0x80_0000_0000);
+    put(u16(e, 0xb0) != 0, 0x200_0000_0000);
+    put(u16(e, 0xb2) != 0, 0x400_0000_0000);
+    put(w2 & 1 != 0, 0x800_0000_0000);
+    put(w2 & 2 != 0, 0x1000_0000_0000);
+    put(e[0xb4] != 0, 0x2000_0000_0000);
+    put(w2 & 4 != 0, 0x4000_0000_0000);
+    put(w2 & 8 != 0, 0x8000_0000_0000);
+    put(w2 & 0x10 != 0, 0x1_0000_0000_0000);
+    put(e[0xb5] != 0, 0x2_0000_0000_0000);
+    put(e[0xb6] != 0, 0x4_0000_0000_0000);
+    put(e[0xb7] != 0, 0x8_0000_0000_0000);
+    put(e[0xb8] != 0, 0x10_0000_0000_0000);
+    put(
+        e[0x39] != 0 || e[0x3a] != 0 || e[0x3b] != 0,
+        0x20_0000_0000_0000,
+    );
+    put(e[0x3f] != 0, 0x40_0000_0000_0000);
+    put(u32(e, 0xbc) != 0, 0x2000_0000_0000_0000);
+    put(
+        u32(e, 0x48) != u32(f, 0x48) || u32(e, 0x4c) != u32(f, 0x4c),
+        0x100_0000_0000_0000,
+    );
+    // Stock only logs a strap's first entry lacking bit 0x80000 / 0x100000 of word 2.
+    put(
+        w2 & 0x8_0000 != 0 && e[0xb9] != f[0xb9],
+        0x200_0000_0000_0000,
+    );
+    put(
+        w2 & 0x10_0000 != 0 && e[0xba] != f[0xba],
+        0x400_0000_0000_0000,
+    );
+    put(w2 & 0x0100_0000 != 0, 0x800_0000_0000_0000);
+    put(u32(e, 0x60) != 0, 0x1000_0000_0000_0000);
+    m
 }
 
 #[cfg(test)]

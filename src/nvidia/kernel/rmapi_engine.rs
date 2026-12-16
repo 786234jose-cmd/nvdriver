@@ -3578,9 +3578,13 @@ impl LiveEngine {
         }
         if self.arch_mode.is_maxwell() {
             // Maxwell MMU v1 (64 KiB big pages): 2-level 40-bit VA, 14-bit PDE index = 16384 PDEs (128 KiB).
-            let pde = self.alloc_vram(0x2_0000, 0x1000)?;
-            self.pramin_zero(pde, 0x2_0000);
-            self.flush_bus();
+            let (pde, prev_cursor) = self.alloc_v1_128k_rollbackable()?;
+            if self.pramin_zero_checked(pde, 0x2_0000).is_err()
+                || self.flush_bus_checked().is_err()
+            {
+                self.release_unpublished_v1_128k(pde, prev_cursor);
+                return None;
+            }
             return Some((pde, pde));
         }
         let pde3 = self.alloc_vram(0x1000, 0x1000)?;
@@ -3810,6 +3814,7 @@ impl LiveEngine {
         {
             return status::NO_MEMORY;
         }
+        let removed_prior = self.failed_pte_restores.len() > other_ptes;
         self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
         let mut processed = 0;
         let mut clear_err = None;
@@ -3862,6 +3867,12 @@ impl LiveEngine {
             &[pde3, extra_tlb_pde3],
             PdRetirement::AbandonedOnly,
         );
+        #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+        if removed_prior {
+            crate::uvm_interface_ffi::notify_backing_retirement();
+        }
+        #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+        let _ = removed_prior;
         self.release_empty_pte_restore_capacity();
         status::OK
     }

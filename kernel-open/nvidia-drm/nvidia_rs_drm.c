@@ -4952,6 +4952,8 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 #endif
 }
 
+static void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *nv_dev);
+
 static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 				    struct drm_device *dev)
 {
@@ -4961,6 +4963,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
+		nv_rs_drm_release_active_fbs(found);
 	}
 
 	mutex_lock(&nv_rs_drm_list_lock);
@@ -5117,6 +5120,18 @@ err_free:
 	return ret;
 }
 
+static void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *nv_dev)
+{
+	u32 i;
+
+	if (!nv_dev || !nv_dev->mode_config_inited)
+		return;
+	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
+		nv_rs_crtc_set_active_fb(&nv_dev->crtcs[i], NULL);
+	}
+}
+
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 {
 	if (!nv_dev)
@@ -5126,6 +5141,12 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
+		/* Drop any residual active_fb references before the final drm_dev_put()
+		 * so a failed shutdown disable cannot form an active_fb -> GEM -> drm_device
+		 * cycle that prevents nv_rs_drm_release() / nv_kms.close_device() from running.
+		 * Unquiesced EVO scanout backing stays retained in nvidia_rs_modeset via
+		 * hw_detach_pending -> pending_free_mem_list. */
+		nv_rs_drm_release_active_fbs(nv_dev);
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
 		drm_dev_put(nv_dev->dev);

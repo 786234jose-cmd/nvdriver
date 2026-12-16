@@ -2663,11 +2663,30 @@ static void kms_release_pending_mem_list(u32 gpu_id, struct list_head *list)
 	}
 }
 
+static bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *dev)
+{
+	u32 i;
+
+	if (!dev)
+		return false;
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		if (dev->heads[i].hw_detach_pending)
+			return true;
+	}
+	return false;
+}
+
 static bool kms_free_memory_entry_try(struct nv_rs_kms_device *dev,
 				      struct nv_rs_kms_mem_entry *entry)
 {
 	if (!entry)
 		return true;
+	/* While an EVO head has an unconfirmed detach pending, hardware may still scan a
+	 * ContextDMA-backed framebuffer: defer release to pending_free_mem_list (and
+	 * retained-session teardown) so DRM can drop its fb/device refs without a cycle. */
+	if (dev && kms_is_evo(dev) && kms_dev_has_pending_detach(dev) &&
+	    (entry->mem.rm_ctxdma_handle || entry->unconfirmed_ctxdma_handle))
+		return false;
 	if (entry->mem.is_vidmem) {
 		if (entry->mem.bar1_cookie)
 			kms_zap_mem_bar1_revokers(&entry->mem);
@@ -2716,49 +2735,6 @@ static bool kms_free_memory_entry_try(struct nv_rs_kms_device *dev,
 			entry->unconfirmed_ctxdma_handle = 0;
 		}
 	}
-	kms_release_sysmem_dma(entry);
-	/* Release KMS page references before dropping the RM allocation retention / handle
-	 * so an imported 0x003e allocation cannot return pages to the sysmem reuse pool
-	 * while KMS still holds page references. */
-	kms_release_sysmem_pages(entry);
-	kms_release_entry_rm_handles(dev, entry, false);
-	kms_destroy_mem_entry_sync(entry);
-	kfree(entry);
-	return true;
-}
-
-static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
-				  struct nv_rs_kms_mem_entry *entry)
-{
-	if (!entry)
-		return;
-	if (entry->mem.is_vidmem) {
-		void __iomem *kmap_io = NULL;
-
-		if (entry->mem.bar1_phys)
-			kms_zap_mem_bar1_revokers(&entry->mem);
-		mutex_lock(&entry->mem.bar1_lock);
-		if (entry->mem.kmap_addr) {
-			kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
-			entry->mem.kmap_addr = NULL;
-		}
-		mutex_unlock(&entry->mem.bar1_lock);
-		if (kmap_io)
-			iounmap(kmap_io);
-		if (dev && entry->mem.bar1_cookie) {
-			nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
-			entry->mem.bar1_cookie = 0;
-			entry->mem.bar1_phys = 0;
-		}
-		(void)kms_release_entry_rm_handles(dev, entry, true);
-		kms_destroy_mem_entry_sync(entry);
-		kfree(entry);
-		return;
-	}
-	if (entry->mem.kmap_addr) {
-		vunmap(entry->mem.kmap_addr);
-		entry->mem.kmap_addr = NULL;
-	}
 	if (entry->sysmem_dma_sgt) {
 		/* A GSP-mirrored pre-C9 scanout sysmem handle holds a live GPU DMA
 		 * mapping. Confirm the RM/GSP free before unmapping DMA or releasing
@@ -2773,7 +2749,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				list_add_tail(&entry->link, &dev->retained_mem_list);
 				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
 			}
-			return;
+			return true;
 		}
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
@@ -7292,7 +7268,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-		if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+		{
 			int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
 								 commit->dpy_id, 0U, 0U);
 			if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
@@ -13178,7 +13154,7 @@ static void __exit nv_rs_modeset_exit(void)
 		}
 		if (!list_empty(&s->pending_mem_list)) {
 			if (nv_rs_modeset_dma_gpu_stop_confirmed(s->gpu_id)) {
-				kms_release_retained_mem_list(s->gpu_id, &s->pending_mem_list);
+				kms_release_pending_mem_list(s->gpu_id, &s->pending_mem_list);
 			} else {
 				struct nv_rs_kms_mem_entry *entry, *tmp;
 

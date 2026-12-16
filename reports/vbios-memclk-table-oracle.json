@@ -1,0 +1,21 @@
+{
+  "artifact_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "functions": [
+    "_nv013082rm",
+    "_nv013080rm",
+    "_nv013081rm",
+    "_nv060038rm",
+    "_nv060179rm",
+    "_nv000068rm",
+    "_nv000069rm",
+    "_nv000070rm"
+  ],
+  "scripted": [
+    "_nv049086rm",
+    "_nv005245rm",
+    "_nv052705rm (memset)",
+    "loggers",
+    "_nv000237rm (strap mapping: returns the case strap)"
+  ],
+  "cases": 86
+}

@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Original 580.178.04 VBIOS memory clock table readers in Unicorn.
+
+Executes, with relocations applied from the ELF and nothing patched: _nv013082rm (header, with
+_nv060038rm), _nv013080rm (entry base part) and _nv013081rm (entry strap part), and the image
+read under them, _nv060179rm -> _nv000068rm -> _nv000069rm / _nv000070rm.
+Scripted: the object getters _nv049086rm / _nv005245rm (return the GPU object), the memset
+_nv052705rm, the loggers, and the strap mapping _nv000237rm (returns the case's strap and a
+count of 0xff; the mapping itself is not part of the Rust module either).
+
+Images are synthetic: a fixed pseudo-random fill with a header written at the table offset.
+The Rust tests rebuild each image from the same spec (`image()` in vbios_memclk_tests.rs).
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import struct
+import sys
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _pf_rom_bit_dcb_elf import (
+    DIGEST,
+    ROOT,
+    discover_rm_object,
+    link_rom_functions,
+    parse_elf64_rm_object,
+    require,
+    require_unicorn,
+    write_or_check_json,
+    write_or_check_text,
+)
+
+TEXT = 0x10000000
+DATA = 0x30000000
+STACK = 0x40000000
+RODATA = 0x50000000
+STOP = 0x60000000
+GPU = DATA
+VBIOS = DATA + 0x20000
+HDR = DATA + 0x30000
+OUT = DATA + 0x31000
+OFF = DATA + 0x32000
+IMAGE = DATA + 0x100000
+NAMES = [
+    "_nv013082rm",
+    "_nv013080rm",
+    "_nv013081rm",
+    "_nv060038rm",
+    "_nv060179rm",
+    "_nv000068rm",
+    "_nv000069rm",
+    "_nv000070rm",
+]
+NOT_RUN = 0xFFFFFFFF
+
+
+def image(spec: list[int]) -> bytes:
+    """Must match `image()` in vbios_memclk_tests.rs."""
+    size, _ptr, _limit, _shift, table, version, hsize, base, ssize, scount, ecount = spec[:11]
+    x = 0x1234_5678
+    data = bytearray(size)
+    for i in range(size):
+        x = (x * 1103515245 + 12345) & 0xFFFFFFFF
+        data[i] = (x >> 16) & 0xFF
+    for k, v in enumerate((version, hsize, base, ssize, scount, ecount)):
+        if table + k < size:
+            data[table + k] = v
+    return bytes(data)
+
+
+def specs() -> list[list[int]]:
+    """[size, pointer, limit, shift, table, version, header_size, base_size, strap_size,
+    strap_count, entry_count, index, strap]"""
+    out = []
+
+    def add(version, hsize, base, ssize, scount=3, ecount=4, index=1, strap=1, size=0x400,
+            table=0x40, pointer=None, limit=0xFFFF, shift=0):
+        out.append([size, table if pointer is None else pointer, limit, shift, table, version, hsize,
+                    base, ssize, scount, ecount, index, strap])
+
+    # Header layouts, including sizes with no layout and unknown versions.
+    for version, hsize in ((0x10, 8), (0x10, 9), (0x10, 0xB), (0x10, 0xC), (0x10, 0xD), (0x10, 0x20),
+                           (0x11, 0xF), (0x11, 0x10), (0x11, 0x11), (0x11, 0x15), (0x11, 0x19),
+                           (0x11, 0x1A), (0x11, 0x1B), (0x11, 0x1C), (0x11, 0x30), (0x12, 0x10),
+                           (0x0F, 0x10), (0, 0)):
+        add(version, hsize, 0xD if version == 0x10 else 0x11, 0xB if version == 0x10 else 0xC)
+    # Base layouts.
+    for base in (4, 5, 6, 9, 0xC, 0xD, 0xE, 0x20):
+        add(0x10, 0xC, base, 0xB)
+    for base in (0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x30):
+        add(0x11, 0x1C, base, 0xC)
+    # Strap layouts.
+    for ssize in (7, 8, 9, 0xA, 0xB, 0xC, 0xD, 0xE, 0x20):
+        add(0x10, 0xC, 0xD, ssize)
+    for ssize in (7, 8, 9, 0xA, 0xB, 0xC, 0x20, 0x33, 0x34, 0x40):
+        add(0x11, 0x1C, 0x14, ssize, size=0x800)
+    # Indices and straps, including straps at and past the count.
+    for index in (0, 2, 7):
+        for strap in (0, 2, 3, 9):
+            add(0x11, 0x1C, 0x15, 0x34, scount=3, index=index, strap=strap, size=0x800)
+            add(0x10, 0xC, 0xE, 0xE, scount=3, index=index, strap=strap)
+    add(0x10, 0xC, 0xD, 0xB, scount=0, strap=0)
+    # Reads that run off the image: the header, an entry, a strap part.
+    add(0x10, 8, 5, 9, size=0x44, table=0x40)
+    add(0x10, 0xC, 0xD, 0xB, size=0x48, table=0x40)
+    add(0x10, 0xC, 0xD, 0xB, size=0x60, table=0x40, index=3)
+    add(0x11, 0x1C, 0x14, 0x34, size=0x100, table=0x40, index=0, strap=2)
+    add(0x11, 0x10, 0x11, 8, size=0x52, table=0x40, index=0, strap=0)
+    # Table pointer: none, at the limit, moved past it.
+    add(0x10, 0xC, 0xD, 0xB, pointer=0)
+    add(0x10, 0xC, 0xD, 0xB, pointer=0x40, limit=0x40, shift=0x100)
+    add(0x10, 0xC, 0xD, 0xB, table=0x140, pointer=0x40, limit=0x3F, shift=0x100)
+    add(0x10, 0xC, 0xD, 0xB, table=0x40, pointer=0x140, limit=0x100, shift=0xFFFFFF00)
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--check", action="store_true", help="Verify vectors and report; write nothing.")
+    p.add_argument("--rm-object", default=None, help="Path to 580.178.04 nv-kernel.o_binary.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    options = build_parser().parse_args(argv)
+    unicorn, x86 = require_unicorn()
+    parsed = parse_elf64_rm_object(discover_rm_object(options.rm_object))
+    syms = parsed["defined"]
+    text, rodata = link_rom_functions(
+        parsed, NAMES, text_base=TEXT, rodata_base=RODATA, thunk_rax_addr=STOP + 0x100
+    )
+    uc = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+    uc.mem_map(TEXT, (len(text) + 4095) & ~4095)
+    uc.mem_write(TEXT, bytes(text))
+    uc.mem_map(RODATA, (len(rodata) + 4095) & ~4095)
+    uc.mem_write(RODATA, rodata)
+    uc.mem_map(DATA, 0x400000)
+    uc.mem_map(STACK, 0x10000)
+    uc.mem_map(STOP, 4096)
+
+    def address(n: str) -> int:
+        return TEXT + syms[n]["st_value"]
+
+    def w32(a: int, v: int) -> None:
+        uc.mem_write(a, struct.pack("<I", v & 0xFFFFFFFF))
+
+    def w64(a: int, v: int) -> None:
+        uc.mem_write(a, struct.pack("<Q", v))
+
+    def words(a: int, n: int) -> list[int]:
+        return list(struct.unpack(f"<{n}I", uc.mem_read(a, 4 * n)))
+
+    def ret(value: int) -> None:
+        rsp = uc.reg_read(x86.UC_X86_REG_RSP)
+        rip = struct.unpack("<Q", uc.mem_read(rsp, 8))[0]
+        uc.reg_write(x86.UC_X86_REG_RAX, value)
+        uc.reg_write(x86.UC_X86_REG_RSP, rsp + 8)
+        uc.reg_write(x86.UC_X86_REG_RIP, rip)
+
+    getters = (address("_nv049086rm"), address("_nv005245rm"))
+    memset = address("_nv052705rm")
+    logs = (address("_nv047869rm"), address("_nv047868rm"), address("_nv046745rm"),
+            address("_nv046747rm"))
+    strap_map = address("_nv000237rm")
+    current = {"strap": 0}
+
+    def hook(emu, pc, _size, _user):
+        if pc in getters:
+            ret(GPU)
+        elif pc == memset:
+            dst = emu.reg_read(x86.UC_X86_REG_RDI)
+            value = emu.reg_read(x86.UC_X86_REG_RSI) & 255
+            count = emu.reg_read(x86.UC_X86_REG_RDX) & 0xFFFFFFFF
+            emu.mem_write(dst, bytes([value]) * count)
+            ret(dst)
+        elif pc in logs:
+            ret(0)
+        elif pc == strap_map:
+            w32(emu.reg_read(x86.UC_X86_REG_RDX), current["strap"])
+            w32(emu.reg_read(x86.UC_X86_REG_RCX), 0xFF)
+            ret(0)
+
+    uc.hook_add(unicorn.UC_HOOK_CODE, hook)
+    regs = [x86.UC_X86_REG_RDI, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDX, x86.UC_X86_REG_RCX,
+            x86.UC_X86_REG_R8, x86.UC_X86_REG_R9]
+
+    def call(name: str, *args: int) -> int:
+        sp = STACK + 0xF000
+        w64(sp, STOP)
+        for k, a in enumerate(args[6:]):
+            w64(sp + 8 + 8 * k, a)
+        for r, a in zip(regs, args):
+            uc.reg_write(r, a)
+        uc.reg_write(x86.UC_X86_REG_RSP, sp)
+        uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)
+        uc.emu_start(address(name), STOP, count=200000)
+        require(uc.reg_read(x86.UC_X86_REG_RIP) == STOP, f"{name} did not return")
+        return uc.reg_read(x86.UC_X86_REG_RAX) & 0xFFFFFFFF
+
+    rows = []
+    for spec in specs():
+        size, pointer, limit, shift = spec[:4]
+        index, strap = spec[11], spec[12]
+        uc.mem_write(DATA, bytes(0x200000))
+        uc.mem_write(IMAGE, image(spec))
+        w64(GPU + 0x20C8, VBIOS)
+        w64(VBIOS + 0x2E8, IMAGE)
+        w32(VBIOS + 0x2F0, size)
+        w32(VBIOS + 0x3F4, pointer)
+        w32(VBIOS + 0x1250, limit)
+        w32(VBIOS + 0x124C, shift)
+        w32(OFF, 0xDEAD)
+        header_status = call("_nv013082rm", VBIOS, HDR, OFF)
+        header = words(HDR, 16)
+        table = struct.unpack("<I", uc.mem_read(OFF, 4))[0]
+        entry_status = strap_status = NOT_RUN
+        entry = [0] * 9
+        part = [0] * 26
+        if header_status == 0:
+            uc.mem_write(OUT, bytes(0x100))
+            entry_status = call("_nv013080rm", VBIOS, HDR, index, table, OUT)
+            entry = words(OUT, 9)
+            uc.mem_write(OUT, bytes(0x100))
+            current["strap"] = strap
+            strap_status = call("_nv013081rm", GPU, VBIOS, HDR, index, 0, table, OUT)
+            part = words(OUT, 26)
+        rows.append({
+            "spec": spec, "header_status": header_status, "table": table, "header": header,
+            "entry_status": entry_status, "entry": entry, "strap_status": strap_status,
+            "strap": part,
+        })
+
+    def arr(xs: list[int]) -> str:
+        return "[" + ", ".join(f"{x:#x}" for x in xs) + "]"
+
+    lines = [
+        "// Generated by tools/generate_vbios_memclk_oracle.py; do not edit.",
+        "// Original _nv013082rm / _nv013080rm / _nv013081rm results on synthetic images.",
+        "const CASES: &[Case] = &[",
+    ]
+    for r in rows:
+        lines.append(
+            f"    Case {{ spec: {arr(r['spec'])}, header_status: {r['header_status']:#x}, "
+            f"table: {r['table']:#x}, header: {arr(r['header'])}, "
+            f"entry_status: {r['entry_status']:#x}, entry: {arr(r['entry'])}, "
+            f"strap_status: {r['strap_status']:#x}, strap: {arr(r['strap'])} }},"
+        )
+    lines.append("];")
+    write_or_check_text(
+        ROOT / "src/nvidia/src/gpu/vbios_memclk_vectors.rs",
+        "\n".join(lines) + "\n",
+        options.check,
+        "VBIOS memory clock table vectors",
+    )
+    write_or_check_json(
+        ROOT / "reports/vbios-memclk-table-oracle.json",
+        {
+            "artifact_sha256": DIGEST,
+            "functions": NAMES,
+            "scripted": ["_nv049086rm", "_nv005245rm", "_nv052705rm (memset)", "loggers",
+                         "_nv000237rm (strap mapping: returns the case strap)"],
+            "cases": len(rows),
+        },
+        options.check,
+        "VBIOS memory clock table report",
+    )
+    print(len(rows), "memory clock table cases")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

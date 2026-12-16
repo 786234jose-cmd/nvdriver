@@ -218,6 +218,27 @@ pub fn bios_unpack_data(fmt: &[u8], src: &[u8], dst: &mut [u32]) -> Result<(u32,
     Ok(((di as u32).wrapping_mul(4), di as u32))
 }
 
+/// Exact `_nv000068rm` (the image read behind `_nv060179rm`): unpacks `fmt` from `image` at
+/// `offset`. When `offset` plus the packed size passes the end of the image (a 32-bit sum, as
+/// the original computes it), the fields `fmt` would fill are zeroed and the status is `0x37`.
+///
+/// Divergence: a sum that wraps passes the original's check and reads past the image; here the
+/// unpacker's own bounds check refuses it with `0xffff`.
+pub fn bios_read(fmt: &[u8], image: &[u8], offset: u32, dst: &mut [u32]) -> Result<(), NvStatus> {
+    let (packed, unpacked) = bios_calc_sizes(fmt);
+    let size = u32::try_from(image.len()).unwrap_or(u32::MAX);
+    if size < packed.wrapping_add(offset) {
+        let words = (unpacked / 4) as usize;
+        for slot in dst.iter_mut().take(words) {
+            // black_box: a run of zero stores must not become a `memset` call (kernel object).
+            *slot = core::hint::black_box(0);
+        }
+        return Err(NvStatus(0x37));
+    }
+    let src = image.get(offset as usize..).ok_or(NvStatus(0xffff))?;
+    bios_unpack_data(fmt, src, dst).map(|_| ())
+}
+
 /// Standard VBIOS BIT token identifiers parsed by `_nv037435rm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

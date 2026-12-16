@@ -1601,6 +1601,19 @@ unsafe fn resolve_active_slot_for_channel(
     }
 }
 
+#[inline(never)]
+unsafe fn is_channel_dealloc_idle(pci: *mut c_void, chnctl_reg: u32, is_dma: bool) -> bool {
+    unsafe {
+        rd32_valid(pci, chnctl_reg).is_ok_and(|v| {
+            if is_dma {
+                ((v >> 16) & 0x1f) == 0 && (v & 0x3) == 0
+            } else {
+                (v & 0x0003_0001) == 0
+            }
+        })
+    }
+}
+
 /// Programs hardware `PBBASE`/`SUBDEV`/`CLIENT_ID`/`PUT`/`CHNCTL` when `Core` (`0x957d`),
 /// `Base` (`0x927c`), or `CursorImm` (`0x917a`) is allocated on an active EVO GPU.
 #[inline(never)]
@@ -1626,6 +1639,22 @@ pub(crate) unsafe fn alloc_channel(
             None
         };
 
+        // Reconcile any prior alloc-quarantined reservation on this hardware channel or
+        // `(h_client, h_channel)`: if hardware has since reached DEALLOC/idle, reclaim the
+        // reservation so ordinary allocation retries succeed without requiring client teardown.
+        while let Some((q_slot, q_ch)) =
+            slot.rt
+                .find_alloc_quarantined_channel(info.chn_num, h_client, h_channel)
+        {
+            if is_channel_dealloc_idle(pci, q_ch.chnctl_reg, q_ch.is_dma)
+                || quiesce_channel(pci, q_ch.chnctl_reg, q_ch.chn_num, q_ch.chn_num == 0, q_ch.is_dma)
+            {
+                slot.rt.unreserve_channel(q_slot);
+            } else {
+                return Some(nv_rs_core::rmapi::status::TIMEOUT.0);
+            }
+        }
+
         // Reserve the hardware channel slot BEFORE touching registers so a second handle
         // targeting an already-allocated `chn_num` is rejected without clobbering the owner.
         let ch_slot = match slot
@@ -1637,17 +1666,13 @@ pub(crate) unsafe fn alloc_channel(
         };
 
         // Require confirmed DEALLOC/idle state before programming the channel.
-        // If quiescence cannot be confirmed, keep the channel slot reserved (quarantined).
-        let is_idle = rd32_valid(pci, info.chnctl_reg).is_ok_and(|v| {
-            if info.is_dma {
-                ((v >> 16) & 0x1f) == 0 && (v & 0x3) == 0
-            } else {
-                (v & 0x0003_0001) == 0
-            }
-        });
+        // If quiescence cannot be confirmed, keep the channel slot reserved (alloc-quarantined)
+        // so subsequent allocation retries or client teardown can reconcile it once idle.
+        let is_idle = is_channel_dealloc_idle(pci, info.chnctl_reg, info.is_dma);
         if !is_idle
             && !quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma)
         {
+            slot.rt.mark_channel_alloc_quarantined(ch_slot);
             return Some(nv_rs_core::rmapi::status::TIMEOUT.0);
         }
 
@@ -1698,9 +1723,12 @@ pub(crate) unsafe fn alloc_channel(
             }
         }
         if !ready {
-            // Release reservation only if hardware reached DEALLOC; otherwise quarantine `chn_num`.
+            // Release reservation only if hardware reached DEALLOC; otherwise mark alloc-quarantined
+            // so a future allocation retry or client teardown can reclaim `chn_num` once idle.
             if quiesce_channel(pci, info.chnctl_reg, info.chn_num, info.is_core, info.is_dma) {
                 slot.rt.unreserve_channel(ch_slot);
+            } else {
+                slot.rt.mark_channel_alloc_quarantined(ch_slot);
             }
             return Some(nv_rs_core::rmapi::status::TIMEOUT.0);
         }
@@ -1877,7 +1905,7 @@ pub(crate) unsafe fn free_client(h_client: u32) -> EvoFreeResult {
                         owned = true;
                         let chn = slot.rt.channels[i].chn_num as u8;
                         if !slot.rt.has_hash_refs_for_channel(h_client, chn) {
-                            slot.rt.channels[i].in_use = false;
+                            slot.rt.unreserve_channel(i);
                         }
                     }
                     i += 1;

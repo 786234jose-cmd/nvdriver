@@ -1294,6 +1294,7 @@ impl EvoCtxDmaEntry {
 #[derive(Clone, Copy)]
 pub struct EvoChannelEntry {
     pub in_use: bool,
+    pub alloc_quarantined: bool,
     pub h_client: u32,
     pub h_channel: u32,
     pub ch_class: u32,
@@ -1307,6 +1308,7 @@ impl EvoChannelEntry {
     pub const fn empty() -> Self {
         Self {
             in_use: false,
+            alloc_quarantined: false,
             h_client: 0,
             h_channel: 0,
             ch_class: 0,
@@ -1610,6 +1612,7 @@ impl EvoRuntimeState {
         let mut i = 0;
         while i < EVO_MAX_CHANNELS {
             if self.channels[i].in_use
+                && !self.channels[i].alloc_quarantined
                 && self.channels[i].h_client == h_client
                 && self.channels[i].h_channel == h_channel
             {
@@ -1722,6 +1725,7 @@ impl EvoRuntimeState {
         };
         self.channels[slot] = EvoChannelEntry {
             in_use: true,
+            alloc_quarantined: false,
             h_client,
             h_channel,
             ch_class,
@@ -1735,8 +1739,39 @@ impl EvoRuntimeState {
 
     pub fn unreserve_channel(&mut self, slot: usize) {
         if slot < EVO_MAX_CHANNELS {
-            self.channels[slot].in_use = false;
+            self.channels[slot] = EvoChannelEntry::empty();
         }
+    }
+
+    /// Marks a failed allocation reservation as quarantined so a later allocation
+    /// retry can re-check hardware quiescence and reclaim the slot once idle.
+    pub fn mark_channel_alloc_quarantined(&mut self, slot: usize) {
+        if slot < EVO_MAX_CHANNELS && self.channels[slot].in_use {
+            self.channels[slot].alloc_quarantined = true;
+        }
+    }
+
+    /// Finds an alloc-quarantined channel reservation blocking `chn_num` or
+    /// `(h_client, h_channel)` so allocation retries can reconcile it once hardware
+    /// reaches DEALLOC/idle.
+    pub fn find_alloc_quarantined_channel(
+        &self,
+        chn_num: u32,
+        h_client: u32,
+        h_channel: u32,
+    ) -> Option<(usize, EvoChannelEntry)> {
+        let mut i = 0;
+        while i < EVO_MAX_CHANNELS {
+            let ch = self.channels[i];
+            if ch.in_use
+                && ch.alloc_quarantined
+                && (ch.chn_num == chn_num || (ch.h_client == h_client && ch.h_channel == h_channel))
+            {
+                return Some((i, ch));
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Finds up to `out.len()` occupied hash buckets owned by `h_client` matching `h_ctxdma`
@@ -2632,5 +2667,47 @@ mod tests {
         assert_eq!(topo.connected_mask & 1, 1);
         assert_eq!(topo.edids[0].len, 128);
         assert!(idx::u32(&conn, 0x0c) > 0);
+    }
+
+    #[test]
+    fn alloc_quarantined_channel_is_reconcilable_without_affecting_live_channels() {
+        let mut rt = EvoRuntimeState::empty();
+        let core = evo_channel_info(0x957d, 0).unwrap();
+        let base0 = evo_channel_info(0x927c, 0).unwrap();
+
+        // Live channel is never surfaced as alloc-quarantined.
+        let live_slot = rt.reserve_channel(0xc1, 0x10, 0x957d, 0, core).unwrap();
+        assert!(rt.find_channel(0xc1, 0x10).is_some());
+        assert!(rt
+            .find_alloc_quarantined_channel(core.chn_num, 0xc1, 0x10)
+            .is_none());
+        assert_eq!(
+            rt.reserve_channel(0xc2, 0x20, 0x957d, 0, core),
+            Err(NV_ERR_STATE_IN_USE)
+        );
+
+        // Failed allocation marked alloc-quarantined blocks naive reserve and ctxdma lookup,
+        // but is surfaced to retry reconciliation for both the same and a different client.
+        let q_slot = rt.reserve_channel(0xc1, 0x11, 0x927c, 0, base0).unwrap();
+        rt.mark_channel_alloc_quarantined(q_slot);
+        assert!(rt.find_channel(0xc1, 0x11).is_none());
+        assert_eq!(
+            rt.reserve_channel(0xc2, 0x21, 0x927c, 0, base0),
+            Err(NV_ERR_STATE_IN_USE)
+        );
+        let (found_slot, found_ch) = rt
+            .find_alloc_quarantined_channel(base0.chn_num, 0xc2, 0x21)
+            .expect("quarantined slot found by chn_num");
+        assert_eq!(found_slot, q_slot);
+        assert_eq!(found_ch.chn_num, base0.chn_num);
+
+        // Once hardware quiescence is confirmed, unreserving allows retry allocation to succeed.
+        rt.unreserve_channel(found_slot);
+        let new_slot = rt
+            .reserve_channel(0xc2, 0x21, 0x927c, 0, base0)
+            .expect("retry succeeds after reclaiming quarantined channel");
+        assert!(rt.find_channel(0xc2, 0x21).is_some());
+        assert!(!rt.channels[new_slot].alloc_quarantined);
+        assert!(rt.channels[live_slot].in_use);
     }
 }

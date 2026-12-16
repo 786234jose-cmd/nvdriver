@@ -91,12 +91,16 @@ extern int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
 /* A notifier buffer the firmware may still own stays parked in the core module, which outlives
  * this one; reclaim() retries the client free and only then hands the buffer back. */
+struct nv_rs_retained_dma;
 extern void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
 				   u32 h_client);
-extern void nv_rs_modeset_mem_park(u32 gpu_id, u32 h_client,
-				   u64 vram_token, u64 sysmem_pin_token,
-				   struct sg_table *sgt, struct device *dma_dev,
-				   struct page **pages, u32 page_count);
+extern struct nv_rs_retained_dma *nv_rs_modeset_mem_park_alloc(void);
+extern void nv_rs_modeset_mem_park_free(struct nv_rs_retained_dma *r);
+extern void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
+					  u32 gpu_id, u32 h_client,
+					  u64 vram_token, u64 sysmem_pin_token,
+					  struct sg_table *sgt, struct device *dma_dev,
+					  struct page **pages, u32 page_count);
 extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 /* Settles the buffers parked for a client whose free was confirmed by another path, so they are
  * released with their retention slots instead of waiting for a second free that handle cannot
@@ -773,6 +777,7 @@ struct nv_rs_kms_mem_entry {
 	u32 unconfirmed_ctxdma_handle;
 	struct sg_table *sysmem_dma_sgt;
 	struct device *sysmem_dma_dev;
+	struct nv_rs_retained_dma *park_desc;
 	bool exported;
 };
 
@@ -965,6 +970,7 @@ struct nv_rs_kms_device {
 	struct list_head retained_mem_list;
 	struct nv_rs_modeset_dma_buf notify_pb;
 	struct list_head pending_free_mem_list;
+	u64 detach_clear_gen;
 	u64 bar1_revoke_epoch;
 	struct ida fb_slot_ida;
 	struct mutex scanout_bind_lock;
@@ -2491,15 +2497,23 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	return 0;
 }
 
-static void kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
+static bool kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 {
+	entry->park_desc = nv_rs_modeset_mem_park_alloc();
+	if (!entry->park_desc)
+		return false;
 	mutex_init(&entry->mem.bar1_lock);
 	mutex_init(&entry->mem.bar1_revoke_lock);
 	INIT_LIST_HEAD(&entry->mem.bar1_revokers);
+	return true;
 }
 
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 {
+	if (entry->park_desc) {
+		nv_rs_modeset_mem_park_free(entry->park_desc);
+		entry->park_desc = NULL;
+	}
 	mutex_destroy(&entry->mem.bar1_lock);
 	mutex_destroy(&entry->mem.bar1_revoke_lock);
 }
@@ -2794,22 +2808,34 @@ static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev)
 	LIST_HEAD(retry_list);
 	LIST_HEAD(still_pending);
 	struct nv_rs_kms_mem_entry *entry, *tmp;
+	u64 gen;
 
 	if (!dev)
 		return;
 	mutex_lock(&nv_rs_kms_lock);
+	gen = dev->detach_clear_gen;
 	list_splice_init(&dev->pending_free_mem_list, &retry_list);
 	mutex_unlock(&nv_rs_kms_lock);
 
-	list_for_each_entry_safe(entry, tmp, &retry_list, link) {
-		list_del_init(&entry->link);
-		if (!kms_free_memory_entry_try(dev, entry))
-			list_add_tail(&entry->link, &still_pending);
-	}
-	if (!list_empty(&still_pending)) {
+	for (;;) {
+		list_for_each_entry_safe(entry, tmp, &retry_list, link) {
+			list_del_init(&entry->link);
+			if (!kms_free_memory_entry_try(dev, entry))
+				list_add_tail(&entry->link, &still_pending);
+		}
+		if (list_empty(&still_pending))
+			break;
 		mutex_lock(&nv_rs_kms_lock);
+		if (dev->detach_clear_gen != gen && !kms_dev_has_pending_detach(dev)) {
+			gen = dev->detach_clear_gen;
+			list_splice_init(&still_pending, &retry_list);
+			list_splice_tail_init(&dev->pending_free_mem_list, &retry_list);
+			mutex_unlock(&nv_rs_kms_lock);
+			continue;
+		}
 		list_splice_tail(&still_pending, &dev->pending_free_mem_list);
 		mutex_unlock(&nv_rs_kms_lock);
+		break;
 	}
 }
 
@@ -3699,7 +3725,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry)
 		return NULL;
-	kms_init_mem_entry_sync(entry);
+	if (!kms_init_mem_entry_sync(entry)) {
+		kfree(entry);
+		return NULL;
+	}
 
 	/*
 	 * Prefer RM-owned BAR1-mappable GPU VRAM (`0x0040` NV01_MEMORY_LOCAL_USER) when an
@@ -4110,7 +4139,12 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			ida_free(&dev->fb_slot_ida, slot);
 		return NULL;
 	}
-	kms_init_mem_entry_sync(entry);
+	if (!kms_init_mem_entry_sync(entry)) {
+		kfree(entry);
+		if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
+			ida_free(&dev->fb_slot_ida, slot);
+		return NULL;
+	}
 	entry->fb_slot = slot;
 	entry->mem.handle_id = hid;
 	entry->mem.size = aligned_size;
@@ -7967,18 +8001,26 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
-	if (ret == 0) {
-		mutex_lock(&nv_rs_kms_lock);
-		hs->active = commit->enable;
-		hs->dpy_id = commit->dpy_id;
-		if (commit->enable) {
-			hs->mode = commit->mode;
-			hs->flip_seq++;
+	{
+		bool cleared_last_detach = had_pending_detach && !kms_dev_has_pending_detach(dev);
+
+		if (ret == 0 || cleared_last_detach) {
+			mutex_lock(&nv_rs_kms_lock);
+			if (ret == 0) {
+				hs->active = commit->enable;
+				hs->dpy_id = commit->dpy_id;
+				if (commit->enable) {
+					hs->mode = commit->mode;
+					hs->flip_seq++;
+				}
+			}
+			if (cleared_last_detach) {
+				dev->detach_clear_gen++;
+				if (!list_empty(&dev->pending_free_mem_list))
+					retry_pending_mem = true;
+			}
+			mutex_unlock(&nv_rs_kms_lock);
 		}
-		if (had_pending_detach && !kms_dev_has_pending_detach(dev) &&
-		    !list_empty(&dev->pending_free_mem_list))
-			retry_pending_mem = true;
-		mutex_unlock(&nv_rs_kms_lock);
 	}
 	mutex_unlock(&dev->commit_lock);
 	if (retry_pending_mem)
@@ -13196,6 +13238,7 @@ static void __exit nv_rs_modeset_exit(void)
 					struct device *dma_dev = entry->sysmem_dma_dev;
 					struct page **pages = entry->mem.pages;
 					u32 page_count = entry->mem.page_count;
+					struct nv_rs_retained_dma *park = entry->park_desc;
 
 					list_del_init(&entry->link);
 					if (entry->mem.bar1_cookie)
@@ -13219,9 +13262,11 @@ static void __exit nv_rs_modeset_exit(void)
 					entry->sysmem_dma_dev = NULL;
 					entry->mem.pages = NULL;
 					entry->mem.page_count = 0;
-					nv_rs_modeset_mem_park(s->gpu_id, s->h_client,
-							       vram_token, sysmem_pin_token,
-							       sgt, dma_dev, pages, page_count);
+					entry->park_desc = NULL;
+					nv_rs_modeset_mem_park_commit(park, s->gpu_id, s->h_client,
+								      vram_token, sysmem_pin_token,
+								      sgt, dma_dev, pages,
+								      page_count);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
 				}

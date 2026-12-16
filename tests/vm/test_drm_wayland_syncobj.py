@@ -2124,12 +2124,13 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
-                extract_function(source, "static void kms_init_mem_entry_sync("),
+                extract_function(source, "static bool kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
+                extract_function(source, "static bool kms_free_memory_entry_try("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2236,7 +2237,7 @@ static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
 
-struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; u32 generic_page_kind; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -2262,6 +2263,7 @@ struct nv_rs_kms_mem_entry {
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
+    void *park_desc;
     bool exported;
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
@@ -2272,12 +2274,28 @@ struct nv_rs_kms_device {
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    struct list_head pending_free_mem_list;
     struct list_head retained_mem_list;
     int retained_mem_lock;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
 };
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
+static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
+static inline bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
+static inline void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static inline void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev) { (void)dev; }
+static u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,
+                                          u32 h_memory, u32 h_class,
+                                          u64 phys_addr, u64 size,
+                                          u32 pte_kind, u32 flags) {
+    (void)gpu_id; (void)h_client; (void)h_device; (void)h_memory; (void)h_class;
+    (void)phys_addr; (void)size; (void)pte_kind; (void)flags;
+    return 0;
+}
 
 static int live_mem_handles = 0;
 static int live_ctx_handles = 0;
@@ -2353,6 +2371,8 @@ static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
 static void sg_free_table(void *sgt) { (void)sgt; assert(false); }
 static void put_device(void *dev) { (void)dev; assert(false); }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+static void *nv_rs_modeset_mem_park_alloc(void) { return calloc(1, 16); }
+static void nv_rs_modeset_mem_park_free(void *desc) { free(desc); }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;
@@ -2373,6 +2393,7 @@ int run_tests(void) {
     dev.win_ready[1] = true;
     dev.caps.window_channel_class = 0xc67eU;
     INIT_LIST_HEAD(&dev.mem_list);
+    INIT_LIST_HEAD(&dev.pending_free_mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
 
     /* (a) Import 320 VRAM buffers -> 0 ContextDMA allocations, 0 channel binds */

@@ -682,10 +682,13 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
  * is really gone, and nvidia_rs exit releases whatever is left after the GPU itself is gone.  A parked
  * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
-void nv_rs_modeset_mem_park(u32 gpu_id, u32 h_client,
-			    u64 vram_token, u64 sysmem_pin_token,
-			    struct sg_table *sgt, struct device *dma_dev,
-			    struct page **pages, u32 page_count);
+struct nv_rs_retained_dma *nv_rs_modeset_mem_park_alloc(void);
+void nv_rs_modeset_mem_park_free(struct nv_rs_retained_dma *r);
+void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
+				   u32 gpu_id, u32 h_client,
+				   u64 vram_token, u64 sysmem_pin_token,
+				   struct sg_table *sgt, struct device *dma_dev,
+				   struct page **pages, u32 page_count);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
@@ -721,21 +724,32 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 	pr_warn("nvidia_rs: buffer parked for client 0x%x\n", h_client);
 }
 
-void nv_rs_modeset_mem_park(u32 gpu_id, u32 h_client,
-			    u64 vram_token, u64 sysmem_pin_token,
-			    struct sg_table *sgt, struct device *dma_dev,
-			    struct page **pages, u32 page_count)
+struct nv_rs_retained_dma *nv_rs_modeset_mem_park_alloc(void)
 {
-	struct nv_rs_retained_dma *r;
+	return kzalloc(sizeof(struct nv_rs_retained_dma), GFP_KERNEL);
+}
 
-	if (!vram_token && !sysmem_pin_token && !sgt && !dma_dev && !pages)
+void nv_rs_modeset_mem_park_free(struct nv_rs_retained_dma *r)
+{
+	kfree(r);
+}
+
+void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
+				   u32 gpu_id, u32 h_client,
+				   u64 vram_token, u64 sysmem_pin_token,
+				   struct sg_table *sgt, struct device *dma_dev,
+				   struct page **pages, u32 page_count)
+{
+	if (!vram_token && !sysmem_pin_token && !sgt && !dma_dev && !pages) {
+		kfree(r);
 		return;
-	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	}
 	if (!r) {
-		pr_err("nvidia_rs: failed to allocate retention descriptor for client 0x%x memory backing, keeping it alive\n",
+		pr_err("nvidia_rs: missing reserved retention descriptor for client 0x%x memory backing, keeping it alive\n",
 		       h_client);
 		return;
 	}
+	memset(r, 0, sizeof(*r));
 	r->is_mem_backing = true;
 	r->vram_token = vram_token;
 	r->sysmem_pin_token = sysmem_pin_token;
@@ -906,7 +920,9 @@ void nv_rs_modeset_dma_drain(void)
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
-EXPORT_SYMBOL(nv_rs_modeset_mem_park);
+EXPORT_SYMBOL(nv_rs_modeset_mem_park_alloc);
+EXPORT_SYMBOL(nv_rs_modeset_mem_park_free);
+EXPORT_SYMBOL(nv_rs_modeset_mem_park_commit);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 

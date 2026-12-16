@@ -17,8 +17,7 @@
 //! - `_nv013082rm`: the header (`"2b"` first, then a layout chosen by version and header size);
 //! - `_nv013080rm`: an entry's base part (layout chosen by version and base size);
 //! - `_nv013081rm`: an entry's strap part (layout chosen by version and strap size), for a strap
-//!   the caller has already mapped. The mapping itself (`_nv000237rm`, from the strap register
-//!   through the BIT `'M'` strap translation table) is not part of this module.
+//!   the caller has already mapped ([`map_strap`], `_nv000237rm`).
 //!
 //! - `_nv000298rm` (called by `_nv000234rm` with the entry's timing index): the memory timing
 //!   table (BIT `'P'` pointer at VBIOS object +0x3f0, `_nv060042rm`), version 0x20, with GM200's
@@ -29,6 +28,10 @@
 //!
 //! - `_nv045883rm` ([`build_entries`]): every entry for every strap, sorted by frequency, and the
 //!   feature mask, with the strap mapping (`_nv000237rm`) supplied by the caller.
+//! - `_nv000237rm` ([`map_strap`]): the strap mapping, from the memory info table
+//!   (`_nv000180rm`, [`memory_info`]) matched against the hardware strap and the FB
+//!   configurations (`_nv000299rm`, [`parse_fb_configs`]), else the strap translation table. The
+//!   hardware strap read (`_nv000354rm`) is the caller's.
 //!
 //! - `_nv045096rm` ([`entry_for_khz`]): the entry used for a frequency.
 //! - GM200's switch target: framebuffer HAL slot 0x5d8 `_nv044293rm` ([`target_entry`], with
@@ -1120,7 +1123,8 @@ pub fn entry_for_khz(block: &[u8], count: u32, strap: u32, khz: u32) -> Option<u
 }
 
 /// A register read: `regs(address)`.
-type Regs<'r> = &'r mut dyn FnMut(u32) -> u32;
+/// Register reads: address to value.
+pub type Regs<'r> = &'r mut dyn FnMut(u32) -> u32;
 
 /// `_nv045575rm`: register `offset` of the first FBPA both the GPU and `strap` have (0..16),
 /// 0 when there is none.

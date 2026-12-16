@@ -36,7 +36,9 @@
     "_nv005245rm",
     "_nv052705rm (memset)",
     "loggers",
-    "_nv000237rm (strap mapping: returns the case strap)"
+    "_nv000237rm (strap mapping: returns the case strap, except in the strap cases)",
+    "_nv000354rm (hardware strap)",
+    "VBIOS +0x170 (mode 4 match)"
   ],
   "cases": 86,
   "timing_cases": 40,

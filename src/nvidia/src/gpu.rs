@@ -147,6 +147,7 @@ pub mod maxwell_clock;
 pub mod mc_init;
 pub mod mc_load;
 pub mod mc_reset;
+pub mod mclk_pll;
 pub mod mem_scrub;
 pub mod memsys_zbc;
 pub mod mig_fabric;

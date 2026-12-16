@@ -523,6 +523,7 @@ static void nv_rs_retained_slot_drop(u32 gpu_id)
 struct nv_rs_retained_dma {
 	struct nv_rs_modeset_dma_buf buf;
 	bool is_mem_backing;
+	bool unquiesced_evo_client;
 	u64 vram_token;
 	u64 sysmem_pin_token;
 	struct sg_table *sgt;
@@ -688,7 +689,9 @@ void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
 				   u32 gpu_id, u32 h_client,
 				   u64 vram_token, u64 sysmem_pin_token,
 				   struct sg_table *sgt, struct device *dma_dev,
-				   struct page **pages, u32 page_count);
+				   struct page **pages, u32 page_count,
+				   bool unquiesced_evo_client);
+bool nv_rs_modeset_has_unconfirmed_evo_client(u32 gpu_id);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
@@ -738,9 +741,11 @@ void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
 				   u32 gpu_id, u32 h_client,
 				   u64 vram_token, u64 sysmem_pin_token,
 				   struct sg_table *sgt, struct device *dma_dev,
-				   struct page **pages, u32 page_count)
+				   struct page **pages, u32 page_count,
+				   bool unquiesced_evo_client)
 {
-	if (!vram_token && !sysmem_pin_token && !sgt && !dma_dev && !pages) {
+	if (!vram_token && !sysmem_pin_token && !sgt && !dma_dev && !pages &&
+	    !unquiesced_evo_client) {
 		kfree(r);
 		return;
 	}
@@ -751,6 +756,7 @@ void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
 	}
 	memset(r, 0, sizeof(*r));
 	r->is_mem_backing = true;
+	r->unquiesced_evo_client = unquiesced_evo_client;
 	r->vram_token = vram_token;
 	r->sysmem_pin_token = sysmem_pin_token;
 	r->sgt = sgt;
@@ -762,7 +768,25 @@ void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_add_tail(&r->link, &nv_rs_retained_dma_list);
 	mutex_unlock(&nv_rs_retained_dma_lock);
-	pr_warn("nvidia_rs: retained memory backing parked for client 0x%x\n", h_client);
+	pr_warn("nvidia_rs: retained %s parked for client 0x%x\n",
+		unquiesced_evo_client ? "EVO client gate/backing" : "memory backing",
+		h_client);
+}
+
+bool nv_rs_modeset_has_unconfirmed_evo_client(u32 gpu_id)
+{
+	struct nv_rs_retained_dma *r;
+	bool found = false;
+
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_for_each_entry(r, &nv_rs_retained_dma_list, link) {
+		if (r->gpu_id == gpu_id && r->unquiesced_evo_client) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	return found;
 }
 
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
@@ -923,6 +947,7 @@ EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_mem_park_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_mem_park_free);
 EXPORT_SYMBOL(nv_rs_modeset_mem_park_commit);
+EXPORT_SYMBOL(nv_rs_modeset_has_unconfirmed_evo_client);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 

@@ -326,9 +326,9 @@ int nv_rs_uvm_alloc_pt_block_for_dev(void *dev_ptr, u32 bytes, u64 *dma_out,
     unsigned int order;
 
     if (!dma_out || !cpu_out || !coherent_out ||
-        bytes < PAGE_SIZE || bytes > (256 * 1024) || (bytes & (bytes - 1)) != 0)
+        bytes == 0 || bytes > (256 * 1024) || (bytes & (bytes - 1)) != 0)
         return -EINVAL;
-    if (bytes == PAGE_SIZE)
+    if (bytes <= PAGE_SIZE)
         return nv_rs_uvm_alloc_pt_page_for_dev(dev_ptr, dma_out, cpu_out, coherent_out);
 
     *coherent_out = false;

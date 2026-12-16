@@ -17,7 +17,11 @@
 //!   gate, `_nv056267rm`/`_nv056270rm`/`_nv056269rm` delays, `_nv056260rm`/`_nv056261rm`
 //!   variable stores, `_nv056258rm` finish (the last command must be END).
 //! - [D-fw] the GM200 PMU LS image's interpreter (overlay at IMEM 0xfa8d) gives each opcode's
-//!   effect; it reads the count as bits 16..=22 of the header and faults on unknown opcodes.
+//!   effect and faults on unknown opcodes. Read from its instructions [A-fw]: the count is
+//!   `extr r5, r9, 16:23` at 0xfb12, all eight bits, so 0xff-word commands are read whole; POLL's
+//!   predicate (0x1f36) is `(RD32(B) & imm0) == A`; WRITE's store (0x1f1b) halts the PMU instead
+//!   of writing the register whose address it keeps at DMEM 0x1404: 0 at load, then 0x10a250
+//!   (set at 0x3d8c; falcon offset 0x250 is `SCTL1`, the PMU's own security control).
 //!
 //! Not modelled: the paged buffer mode that emits opcode 0x36 (`_nv056243rm`; the GM200
 //! interpreter has no 0x36 handler) and the unit wait 0x14 (`_nv056268rm` validates the unit id

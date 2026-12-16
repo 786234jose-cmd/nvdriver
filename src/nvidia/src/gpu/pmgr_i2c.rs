@@ -380,6 +380,28 @@ fn bb_read_byte<R: RegisterIo, D: FnMut(u32)>(
     Ok(val)
 }
 
+/// Sends a lightweight I2C address-only probe (START, 7-bit address write, ACK check, STOP)
+/// to check sink presence on `port` without holding the lock for a full multi-block EDID read.
+pub fn i2c_probe_addr<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    port: u32,
+    addr_7bit: u8,
+    mut delay_us: D,
+) -> Result<(), I2cError> {
+    let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
+    let init = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(init) {
+        return Err(I2cError::BusError);
+    }
+    let res = (|| {
+        bb_start(regs, ovr_reg, &mut delay_us)?;
+        bb_write_byte(regs, ovr_reg, addr_7bit << 1, &mut delay_us)?;
+        Ok(())
+    })();
+    let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
+    res.and(stop_res)
+}
+
 /// Reads `out.len()` bytes starting at 8-bit `offset` from 7-bit I2C device `addr_7bit`
 /// via `NV_PMGR_I2C_OVERRIDE` bit-banging, optionally writing an E-DDC segment pointer
 /// (`0x30`) first when `segment` is `Some(seg)` with `seg != 0`.

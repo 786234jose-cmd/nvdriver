@@ -2943,6 +2943,7 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ (void)dev; return 0U; }}
+static bool kms_is_evo(const struct nv_rs_kms_device *dev) {{ (void)dev; return false; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
 }}

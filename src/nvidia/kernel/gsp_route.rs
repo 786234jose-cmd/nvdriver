@@ -12640,15 +12640,15 @@ pub(crate) fn modeset_gsp_register_mem(
     size: u64,
     pte_kind: u32,
     flags: u32,
-) -> u32 {
+) -> (u32, bool) {
     let Some(g) = ga10x::get(gpu_id) else {
-        return ST_NOT_SUPPORTED;
+        return (ST_NOT_SUPPORTED, false);
     };
     if h_client == 0 || h_device == 0 || h_memory == 0 || size == 0 {
-        return ST_INVALID_ARGUMENT;
+        return (ST_INVALID_ARGUMENT, false);
     }
     if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
-        return ST_INVALID_STATE;
+        return (ST_INVALID_STATE, false);
     }
     // Map standard RM memory classes (`0x0040` / `0x003e`) to GSP-RM's `NV01_MEMORY_LIST_FBMEM`
     // (`0x0082`, LOCATION_VIDMEM 0x200) / `NV01_MEMORY_LIST_SYSTEM` (`0x0081`, LOCATION_PCI 0x0)
@@ -12669,12 +12669,12 @@ pub(crate) fn modeset_gsp_register_mem(
             size,
             pte_kind,
         ) {
-            return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+            return (nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0, false);
         }
-        return 0;
+        return (0, false);
     }
     if !has_modeset_mem_capacity(gpu_id, h_client, h_memory) || !has_mirror_capacity() {
-        return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+        return (nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0, false);
     }
     let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
         client: h_client,
@@ -12711,7 +12711,7 @@ pub(crate) fn modeset_gsp_register_mem(
         err(r),
     );
     if r != Ok(0) {
-        return status(r);
+        return (status(r), false);
     }
     if !record_modeset_mem(
         gpu_id,
@@ -12724,9 +12724,9 @@ pub(crate) fn modeset_gsp_register_mem(
         pte_kind,
     ) {
         let _ = g.rm_free(h_client, h_device, h_memory);
-        return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
+        return (nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0, false);
     }
-    record(
+    let rec_rc = record(
         g,
         Mirror {
             used: true,
@@ -12745,7 +12745,30 @@ pub(crate) fn modeset_gsp_register_mem(
         },
     )
     .err()
-    .unwrap_or(0)
+    .unwrap_or(0);
+    (rec_rc, rec_rc == 0)
+}
+
+/// Rolls back a freshly registered GSP-RM modeset memory handle when paired host registration
+/// fails. Clears the local mirror and modeset record only after GSP confirms FREE (0 or 0x57).
+#[inline(never)]
+pub(crate) fn modeset_gsp_rollback_mem(
+    gpu_id: u32,
+    h_client: u32,
+    h_device: u32,
+    h_memory: u32,
+) -> bool {
+    let Some(g) = ga10x::get(gpu_id) else {
+        return false;
+    };
+    let confirmed = matches!(g.rm_free(h_client, h_device, h_memory), Ok(0) | Ok(0x57));
+    if confirmed {
+        purge_and_unbind_modeset(Some(g), h_client, h_memory);
+        if let Some(idx) = find_slot(h_client, h_memory) {
+            clear_mirror_slot(idx);
+        }
+    }
+    confirmed
 }
 
 /// Allocates an `NV01_CONTEXT_DMA` (`0x0002`) object on GSP-RM matching 580.178.04

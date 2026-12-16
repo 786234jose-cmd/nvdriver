@@ -2517,7 +2517,8 @@ pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
     let evo_drained = true;
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
-    evo_drained && retry_dma_leases(gpu_id)
+    let dma_drained = retry_dma_leases(gpu_id);
+    evo_drained && dma_drained
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();

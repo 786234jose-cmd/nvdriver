@@ -2300,6 +2300,8 @@ struct nv_rs_kms_mem_entry {
     bool exported;
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
+    bool evo_rebind_on_resume;
+    u64 evo_rebind_attempt_gen;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
@@ -2312,12 +2314,15 @@ struct nv_rs_kms_device {
     int retained_mem_lock;
     u64 detach_clear_gen;
     u64 bar1_revoke_epoch;
+    bool evo_needs_rebuild;
+    u64 evo_rebind_gen;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
 };
 #define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
+static inline int kms_evo_rebind_entry_locked(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem_entry *e) { (void)dev; (void)e; return 0; }
 static inline bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
 static inline void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
 static inline void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) { (void)e; }

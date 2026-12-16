@@ -1487,6 +1487,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
         let mut evo_prev = None;
+        let mut gsp_fresh = false;
         let mut rc = if let Some((evo_rc, prev)) = crate::evo_display::register_mem(
             gpu_id, h_client, h_memory, h_class, phys_addr, size, pte_kind,
         ) {
@@ -1495,9 +1496,11 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
             }
             evo_rc
         } else {
-            crate::gsp_route::modeset_gsp_register_mem(
+            let (gsp_rc, fresh) = crate::gsp_route::modeset_gsp_register_mem(
                 gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
-            )
+            );
+            gsp_fresh = fresh;
+            gsp_rc
         };
         if rc == 0
             && (h_class == 0 || h_class == 0x0040)
@@ -1515,6 +1518,10 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
             if reg_rc != 0 {
                 if let Some(prev) = evo_prev {
                     crate::evo_display::restore_mem(gpu_id, h_client, h_memory, prev);
+                } else if gsp_fresh {
+                    let _ = crate::gsp_route::modeset_gsp_rollback_mem(
+                        gpu_id, h_client, h_device, h_memory,
+                    );
                 }
                 rc = reg_rc;
             }

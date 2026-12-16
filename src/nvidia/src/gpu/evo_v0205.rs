@@ -293,14 +293,26 @@ impl PreGspDisplayTopology {
     /// Probes live PMGR DDC I2C for every queried physical display bit in `query_mask`,
     /// deduplicating reads per physical PMGR I2C port (`0..10`) so shared-connector pairs
     /// (e.g., DVI-I TMDS + CRT or DP++ DP + TMDS) only issue one DDC transfer per port.
-    /// Preserves last confirmed state and returns `Err(NV_ERR_NOT_READY)` if any PMGR
-    /// observation or I2C transfer fails rather than confirming absence.
+    /// Failed observations preserve prior cached state for those ports; if at least one queried
+    /// port was confirmed, publishes confirmed changes and returns `Ok(...)`, returning
+    /// `Err(NV_ERR_NOT_READY)` only when every probed port failed.
     #[inline(never)]
     pub fn probe_connect_state<R: RegisterIo, D: FnMut(u32)>(
         &mut self,
         regs: &mut R,
         delay_us: &mut D,
         query_mask: u32,
+    ) -> Result<u32, u32> {
+        self.probe_connect_state_inner(regs, delay_us, query_mask, false)
+    }
+
+    #[inline(never)]
+    fn probe_connect_state_inner<R: RegisterIo, D: FnMut(u32)>(
+        &mut self,
+        regs: &mut R,
+        delay_us: &mut D,
+        query_mask: u32,
+        fast_presence: bool,
     ) -> Result<u32, u32> {
         let sup_mask = self.supported_display_mask();
         let target_mask = query_mask & sup_mask;
@@ -311,6 +323,7 @@ impl PreGspDisplayTopology {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PortProbe {
             Connected,
+            FastConnected,
             Disconnected,
             Failed,
         }
@@ -319,20 +332,27 @@ impl PreGspDisplayTopology {
         let mut updated_mask = 0u32;
         let mut connected_all = 0u32;
         let mut any_failed = false;
+        let mut any_confirmed = false;
 
         // Probe one physical PMGR port at a time using `self.probe_buf` in `.bss`.
         let mut port = 0u32;
         while port < PMGR_I2C_MAX_PORTS {
             let mut port_needed = false;
+            let mut port_has_connected_edid = false;
             let mut i = 0usize;
             while i < self.board.outputs.output_count() && i < 32 {
-                if ((target_mask >> i) & 1) != 0
+                let bit = 1u32 << i;
+                if (target_mask & bit) != 0
                     && self.board.pmgr_i2c_port_for_output(i) == Some(port as u8)
                 {
                     if let Some(out) = self.board.outputs.get(i) {
                         if !out.is_dp() {
                             port_needed = true;
-                            break;
+                            if (self.connected_mask & bit) != 0
+                                && usize::from(self.edids[i].len) >= EDID_BLOCK_BYTES
+                            {
+                                port_has_connected_edid = true;
+                            }
                         }
                     }
                 }
@@ -342,30 +362,54 @@ impl PreGspDisplayTopology {
                 idx::zero(&mut self.probe_buf);
                 let outcome = match pmgr_i2c::snapshot_port(regs, port) {
                     Ok(snap) if snap.lines_idle_high() => {
-                        match pmgr_i2c::i2c_read_edid(
-                            regs,
-                            port,
-                            &mut self.probe_buf,
-                            &mut *delay_us,
-                        ) {
-                            Ok(n)
-                                if n >= EDID_BLOCK_BYTES
-                                    && validate_edid_block0(&self.probe_buf) =>
-                            {
-                                port_edid_len[port as usize] = n.min(MAX_CACHED_EDID_BYTES) as u16;
-                                PortProbe::Connected
+                        if fast_presence && port_has_connected_edid {
+                            match pmgr_i2c::i2c_probe_addr(
+                                regs,
+                                port,
+                                pmgr_i2c::DDC_EDID_ADDR,
+                                &mut *delay_us,
+                            ) {
+                                Ok(()) => PortProbe::FastConnected,
+                                Err(pmgr_i2c::I2cError::NoAck) => PortProbe::Disconnected,
+                                Err(_) => PortProbe::Failed,
                             }
-                            Ok(_) | Err(pmgr_i2c::I2cError::NoAck) => PortProbe::Disconnected,
-                            Err(_) => PortProbe::Failed,
+                        } else {
+                            match pmgr_i2c::i2c_read_edid(
+                                regs,
+                                port,
+                                &mut self.probe_buf,
+                                &mut *delay_us,
+                            ) {
+                                Ok(n)
+                                    if n >= EDID_BLOCK_BYTES
+                                        && validate_edid_block0(&self.probe_buf) =>
+                                {
+                                    let expected_min = EDID_BLOCK_BYTES
+                                        * (1 + usize::from(self.probe_buf[126].min(1)));
+                                    if n < expected_min {
+                                        PortProbe::Failed
+                                    } else {
+                                        port_edid_len[port as usize] =
+                                            n.min(MAX_CACHED_EDID_BYTES) as u16;
+                                        PortProbe::Connected
+                                    }
+                                }
+                                Ok(_) | Err(pmgr_i2c::I2cError::NoAck) => PortProbe::Disconnected,
+                                Err(_) => PortProbe::Failed,
+                            }
                         }
                     }
-                    Ok(_) => PortProbe::Disconnected,
-                    Err(_) => PortProbe::Failed,
+                    // Stuck/busy DDC line (SDA or SCL held low) is an unconfirmed observation,
+                    // not a confirmed unplug; preserve cached state so KMS can retry.
+                    Ok(_) | Err(_) => PortProbe::Failed,
                 };
 
                 if outcome == PortProbe::Failed {
                     any_failed = true;
+                } else if outcome == PortProbe::FastConnected {
+                    any_confirmed = true;
                 } else {
+                    any_confirmed = true;
                     let ok = outcome == PortProbe::Connected;
                     // Update every physical output sharing this DDC port so sibling outputs
                     // (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state when a sink
@@ -403,7 +447,7 @@ impl PreGspDisplayTopology {
 
         // Update all confirmed probed bits (including shared-port siblings) in cached `connected_mask`.
         self.connected_mask = (self.connected_mask & !updated_mask) | connected_all;
-        if any_failed {
+        if any_failed && !any_confirmed {
             Err(NV_ERR_NOT_READY)
         } else {
             Ok(self.connected_mask & target_mask)
@@ -491,9 +535,11 @@ impl PreGspDisplayTopology {
                 if params.len() < 16 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
+                let flags = idx::u32(params, 4);
                 let queried = idx::u32(params, 8);
                 if let Some(io) = regs {
-                    match self.probe_connect_state(io, delay_us, queried) {
+                    let fast = (flags & EVO_GET_CONNECT_STATE_FLAG_FAST_PRESENCE) != 0;
+                    match self.probe_connect_state_inner(io, delay_us, queried, fast) {
                         Ok(connected) => {
                             idx::put_u32(params, 8, connected);
                             idx::put_u32(params, 0x0c, 0);
@@ -580,14 +626,17 @@ impl PreGspDisplayTopology {
                     idx::put_u32(params, 8, 0);
                     return Some(NV_ERR_NOT_SUPPORTED);
                 };
+                let mut probe_err = None;
                 if self.edids[out_idx].len == 0 {
                     if let Some(io) = regs {
-                        let _ = self.probe_connect_state(io, delay_us, display_id);
+                        if let Err(st) = self.probe_connect_state(io, delay_us, display_id) {
+                            probe_err = Some(st);
+                        }
                     }
                 }
                 let Some(edid) = self.cached_edid(out_idx) else {
                     idx::put_u32(params, 8, 0);
-                    return Some(NV_ERR_NOT_SUPPORTED);
+                    return Some(probe_err.unwrap_or(NV_ERR_NOT_SUPPORTED));
                 };
                 let buf_cap = params.len().saturating_sub(hdr_sz);
                 let req_size = idx::u32(params, 8) as usize;
@@ -721,31 +770,19 @@ impl PreGspDisplayTopology {
                     }
                     s += 1;
                 }
-                // Keep existing SOR if still allowed; otherwise prefer DCB `or_mask` bit first,
-                // then any free crossbar SOR 0..4 not excluded or owned by another active head.
+                // Keep existing SOR if still allowed; refuse reassigning an active or
+                // pending-detach display's SOR while hardware still drives it.
                 let free_mask = 0x0f & !exclude_mask & !busy_sor_mask;
                 let chosen = if let Some(s) = existing_sor {
                     if (exclude_mask & (1u32 << s)) == 0 {
                         Some(s)
+                    } else if (reserved_mask & display_id) != 0 {
+                        None
                     } else {
-                        let pref = free_mask & u32::from(out.entry.or_mask);
-                        if pref != 0 {
-                            Some(pref.trailing_zeros() as usize)
-                        } else if free_mask != 0 {
-                            Some(free_mask.trailing_zeros() as usize)
-                        } else {
-                            None
-                        }
+                        pick_sor(free_mask, out.entry.or_mask)
                     }
                 } else {
-                    let pref = free_mask & u32::from(out.entry.or_mask);
-                    if pref != 0 {
-                        Some(pref.trailing_zeros() as usize)
-                    } else if free_mask != 0 {
-                        Some(free_mask.trailing_zeros() as usize)
-                    } else {
-                        None
-                    }
+                    pick_sor(free_mask, out.entry.or_mask)
                 };
                 let Some(sor) = chosen else {
                     return Some(NV_ERR_INSUFFICIENT_RESOURCES);
@@ -988,25 +1025,56 @@ pub const fn evo_hash_entry(
     [w0, w1]
 }
 
+/// Internal flag on `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` requesting a lightweight
+/// address-ACK presence check for already-connected ports with cached EDIDs during periodic polls.
+pub const EVO_GET_CONNECT_STATE_FLAG_FAST_PRESENCE: u32 = 0x8000_0000;
+
+/// Picks the preferred free SOR matching `or_mask` first, falling back to the lowest free SOR.
+#[inline]
+const fn pick_sor(free_mask: u32, or_mask: u8) -> Option<usize> {
+    let pref = free_mask & (or_mask as u32);
+    if pref != 0 {
+        Some(pref.trailing_zeros() as usize)
+    } else if free_mask != 0 {
+        Some(free_mask.trailing_zeros() as usize)
+    } else {
+        None
+    }
+}
+
 /// Encodes a 24-byte (6 dword) EVO v02_05 ContextDMA descriptor (`_nv037462rm`).
+/// Returns `None` if `phys_base + limit` exceeds the 40-bit hardware DMA address width.
 #[inline]
 pub const fn evo_ctxdma_descriptor(
     target: EvoAperture,
     phys_base: u64,
     limit: u64,
     pte_kind: u8,
-) -> [u32; 6] {
-    let w0 = target.ctxdma_target() | 0x08 /* BIG_PAGE default */ | 0x40 /* PHYS_VALID */ | ((pte_kind as u32) << 20);
+) -> Option<[u32; 6]> {
+    let Some(end) = phys_base.checked_add(limit) else {
+        return None;
+    };
+    if (end >> 40) != 0 {
+        return None;
+    }
+    let w0 = target.ctxdma_target()
+        | 0x08 /* BIG_PAGE default */
+        | 0x40 /* PHYS_VALID */
+        | ((pte_kind as u32) << 20);
     let w1 = (phys_base >> 8) as u32;
-    let w2 = ((phys_base.saturating_add(limit)) >> 8) as u32;
-    [w0, w1, w2, 0, 0, 0]
+    let w2 = (end >> 8) as u32;
+    Some([w0, w1, w2, 0, 0, 0])
 }
 
 /// Encodes `NV_PDISP_PBBASE` (`0x610494 + ch * 0x10`) for a 4 KiB pushbuffer ring
 /// (`_nv022648rm` / `_nv023498rm`: target `1=VIDMEM, 2=SYS_NONCOH, 3=SYS_COH`).
+/// Returns `None` if `pb_phys` is not 4 KiB-aligned or exceeds the 40-bit hardware field.
 #[inline]
-pub const fn evo_pbbase_reg(pb_phys: u64, target: EvoAperture) -> u32 {
-    ((((pb_phys >> 12) as u32) & 0x0fff_ffff) << 4) | target.ctxdma_target()
+pub const fn evo_pbbase_reg(pb_phys: u64, target: EvoAperture) -> Option<u32> {
+    if (pb_phys & 0xfff) != 0 || (pb_phys >> 40) != 0 {
+        return None;
+    }
+    Some(((((pb_phys >> 12) as u32) & 0x0fff_ffff) << 4) | target.ctxdma_target())
 }
 
 /// EVO v02_05 channel descriptor returned by [`evo_channel_info`].
@@ -1304,6 +1372,12 @@ impl EvoRuntimeState {
         target: EvoAperture,
         pte_kind: u8,
     ) -> Result<Option<EvoMemEntry>, u32> {
+        let end = phys_addr
+            .checked_add(size.saturating_sub(1))
+            .ok_or(NV_ERR_INVALID_ARGUMENT)?;
+        if (end >> 40) != 0 {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
         let mut free_slot = None;
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
@@ -1422,12 +1496,17 @@ impl EvoRuntimeState {
         let mem = self
             .find_mem(h_client, h_memory)
             .ok_or(NV_ERR_INVALID_ARGUMENT)?;
-        let phys_base = mem.phys_addr.saturating_add(offset);
+        let phys_base = mem
+            .phys_addr
+            .checked_add(offset)
+            .ok_or(NV_ERR_INVALID_ARGUMENT)?;
         let eff_limit = if limit != 0 {
             limit
         } else {
             mem.size.saturating_sub(1)
         };
+        let desc = evo_ctxdma_descriptor(mem.target, phys_base, eff_limit, mem.pte_kind)
+            .ok_or(NV_ERR_INVALID_ARGUMENT)?;
         let mut slot = None;
         let mut i = 0;
         while i < EVO_MAX_CTXDMA_HANDLES {
@@ -1460,7 +1539,6 @@ impl EvoRuntimeState {
             pte_kind: mem.pte_kind,
             inst_16b_idx,
         };
-        let desc = evo_ctxdma_descriptor(mem.target, phys_base, eff_limit, mem.pte_kind);
         Ok((idx, prev, u64::from(inst_16b_idx) << 4, desc))
     }
 
@@ -2284,14 +2362,20 @@ mod tests {
         let entry = evo_hash_entry(h_ctx, 1, 0, 0x80);
         assert_eq!(entry[0], h_ctx);
         assert_eq!(entry[1], 1 | (0x80 << 14));
-        let desc = evo_ctxdma_descriptor(EvoAperture::VidMem, 0x0020_0000, 0x008f_ffff, 0);
+        let desc = evo_ctxdma_descriptor(EvoAperture::VidMem, 0x0020_0000, 0x008f_ffff, 0).unwrap();
         assert_eq!(desc[0], 0x49); // VIDMEM(1) | BIG_PAGE(8) | PHYS_VALID(0x40)
         assert_eq!(desc[1], 0x2000);
         assert_eq!(desc[2], 0xafff);
         assert_eq!(
             evo_pbbase_reg(0xbf75_b000, EvoAperture::SysCoh),
-            0x00bf_75b3
+            Some(0x00bf_75b3)
         );
+        // Reject >40-bit DMA addresses that EVO registers cannot encode.
+        assert_eq!(
+            evo_ctxdma_descriptor(EvoAperture::SysCoh, 1u64 << 40, 0xfff, 0),
+            None
+        );
+        assert_eq!(evo_pbbase_reg(1u64 << 40, EvoAperture::SysCoh), None);
 
         // Live GM200 VPLL0 at 154_000 kHz (1920x1200@60Hz): M=1, N=39, PL=7, SDM_DIN=0x0da1
         let vpll = EvoVpllCoeffs::try_compute(154_000).expect("valid pclk");

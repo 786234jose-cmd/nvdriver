@@ -3636,13 +3636,20 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
-            legacy_opt_display = facts.display_fuse.map_or_else(|| rd(0x21c04), |d| d.fuse);
             let try_rd = |off: u64| -> Option<u32> {
                 let mut v = 0u32;
                 if nv_rs_pci_read32(pci, off, &mut v) != 0 {
                     return None;
                 }
                 Some(v)
+            };
+            let raw_disp_fuse = facts
+                .display_fuse
+                .map(|d| d.fuse)
+                .or_else(|| try_rd(0x21c04));
+            legacy_opt_display = match raw_disp_fuse {
+                Some(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => v,
+                _ => 1,
             };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
@@ -6840,7 +6847,11 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         let node = live_rmapi_node_mut()?;
         let facts = node.gpus.facts_mut(gpu_id)?;
         let boot0 = facts.boot0;
-        let mut opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
+        let mut opt_display_fuse = match facts.display_fuse {
+            Some(d) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(d.fuse) => d.fuse,
+            Some(_) => 1,
+            None => 0,
+        };
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(g) = crate::ga10x::get(gpu_id) {
             if g.display_fused_off() {
@@ -8707,7 +8718,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
                 // configure live NVDisplay heads in modeset_ffi using the real `boot0`
                 // (not `words[0]`, which is `0x1373a0` JTAG).
-                if (words[1] & 1) == 0 {
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(words[1])
+                    && (words[1] & 1) == 0
+                {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                     {
                         let boot0 = (&*node)

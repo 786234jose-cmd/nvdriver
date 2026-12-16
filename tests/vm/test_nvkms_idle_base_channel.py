@@ -54,6 +54,7 @@ static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, v
 }
 static int valid_rc;
 static int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 size, u32 h) { (void)a; (void)h; (void)size; return valid_rc; }
+static inline bool kms_is_evo(const struct nv_rs_kms_device *d) { (void)d; return false; }
 '''
 CASES = r'''
 static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d->disp_bar0 + 0x10000U + head * 0x1000U); }

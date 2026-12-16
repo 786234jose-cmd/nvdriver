@@ -396,6 +396,8 @@ pub enum I2cProbeOutcome {
 
 /// Sends a lightweight I2C address-only probe (START, 7-bit address write, ACK check, STOP)
 /// to check sink presence on `port` without holding the lock for a full multi-block EDID read.
+/// Preserves a validly sampled NACK even if the trailing SCL-low write or STOP/override release
+/// fails (`I2cProbeOutcome::NoAckCleanupFailed`).
 pub fn i2c_probe_addr<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     port: u32,
@@ -411,17 +413,35 @@ pub fn i2c_probe_addr<R: RegisterIo, D: FnMut(u32)>(
     if is_bad_read(init) {
         return I2cProbeOutcome::Failed(I2cError::BusError);
     }
+    let mut sampled_ack: Option<bool> = None;
     let res = (|| {
         bb_start(regs, ovr_reg, &mut delay_us)?;
-        bb_write_byte(regs, ovr_reg, addr_7bit << 1, &mut delay_us)?;
+        let byte = addr_7bit << 1;
+        for bit in (0..8).rev() {
+            let sda = ((byte >> bit) & 1) != 0;
+            bb_set(regs, ovr_reg, false, sda, &mut delay_us)?;
+            bb_set(regs, ovr_reg, true, sda, &mut delay_us)?;
+            bb_wait_scl_high(regs, ovr_reg, &mut delay_us)?;
+            bb_set(regs, ovr_reg, false, sda, &mut delay_us)?;
+        }
+        bb_set(regs, ovr_reg, false, true, &mut delay_us)?;
+        bb_set(regs, ovr_reg, true, true, &mut delay_us)?;
+        bb_wait_scl_high(regs, ovr_reg, &mut delay_us)?;
+        let ack = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+        if is_bad_read(ack) {
+            return Err(I2cError::BusError);
+        }
+        sampled_ack = Some((ack & OVERRIDE_SDA_IN) == 0);
+        bb_set(regs, ovr_reg, false, true, &mut delay_us)?;
         Ok(())
     })();
     let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
-    match (res, stop_res) {
-        (Ok(()), Ok(())) => I2cProbeOutcome::Ack,
-        (Err(I2cError::NoAck), Ok(())) => I2cProbeOutcome::NoAck,
-        (Err(I2cError::NoAck), Err(_)) => I2cProbeOutcome::NoAckCleanupFailed,
-        (_, Err(e)) | (Err(e), Ok(())) => I2cProbeOutcome::Failed(e),
+    match (sampled_ack, res, stop_res) {
+        (Some(true), Ok(()), Ok(())) => I2cProbeOutcome::Ack,
+        (Some(false), Ok(()), Ok(())) => I2cProbeOutcome::NoAck,
+        (Some(false), _, _) => I2cProbeOutcome::NoAckCleanupFailed,
+        (_, _, Err(e)) | (_, Err(e), Ok(())) => I2cProbeOutcome::Failed(e),
+        (None, Ok(()), Ok(())) => I2cProbeOutcome::Failed(I2cError::BusError),
     }
 }
 

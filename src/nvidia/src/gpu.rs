@@ -192,6 +192,7 @@ pub mod pmu_volt;
 pub mod pmu_wait;
 pub mod rc_recovery;
 pub mod rc_watchdog;
+pub mod reclock_thermal_guard;
 pub mod rm_ctrl_cache;
 pub mod rom;
 pub mod rom_acpi;

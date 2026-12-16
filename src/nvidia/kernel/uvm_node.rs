@@ -1687,8 +1687,7 @@ impl SysmemPageTree {
             let Some(pt) = self.find_or_alloc_child(0, pde_idx, 1) else {
                 return false;
             };
-            self.write64(pt, u32::from(pte_idx) * 8, pte);
-            return true;
+            return self.write64(pt, u32::from(pte_idx) * 8, pte);
         }
         let Some((p0, i0)) = self.pde0_alloc(va) else {
             return false;
@@ -4587,44 +4586,59 @@ impl Backend for KernelUvmBackend {
             return Ok(status::NO_MEMORY);
         };
         let pool = &mut table.pools.as_mut_slice()[pool_idx];
-        let tpl = tree.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
-        let tree_v3 = tree.v3;
-        let mut cached_pt: Option<(u64, usize, u16, usize, bool)> = None;
-        for index in 0..pool.pages.len() {
-            let cpu = pool.pages.as_slice()[index];
-            let va = base + index as u64 * PAGE_4K;
-            let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-            if dma == 0 {
-                return Ok(status::NO_MEMORY);
-            }
-            let window = va & !(PAGE_2M - 1);
-            let ip = ((va >> 12) & 0x1ff) as u32;
-            let pt = match cached_pt {
-                Some((w, p0, i0, pt, has_big)) if w == window => {
-                    if has_big
-                        && (ip & 0xf) == 0
-                        && !tree.split_64k_if_valid(p0, i0, va, pt, false, SplitTlb::Locked)
-                    {
-                        return Ok(nv_rs_core::rmapi::status::TIMEOUT);
-                    }
-                    pt
+        if tree.v1 {
+            for index in 0..pool.pages.len() {
+                let cpu = pool.pages.as_slice()[index];
+                let va = base + index as u64 * PAGE_4K;
+                let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                if dma == 0 {
+                    return Ok(status::NO_MEMORY);
                 }
-                _ => {
-                    let Some((pt, _)) = tree.pte_slot_4k(va, SplitTlb::Locked) else {
-                        return Ok(status::NO_MEMORY);
-                    };
-                    if let Some((p0, i0)) = tree.pde0_of(va) {
-                        let has_big = tree.find_big_child(p0, i0).is_some();
-                        cached_pt = Some((window, p0, i0, pt, has_big));
-                    }
-                    pt
+                if !tree.map_page_4k_in(va, dma, protection, cached, SplitTlb::Locked) {
+                    return Ok(status::NO_MEMORY);
                 }
-            };
-            let pte = mmu_v2::sysmem_pte_from_template(tpl, dma, tree_v3);
-            if !tree.write64(pt, ip * 8, pte) {
-                return Ok(status::NO_MEMORY);
+                tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);
             }
-            tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);
+        } else {
+            let tpl = tree.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
+            let tree_v3 = tree.v3;
+            let mut cached_pt: Option<(u64, usize, u16, usize, bool)> = None;
+            for index in 0..pool.pages.len() {
+                let cpu = pool.pages.as_slice()[index];
+                let va = base + index as u64 * PAGE_4K;
+                let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                if dma == 0 {
+                    return Ok(status::NO_MEMORY);
+                }
+                let window = va & !(PAGE_2M - 1);
+                let ip = ((va >> 12) & 0x1ff) as u32;
+                let pt = match cached_pt {
+                    Some((w, p0, i0, pt, has_big)) if w == window => {
+                        if has_big
+                            && (ip & 0xf) == 0
+                            && !tree.split_64k_if_valid(p0, i0, va, pt, false, SplitTlb::Locked)
+                        {
+                            return Ok(nv_rs_core::rmapi::status::TIMEOUT);
+                        }
+                        pt
+                    }
+                    _ => {
+                        let Some((pt, _)) = tree.pte_slot_4k(va, SplitTlb::Locked) else {
+                            return Ok(status::NO_MEMORY);
+                        };
+                        if let Some((p0, i0)) = tree.pde0_of(va) {
+                            let has_big = tree.find_big_child(p0, i0).is_some();
+                            cached_pt = Some((window, p0, i0, pt, has_big));
+                        }
+                        pt
+                    }
+                };
+                let pte = mmu_v2::sysmem_pte_from_template(tpl, dma, tree_v3);
+                if !tree.write64(pt, ip * 8, pte) {
+                    return Ok(status::NO_MEMORY);
+                }
+                tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);
+            }
         }
         if let Err(st) = tree.flush_tlb_checked() {
             return Ok(st);

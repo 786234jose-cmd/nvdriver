@@ -7210,8 +7210,13 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				0x200U + sor * 0x20U,
 				((sor_proto & 0xfU) << 8) | (1U << head));
-		/* NV957D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head) (_nv000207kms: BPP_24_444 = 0x140) */
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x404U, 0x00000140U);
+		/* NV957D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head):
+		 * BPP_24_444 (0x140), bit 3 = HSYNC_POLARITY_NEGATIVE_TRUE,
+		 * bit 4 = VSYNC_POLARITY_NEGATIVE_TRUE (cl957d.h). */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x404U,
+				0x00000140U |
+				((m->flags & (1U << 1)) ? (1U << 3) : 0U) |
+				((m->flags & (1U << 3)) ? (1U << 4) : 0U));
 		/* NV957D_HEAD_SET_CONTROL(head): unlocked standalone head (_nv000317kms:
 		 * MASTER/SLAVE/FLIP lock pins = NONE (0x10), stereo pin = INTERNAL_0 + head). */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x408U,

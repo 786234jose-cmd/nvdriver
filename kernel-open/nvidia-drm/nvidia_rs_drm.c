@@ -4071,6 +4071,17 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	if (nv_dev->kms_dev) {
 		int tries;
 
+		/* Mark disable_detach_pending BEFORE commit_head so if a concurrent
+		 * head commit or recovery worker indirectly detaches this head right
+		 * after commit_head returns -EBUSY, it sees the flag and releases
+		 * active_fb instead of discarding the indirect detach notification. */
+		if (is_phys_evo) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&crtc->dev->event_lock, flags);
+			nv_crtc->disable_detach_pending = true;
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		}
 		memset(&commit, 0, sizeof(commit));
 		commit.head = nv_crtc->head;
 		commit.enable = 0;
@@ -4088,13 +4099,6 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 			nv_rs_crtc_set_active_fb(nv_crtc, NULL);
 		} else {
-			if (is_phys_evo) {
-				unsigned long flags;
-
-				spin_lock_irqsave(&crtc->dev->event_lock, flags);
-				nv_crtc->disable_detach_pending = true;
-				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-			}
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, disable_rc);
 		}

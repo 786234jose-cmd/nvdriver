@@ -791,6 +791,19 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
                 ptr::read_unaligned(alloc_parms.add(1)),
             )
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        let registered_evo_obj = if target_is_evo {
+            if let Some(gid) = target_gpu_id {
+                if !crate::evo_display::register_disp_object(h_client, h_object_new, gid) {
+                    return Some(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
             Ok(_) => {
                 #[cfg(not(nv_rs_edu_guest))]
@@ -808,18 +821,25 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
                     ) {
                         Some(evo_rc) if evo_rc != NV_OK => {
                             let _ = disp_mut().free_object_for(h_client, h_object_new);
+                            if registered_evo_obj {
+                                let _ = crate::evo_display::unregister_disp_object(
+                                    h_client,
+                                    h_object_new,
+                                );
+                            }
                             return Some(evo_rc);
                         }
                         None if needs_evo_hw_ch => {
                             let _ = disp_mut().free_object_for(h_client, h_object_new);
+                            if registered_evo_obj {
+                                let _ = crate::evo_display::unregister_disp_object(
+                                    h_client,
+                                    h_object_new,
+                                );
+                            }
                             return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_NOT_SUPPORTED);
                         }
                         _ => {}
-                    }
-                    if target_is_evo {
-                        if let Some(gid) = target_gpu_id {
-                            crate::evo_display::register_disp_object(h_client, h_object_new, gid);
-                        }
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
@@ -828,7 +848,13 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
                 }
                 NV_OK
             }
-            Err(e) => e,
+            Err(e) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                if registered_evo_obj {
+                    let _ = crate::evo_display::unregister_disp_object(h_client, h_object_new);
+                }
+                e
+            }
         };
         Some(status)
     }

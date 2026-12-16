@@ -4025,12 +4025,24 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						mem_freed = kms_rm_free_confirmed(
 							dev->h_client, NV_KMS_H_DEVICE,
 							entry->mem.rm_mem_handle);
-					if (ctx_freed && mem_freed)
+					if (ctx_freed && mem_freed) {
 						ida_free(&dev->fb_slot_ida, slot);
-					entry->fb_slot = 0;
-					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
-					kms_destroy_mem_entry_sync(entry);
-					kfree(entry);
+						entry->fb_slot = 0;
+						nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+						kms_destroy_mem_entry_sync(entry);
+						kfree(entry);
+					} else {
+						/* Keep unconfirmed RM handles, IDA slot, and VRAM
+						 * token queued for retry so VRAM is never recycled
+						 * while RM may still hold a live handle to it. */
+						if (mem_freed)
+							entry->mem.rm_mem_handle = 0;
+						if (!ctx_freed)
+							entry->unconfirmed_ctxdma_handle = h_ctx;
+						mutex_lock(&nv_rs_kms_lock);
+						list_add_tail(&entry->link, &dev->pending_free_mem_list);
+						mutex_unlock(&nv_rs_kms_lock);
+					}
 					return NULL;
 				}
 			}
@@ -7208,6 +7220,25 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		ohs->hw_evo_wh = 0;
 		ohs->hw_evo_storage = 0;
 		memset(&ohs->hw_mode, 0, sizeof(ohs->hw_mode));
+	}
+
+	/* If this head itself still has an unconfirmed prior detach/SV failure,
+	 * confirm quiesce via kms_hw_detach_head_core() before submitting a new
+	 * modeset UPDATE; keep hw_detach_pending set and return -EBUSY on failure. */
+	if (hs->hw_detach_pending) {
+		if (!kms_hw_detach_head_core(dev, head))
+			return -EBUSY;
+		hs->hw_active = false;
+		mutex_lock(&nv_rs_kms_lock);
+		hs->hw_detach_pending = false;
+		mutex_unlock(&nv_rs_kms_lock);
+		hs->hw_disable_cleanup_pending = false;
+		hs->hw_dpy_id = 0;
+		hs->hw_fb_format = 0;
+		hs->hw_evo_wh = 0;
+		hs->hw_evo_storage = 0;
+		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+		needs_modeset = true;
 	}
 
 	if (needs_modeset) {

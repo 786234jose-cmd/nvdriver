@@ -10,6 +10,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
@@ -47,6 +48,96 @@ static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
     EvoGpuSlot::empty(),
 ];
 static mut EVO_DISP_OBJS: [EvoDispObj; MAX_EVO_DISP_OBJS] = [EvoDispObj::empty(); MAX_EVO_DISP_OBJS];
+
+const BAR1_PUB_ATTEMPTED: u64 = 1u64 << 63;
+const BAR1_PUB_ACTIVE_BOUND: u64 = 1u64 << 62;
+const BAR1_PUB_BOUND: u64 = 1u64 << 61;
+const BAR1_PUB_BYTES_MASK: u64 = (1u64 << 61) - 1;
+
+/// Lock-free seqlock mirror of each `EVO_SLOTS[i]` BAR1 publication state so readers holding
+/// `nv_rs_rmapi_lock` (which must not acquire `nv_rs_rm_api_lock`) observe consistent snapshots
+/// without data races against `nv_rs_rm_api_lock` writers.
+struct PublishedEvoBar1 {
+    seq: AtomicU32,
+    gpu_id: AtomicU32,
+    state_bytes: AtomicU64,
+}
+
+impl PublishedEvoBar1 {
+    const fn empty() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            gpu_id: AtomicU32::new(0),
+            state_bytes: AtomicU64::new(0),
+        }
+    }
+}
+
+static PUBLISHED_EVO_BAR1: [PublishedEvoBar1; MAX_EVO_GPUS] = [
+    PublishedEvoBar1::empty(),
+    PublishedEvoBar1::empty(),
+    PublishedEvoBar1::empty(),
+    PublishedEvoBar1::empty(),
+];
+
+#[inline(never)]
+unsafe fn publish_slot_bar1(slot: &EvoGpuSlot) {
+    let base = ptr::addr_of!(EVO_SLOTS) as *const EvoGpuSlot;
+    let idx = unsafe { (slot as *const EvoGpuSlot).offset_from(base) } as usize;
+    if idx >= MAX_EVO_GPUS {
+        return;
+    }
+    let pub_slot = &PUBLISHED_EVO_BAR1[idx];
+    let (gpu_id, encoded) = match slot.owner_gpu_id {
+        Some(gid) => {
+            let mut bits = slot.bar1_identity_bytes & BAR1_PUB_BYTES_MASK;
+            if slot.bar1_attempted {
+                bits |= BAR1_PUB_ATTEMPTED;
+            }
+            if slot.rt.bar1_bound {
+                bits |= BAR1_PUB_BOUND;
+                if slot.rt.active && slot.rt.gpu_id == gid {
+                    bits |= BAR1_PUB_ACTIVE_BOUND;
+                }
+            }
+            (gid, bits)
+        }
+        None => (0u32, 0u64),
+    };
+    let seq = pub_slot.seq.load(Ordering::Relaxed);
+    pub_slot.seq.store(seq.wrapping_add(1), Ordering::Release);
+    fence(Ordering::Release);
+    pub_slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+    pub_slot.state_bytes.store(encoded, Ordering::Relaxed);
+    pub_slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+}
+
+#[inline(never)]
+fn read_published_bar1(gpu_id: u32) -> Option<u64> {
+    let mut i = 0usize;
+    while i < MAX_EVO_GPUS {
+        let pub_slot = &PUBLISHED_EVO_BAR1[i];
+        loop {
+            let s1 = pub_slot.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let gid = pub_slot.gpu_id.load(Ordering::Relaxed);
+            let sb = pub_slot.state_bytes.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let s2 = pub_slot.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                if sb != 0 && gid == gpu_id {
+                    return Some(sb);
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    None
+}
 
 const MAX_EVO_GPUS: usize = 4;
 const MAX_EVO_DISP_OBJS: usize = 64;
@@ -858,6 +949,7 @@ unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
         // `bar1_identity_window` returns `Some(0)` while channel quiesce or BAR1 unbind
         // remains quarantined (preserving `rt.bar1_bound` for teardown retries).
         slot.bar1_identity_bytes = 0;
+        publish_slot_bar1(slot);
         let needs_channel_quiesce =
             slot.rt.active || slot.rt.has_any_channel() || slot.quiesce_pending;
         let needs_hw_quiesce = needs_channel_quiesce || slot.rt.bar1_bound;
@@ -893,6 +985,7 @@ unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
                 // release the dead PCI lease so BAR0 is freed before the next probe while
                 // keeping channel/BAR1 quarantine attached to `owner_gpu_id`.
                 slot.rt.active = false;
+                publish_slot_bar1(slot);
                 if nv_rs_pci_is_removed(pci) {
                     slot.pci = ptr::null_mut();
                     nv_rs_pci_put(pci);
@@ -910,6 +1003,7 @@ unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
         slot.bar1_identity_bytes = 0;
         slot.quiesce_pending = false;
         slot.pci = ptr::null_mut();
+        publish_slot_bar1(slot);
         if !pci.is_null() {
             nv_rs_pci_put(pci);
         }
@@ -1001,6 +1095,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 }
                 if ok_quiesce && slot.rt.bar1_bound {
                     slot.bar1_identity_bytes = 0;
+                    publish_slot_bar1(slot);
                     if !unbind_maxwell_bar1_checked(pci) {
                         ok_quiesce = false;
                     }
@@ -1015,6 +1110,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 slot.bar1_attempted = false;
                 slot.bar1_identity_bytes = 0;
                 slot.quiesce_pending = false;
+                publish_slot_bar1(slot);
             }
         }
         // Reuse the existing owned PCI lease on same-token resume rather than leaking a
@@ -1030,6 +1126,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         slot.owner_gpu_id = Some(gpu_id);
         slot.bar1_attempted = false;
         slot.bar1_identity_bytes = 0;
+        publish_slot_bar1(slot);
         let ok = read_prom_dcb_board_info_into(&mut slot.topo.board, |addr| {
             let mut val = 0u32;
             let _ = nv_rs_pci_read32(pci, addr, &mut val);
@@ -1057,6 +1154,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                     // Stop advertising BAR1 before starting unbind; if unbind cannot be
                     // confirmed, retain `bar1_bound` and `owner_gpu_id` for unregister retry.
                     slot.bar1_identity_bytes = 0;
+                    publish_slot_bar1(slot);
                     if unbind_maxwell_bar1_checked(pci) {
                         slot.rt.bar1_bound = false;
                         slot.rt.bar1_inst_phys = 0;
@@ -1074,7 +1172,10 @@ pub(crate) unsafe fn configure_pre_gsp_display(
             slot.bar1_attempted = false;
             slot.bar1_identity_bytes = 0;
             slot.pci = ptr::null_mut();
+            publish_slot_bar1(slot);
             nv_rs_pci_put(pci);
+        } else {
+            publish_slot_bar1(slot);
         }
     }
 }
@@ -1096,19 +1197,19 @@ pub(crate) unsafe fn unregister_pre_gsp_display(gpu_id: u32) {
 
 /// Returns `Some(mapped_bytes)` when EVO runtime attempted Maxwell BAR1 binding for `gpu_id`
 /// (`Some(0)` if BAR1 bind/invalidate failed), or `None` for non-EVO GPUs.
+/// Reads the atomic seqlock mirror so callers under `nv_rs_rmapi_lock` cannot race with
+/// `nv_rs_rm_api_lock` writers.
 #[inline]
 pub(crate) unsafe fn bar1_identity_window(gpu_id: u32) -> Option<u64> {
-    unsafe {
-        let slot = slot_for_gpu_mut(gpu_id)?;
-        if slot.bar1_attempted {
-            Some(if slot.rt.bar1_bound {
-                slot.bar1_identity_bytes
-            } else {
-                0
-            })
+    let sb = read_published_bar1(gpu_id)?;
+    if (sb & BAR1_PUB_ATTEMPTED) != 0 {
+        Some(if (sb & BAR1_PUB_BOUND) != 0 {
+            sb & BAR1_PUB_BYTES_MASK
         } else {
-            None
-        }
+            0
+        })
+    } else {
+        None
     }
 }
 
@@ -1123,8 +1224,9 @@ pub(crate) unsafe fn has_gpu(gpu_id: u32) -> bool {
 
 /// Records ownership of an EVO display RM object (`DispCommon`, `Disp`, or display channel)
 /// so subsequent `Control`/`Alloc`/`Free` ops resolve the exact target `gpu_id`.
+/// Returns `true` on update or insertion, or `false` if all `MAX_EVO_DISP_OBJS` slots are full.
 #[inline(never)]
-pub(crate) unsafe fn register_disp_object(h_client: u32, h_object: u32, gpu_id: u32) {
+pub(crate) unsafe fn register_disp_object(h_client: u32, h_object: u32, gpu_id: u32) -> bool {
     unsafe {
         let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
         let mut free_idx = None;
@@ -1133,7 +1235,7 @@ pub(crate) unsafe fn register_disp_object(h_client: u32, h_object: u32, gpu_id: 
             let e = &mut *objs.add(i);
             if e.in_use && e.h_client == h_client && e.h_object == h_object {
                 e.gpu_id = gpu_id;
-                return;
+                return true;
             }
             if !e.in_use && free_idx.is_none() {
                 free_idx = Some(i);
@@ -1147,6 +1249,9 @@ pub(crate) unsafe fn register_disp_object(h_client: u32, h_object: u32, gpu_id: 
                 h_object,
                 gpu_id,
             };
+            true
+        } else {
+            false
         }
     }
 }
@@ -1916,24 +2021,34 @@ unsafe fn program_sor_tmds(
 }
 
 /// Resumes EVO supervisor state machine via `NV_PDISP_DSI_SUPERVISOR_HEAD(0..3)` +
-/// `NV_PDISP_DSI_SUPERVISOR_MAIN` (`0x6101d0`, `_nv022940rm`).
+/// `NV_PDISP_DSI_SUPERVISOR_MAIN` (`0x6101d0`, `_nv022940rm`) with checked MMIO.
 #[inline(never)]
-unsafe fn resume_supervisor(pci: *mut c_void) {
+unsafe fn resume_supervisor_checked(pci: *mut c_void) -> Result<(), i32> {
     unsafe {
         let mut h = 0u32;
         while h < 4 {
-            wr32(pci, REG_PDISP_DSI_SUPERVISOR_HEAD0 + h * 0x800, 0);
+            wr32_checked(pci, REG_PDISP_DSI_SUPERVISOR_HEAD0 + h * 0x800, 0).map_err(|_| -5)?;
             h += 1;
         }
-        wr32(pci, REG_PDISP_DSI_SUPERVISOR_MAIN, 0x8000_0000);
+        wr32_checked(pci, REG_PDISP_DSI_SUPERVISOR_MAIN, 0x8000_0000).map_err(|_| -5)?;
         let mut tries = 0u32;
         while tries < 2000 {
-            if (rd32(pci, REG_PDISP_DSI_SUPERVISOR_MAIN) & 0x8000_0000) == 0 {
-                break;
+            let v = rd32_valid(pci, REG_PDISP_DSI_SUPERVISOR_MAIN).map_err(|_| -5)?;
+            if (v & 0x8000_0000) == 0 {
+                return Ok(());
             }
             delay_us(10);
             tries += 1;
         }
+        Err(-110)
+    }
+}
+
+/// Best-effort EVO supervisor resume for channel-quiesce recovery paths.
+#[inline(never)]
+unsafe fn resume_supervisor(pci: *mut c_void) {
+    unsafe {
+        let _ = resume_supervisor_checked(pci);
     }
 }
 
@@ -1999,7 +2114,7 @@ pub(crate) unsafe fn service_supervisor(
         let has_sor_crossbar = slot.topo.has_sor_crossbar();
         let pci = slot.pci;
         let mut sv_seen = 0u32;
-        let mut sv2_err: Option<i32> = None;
+        let mut sv_err: Option<i32> = None;
         let mut iter = 0u32;
         let idle_iters = if enable_mode == 1 && pclk_khz > 0 {
             200
@@ -2018,8 +2133,12 @@ pub(crate) unsafe fn service_supervisor(
             if (sv & 0x1) != 0 {
                 // SV1: pre-modeset preparation
                 sv_seen |= 0x1;
-                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x1);
-                resume_supervisor(pci);
+                if wr32_checked(pci, REG_PDISP_DSI_RM_INTR_SV, 0x1).is_err() {
+                    sv_err.get_or_insert(-5);
+                }
+                if let Err(e) = resume_supervisor_checked(pci) {
+                    sv_err.get_or_insert(e);
+                }
             } else if (sv & 0x2) != 0 {
                 // SV2: program VPLL & SOR TMDS clocks/pads; record any timeout/MMIO error
                 // while still acknowledging & resuming SV2 so the supervisor never hangs.
@@ -2028,22 +2147,48 @@ pub(crate) unsafe fn service_supervisor(
                     if let Err(e) = program_vpll(pci, head, vpll).and_then(|()| {
                         program_sor_tmds(pci, sor, pad_macro, sor_proto, pclk_khz, has_sor_crossbar)
                     }) {
-                        sv2_err = Some(e);
+                        sv_err.get_or_insert(e);
                     }
                 }
-                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2);
-                resume_supervisor(pci);
+                if wr32_checked(pci, REG_PDISP_DSI_RM_INTR_SV, 0x2).is_err() {
+                    sv_err.get_or_insert(-5);
+                }
+                if let Err(e) = resume_supervisor_checked(pci) {
+                    sv_err.get_or_insert(e);
+                }
             } else if (sv & 0x4) != 0 {
                 // SV3: post-modeset completion — OnInt3 clear + ensure SOR power/lanes are up.
                 sv_seen |= 0x4;
                 if vpll_target.is_some() {
                     let sbase = sor * 0x800;
                     let hbase = head * 0x800;
-                    wr32(pci, 0x61c10c + sbase, rd32(pci, 0x61c10c + sbase) & !1u32);
-                    wr32(pci, 0x616600 + hbase, rd32(pci, 0x616600 + hbase) & !1u32);
+                    match rd32_valid(pci, 0x61c10c + sbase) {
+                        Ok(v) => {
+                            if wr32_checked(pci, 0x61c10c + sbase, v & !1u32).is_err() {
+                                sv_err.get_or_insert(-5);
+                            }
+                        }
+                        Err(_) => {
+                            sv_err.get_or_insert(-5);
+                        }
+                    }
+                    match rd32_valid(pci, 0x616600 + hbase) {
+                        Ok(v) => {
+                            if wr32_checked(pci, 0x616600 + hbase, v & !1u32).is_err() {
+                                sv_err.get_or_insert(-5);
+                            }
+                        }
+                        Err(_) => {
+                            sv_err.get_or_insert(-5);
+                        }
+                    }
                 }
-                wr32(pci, REG_PDISP_DSI_RM_INTR_SV, 0x4);
-                resume_supervisor(pci);
+                if wr32_checked(pci, REG_PDISP_DSI_RM_INTR_SV, 0x4).is_err() {
+                    sv_err.get_or_insert(-5);
+                }
+                if let Err(e) = resume_supervisor_checked(pci) {
+                    sv_err.get_or_insert(e);
+                }
             } else {
                 // Check for a Core exception BEFORE accepting ring completion so an idle ring
                 // cannot mask a detected Core exception or dead-device BAR0 read.
@@ -2107,7 +2252,7 @@ pub(crate) unsafe fn service_supervisor(
             }
         }
         if rc == 0 {
-            if let Some(err) = sv2_err {
+            if let Some(err) = sv_err {
                 if enable_mode == 1 {
                     slot.topo.clear_head_active_keep_sor(head);
                 }

@@ -71,6 +71,8 @@ pub enum Error {
     Unterminated,
     /// [`commands`]: a header whose count is zero or runs past the words given.
     Malformed,
+    /// [`rpc::encode_inline`]: the script and its variables do not fit the command (0x700 bytes).
+    TooLarge,
 }
 
 /// Header word for `opcode` with `words` words (header included), as the original stores it.
@@ -310,6 +312,120 @@ impl<'a> Iterator for Commands<'a> {
             opcode: head as u8,
             operands: &command[1..],
         }))
+    }
+}
+
+/// The PMU command that runs a script, and its reply.
+///
+/// Evidence [A] (`trace/MCLK-FINDINGS.md` §8, §9 in the M40 workspace):
+/// - host: `_nv016035rm` builds it and posts it with `_nv052461rm` (header `[flags, unit, function]`
+///   as in `pmu_task_stack`). The inline form is taken when PMU object +0x8eb is set, which GM200's
+///   property init `_nv052500rm` (PMU HAL `_nv006035rm` slot 0x330, chip 0x1a) does.
+/// - firmware: the SEQ task (IMEM 0xffca) hands each command to 0xff44, which runs the interpreter
+///   on the command itself for function 1, runs nothing for function 0, and halts the PMU for any
+///   other function. Only the inline form runs a script on GM200.
+/// - reply: `_nv016025rm` copies variable `i` from `0x18 + align4(bytes) + 4 * i` when +0x71c is
+///   non-zero, keeps +0x14 as the script's status, and completes the script (`_nv056248rm`).
+///
+/// The poster's own fields (+4 = 0x1b, +0xc..0x10 cleared, by `_nv052461rm`) belong to the queue
+/// transport and are not written here.
+pub mod rpc {
+    use super::Error;
+    use crate::le::idx;
+
+    /// Header byte 0: the callback form of the request.
+    pub const FLAGS: u8 = 0x01;
+    /// Header byte 1: the PMU's sequencer unit.
+    pub const UNIT_SEQ: u8 = 0x02;
+    /// Header byte 2: the script travels inside the command.
+    pub const FUNCTION_INLINE: u8 = 1;
+    /// Header byte 2 of the surface form (script in a framebuffer surface); GM200's PMU ignores it.
+    pub const FUNCTION_SURFACE: u8 = 0;
+    /// Bytes the inline command occupies (the size `_nv016035rm` posts).
+    pub const SIZE: usize = 0x720;
+    /// Script commands start here; the PMU's variables follow them, 4-byte aligned.
+    pub const SCRIPT: usize = 0x18;
+    /// `u32`: script length in bytes.
+    pub const SCRIPT_BYTES: usize = 0x718;
+    /// `u32`: variable table length in bytes (variables * 4).
+    pub const VARIABLE_BYTES: usize = 0x71c;
+    /// Room for the commands and the variables together.
+    pub const PAYLOAD: usize = SCRIPT_BYTES - SCRIPT;
+
+    /// Encodes the inline command for a finished `script` with `variables` PMU variables, all
+    /// starting at zero (the original clears the whole command first). Refuses, as the original
+    /// does with status 0x51, when commands and variables exceed [`PAYLOAD`].
+    pub fn encode_inline(
+        script: &[u32],
+        variables: u32,
+        out: &mut [u8; SIZE],
+    ) -> Result<(), Error> {
+        let script_bytes = script.len().checked_mul(4).ok_or(Error::TooLarge)?;
+        let variable_bytes = usize::try_from(variables)
+            .ok()
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(Error::TooLarge)?;
+        match script_bytes.checked_add(variable_bytes) {
+            Some(total) if total <= PAYLOAD => {}
+            _ => return Err(Error::TooLarge),
+        }
+        idx::zero(out);
+        out[0] = FLAGS;
+        out[1] = UNIT_SEQ;
+        out[2] = FUNCTION_INLINE;
+        for (i, &word) in script.iter().enumerate() {
+            idx::put_u32_opaque(out, SCRIPT + 4 * i, word);
+        }
+        // Both fit: each is at most PAYLOAD (0x700).
+        idx::put_u32(out, SCRIPT_BYTES, script_bytes as u32);
+        idx::put_u32(out, VARIABLE_BYTES, variable_bytes as u32);
+        Ok(())
+    }
+
+    /// The fields the PMU writes back into the command.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reply {
+        /// +4, byte: set by the SEQ handler after the run (IMEM 0xff8b).
+        pub handler: u8,
+        /// +5, byte: the interpreter's return value (IMEM 0xff77).
+        pub interpreter: u8,
+        /// +0xc: PMU time stamp taken after the run (IMEM 0xff84).
+        pub timestamp: u32,
+        /// +0x10, byte: the interpreter's result code (IMEM 0xff28).
+        pub code: u8,
+        /// +0x12, 16 bits: word index where the interpreter stopped (IMEM 0xff2b).
+        pub stopped_at: u16,
+        /// +0x14: the interpreter's status word, the one value the original keeps (`_nv016025rm`).
+        pub status: u32,
+    }
+
+    /// Reads the PMU's fields from a returned command.
+    pub fn decode_reply(reply: &[u8; SIZE]) -> Reply {
+        Reply {
+            handler: reply[4],
+            interpreter: reply[5],
+            timestamp: idx::u32(reply, 0xc),
+            code: reply[0x10],
+            stopped_at: idx::u16(reply, 0x12),
+            status: idx::u32(reply, 0x14),
+        }
+    }
+
+    /// Variable `index` of a returned command, where `_nv016025rm` reads it. `None` when the
+    /// command carries no variables, the index is past them, or the lengths it states do not fit.
+    pub fn variable(reply: &[u8; SIZE], index: u32) -> Option<u32> {
+        let variable_bytes = usize::try_from(idx::u32(reply, VARIABLE_BYTES)).ok()?;
+        let script_bytes = usize::try_from(idx::u32(reply, SCRIPT_BYTES)).ok()?;
+        let at = usize::try_from(index).ok()?.checked_mul(4)?;
+        if at >= variable_bytes {
+            return None;
+        }
+        let base = SCRIPT.checked_add(script_bytes.checked_add(3)? & !3)?;
+        let off = base.checked_add(at)?;
+        if off.checked_add(4)? > SCRIPT_BYTES {
+            return None;
+        }
+        Some(idx::u32(reply, off))
     }
 }
 

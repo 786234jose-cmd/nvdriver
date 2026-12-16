@@ -3,6 +3,8 @@ use super::*;
 extern crate std;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
+use crate::le;
+
 /// Host model of the GM200 PMU interpreter (`FUN_imem_0000fa8d` in the PMU LS image), limited to
 /// the opcodes the builder emits. Registers start at zero unless preset; reads come from `regs`.
 #[derive(Default)]
@@ -250,4 +252,112 @@ fn the_interpreter_model_runs_a_pll_style_sequence() {
     assert_eq!(pmu.status, 1);
     assert_eq!(pmu.vars[0], 1234);
     assert_eq!(pmu.slept_ns, 2000);
+}
+
+fn command() -> std::boxed::Box<[u8; rpc::SIZE]> {
+    std::boxed::Box::new([0xa5; rpc::SIZE])
+}
+
+fn small_script(buf: &mut [u32; 8]) -> Vec<u32> {
+    let mut b = Builder::new(buf, 2);
+    b.write(0x10_0000, 1).unwrap();
+    b.store_a(1, false).unwrap();
+    b.end().unwrap();
+    b.finish().unwrap().to_vec()
+}
+
+#[test]
+fn inline_command_has_the_original_header_and_layout() {
+    let mut buf = [0u32; 8];
+    let script = small_script(&mut buf);
+    let mut out = command();
+    rpc::encode_inline(&script, 2, &mut out).unwrap();
+    // _nv016035rm: 0x0201 at +0, function 1 at +2; everything else cleared first.
+    assert_eq!(&out[..4], &[0x01, 0x02, 0x01, 0x00]);
+    assert!(out[4..rpc::SCRIPT].iter().all(|&b| b == 0));
+    for (i, &word) in script.iter().enumerate() {
+        assert_eq!(le::idx::u32(&out[..], rpc::SCRIPT + 4 * i), word);
+    }
+    let end = rpc::SCRIPT + 4 * script.len();
+    assert!(out[end..rpc::SCRIPT_BYTES].iter().all(|&b| b == 0));
+    assert_eq!(
+        le::idx::u32(&out[..], rpc::SCRIPT_BYTES),
+        4 * script.len() as u32
+    );
+    assert_eq!(le::idx::u32(&out[..], rpc::VARIABLE_BYTES), 8);
+}
+
+#[test]
+fn inline_command_refuses_more_than_0x700_bytes() {
+    let words = vec![0u32; 0x1c0]; // exactly 0x700 bytes
+    let mut out = command();
+    assert_eq!(rpc::encode_inline(&words, 0, &mut out), Ok(()));
+    assert_eq!(
+        rpc::encode_inline(&words, 1, &mut out),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(rpc::encode_inline(&words[..0x1bf], 1, &mut out), Ok(()));
+    assert_eq!(
+        rpc::encode_inline(&[], 0x1c1, &mut out),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(
+        rpc::encode_inline(&[], u32::MAX, &mut out),
+        Err(Error::TooLarge)
+    );
+}
+
+#[test]
+fn reply_fields_and_variables_are_read_where_the_pmu_writes_them() {
+    let mut buf = [0u32; 8];
+    let script = small_script(&mut buf);
+    let mut out = command();
+    rpc::encode_inline(&script, 2, &mut out).unwrap();
+    // What the PMU writes back (IMEM 0xff28..0xff8b) and where the interpreter keeps V.
+    out[4] = 0x11;
+    out[5] = 0x22;
+    le::idx::put_u32(&mut out[..], 0xc, 0x1234_5678);
+    out[0x10] = 0x33;
+    le::idx::put_u16(&mut out[..], 0x12, 0x0102);
+    le::idx::put_u32(&mut out[..], 0x14, 0xdead_beef);
+    let vars = rpc::SCRIPT + 4 * script.len();
+    le::idx::put_u32(&mut out[..], vars, 7);
+    le::idx::put_u32(&mut out[..], vars + 4, 9);
+    assert_eq!(
+        rpc::decode_reply(&out),
+        rpc::Reply {
+            handler: 0x11,
+            interpreter: 0x22,
+            timestamp: 0x1234_5678,
+            code: 0x33,
+            stopped_at: 0x0102,
+            status: 0xdead_beef,
+        }
+    );
+    assert_eq!(rpc::variable(&out, 0), Some(7));
+    assert_eq!(rpc::variable(&out, 1), Some(9));
+    assert_eq!(rpc::variable(&out, 2), None);
+}
+
+#[test]
+fn variables_follow_an_unaligned_byte_count_rounded_up() {
+    // _nv016025rm rounds +0x718 up to 4 before adding 0x18.
+    let mut out = command();
+    le::idx::zero(&mut out[..]);
+    le::idx::put_u32(&mut out[..], rpc::SCRIPT_BYTES, 5);
+    le::idx::put_u32(&mut out[..], rpc::VARIABLE_BYTES, 4);
+    le::idx::put_u32(&mut out[..], rpc::SCRIPT + 8, 0x55);
+    assert_eq!(rpc::variable(&out, 0), Some(0x55));
+}
+
+#[test]
+fn variable_reads_never_leave_the_payload() {
+    let mut out = command();
+    le::idx::zero(&mut out[..]);
+    assert_eq!(rpc::variable(&out, 0), None); // no variables
+    le::idx::put_u32(&mut out[..], rpc::SCRIPT_BYTES, 0x700);
+    le::idx::put_u32(&mut out[..], rpc::VARIABLE_BYTES, 4);
+    assert_eq!(rpc::variable(&out, 0), None); // past the payload
+    le::idx::put_u32(&mut out[..], rpc::SCRIPT_BYTES, u32::MAX);
+    assert_eq!(rpc::variable(&out, 0), None);
 }

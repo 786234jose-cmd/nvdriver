@@ -95,6 +95,30 @@ struct TargetCase {
     target: &'static str,
 }
 
+struct StrapCase {
+    seed: u32,
+    patches: &'static [(usize, u8)],
+    hw: u32,
+    gpu_mask: u64,
+    /// 1: VBIOS object +0x2c8; 2: +0x2e7.
+    flags: u32,
+    meminfo: u32,
+    configs: u32,
+    xlat: u32,
+    xlat_max: u32,
+    mode4: u32,
+    /// Strap arguments, one `_nv000237rm` call each, in order.
+    calls: &'static [u32],
+    /// (status, strap, largest) per call.
+    results: &'static [u32],
+    /// fb +0x89b0..+0x8bf8 after the calls (its two allocation pointers as 1 when set).
+    view: &'static str,
+    /// The parsed memory info records (empty when never parsed).
+    parsed: &'static str,
+    /// (fbpa_mask, kind, valid) per FB configuration (empty when never parsed).
+    config_words: &'static [u64],
+}
+
 include!("vbios_memclk_vectors.rs");
 
 /// Must match `reg_value()` in tools/generate_vbios_memclk_oracle.py.
@@ -480,6 +504,59 @@ fn target_matches_the_original_on_every_oracle_case() {
                 "case {n} target byte {at:#x} (type {:#x})",
                 case.mem_type
             );
+        }
+    }
+}
+
+#[test]
+fn strap_mapping_matches_the_original_on_every_oracle_case() {
+    assert!(STRAP_CASES.len() >= 100);
+    for (n, case) in STRAP_CASES.iter().enumerate() {
+        let image = lcg_image(0x800, case.seed, case.patches);
+        let vbios = StrapVbios {
+            flag_2c8: case.flags & 1 != 0,
+            flag_2e7: case.flags & 2 != 0,
+            meminfo: case.meminfo,
+            configs: case.configs,
+            xlat: case.xlat,
+            xlat_max: case.xlat_max,
+            limit: 0xffff,
+            shift: 0,
+        };
+        let mode4 = || case.mode4;
+        let mut view = [0u8; STRAP_VIEW_BYTES];
+        let mut configs = [FbConfig::default(); FB_CONFIGS];
+        let mut parsed = std::vec![[0u8; MEMINFO_RECORD_BYTES]; 0x100];
+        let mut results = Vec::new();
+        for &arg in case.calls {
+            let (strap, largest, status) = map_strap(
+                &image,
+                &vbios,
+                case.gpu_mask,
+                case.hw,
+                &mode4,
+                arg,
+                &mut view,
+                &mut configs,
+                &mut parsed,
+            );
+            let status = status.err().map_or(0, |s| s.0);
+            results.extend([status, strap, largest]);
+        }
+        assert_eq!(results, case.results, "case {n} results");
+        let want = unhex(case.view);
+        for (at, (&got, &want)) in view.iter().zip(want.iter()).enumerate() {
+            assert_eq!(got, want, "case {n} view byte {at:#x}");
+        }
+        let want = unhex(case.parsed);
+        let got: Vec<u8> = parsed.iter().flatten().take(want.len()).copied().collect();
+        assert_eq!(got, want, "case {n} parsed records");
+        if !case.config_words.is_empty() {
+            let got: Vec<u64> = configs
+                .iter()
+                .flat_map(|c| [c.fbpa_mask, u64::from(c.kind), u64::from(c.valid)])
+                .collect();
+            assert_eq!(got, case.config_words, "case {n} FB configurations");
         }
     }
 }

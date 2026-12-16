@@ -8,8 +8,10 @@ through the indirect-call thunk); and the image read under them, _nv060179rm -> 
 _nv000069rm / _nv000070rm.
 Scripted: the object getters _nv049086rm / _nv005245rm (return the GPU object), the memset
 _nv052705rm, the loggers, the allocator _nv052687rm (a zeroed buffer), the version 0x10 timing
-path _nv013083rm (not executed: recorded as taken), and the strap mapping _nv000237rm (returns the case's strap and a
-count of 0xff; the mapping itself is not part of the Rust module either).
+path _nv013083rm (not executed: recorded as taken), and, for every case but the strap cases, the
+strap mapping _nv000237rm (returns the case's strap and a count of 0xff). The strap cases run the
+real _nv000237rm / _nv000180rm / _nv000299rm with only the hardware strap read (_nv000354rm), the
+GPU's FBPA mask (+0x3a0) and the VBIOS object's +0x170 method scripted.
 
 Images are synthetic: a fixed pseudo-random fill with a header written at the table offset.
 The Rust tests rebuild each image from the same spec (`image()` in vbios_memclk_tests.rs).
@@ -73,7 +75,16 @@ NAMES = [
     "_nv044291rm",
     "_nv045566rm",
     "_nv044288rm",
+    "_nv000180rm",
+    "_nv000299rm",
+    "_nv060039rm",
+    "_nv060166rm",
+    "_nv000237rm",
 ]
+MODE4_METHOD = STOP + 0x280
+MEMINFO = 0x200
+FBCFG = 0x500
+XLAT = 0x700
 TARGET = DATA + 0x70000
 STRAP_RECORDS = DATA + 0x78000
 FBPA_METHOD = STOP + 0x200
@@ -386,6 +397,52 @@ def target_specs() -> list[dict]:
     return out
 
 
+def strap_specs() -> list[dict]:
+    """Strap mapping cases: memory info table at MEMINFO, FB configurations at FBCFG, strap
+    translation at XLAT; `calls` are the strap arguments _nv000237rm is called with, in order."""
+    import random
+    rng = random.Random(0x57A9)
+    out = []
+    for n in range(160):
+        hw = rng.choice([0, 1, 2, 3, 5, 9, 0x13, 0x1F, 0x100])
+        p = []
+        mi_count = rng.choice([1, 2, 4, 6, 8])
+        mi_esize = rng.choice([4, 5, 6, 7, 0xB, 0xC, 0xD, 0xE, 0x16, 0x18, 0x16, 0x16])
+        mi_hsize = rng.choice([5, 6, 4]) if n % 9 else 4
+        mode = rng.choice([0, 0, 0, 0, 1, 4, 5, 0x18])
+        mi_version = 0x10 if n % 13 else rng.choice([0x11, 0x0F])
+        p += [(MEMINFO + k, v) for k, v in enumerate((mi_version, mi_hsize, mi_esize, mi_count, mode))]
+        configs = rng.choice([1, 2, 3, 3, 4])
+        for i in range(mi_count):
+            at = MEMINFO + mi_hsize + i * mi_esize
+            kind = rng.choice([3, 3, 3, 0, 1, 8, 0xE, 0xF, 7, 0xB])
+            strap = hw if rng.random() < 0.6 else rng.randrange(0x20)
+            slot = rng.randrange(configs) if rng.random() < 0.85 else rng.randrange(16)
+            p += [(at, (strap & 0xF) << 4 | kind), (at + 4, (strap & 0x10) | slot | rng.randrange(8) << 5)]
+        cf_count = configs * rng.choice([1, 2, 4]) if n % 11 else 0
+        cf_esize = rng.choice([1, 2, 2, 3]) if n % 17 else 0
+        cf_version = 0x10 if n % 19 else 0x20
+        p += [(FBCFG + k, v) for k, v in enumerate((cf_version, 4, cf_esize, cf_count))]
+        for i in range(cf_count):
+            at = FBCFG + 4 + i * cf_esize
+            p.append((at, rng.randrange(16) << 4 | (i % configs if rng.random() < 0.9 else 6)))
+            if cf_esize > 1:
+                p.append((at + 1, rng.randrange(8)))
+        out.append({
+            "size": 0x800, "seed": 0x700 + n, "patches": p, "hw": hw,
+            "gpu_mask": rng.choice([0xFFFF, 0x0F0F, 0x00FF, 0x0001, 0]),
+            "flags": rng.choice([0, 1, 2, 3, 2, 3, 2, 3]),  # 1: +0x2c8, 2: +0x2e7
+            "meminfo": MEMINFO if n % 15 else 0,
+            "configs": FBCFG if n % 14 else 0,
+            "xlat": XLAT if rng.random() < 0.8 else 0,
+            "xlat_max": rng.choice([0xF, 0xFF, 3, 0]),
+            "mode4": rng.randrange(mi_count + 1),
+            "calls": [rng.randrange(configs + 1) for _ in range(rng.choice([1, 2, 3]))],
+            "parsed": mi_count,
+        })
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--check", action="store_true", help="Verify vectors and report; write nothing.")
@@ -413,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
     uc.mem_write(STOP + 0x100, b"\x90")
     uc.mem_write(FBPA_METHOD, b"\x90")
     uc.mem_write(STOP + 0x180, b"\x90")
+    uc.mem_write(MODE4_METHOD, b"\x90")
 
     def address(n: str) -> int:
         return TEXT + syms[n]["st_value"]
@@ -443,7 +501,9 @@ def main(argv: list[str] | None = None) -> int:
     thunk = STOP + 0x100
     free = address("_nv052701rm")
     reg_read = address("_nv053907rm")
-    current = {"strap": 0, "map": None, "next": HEAP}
+    hw_strap_read = address("_nv000354rm")
+    copy = address("_nv052695rm")
+    current = {"strap": 0, "map": None, "next": HEAP, "real_strap_map": False, "allocs": []}
 
     def hook(emu, pc, _size, _user):
         if pc in getters:
@@ -461,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             size = emu.reg_read(x86.UC_X86_REG_RDI) & 0xFFFFFFFF
             at = current["next"]
             current["next"] = at + max(0x1000, (size + 0xFFF) & ~0xFFF)
+            current["allocs"].append((at, size))
             emu.mem_write(at, bytes(size))
             ret(at)
         elif pc == free:
@@ -471,11 +532,21 @@ def main(argv: list[str] | None = None) -> int:
             emu.reg_write(x86.UC_X86_REG_RIP, emu.reg_read(x86.UC_X86_REG_RAX))
         elif pc == STOP + 0x180:
             emu.reg_write(x86.UC_X86_REG_RIP, emu.reg_read(x86.UC_X86_REG_R10))
+        elif pc == MODE4_METHOD:
+            ret(current["mode4"])
+        elif pc == hw_strap_read:
+            ret(current["hw"])
+        elif pc == copy:
+            dst = emu.reg_read(x86.UC_X86_REG_RDI)
+            src = emu.reg_read(x86.UC_X86_REG_RDX)
+            n = emu.reg_read(x86.UC_X86_REG_RCX) & 0xFFFFFFFF
+            emu.mem_write(dst, bytes(emu.mem_read(src, n)))
+            ret(dst)
         elif pc == FBPA_METHOD:
             ret(current["fbpa"])
         elif pc == reg_read:
             ret(reg_value(current["reg_seed"], emu.reg_read(x86.UC_X86_REG_RCX) & 0xFFFFFFFF))
-        elif pc == strap_map:
+        elif pc == strap_map and not current["real_strap_map"]:
             strap, status = current["strap"], 0
             if current["map"] is not None:
                 arg = emu.reg_read(x86.UC_X86_REG_RSI) & 0xFFFFFFFF
@@ -695,6 +766,60 @@ def main(argv: list[str] | None = None) -> int:
         target_rows.append({**spec, "first": first, "second": second, "last_after": last,
                             "target": bytes(uc.mem_read(TARGET, 0x1A8)).hex()})
 
+    strap_rows = []
+    strap_faults = 0
+    for spec in strap_specs():
+        uc.mem_write(DATA, bytes(0x200000))
+        current["next"] = HEAP
+        uc.mem_write(STACK, bytes(0x10000))
+        uc.mem_write(IMAGE, lcg_image(spec["size"], spec["seed"], spec["patches"]))
+        w64(GPU + 0x20C8, VBIOS)
+        w64(GPU + 0x1EC0, FB)
+        w64(GPU + 0x3A0, FBPA_METHOD)
+        w64(VBIOS + 0x2E8, IMAGE)
+        w32(VBIOS + 0x2F0, spec["size"])
+        uc.mem_write(VBIOS + 0x2C8, bytes([spec["flags"] & 1]))
+        uc.mem_write(VBIOS + 0x2E7, bytes([(spec["flags"] >> 1) & 1]))
+        w32(VBIOS + 0x3DC, spec["meminfo"])
+        w32(VBIOS + 0x3E0, spec["configs"])
+        w32(VBIOS + 0x3D0, spec["xlat"])
+        w32(VBIOS + 0x3CC, spec["xlat_max"])
+        w32(VBIOS + 0x1250, 0xFFFF)
+        w64(VBIOS + 0x170, MODE4_METHOD)
+        current["allocs"] = []
+        current["hw"] = spec["hw"]
+        current["mode4"] = spec["mode4"]
+        current["fbpa"] = spec["gpu_mask"]
+        results = []
+        current["real_strap_map"] = True
+        try:
+            for arg in spec["calls"]:
+                status = call("_nv000237rm", GPU, arg, OUT, OUT + 4)
+                results += [status, *struct.unpack("<2I", uc.mem_read(OUT, 8))]
+        except unicorn.UcError:
+            # A memory info slot >= 5 overwrites the boot index the original then writes through:
+            # memory corruption in the original, not behavior to match.
+            strap_faults += 1
+            continue
+        finally:
+            current["real_strap_map"] = False
+        view = bytearray(uc.mem_read(FB + 0x89B0, 0x248))
+        # _nv000299rm allocates n * 0x28 (n <= 5), _nv000180rm count * 0x24: never the same size.
+        parsed_ptr = next((a for a, n in current["allocs"] if n % 0x24 == 0 and n % 0x28), 0)
+        configs_ptr = next((a for a, n in current["allocs"] if n % 0x28 == 0), 0)
+        for at, ptr in ((0, parsed_ptr), (0xC8, configs_ptr)):
+            # A memory info slot copy can overwrite these fields: keep such bytes as they are.
+            if struct.unpack_from("<Q", view, at)[0] == ptr:
+                struct.pack_into("<Q", view, at, 1 if ptr else 0)
+        parsed = bytes(uc.mem_read(parsed_ptr, spec["parsed"] * 0x24)) if parsed_ptr else b""
+        configs = []
+        if configs_ptr:
+            for k in range(5):
+                mask, kind, valid = struct.unpack_from("<QIB", uc.mem_read(configs_ptr + k * 0x28, 13))
+                configs += [mask, kind, valid]
+        strap_rows.append({**spec, "results": results, "view": view.hex(), "parsed_hex": parsed.hex(),
+                           "config_words": configs})
+
     def arr(xs: list[int]) -> str:
         return "[" + ", ".join(f"{x:#x}" for x in xs) + "]"
 
@@ -717,6 +842,19 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(
             f"    TimingCase {{ spec: {arr(r['spec'])}, status: {r['status']:#x}, flag: {r['flag']}, "
             f"entry: {arr(r['entry'])}, subs: &{arr(r['subs'])} }},"
+        )
+    lines.append("];")
+    lines.append("// Original _nv000237rm (with _nv000180rm, _nv000299rm) on synthetic images.")
+    lines.append("const STRAP_CASES: &[StrapCase] = &[")
+    for r in strap_rows:
+        patches = ", ".join(f"({o:#x}, {v:#x})" for o, v in r["patches"])
+        lines.append(
+            f"    StrapCase {{ seed: {r['seed']:#x}, patches: &[{patches}], hw: {r['hw']:#x}, "
+            f"gpu_mask: {r['gpu_mask']:#x}, flags: {r['flags']}, meminfo: {r['meminfo']:#x}, "
+            f"configs: {r['configs']:#x}, xlat: {r['xlat']:#x}, xlat_max: {r['xlat_max']:#x}, "
+            f"mode4: {r['mode4']}, calls: &{arr(r['calls'])}, results: &{arr(r['results'])}, "
+            f"view: \"{r['view']}\", parsed: \"{r['parsed_hex']}\", "
+            f"config_words: &{arr(r['config_words'])} }},"
         )
     lines.append("];")
     lines.append("// Original _nv044293rm then _nv044286rm (GM200 slots 0x5d8, 0x5f0) on tables built by")
@@ -776,13 +914,16 @@ def main(argv: list[str] | None = None) -> int:
             "entry_cases": len(entry_rows),
             "table_cases": len(table_rows),
             "target_cases": len(target_rows),
+            "strap_cases": len(strap_rows),
+            "strap_cases_dropped_original_faults": strap_faults,
         },
         options.check,
         "VBIOS memory clock table report",
     )
     print(len(rows), "memory clock table cases,", len(timing_rows), "timing cases,",
           len(entry_rows), "entry cases,", len(table_rows), "table cases,",
-          len(target_rows), "target cases")
+          len(target_rows), "target cases,", len(strap_rows), "strap cases",
+          f"({strap_faults} dropped: the original faults)")
     return 0
 
 

@@ -1698,6 +1698,378 @@ fn mode_registers_gddr3(
     (c, r4, Some(bits))
 }
 
+/// Bytes of the framebuffer object from +0x89b0 that the strap code works on: the memory info
+/// slots (+0x89b8 + slot * 0x24, slot < 16) overlap the fields after them, as in the original.
+pub const STRAP_VIEW_BYTES: usize = 0x248;
+/// Bytes of one memory info record.
+pub const MEMINFO_RECORD_BYTES: usize = 0x24;
+
+/// Offsets in the strap view (fb +0x89b0 + offset).
+mod view {
+    /// Nonzero once the memory info table is parsed (the original keeps its allocation here).
+    pub const PARSED: usize = 0x00;
+    pub const SLOTS: usize = 0x08;
+    /// Records parsed (fb +0x8a6c).
+    pub const COUNT: usize = 0xbc;
+    /// Matching mode, header byte 4 & 7 (fb +0x8a70).
+    pub const MODE: usize = 0xc0;
+    /// Nonzero once the FB configurations are parsed (fb +0x8a78, the original's allocation).
+    pub const CONFIGS: usize = 0xc8;
+    /// FB configurations (fb +0x8a80, the strap count everywhere else).
+    pub const CONFIG_COUNT: usize = 0xd0;
+    /// The configuration with the most FBPAs (fb +0x8a84, the boot strap).
+    pub const BOOT: usize = 0xd4;
+    /// fb +0x8a88.
+    pub const AFTER_BOOT: usize = 0xd8;
+}
+
+/// One FB configuration (`_nv000299rm`'s 0x28-byte record; the rest stays zero).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FbConfig {
+    pub fbpa_mask: u64,
+    pub kind: u32,
+    pub valid: bool,
+}
+
+/// FB configurations kept (types 0..5).
+pub const FB_CONFIGS: usize = 5;
+
+/// What the strap code reads from the VBIOS object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrapVbios {
+    /// +0x2c8: a configuration count mismatch is accepted.
+    pub flag_2c8: bool,
+    /// +0x2e7: the FB configuration table is used.
+    pub flag_2e7: bool,
+    /// +0x3dc: memory info table, used as is.
+    pub meminfo: u32,
+    /// +0x3e0: FB configuration table (moved like the other table pointers, `_nv060039rm`).
+    pub configs: u32,
+    /// +0x3d0: strap translation table, used as is; +0x3cc its last valid value.
+    pub xlat: u32,
+    pub xlat_max: u32,
+    pub limit: u32,
+    pub shift: u32,
+}
+
+fn byte_at(image: &[u8], offset: u32) -> u32 {
+    let mut v = [0u32; 1];
+    let _ = bios_read(b"b", image, offset, &mut v);
+    v[0]
+}
+
+/// `_nv000299rm`: the FB configurations from the VBIOS, into `configs` and the view (count, boot).
+/// `gpu_fbpa_mask` is the GPU object's FBPA mask (its +0x3a0 method).
+pub fn parse_fb_configs(
+    image: &[u8],
+    vbios: &StrapVbios,
+    gpu_fbpa_mask: u64,
+    v: &mut [u8; STRAP_VIEW_BYTES],
+    configs: &mut [FbConfig; FB_CONFIGS],
+) -> Result<(), NvStatus> {
+    use crate::le::idx::{put_u32, u32 as get};
+    let single = |v: &mut [u8; STRAP_VIEW_BYTES], configs: &mut [FbConfig; FB_CONFIGS]| {
+        put_u32(v, view::CONFIG_COUNT, 1);
+        put_u32(v, view::BOOT, 0);
+        put_u32(v, view::AFTER_BOOT, 0);
+        *configs = [FbConfig::default(); FB_CONFIGS];
+        configs[0] = FbConfig {
+            fbpa_mask: gpu_fbpa_mask,
+            kind: 0,
+            valid: true,
+        };
+        v[view::CONFIGS] = 1;
+    };
+    if v[view::CONFIGS..view::CONFIGS + 8].iter().any(|&b| b != 0) {
+        return Ok(());
+    }
+    let table = table_offset(vbios.configs, vbios.limit, vbios.shift);
+    let table = match table {
+        Ok(t) if vbios.flag_2e7 => t,
+        _ => {
+            single(v, configs);
+            return Err(NOT_SUPPORTED);
+        }
+    };
+    if byte_at(image, table) != 0x10 {
+        return Err(NOT_SUPPORTED);
+    }
+    let mut h = [0u32; 4];
+    bios_read(b"4b", image, table, &mut h)?;
+    let format: &[u8] = match h[2] {
+        0 => return Err(GENERIC),
+        1 => b"1b",
+        _ => b"2b",
+    };
+    put_u32(v, view::CONFIG_COUNT, 0);
+    if h[3] == 0 {
+        single(v, configs);
+        return Ok(());
+    }
+    let mut left = gpu_fbpa_mask;
+    let mut found = [FbConfig::default(); FB_CONFIGS];
+    let mut seen = 0u32;
+    let mut e = [0u32; 2];
+    for i in 0..h[3] {
+        let offset = h[2].wrapping_mul(i).wrapping_add(h[1]).wrapping_add(table);
+        bios_read(format, image, offset, &mut e)?;
+        let kind = (e[0] & 0xf) as usize;
+        let bit = (e[0] & 0xff) >> 4;
+        if kind >= FB_CONFIGS || left >> bit & 1 == 0 {
+            continue;
+        }
+        found[kind].kind = if h[2] == 2 {
+            match e[1] & 7 {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                6 => 4,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        if seen & 1 << kind == 0 {
+            seen |= 1 << kind;
+            let configs_seen = get(v, view::CONFIG_COUNT) + 1;
+            put_u32(v, view::CONFIG_COUNT, configs_seen);
+        }
+        found[kind].fbpa_mask |= gpu_fbpa_mask & 1 << bit;
+        left &= !(1u64 << bit);
+    }
+    let n = get(v, view::CONFIG_COUNT);
+    put_u32(v, view::BOOT, 0);
+    put_u32(v, view::AFTER_BOOT, 0);
+    if n == 0 {
+        single(v, configs);
+        return Ok(());
+    }
+    *configs = [FbConfig::default(); FB_CONFIGS];
+    let mut best = 0;
+    for k in 0..(n as usize).min(FB_CONFIGS) {
+        let fbpas = found[k].fbpa_mask.count_ones();
+        if fbpas != 0 {
+            configs[k] = FbConfig {
+                valid: true,
+                ..found[k]
+            };
+            if best < fbpas {
+                put_u32(v, view::BOOT, k as u32);
+                best = fbpas;
+            }
+        }
+    }
+    if n == 1 {
+        put_u32(v, view::BOOT, 0);
+        put_u32(v, view::AFTER_BOOT, 0);
+        configs[0].fbpa_mask = gpu_fbpa_mask;
+        configs[0].valid = true;
+    }
+    v[view::CONFIGS] = 1;
+    Ok(())
+}
+
+/// Memory types by memory info entry type nibble (`_nv000180rm`); `None`: the entry is skipped.
+fn meminfo_type(d0: u32) -> Option<u32> {
+    let t = d0 & 0xf;
+    Some(match t {
+        0 => 3,
+        1 => 7,
+        2 => 0xb,
+        3 => 8,
+        4 => 0xc,
+        5 => 0xe,
+        6 => 0xf,
+        7 => 0xd,
+        8 => 0x10,
+        9 => 0x11,
+        10 => 0x12,
+        0xb => 0x16,
+        0xc => 0x14,
+        0xd => 0x15,
+        0xe => 0,
+        _ => return None,
+    })
+}
+
+/// `_nv000180rm`: parses the memory info table on first use into `parsed` (one record per entry
+/// at most; too small a buffer is refused with 0x51, the original's allocation failure; record
+/// byte 0x1b is not written, the original leaves its allocation's content there), then
+/// copies the records that match the board's hardware strap `hw_strap` into their slots.
+/// `mode4()` is the VBIOS object's +0x170 method, used by matching mode 4.
+#[allow(clippy::too_many_arguments)]
+pub fn memory_info(
+    image: &[u8],
+    vbios: &StrapVbios,
+    gpu_fbpa_mask: u64,
+    hw_strap: u32,
+    mode4: &dyn Fn() -> u32,
+    v: &mut [u8; STRAP_VIEW_BYTES],
+    configs: &mut [FbConfig; FB_CONFIGS],
+    parsed: &mut [[u8; MEMINFO_RECORD_BYTES]],
+) -> Result<(), NvStatus> {
+    use crate::le::idx::{put_u16, put_u32, u32 as get};
+    let _ = parse_fb_configs(image, vbios, gpu_fbpa_mask, v, configs);
+    // A memory info slot >= 5 overwrites the boot index; the original then writes through it
+    // wherever it points. Here a write outside the view is dropped.
+    let boot = get(v, view::BOOT) as usize;
+    if let Some(b) = boot
+        .checked_mul(MEMINFO_RECORD_BYTES)
+        .and_then(|at| v.get_mut(view::SLOTS + at + 8))
+    {
+        *b = hw_strap as u8;
+    }
+    if v[view::PARSED..view::PARSED + 8].iter().all(|&b| b == 0) {
+        let table = vbios.meminfo;
+        if table == 0 || byte_at(image, table) != 0x10 {
+            return Err(NOT_SUPPORTED);
+        }
+        let mut h = [0u32; 5];
+        bios_read(b"5b", image, table, &mut h)?;
+        if h[1] < 5 {
+            return Err(GENERIC);
+        }
+        let format: &[u8] = match h[2] {
+            4 => b"1d",
+            5 => b"1d1b",
+            7..=0xb => b"1d1b1w",
+            0xc => b"1d1b1w5b",
+            0xe => b"1d1b1w5b1w",
+            s if s >= 0x16 => b"1d1b1w5b1w2d",
+            _ => return Err(GENERIC),
+        };
+        if h[3] == 0 {
+            return Err(GENERIC);
+        }
+        if parsed.len() < h[3] as usize {
+            return Err(NvStatus(0x51));
+        }
+        // Kept from here on, as the original keeps its allocation: a failed parse is not redone.
+        v[view::PARSED] = 1;
+        // The original keeps one buffer for all entries: a short layout leaves the fields it
+        // does not read from the entry before.
+        let mut e = [0u32; 11];
+        let mut n = 0usize;
+        for i in 0..h[3] {
+            let offset = h[1].wrapping_add(table).wrapping_add(h[2].wrapping_mul(i));
+            bios_read(format, image, offset, &mut e)?;
+            let Some(kind) = meminfo_type(e[0]) else {
+                continue;
+            };
+            let r = &mut parsed[n];
+            let (d0, b) = (e[0], e[1]);
+            let top = d0 >> 24;
+            put_u32(r, 0, i);
+            put_u32(r, 4, kind);
+            r[8] = (b & 0x10 | (d0 >> 4) & 0xf) as u8;
+            r[9] = (((b >> 6) << 4) & 0x10 | (d0 >> 8) & 0xf) as u8;
+            r[0xa] = ((d0 >> 12) & 0xf) as u8;
+            r[0xb] = ((d0 >> 16) & 0xf) as u8;
+            r[0xc] = ((d0 >> 20) & 0xf) as u8;
+            r[0xd] = (top & 7) as u8;
+            r[0xe] = (top >> 3 & 1) as u8;
+            r[0x12] = (top >> 4 & 1) as u8;
+            r[0xf] = (top >> 5 & 1) as u8;
+            r[0x10] = (top >> 6 & 1) as u8;
+            r[0x11] = (top >> 7) as u8;
+            r[0x13] = (b & 0xf) as u8;
+            put_u16(r, 0x14, (e[2] & 0x1fff) as u16);
+            r[0x16] = (e[2] >> 13 & 1) as u8;
+            r[0x17] = (b >> 5 & 1) as u8;
+            r[0x18] = e[7] as u8;
+            r[0x19] = e[8] as u8;
+            r[0x1a] = (e[8] >> 8) as u8;
+            put_u32(r, 0x1c, e[9]);
+            put_u32(r, 0x20, e[10]);
+            n += 1;
+        }
+        if n == 0 {
+            return Err(GENERIC);
+        }
+        put_u32(v, view::COUNT, n as u32);
+        put_u32(v, view::MODE, h[4] & 7);
+    }
+    let count = get(v, view::COUNT) as usize;
+    match get(v, view::MODE) {
+        0 => {
+            let mut matched = 0u32;
+            for r in parsed.iter().take(count) {
+                if u32::from(r[8]) == hw_strap {
+                    copy_meminfo_slot(v, r);
+                    matched += 1;
+                }
+            }
+            if get(v, view::CONFIG_COUNT) != matched && !vbios.flag_2c8 {
+                return Err(NvStatus(0x4a));
+            }
+            Ok(())
+        }
+        1..=3 => Err(NOT_SUPPORTED),
+        4 => {
+            let want = mode4();
+            let r = parsed
+                .iter()
+                .take(count)
+                .find(|r| crate::le::idx::u32(&r[..], 0) == want)
+                .ok_or(NvStatus(0x5b))?;
+            copy_meminfo_slot(v, r);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Copies a memory info record into the slot its byte 0x13 names.
+fn copy_meminfo_slot(v: &mut [u8; STRAP_VIEW_BYTES], r: &[u8; MEMINFO_RECORD_BYTES]) {
+    let at = view::SLOTS + usize::from(r[0x13]) * MEMINFO_RECORD_BYTES;
+    crate::le::idx::copy(&mut v[at..at + MEMINFO_RECORD_BYTES], r);
+}
+
+/// `_nv000237rm`: the memory clock strap part for strap argument `strap_arg`, and the largest
+/// valid one (VBIOS object +0x3cc). From the memory info slot when [`memory_info`] succeeds,
+/// otherwise from the strap translation table (+0x3d0) at the hardware strap, or the hardware
+/// strap itself without one. Past the largest: strap 0 and 0xffff.
+#[allow(clippy::too_many_arguments)]
+pub fn map_strap(
+    image: &[u8],
+    vbios: &StrapVbios,
+    gpu_fbpa_mask: u64,
+    hw_strap: u32,
+    mode4: &dyn Fn() -> u32,
+    strap_arg: u32,
+    v: &mut [u8; STRAP_VIEW_BYTES],
+    configs: &mut [FbConfig; FB_CONFIGS],
+    parsed: &mut [[u8; MEMINFO_RECORD_BYTES]],
+) -> (u32, u32, Result<(), NvStatus>) {
+    let strap = if memory_info(
+        image,
+        vbios,
+        gpu_fbpa_mask,
+        hw_strap,
+        mode4,
+        v,
+        configs,
+        parsed,
+    )
+    .is_ok()
+    {
+        // A slot past the view reads 0 here; the original reads past its object.
+        (strap_arg as usize)
+            .checked_mul(MEMINFO_RECORD_BYTES)
+            .and_then(|at| v.get(view::SLOTS + at + 9))
+            .map_or(0, |&b| u32::from(b))
+    } else if vbios.xlat == 0 {
+        hw_strap
+    } else {
+        byte_at(image, vbios.xlat.wrapping_add(hw_strap))
+    };
+    if strap <= vbios.xlat_max {
+        (strap, vbios.xlat_max, Ok(()))
+    } else {
+        (0, vbios.xlat_max, Err(GENERIC))
+    }
+}
+
 #[cfg(test)]
 #[path = "vbios_memclk_tests.rs"]
 mod tests;

@@ -4016,6 +4016,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            crate::evo_display::unregister_pre_gsp_display(gpu_id);
             if !retired {
                 return Err(-5);
             }

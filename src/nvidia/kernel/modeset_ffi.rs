@@ -794,10 +794,15 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
         #[cfg(not(nv_rs_edu_guest))]
         let registered_evo_obj = if target_is_evo {
             if let Some(gid) = target_gpu_id {
-                if !crate::evo_display::register_disp_object(h_client, h_object_new, gid) {
-                    return Some(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0);
+                match crate::evo_display::register_disp_object(h_client, h_object_new, gid) {
+                    crate::evo_display::RegisterDispObject::Inserted => true,
+                    crate::evo_display::RegisterDispObject::Existing => {
+                        return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
+                    }
+                    crate::evo_display::RegisterDispObject::Full => {
+                        return Some(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0);
+                    }
                 }
-                true
             } else {
                 false
             }

@@ -1075,8 +1075,11 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                     }
                 }
             } else if !old_pci.is_null()
-                && !slot.rt.active
-                && (slot.rt.has_any_channel() || slot.quiesce_pending || slot.rt.bar1_bound)
+                && (slot.rt.active
+                    || slot.topo.initialized
+                    || slot.rt.has_any_channel()
+                    || slot.quiesce_pending
+                    || slot.rt.bar1_bound)
             {
                 unregister_slot(slot, gpu_id);
                 if slot.owner_gpu_id.is_some() {
@@ -1222,11 +1225,23 @@ pub(crate) unsafe fn has_gpu(gpu_id: u32) -> bool {
     }
 }
 
-/// Records ownership of an EVO display RM object (`DispCommon`, `Disp`, or display channel)
-/// so subsequent `Control`/`Alloc`/`Free` ops resolve the exact target `gpu_id`.
-/// Returns `true` on update or insertion, or `false` if all `MAX_EVO_DISP_OBJS` slots are full.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegisterDispObject {
+    Inserted,
+    Existing,
+    Full,
+}
+
+/// Records ownership of a newly allocated EVO display RM object (`DispCommon`, `Disp`, or
+/// display channel) so subsequent `Control`/`Alloc`/`Free` ops resolve the exact target `gpu_id`.
+/// Never overwrites an existing `(h_client, h_object)` entry, returning `Existing` instead so a
+/// duplicate allocation cannot clobber or unregister the original object's route.
 #[inline(never)]
-pub(crate) unsafe fn register_disp_object(h_client: u32, h_object: u32, gpu_id: u32) -> bool {
+pub(crate) unsafe fn register_disp_object(
+    h_client: u32,
+    h_object: u32,
+    gpu_id: u32,
+) -> RegisterDispObject {
     unsafe {
         let objs = ptr::addr_of_mut!(EVO_DISP_OBJS) as *mut EvoDispObj;
         let mut free_idx = None;
@@ -1234,8 +1249,7 @@ pub(crate) unsafe fn register_disp_object(h_client: u32, h_object: u32, gpu_id: 
         while i < MAX_EVO_DISP_OBJS {
             let e = &mut *objs.add(i);
             if e.in_use && e.h_client == h_client && e.h_object == h_object {
-                e.gpu_id = gpu_id;
-                return true;
+                return RegisterDispObject::Existing;
             }
             if !e.in_use && free_idx.is_none() {
                 free_idx = Some(i);
@@ -1249,9 +1263,9 @@ pub(crate) unsafe fn register_disp_object(h_client: u32, h_object: u32, gpu_id: 
                 h_object,
                 gpu_id,
             };
-            true
+            RegisterDispObject::Inserted
         } else {
-            false
+            RegisterDispObject::Full
         }
     }
 }

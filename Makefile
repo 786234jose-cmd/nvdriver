@@ -205,6 +205,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_memclk_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_memclk_switch_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_backing_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_default_size_binary.py --check

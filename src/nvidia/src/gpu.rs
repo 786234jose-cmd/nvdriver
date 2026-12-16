@@ -147,6 +147,7 @@ pub mod mc_init;
 pub mod mc_load;
 pub mod mc_reset;
 pub mod mem_scrub;
+pub mod memclk_switch;
 pub mod memsys_zbc;
 pub mod mig_fabric;
 pub mod msgq_gmc;

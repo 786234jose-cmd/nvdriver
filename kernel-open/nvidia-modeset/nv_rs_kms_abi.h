@@ -255,6 +255,7 @@ struct nv_rs_kms_ops {
 	int (*query_connectors_poll)(struct nv_rs_kms_device *dev,
 				     struct nv_rs_kms_connector_info *out_conns,
 				     u32 max_conns, u32 *out_count);
+	int (*retry_evo_resume)(struct nv_rs_kms_device *dev);
 	int (*get_edid)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			u8 *buf, u32 buf_len, u32 *out_len);
 

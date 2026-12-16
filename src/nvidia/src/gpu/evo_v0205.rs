@@ -371,9 +371,26 @@ impl PreGspDisplayTopology {
                                 pmgr_i2c::DDC_EDID_ADDR,
                                 &mut *delay_us,
                             ) {
-                                Ok(()) => PortProbe::FastConnected,
-                                Err(pmgr_i2c::I2cError::NoAck) => PortProbe::Disconnected,
-                                Err(_) => PortProbe::Failed,
+                                pmgr_i2c::I2cProbeOutcome::Ack => PortProbe::FastConnected,
+                                pmgr_i2c::I2cProbeOutcome::NoAck => PortProbe::Disconnected,
+                                pmgr_i2c::I2cProbeOutcome::NoAckCleanupFailed => {
+                                    // Sink NACKed before cleanup failed: invalidate stale cached
+                                    // EDID so a replacement monitor never inherits it, while still
+                                    // reporting a failed observation so cleanup errors are visible.
+                                    let mut out_idx = 0usize;
+                                    while out_idx < self.board.outputs.output_count()
+                                        && out_idx < 32
+                                    {
+                                        if self.board.pmgr_i2c_port_for_output(out_idx)
+                                            == Some(port as u8)
+                                        {
+                                            self.edids[out_idx].len = 0;
+                                        }
+                                        out_idx += 1;
+                                    }
+                                    PortProbe::Failed
+                                }
+                                pmgr_i2c::I2cProbeOutcome::Failed(_) => PortProbe::Failed,
                             }
                         } else {
                             match pmgr_i2c::i2c_read_edid(
@@ -408,13 +425,12 @@ impl PreGspDisplayTopology {
 
                 if outcome == PortProbe::Failed {
                     any_failed = true;
-                    // Record queried outputs on this port that have no cached connection so KMS
-                    // treats them as uncertain rather than confirmed disconnected.
+                    // Record ALL queried outputs on this failed port (both uncached and previously
+                    // connected) so KMS retries them and DRM never refreshes a stale poll cache.
                     let mut out_idx = 0usize;
                     while out_idx < self.board.outputs.output_count() && out_idx < 32 {
                         let bit = 1u32 << out_idx;
                         if (target_mask & bit) != 0
-                            && (self.connected_mask & bit) == 0
                             && self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8)
                         {
                             uncertain_mask |= bit;
@@ -566,11 +582,7 @@ impl PreGspDisplayTopology {
                         }
                         Err(status) => {
                             if report_uncertain {
-                                idx::put_u32(
-                                    params,
-                                    4,
-                                    (queried & sup_mask) & !self.connected_mask,
-                                );
+                                idx::put_u32(params, 4, queried & sup_mask);
                             }
                             idx::put_u32(params, 8, queried & self.connected_mask);
                             idx::put_u32(params, 0x0c, 20);

@@ -380,6 +380,20 @@ fn bb_read_byte<R: RegisterIo, D: FnMut(u32)>(
     Ok(val)
 }
 
+/// Outcome of a lightweight I2C address-only presence probe (`i2c_probe_addr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I2cProbeOutcome {
+    /// Sink ACKed the 7-bit address byte and STOP/override release succeeded.
+    Ack,
+    /// Sink NACKed the address byte and STOP/override release succeeded.
+    NoAck,
+    /// Sink NACKed the address byte, and STOP/override release also failed.
+    /// Callers can invalidate stale cached EDID while still treating the probe as failed.
+    NoAckCleanupFailed,
+    /// Bus/MMIO/timeout failure during probe or cleanup.
+    Failed(I2cError),
+}
+
 /// Sends a lightweight I2C address-only probe (START, 7-bit address write, ACK check, STOP)
 /// to check sink presence on `port` without holding the lock for a full multi-block EDID read.
 pub fn i2c_probe_addr<R: RegisterIo, D: FnMut(u32)>(
@@ -387,11 +401,15 @@ pub fn i2c_probe_addr<R: RegisterIo, D: FnMut(u32)>(
     port: u32,
     addr_7bit: u8,
     mut delay_us: D,
-) -> Result<(), I2cError> {
-    let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
-    let init = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+) -> I2cProbeOutcome {
+    let Some(ovr_reg) = port_reg(port, OFF_OVERRIDE) else {
+        return I2cProbeOutcome::Failed(I2cError::InvalidPort);
+    };
+    let Ok(init) = regs.read32(ovr_reg) else {
+        return I2cProbeOutcome::Failed(I2cError::BusError);
+    };
     if is_bad_read(init) {
-        return Err(I2cError::BusError);
+        return I2cProbeOutcome::Failed(I2cError::BusError);
     }
     let res = (|| {
         bb_start(regs, ovr_reg, &mut delay_us)?;
@@ -399,7 +417,12 @@ pub fn i2c_probe_addr<R: RegisterIo, D: FnMut(u32)>(
         Ok(())
     })();
     let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
-    stop_res.and(res)
+    match (res, stop_res) {
+        (Ok(()), Ok(())) => I2cProbeOutcome::Ack,
+        (Err(I2cError::NoAck), Ok(())) => I2cProbeOutcome::NoAck,
+        (Err(I2cError::NoAck), Err(_)) => I2cProbeOutcome::NoAckCleanupFailed,
+        (_, Err(e)) | (Err(e), Ok(())) => I2cProbeOutcome::Failed(e),
+    }
 }
 
 /// Reads `out.len()` bytes starting at 8-bit `offset` from 7-bit I2C device `addr_7bit`

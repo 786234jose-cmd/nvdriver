@@ -3649,7 +3649,26 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .filter(|&v| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v))
                 .or_else(|| try_rd(0x21c04));
             legacy_opt_display = match raw_disp_fuse {
-                Some(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => v,
+                Some(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
+                    // Replace a previously faulted/sentinel cached fuse (or cache a live
+                    // fused-off bit) so caps queries match the recovered activation state.
+                    if let Some(prev) = facts.display_fuse {
+                        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(prev.fuse) {
+                            facts.display_fuse =
+                                Some(nv_rs_core::rmapi::providers::class_db::DisplayFuse {
+                                    jtag: prev.jtag,
+                                    fuse: v,
+                                });
+                        }
+                    } else if (v & 1) != 0 {
+                        facts.display_fuse =
+                            Some(nv_rs_core::rmapi::providers::class_db::DisplayFuse {
+                                jtag: 0,
+                                fuse: v,
+                            });
+                    }
+                    v
+                }
                 _ => {
                     // Record a PRI-fault sentinel when activation skipped display due to an
                     // unreadable fuse so caps queries report `display_present = 0` while both

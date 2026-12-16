@@ -459,6 +459,7 @@ struct nv_rs_drm_device {
 	nv_rs_drm_atomic_state_t *suspend_state;
 	struct delayed_work evo_resume_work;
 	u32 evo_resume_retries;
+	u64 user_commit_gen;
 	bool evo_resume_committing;
 	struct mutex evo_poll_lock;
 	struct nv_rs_kms_connector_info evo_poll_conns[NV_RS_KMS_MAX_CONNECTORS];
@@ -3457,18 +3458,21 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 		int commit_ret = drm_atomic_helper_commit(dev, state, nonblock);
 
 		if (commit_ret == 0 && nv_dev &&
-		    !READ_ONCE(nv_dev->evo_resume_committing) &&
-		    READ_ONCE(nv_dev->suspend_state) != NULL) {
+		    !READ_ONCE(nv_dev->evo_resume_committing)) {
 			nv_rs_drm_atomic_state_t *stale = NULL;
 
-			cancel_delayed_work(&nv_dev->evo_resume_work);
 			mutex_lock(&nv_dev->suspend_lock);
-			stale = nv_dev->suspend_state;
-			nv_dev->suspend_state = NULL;
-			nv_dev->evo_resume_retries = 0;
+			nv_dev->user_commit_gen++;
+			if (nv_dev->suspend_state != NULL) {
+				stale = nv_dev->suspend_state;
+				nv_dev->suspend_state = NULL;
+				nv_dev->evo_resume_retries = 0;
+			}
 			mutex_unlock(&nv_dev->suspend_lock);
-			if (stale)
+			if (stale) {
+				cancel_delayed_work(&nv_dev->evo_resume_work);
 				nv_rs_drm_atomic_state_put(stale);
+			}
 		}
 		return commit_ret;
 	}
@@ -4722,20 +4726,22 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						bool has_uncertain = false;
 
 						for (i = 0; i < cache_n; i++) {
-							if (conns[i].connected == 2) {
+							if (conns[i].connected >= 2) {
 								has_uncertain = true;
 								break;
 							}
 						}
+						mutex_lock(&nv_dev->evo_poll_lock);
 						if (!has_uncertain) {
-							mutex_lock(&nv_dev->evo_poll_lock);
 							memcpy(nv_dev->evo_poll_conns, conns,
 							       cache_n * sizeof(*conns));
 							nv_dev->evo_poll_count = cache_n;
 							nv_dev->evo_poll_jiffies = jiffies;
 							nv_dev->evo_poll_valid = true;
-							mutex_unlock(&nv_dev->evo_poll_lock);
+						} else {
+							nv_dev->evo_poll_valid = false;
 						}
+						mutex_unlock(&nv_dev->evo_poll_lock);
 					}
 				}
 			}
@@ -4755,7 +4761,7 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 			kfree(conns);
 		}
 	}
-	if (nv_conn->info.connected == 1)
+	if (nv_conn->info.connected == 1 || nv_conn->info.connected == 3)
 		return connector_status_connected;
 	if (nv_conn->info.connected == 2)
 		return connector_status_unknown;
@@ -5022,7 +5028,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 					       ? (DRM_CONNECTOR_POLL_CONNECT |
 						  DRM_CONNECTOR_POLL_DISCONNECT)
 					       : DRM_CONNECTOR_POLL_HPD;
-		nv_conn->base.status = conns[i].connected == 1
+		nv_conn->base.status = (conns[i].connected == 1 || conns[i].connected == 3)
 					       ? connector_status_connected
 					       : (conns[i].connected == 2
 							  ? connector_status_unknown
@@ -5541,28 +5547,95 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_device *dev = nv_dev->dev;
-	nv_rs_drm_atomic_state_t *st;
+	nv_rs_drm_atomic_state_t *st = NULL;
 	struct drm_modeset_acquire_ctx ctx;
+	u64 restore_gen = 0;
 	int ret = 0;
 
 	if (!dev || !modeset || !nv_dev->mode_config_inited ||
 	    READ_ONCE(nv_dev->suspended) || READ_ONCE(nv_dev->removing))
 		return;
 
-	mutex_lock(&nv_dev->suspend_lock);
-	st = nv_dev->suspend_state;
-	if (!st) {
+	/* Retry EVO KMS channel reconstruction first if an earlier resume rebuild
+	 * failed transiently; keep suspend_state queued until channels are ready. */
+	if (nv_dev->kms_dev && nv_kms.retry_evo_resume) {
+		bool has_snap;
+
+		mutex_lock(&nv_dev->suspend_lock);
+		has_snap = (nv_dev->suspend_state != NULL);
 		mutex_unlock(&nv_dev->suspend_lock);
-		return;
+		if (!has_snap)
+			return;
+		ret = nv_kms.retry_evo_resume(nv_dev->kms_dev);
+		if (ret != 0) {
+			nv_rs_drm_atomic_state_t *drop_st = NULL;
+
+			mutex_lock(&nv_dev->suspend_lock);
+			if (nv_dev->suspend_state) {
+				if (!READ_ONCE(nv_dev->removing) &&
+				    !READ_ONCE(nv_dev->suspended) &&
+				    nv_dev->evo_resume_retries < 5U) {
+					nv_dev->evo_resume_retries++;
+					pr_warn("nvidia_rs_drm: EVO KMS channel rebuild failed for gpu_id=0x%x (ret=%d, attempt=%u/5); retrying\n",
+						nv_dev->gpu_id, ret, nv_dev->evo_resume_retries);
+					schedule_delayed_work(&nv_dev->evo_resume_work,
+							      msecs_to_jiffies(200));
+				} else {
+					drop_st = nv_dev->suspend_state;
+					nv_dev->suspend_state = NULL;
+					nv_dev->evo_resume_retries = 0;
+				}
+			}
+			mutex_unlock(&nv_dev->suspend_lock);
+			if (drop_st) {
+				pr_err("nvidia_rs_drm: EVO KMS channel rebuild failed for gpu_id=0x%x (ret=%d); saved display configuration lost\n",
+				       nv_dev->gpu_id, ret);
+				nv_rs_drm_atomic_state_put(drop_st);
+			}
+			return;
+		}
 	}
-	nv_dev->suspend_state = NULL;
+
+	/* Acquire DRM modeset locks BEFORE claiming suspend_state so a concurrent
+	 * userspace atomic commit cannot succeed between claim and commit and be
+	 * overwritten by the pre-suspend snapshot. Lock order: modeset -> suspend_lock. */
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
+	mutex_lock(&nv_dev->suspend_lock);
+	if (!READ_ONCE(nv_dev->removing) && !READ_ONCE(nv_dev->suspended) &&
+	    nv_dev->suspend_state != NULL) {
+		st = nv_dev->suspend_state;
+		nv_dev->suspend_state = NULL;
+		restore_gen = nv_dev->user_commit_gen;
+	} else {
+		st = NULL;
+	}
 	mutex_unlock(&nv_dev->suspend_lock);
 
-	WRITE_ONCE(nv_dev->evo_resume_committing, true);
-	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
-	ret = drm_atomic_helper_commit_duplicated_state(st, &ctx);
+	if (st) {
+		WRITE_ONCE(nv_dev->evo_resume_committing, true);
+		ret = drm_atomic_helper_commit_duplicated_state(st, &ctx);
+		WRITE_ONCE(nv_dev->evo_resume_committing, false);
+		if (ret == -EDEADLK) {
+			mutex_lock(&nv_dev->suspend_lock);
+			if (!READ_ONCE(nv_dev->removing) && !READ_ONCE(nv_dev->suspended) &&
+			    !nv_dev->suspend_state && nv_dev->user_commit_gen == restore_gen) {
+				nv_dev->suspend_state = st;
+				st = NULL;
+			}
+			mutex_unlock(&nv_dev->suspend_lock);
+			if (st) {
+				nv_rs_drm_atomic_state_put(st);
+				st = NULL;
+				ret = 0;
+			}
+		}
+	} else {
+		ret = 0;
+	}
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
-	WRITE_ONCE(nv_dev->evo_resume_committing, false);
+
+	if (!st)
+		return;
 
 	if (ret == 0) {
 		nv_rs_drm_atomic_state_put(st);
@@ -5574,7 +5647,8 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 
 	mutex_lock(&nv_dev->suspend_lock);
 	if (!READ_ONCE(nv_dev->removing) && !READ_ONCE(nv_dev->suspended) &&
-	    !nv_dev->suspend_state && nv_dev->evo_resume_retries < 5U) {
+	    !nv_dev->suspend_state && nv_dev->evo_resume_retries < 5U &&
+	    nv_dev->user_commit_gen == restore_gen) {
 		nv_dev->evo_resume_retries++;
 		nv_dev->suspend_state = st;
 		pr_warn("nvidia_rs_drm: EVO display restore failed for gpu_id=0x%x (ret=%d, attempt=%u/5); retrying\n",

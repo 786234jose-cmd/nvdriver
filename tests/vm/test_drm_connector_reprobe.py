@@ -104,6 +104,23 @@ int main(void) {
     assert(poll_calls == before_poll + 2);
     assert(nv_rs_conn_detect(&conn.base, false) == connector_status_unknown);
     assert(poll_calls == before_poll + 3);
+    /* A forced uncertain result must invalidate an existing valid 500ms poll cache. */
+    listed[0] = (struct nv_rs_kms_connector_info){8, 1, 2, 4};
+    listed[1] = (struct nv_rs_kms_connector_info){4, 0, 1, 2};
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected);
+    assert(poll_calls == before_poll + 4);
+    listed[0] = (struct nv_rs_kms_connector_info){8, 2, 2, 4};
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_unknown);
+    assert(calls == before_calls + 2);
+    /* Next unforced detect within 500ms must re-query instead of returning stale connected. */
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_unknown);
+    assert(poll_calls == before_poll + 5);
+    /* Cached-connected with failed probe (connected == 3) stays connected without caching freshness. */
+    listed[0] = (struct nv_rs_kms_connector_info){8, 3, 2, 4};
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected);
+    assert(poll_calls == before_poll + 6);
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected);
+    assert(poll_calls == before_poll + 7);
 }
 '''
 

@@ -8,7 +8,10 @@
     "_nv060179rm",
     "_nv000068rm",
     "_nv000069rm",
-    "_nv000070rm"
+    "_nv000070rm",
+    "_nv000298rm",
+    "_nv060042rm",
+    "_nv045972rm"
   ],
   "scripted": [
     "_nv049086rm",
@@ -17,5 +20,6 @@
     "loggers",
     "_nv000237rm (strap mapping: returns the case strap)"
   ],
-  "cases": 86
+  "cases": 86,
+  "timing_cases": 40
 }

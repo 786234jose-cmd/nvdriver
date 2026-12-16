@@ -618,11 +618,12 @@ unsafe fn quiesce_channel(
             if wr32_checked(pci, chnctl_reg, 0).is_err() {
                 return false;
             }
+            // EVO v02_05 PIO Cursor (`0x610560..0x610590`) reads `0x0000_0084` in DEALLOC/reset
+            // state (bits 7 & 2 stay set by hardware default); confirm `STATE[17:16] == DEALLOC (0)`
+            // and `ALLOCATION[0] == 0`.
             let mut tries = 0u32;
             while tries < 200 {
-                if rd32_valid(pci, chnctl_reg)
-                    .is_ok_and(|v| (v & 0x0003_0085) == 0)
-                {
+                if rd32_valid(pci, chnctl_reg).is_ok_and(|v| (v & 0x0003_0001) == 0) {
                     return true;
                 }
                 delay_us(10);
@@ -859,9 +860,8 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
                 vbios_ctl = next_ctl;
                 tries += 1;
             }
-            if (vbios_ctl & 1) != 0 {
-                return;
-            }
+            // Match `_nv022694rm` (void): a sticky `0x610488[0]` on UEFI/VBIOS handoff is
+            // non-fatal and must not abort PDISP initialization.
         }
 
         // Populate EVO DSI software capability registers (`0x6101a0` SYS_CAP: bits `[3:0]` heads,
@@ -1642,7 +1642,7 @@ pub(crate) unsafe fn alloc_channel(
             if info.is_dma {
                 ((v >> 16) & 0x1f) == 0 && (v & 0x3) == 0
             } else {
-                (v & 0x0003_0085) == 0
+                (v & 0x0003_0001) == 0
             }
         });
         if !is_idle
@@ -1684,11 +1684,11 @@ pub(crate) unsafe fn alloc_channel(
             }
         } else {
             // CursorImm PIO channel (`0x917a`): ALLOC(1) | CONN(4) = 0x5;
-            // EVO v02_05 reports IDLE in bits `[17:16]` (`0x0001_0000`), legacy in bit 7 (`0x80`).
+            // EVO v02_05 reports IDLE in bits `[17:16]` (`0x0001_0000`, while bit 7 is high at reset).
             if wr32_checked(pci, info.chnctl_reg, 0x0000_0005).is_ok() {
                 let mut tries = 0u32;
                 while tries < 1000 {
-                    if rd32_valid(pci, info.chnctl_reg).is_ok_and(|v| (v & 0x0003_0080) != 0) {
+                    if rd32_valid(pci, info.chnctl_reg).is_ok_and(|v| (v & 0x0003_0000) != 0) {
                         ready = true;
                         break;
                     }

@@ -166,6 +166,7 @@ pub mod ofa_nvjpg;
 pub mod pcie_bif;
 pub mod pf;
 pub mod pf_construct;
+pub mod pll_limits;
 pub mod pmgr_i2c;
 pub mod pmu_bar2;
 pub mod pmu_command_memory;

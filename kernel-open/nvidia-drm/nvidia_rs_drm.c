@@ -4021,6 +4021,10 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct nv_rs_kms_head_commit commit;
+	int disable_rc = 0;
+	bool is_phys_evo = nv_dev->has_physical_connectors &&
+			   nv_dev->caps.disp_class != 0U &&
+			   nv_dev->caps.disp_class < 0xc370U;
 
 	(void)state;
 	/* Stop any autonomous EVO flip recovery before detaching scanout, and
@@ -4031,22 +4035,22 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
 	if (nv_dev->kms_dev) {
-		int rc = 0, tries;
+		int tries;
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = nv_crtc->head;
 		commit.enable = 0;
 		for (tries = 0; tries < 3; tries++) {
-			rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-			if (rc != -EBUSY)
+			disable_rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+			if (disable_rc != -EBUSY)
 				break;
 			usleep_range(1000, 2000);
 		}
-		if (rc == 0)
+		if (disable_rc == 0)
 			nv_rs_crtc_set_active_fb(nv_crtc, NULL);
 		else
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
-					    commit.head, rc);
+					    commit.head, disable_rc);
 	}
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	mutex_unlock(&nv_crtc->cursor_lock);
@@ -4055,7 +4059,11 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		unsigned long flags;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		if (is_phys_evo && disable_rc != 0)
+			nv_rs_crtc_complete_failed_event_locked(crtc, crtc->state->event,
+								disable_rc);
+		else
+			drm_crtc_send_vblank_event(crtc, crtc->state->event);
 		crtc->state->event = NULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
@@ -4294,7 +4302,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
-	if (is_phys_evo && commit_rc != 0 && !nv_dev->removing && !READ_ONCE(nv_dev->suspended)) {
+	if (is_phys_evo && commit_rc != 0 && !READ_ONCE(nv_dev->removing) &&
+	    !READ_ONCE(nv_dev->suspended)) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_framebuffer *new_fb = (ps && ps->fb) ? ps->fb : NULL;
 		struct drm_framebuffer *old_fb = NULL;
@@ -4306,6 +4315,23 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		old_pending = nv_crtc->pending_event;
 		old_fb = nv_crtc->recovery_fb;
 		nv_rs_crtc_complete_failed_event_locked(crtc, old_pending, -ECANCELED);
+		if (READ_ONCE(nv_dev->suspended) || READ_ONCE(nv_dev->removing)) {
+			nv_crtc->pending_event = NULL;
+			nv_crtc->recovery_fb = NULL;
+			nv_crtc->recovery_active = false;
+			nv_crtc->recovery_attempts = 0U;
+			if (crtc_state && crtc_state->event) {
+				nv_rs_crtc_complete_failed_event_locked(crtc, crtc_state->event,
+									-ECANCELED);
+				crtc_state->event = NULL;
+			}
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			if (old_fb)
+				drm_framebuffer_put(old_fb);
+			if (new_fb)
+				drm_framebuffer_put(new_fb);
+			return;
+		}
 		nv_crtc->pending_event = crtc_state ? crtc_state->event : NULL;
 		if (crtc_state)
 			crtc_state->event = NULL;
@@ -4330,7 +4356,10 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				drm_crtc_send_vblank_event(crtc, deferred);
 		}
 		if (crtc_state && crtc_state->event) {
-			if (crtc_state->async_flip && commit_rc == 0)
+			if (is_phys_evo && commit_rc != 0)
+				nv_rs_crtc_complete_failed_event_locked(crtc, crtc_state->event,
+									commit_rc);
+			else if (crtc_state->async_flip && commit_rc == 0)
 				drm_crtc_send_vblank_event(crtc, crtc_state->event);
 			else if (drm_crtc_vblank_get(crtc) == 0)
 				drm_crtc_arm_vblank_event(crtc, crtc_state->event);
@@ -4993,7 +5022,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 			 * placeholder for it, unplug the placeholder and register the
 			 * live display device in its place (#1674). */
 			if (!fallback_pdev && nv_dev->is_placeholder && !nv_dev->removing) {
-				nv_dev->removing = true;
+				WRITE_ONCE(nv_dev->removing, true);
 				placeholder = nv_dev;
 				if (nv_dev->dev) {
 					drm_dev_get(nv_dev->dev);
@@ -5122,13 +5151,35 @@ err_free:
 
 static void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *nv_dev)
 {
+	bool is_phys_evo;
 	u32 i;
 
 	if (!nv_dev || !nv_dev->mode_config_inited)
 		return;
+	is_phys_evo = nv_dev->has_physical_connectors &&
+		      nv_dev->caps.disp_class != 0U &&
+		      nv_dev->caps.disp_class < 0xc370U;
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
-		nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
-		nv_rs_crtc_set_active_fb(&nv_dev->crtcs[i], NULL);
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+
+		nv_rs_crtc_cancel_recovery(nv_crtc);
+		/* If drm_atomic_helper_shutdown() failed (e.g. -ENOMEM), an EVO head
+		 * could still have hw_active=true without hw_detach_pending=true.
+		 * Issue a direct head-disable commit so the head either detaches cleanly
+		 * or sets hw_detach_pending=true before drm_mode_config_cleanup() drops
+		 * the last framebuffer reference. */
+		if (is_phys_evo && nv_dev->kms_dev) {
+			struct nv_rs_kms_head_commit commit;
+
+			memset(&commit, 0, sizeof(commit));
+			commit.head = nv_crtc->head;
+			commit.enable = 0;
+			mutex_lock(&nv_crtc->cursor_lock);
+			(void)nv_kms.commit_head(nv_dev->kms_dev, &commit);
+			WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+			mutex_unlock(&nv_crtc->cursor_lock);
+		}
+		nv_rs_crtc_set_active_fb(nv_crtc, NULL);
 	}
 }
 
@@ -5182,7 +5233,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id && !nv_dev->removing) {
-			nv_dev->removing = true;
+			WRITE_ONCE(nv_dev->removing, true);
 			found = nv_dev;
 			if (nv_dev->dev) {
 				drm_dev_get(nv_dev->dev);

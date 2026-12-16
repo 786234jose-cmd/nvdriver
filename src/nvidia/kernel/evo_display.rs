@@ -2253,6 +2253,13 @@ pub(crate) unsafe fn service_supervisor(
         }
         let enable_mode = enable_word & 0xff;
         let proto_hint = (enable_word >> 8) & 0xff;
+        if enable_mode == 3 {
+            // Fast Core channel exception check (`0x61009c[0]`) for handle-only flips.
+            return match rd32_checked(slot.pci, 0x61009c) {
+                Ok(v) if v != u32::MAX && (v & 0x1) == 0 => 0,
+                _ => -5,
+            };
+        }
         let vpll_target = if enable_mode == 1 {
             match EvoVpllCoeffs::try_compute(pclk_khz) {
                 Some(c) => Some(c),

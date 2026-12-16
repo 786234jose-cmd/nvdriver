@@ -7019,8 +7019,8 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (kms_is_evo(dev)) {
 		u32 evo_proto = 0U, evo_or_idx = 0U;
 
-		/* EVO raster programming does not emit interlaced timing. */
-		if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+		/* EVO raster programming does not emit interlaced or double-scan timing. */
+		if (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN))
 			return -EINVAL;
 
 		/* EVO TMDS programming does not yet configure HDMI 2.0 SCDC scrambling +
@@ -7509,7 +7509,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		u32 flip_wh = 0U, flip_storage = 0U;
 		int proto_rc, sv_rc;
 
-		if (m->flags & DRM_MODE_FLAG_INTERLACE)
+		if (m->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN))
 			return -EINVAL;
 		if (m->pixel_clock_khz < 20000U || m->pixel_clock_khz > 600000U)
 			return -EINVAL;
@@ -7678,15 +7678,26 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 				hs->hw_detach_pending = true;
 				return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
 			}
-		} else if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
-			int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
-								 commit->dpy_id, 0U, 0U);
-			if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
-				pr_warn_ratelimited("nvidia_rs_modeset: EVO flip stall rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
-						    sv_rc, dev->core_put, readl(core_ctrl + 4U),
+		} else {
+			int exc_rc = 0;
+
+			if (nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+				exc_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head,
+								      hs->hw_sor,
+								      commit->dpy_id, 0U, 3U);
+			} else {
+				exc_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head,
+								      hs->hw_sor,
+								      commit->dpy_id, 0U, 0U);
+				if (exc_rc == 0 && !nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
+					exc_rc = -ETIMEDOUT;
+			}
+			if (exc_rc != 0) {
+				pr_warn_ratelimited("nvidia_rs_modeset: EVO flip stall/exc rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
+						    exc_rc, dev->core_put, readl(core_ctrl + 4U),
 						    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
 				hs->hw_detach_pending = true;
-				return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+				return exc_rc;
 			}
 		}
 		hs->hw_fb_format = commit->fb_format;
@@ -13626,7 +13637,12 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 				dev->win_ready[h] = false;
 				dev->cursor_ready[h] = false;
 				if (channels_quiesced) {
-					dev->indirect_detached_head_seq[h] = 0ULL;
+					if (dev->heads[h].hw_disable_pending &&
+					    dev->heads[h].hw_disable_seq != 0ULL) {
+						dev->indirect_detached_head_seq[h] =
+							dev->heads[h].hw_disable_seq;
+						dev->indirect_detached_head_mask |= BIT(h);
+					}
 					dev->heads[h].hw_active = false;
 					dev->heads[h].hw_detach_pending = false;
 					dev->heads[h].hw_disable_pending = false;
@@ -13639,10 +13655,8 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 					dev->heads[h].hw_detach_pending = true;
 				}
 			}
-			if (channels_quiesced) {
-				dev->indirect_detached_head_mask = 0;
+			if (channels_quiesced)
 				dev->detach_clear_gen++;
-			}
 			list_for_each_entry(entry, &dev->mem_list, link) {
 				if (entry->mem.rm_ctxdma_handle != 0U) {
 					entry->unconfirmed_ctxdma_handle =
@@ -13692,7 +13706,11 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 	}
 	mutex_lock(&nv_rs_kms_lock);
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
-		dev->indirect_detached_head_seq[h] = 0ULL;
+		if (dev->heads[h].hw_disable_pending &&
+		    dev->heads[h].hw_disable_seq != 0ULL) {
+			dev->indirect_detached_head_seq[h] = dev->heads[h].hw_disable_seq;
+			dev->indirect_detached_head_mask |= BIT(h);
+		}
 		dev->heads[h].hw_active = false;
 		dev->heads[h].hw_detach_pending = false;
 		dev->heads[h].hw_disable_pending = false;
@@ -13700,7 +13718,6 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 		dev->heads[h].hw_dpy_id = 0;
 		memset(&dev->heads[h].hw_mode, 0, sizeof(dev->heads[h].hw_mode));
 	}
-	dev->indirect_detached_head_mask = 0;
 	dev->detach_clear_gen++;
 	mutex_unlock(&nv_rs_kms_lock);
 
@@ -13802,8 +13819,8 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 	}
 	mutex_unlock(&dev->scanout_bind_lock);
 	mutex_unlock(&dev->commit_lock);
-	if (rebuilt)
-		kms_retry_pending_free_mem(dev);
+	/* Channels were confirmed quiesced above; retry pending mem frees even if rebuild failed. */
+	kms_retry_pending_free_mem(dev);
 	return rebuilt ? 0 : -EIO;
 }
 

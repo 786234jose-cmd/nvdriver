@@ -8968,6 +8968,17 @@ impl LiveEngine {
         channel_insts: &[u64],
     ) -> NvStatus {
         let external = new != default;
+        if self.arch_mode.is_maxwell() {
+            if old.phys >= (1u64 << 40) || new.phys >= (1u64 << 40) {
+                return status::INVALID_ARGUMENT;
+            }
+            // Maxwell MMU v1 has no PDE3 slot-0 branch to share RM's GPFIFO mappings across
+            // an external root switch; refuse switching to a new external root while channels
+            // are already bound so PBDMA cannot fault fetching GPFIFO from the new root.
+            if external && new != old && !channel_insts.is_empty() {
+                return status::NOT_SUPPORTED;
+            }
+        }
         let existing = self.external_pd_roots.as_slice().iter().any(|r| r.va_space == va_space);
         if external && !existing && !self.external_pd_roots.reserve_one() {
             return status::NO_MEMORY;

@@ -5824,6 +5824,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// video memory object so `0x3d05` (`EXPORT_OBJECT_TO_FD`) / `0x3d06` (`IMPORT_OBJECT_FROM_FD`)
     /// can share it with Wayland/GBM clients without double-freeing the external VRAM pool.
     #[allow(clippy::too_many_arguments)]
+    /// Returns `true` when `(client, handle)` is already owned by the generic RM memory table
+    /// as a video memory object on `gpu_id` backing `[offset, offset + bytes)`.
+    pub fn has_video_memory_handle(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        offset: u64,
+        bytes: u64,
+    ) -> bool {
+        self.classes.memory.find(client, handle).is_some_and(|m| {
+            m.gpu == gpu_id
+                && matches!(
+                    m.backing,
+                    Backing::Video {
+                        offset: cur_off,
+                        bytes: cur_bytes,
+                        ..
+                    } if cur_off == offset && cur_bytes >= bytes
+                )
+        })
+    }
+
     pub fn register_external_video_memory(
         &mut self,
         client: u32,

@@ -1512,6 +1512,25 @@ pub(crate) unsafe fn lookup_class_instance(client: u32, handle: u32) -> u32 {
     }
 }
 
+/// Returns `true` when `(client, handle)` is already registered in `RMAPI_NODE_PTR` as a
+/// video memory object on `gpu_id` backing `[offset, offset + bytes)`.
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn has_modeset_video_mem(
+    client: u32,
+    handle: u32,
+    gpu_id: u32,
+    offset: u64,
+    bytes: u64,
+) -> bool {
+    unsafe {
+        let Some(node) = live_rmapi_node_mut() else {
+            return false;
+        };
+        node.has_video_memory_handle(client, handle, gpu_id, offset, bytes)
+    }
+}
+
 /// Registers a `nvidia_rs_modeset.ko` VRAM scanout buffer in `RMAPI_NODE_PTR` so
 /// `0x3d05`/`0x3d06` (`EXPORT_OBJECT_TO_FD`/`IMPORT_OBJECT_FROM_FD`) can share it with
 /// Wayland/GBM clients. Caller holds `nv_rs_rmapi_lock`.

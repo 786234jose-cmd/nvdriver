@@ -397,6 +397,7 @@ struct nv_rs_drm_crtc {
 	u32 hw_cursor_fb_id;
 	struct drm_pending_vblank_event *pending_event;
 	struct drm_framebuffer *active_fb;
+	u64 active_fb_gen;
 	bool disable_detach_pending;
 	u64 disable_detach_seq;
 	struct drm_framebuffer *recovery_fb;
@@ -3918,6 +3919,7 @@ static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	old_fb = nv_crtc->active_fb;
 	nv_crtc->active_fb = new_fb;
+	nv_crtc->active_fb_gen++;
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	if (old_fb)
 		drm_framebuffer_put(old_fb);
@@ -3940,11 +3942,16 @@ static void nv_rs_drm_release_indirect_detached_fbs(struct nv_rs_drm_device *nv_
 			unsigned long flags;
 
 			spin_lock_irqsave(&nv_dev->dev->event_lock, flags);
-			if (other->disable_detach_pending &&
-			    other->disable_detach_seq == detached_seqs[h]) {
-				other->disable_detach_pending = false;
-				old_fb = other->active_fb;
-				other->active_fb = NULL;
+			if (detached_seqs[h] != 0ULL) {
+				if (other->disable_detach_pending &&
+				    other->disable_detach_seq == detached_seqs[h])
+					other->disable_detach_pending = false;
+				if (other->active_fb &&
+				    other->active_fb_gen == detached_seqs[h]) {
+					old_fb = other->active_fb;
+					other->active_fb = NULL;
+					other->active_fb_gen++;
+				}
 			}
 			spin_unlock_irqrestore(&nv_dev->dev->event_lock, flags);
 			if (old_fb)
@@ -3979,6 +3986,15 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 		return;
 	}
 	commit = nv_crtc->recovery_commit;
+	if (!commit.enable &&
+	    (!nv_crtc->disable_detach_pending ||
+	     nv_crtc->disable_detach_seq != commit.disable_seq)) {
+		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (drop_fb)
+			drm_framebuffer_put(drop_fb);
+		return;
+	}
 	held_fb = nv_crtc->recovery_fb;
 	if (held_fb)
 		drm_framebuffer_get(held_fb);
@@ -3987,6 +4003,54 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 
 	rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
 	nv_rs_drm_release_indirect_detached_fbs(nv_dev);
+	if (!commit.enable) {
+		struct drm_framebuffer *old_active_fb = NULL;
+
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		if (!nv_crtc->recovery_active ||
+		    !nv_crtc->disable_detach_pending ||
+		    nv_crtc->disable_detach_seq != commit.disable_seq) {
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			if (held_fb)
+				drm_framebuffer_put(held_fb);
+			return;
+		}
+		if (rc == 0) {
+			nv_crtc->disable_detach_pending = false;
+			if (nv_crtc->active_fb &&
+			    nv_crtc->active_fb_gen == commit.disable_seq) {
+				old_active_fb = nv_crtc->active_fb;
+				nv_crtc->active_fb = NULL;
+				nv_crtc->active_fb_gen++;
+			}
+			nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			if (old_active_fb)
+				drm_framebuffer_put(old_active_fb);
+			if (drop_fb)
+				drm_framebuffer_put(drop_fb);
+			if (held_fb)
+				drm_framebuffer_put(held_fb);
+			return;
+		}
+		if (attempt < NV_RS_EVO_RECOVERY_MAX_ATTEMPTS &&
+		    !nv_dev->removing && !READ_ONCE(nv_dev->suspended)) {
+			schedule_delayed_work(&nv_crtc->recovery_work, msecs_to_jiffies(16));
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			if (held_fb)
+				drm_framebuffer_put(held_fb);
+			return;
+		}
+		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (drop_fb)
+			drm_framebuffer_put(drop_fb);
+		if (held_fb)
+			drm_framebuffer_put(held_fb);
+		pr_warn_ratelimited("nvidia_rs_drm: head %u EVO disable retry exhausted (%d)\n",
+				    nv_crtc->head, rc);
+		return;
+	}
 	if (rc == 0)
 		nv_rs_crtc_set_active_fb(nv_crtc, held_fb);
 	if (held_fb)
@@ -4049,7 +4113,10 @@ static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *nv_crtc)
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 				     nv_rs_drm_atomic_state_t *state)
 {
+	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+
 	(void)state;
+	nv_rs_crtc_cancel_recovery(nv_crtc);
 	drm_crtc_vblank_on(crtc);
 }
 
@@ -4084,7 +4151,9 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			unsigned long flags;
 
 			spin_lock_irqsave(&crtc->dev->event_lock, flags);
-			disable_seq = ++nv_crtc->disable_detach_seq;
+			disable_seq = nv_crtc->active_fb ? nv_crtc->active_fb_gen
+							 : ++nv_crtc->active_fb_gen;
+			nv_crtc->disable_detach_seq = disable_seq;
 			nv_crtc->disable_detach_pending = true;
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		}
@@ -4108,6 +4177,24 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		} else {
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, disable_rc);
+			if (is_phys_evo && !READ_ONCE(nv_dev->removing) &&
+			    !READ_ONCE(nv_dev->suspended)) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&crtc->dev->event_lock, flags);
+				if (!READ_ONCE(nv_dev->removing) &&
+				    !READ_ONCE(nv_dev->suspended) &&
+				    nv_crtc->disable_detach_pending &&
+				    nv_crtc->disable_detach_seq == disable_seq) {
+					nv_crtc->recovery_commit = commit;
+					nv_crtc->recovery_fb = NULL;
+					nv_crtc->recovery_active = true;
+					nv_crtc->recovery_attempts = 0U;
+					schedule_delayed_work(&nv_crtc->recovery_work,
+							      msecs_to_jiffies(16));
+				}
+				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			}
 		}
 	}
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
@@ -4256,14 +4343,18 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		bool primary_visible = ps && ps->fb && (!is_phys_evo || ps->visible);
 		u32 ci;
 
+		u64 prev_fb_gen = 0ULL;
+
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		nv_crtc->disable_detach_pending = false;
+		prev_fb_gen = nv_crtc->active_fb ? nv_crtc->active_fb_gen : 0ULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
+		commit.disable_seq = prev_fb_gen;
 
 		/* Resolve active connector's dpy_id, signal type, and SOR index. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
@@ -4273,7 +4364,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.dpy_id = nv_conn->info.dpy_id;
 				commit.connector_type = nv_conn->info.type;
 				commit.sor_index = nv_conn->info.sor_index;
-				nv_rs_fill_commit_audio_eld(nv_conn, &commit);
+				if (!is_phys_evo)
+					nv_rs_fill_commit_audio_eld(nv_conn, &commit);
 				break;
 			}
 		}

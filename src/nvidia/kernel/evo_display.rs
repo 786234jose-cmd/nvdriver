@@ -16,10 +16,10 @@ use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
 use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_into;
 use nv_rs_core::gpu::evo_v0205::{
-    bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_inst_mem0_reg,
-    evo_pbbase_reg, mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem,
-    v1_pte_vidmem, EvoAperture, EvoRuntimeState, EvoVpllCoeffs, PreGspDisplayTopology,
-    EVO_INSTMEM_BYTES, MMU_CTRL_INVALIDATE_DONE, MMU_INVALIDATE_BAR1, REG_PBUS_BAR0_WINDOW,
+    bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_ctxdma_descriptor,
+    evo_inst_mem0_reg, evo_pbbase_reg, mmu_invalidate_pdb_vidmem, v1_inst_block_words,
+    v1_pde_big_vidmem, v1_pte_vidmem, EvoAperture, EvoMemEntry, EvoRuntimeState, EvoVpllCoeffs,
+    PreGspDisplayTopology, EVO_INSTMEM_BYTES, MMU_CTRL_INVALIDATE_DONE, MMU_INVALIDATE_BAR1, REG_PBUS_BAR0_WINDOW,
     REG_PBUS_BAR1_BLOCK, REG_PBUS_BIND_STATUS, REG_PDISP_CHNCTL_BASE0, REG_PDISP_CHNCTL_CORE,
     REG_PDISP_CHNCTL_CURS0, REG_PDISP_CLIENT_ID_CORE, REG_PDISP_CLK_REM_SOR0,
     REG_PDISP_CLK_REM_VPLL0, REG_PDISP_DSI_INST_MEM0, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN,
@@ -495,6 +495,24 @@ unsafe fn setup_maxwell_bar1(
             return;
         }
 
+        // Flush posted PRAMIN writes (PTEs, PDEs, and instance block) to VRAM via
+        // NV_UFLUSH_FB_FLUSH (0x70000) before binding BAR1 and invalidating the MMU TLB.
+        let mut flushed = false;
+        if wr32_checked(pci, 0x0007_0000, 1).is_ok() {
+            let mut f_tries = 0u32;
+            while f_tries < 1000 {
+                if rd32_valid(pci, 0x0007_0000).is_ok_and(|v| (v & 1) == 0) {
+                    flushed = true;
+                    break;
+                }
+                delay_us(10);
+                f_tries += 1;
+            }
+        }
+        if !flushed {
+            return;
+        }
+
         // Bind BAR1 instance block and poll NV_PBUS_BIND_STATUS (rejecting u32::MAX / 0xbad...).
         if wr32_checked(pci, REG_PBUS_BAR1_BLOCK, bar1_block_bind_vidmem(inst_phys)).is_err() {
             return;
@@ -845,22 +863,36 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
 
         // Populate EVO DSI software capability registers (`0x6101a0` SYS_CAP: bits `[3:0]` heads,
         // bits `[11:8]` SORs; `0x6101b4..bc` HEAD_CAP from HW `0x616104..0c`; and `0x6301c4`
-        // SOR_CAP per `_nv035466rm` / `_nv057085rm`) if cleared (e.g., after a PDISP reset).
-        let cur_sys_cap = rd32(pci, 0x6101a0);
-        if (cur_sys_cap & 0x0000_0101) != 0x0000_0101 || rd32(pci, 0x6301c4) == 0 {
+        // SOR_CAP per `_nv035466rm` / `_nv057085rm`) if cleared (e.g., after a PDISP reset) or
+        // if an earlier rebuild did not finish all required writes.
+        let Ok(cur_sys_cap) = rd32_valid(pci, 0x6101a0) else {
+            return;
+        };
+        let Ok(cur_sor0_cap) = rd32_valid(pci, 0x6301c4) else {
+            return;
+        };
+        if (cur_sys_cap & 0x0000_0101) != 0x0000_0101
+            || cur_sor0_cap == 0
+            || rt.caps_rebuild_pending
+        {
+            rt.caps_rebuild_pending = true;
             let sys_cap = cur_sys_cap | 0x0000_0f0f;
             let mut h = 0u32;
             while h < 4 {
                 let hb = h * 0x800;
                 let mut r = 0u32;
                 while r < 3 {
-                    let hw_cap = rd32(pci, 0x616104 + hb + r * 4);
+                    let Ok(hw_cap) = rd32_valid(pci, 0x616104 + hb + r * 4) else {
+                        return;
+                    };
                     let sw_cap = if hw_cap != 0 {
                         ((hw_cap & 0x7fff) << 16) | ((hw_cap >> 16) & 0x7fff)
                     } else {
                         0x1000_1000
                     };
-                    wr32(pci, 0x6101b4 + hb + r * 4, sw_cap);
+                    if wr32_checked(pci, 0x6101b4 + hb + r * 4, sw_cap).is_err() {
+                        return;
+                    }
                     r += 1;
                 }
                 h += 1;
@@ -868,11 +900,18 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
             let mut s = 0u32;
             while s < 4 {
                 let sor_cap_reg = 0x6301c4 + s * 0x800;
-                let cur_sc = rd32(pci, sor_cap_reg);
-                wr32(pci, sor_cap_reg, cur_sc | 0x0300_2b00);
+                let Ok(cur_sc) = rd32_valid(pci, sor_cap_reg) else {
+                    return;
+                };
+                if wr32_checked(pci, sor_cap_reg, cur_sc | 0x0300_2b00).is_err() {
+                    return;
+                }
                 s += 1;
             }
-            wr32(pci, 0x6101a0, sys_cap);
+            if wr32_checked(pci, 0x6101a0, sys_cap).is_err() {
+                return;
+            }
+            rt.caps_rebuild_pending = false;
         }
 
         let instmem_phys = (vram_bytes & !0x000f_ffff).saturating_sub(0x0018_0000);
@@ -1349,9 +1388,9 @@ pub(crate) unsafe fn unregister_disp_object(h_client: u32, h_object: u32) -> boo
     }
 }
 
-/// Registers a VRAM (`0x0040`/`0`) or DMA-coherent sysmem (`0x003e`) surface in EVO runtime.
-/// Registers an EVO VRAM or sysmem handle. Returns `Some((status, inserted_new))` when handled
-/// by an active EVO slot, or `None` when `gpu_id` is not an active EVO GPU.
+/// Registers an EVO VRAM or sysmem handle. Returns `Some((status, prev_entry))` when handled
+/// by an active EVO slot (`prev_entry` is `None` for a fresh insert and `Some(old)` for an
+/// in-place update), or `None` when `gpu_id` is not an active EVO GPU.
 #[inline(never)]
 pub(crate) unsafe fn register_mem(
     gpu_id: u32,
@@ -1361,7 +1400,7 @@ pub(crate) unsafe fn register_mem(
     phys_addr: u64,
     size: u64,
     pte_kind: u32,
-) -> Option<(u32, bool)> {
+) -> Option<(u32, Option<EvoMemEntry>)> {
     unsafe {
         let slot = slot_for_gpu_mut(gpu_id)?;
         if !slot.rt.active || slot.pci.is_null() {
@@ -1376,19 +1415,24 @@ pub(crate) unsafe fn register_mem(
             .rt
             .register_mem(h_client, h_memory, phys_addr, size, target, pte_kind as u8)
         {
-            Ok(inserted) => Some((0, inserted)),
-            Err(e) => Some((e, false)),
+            Ok(prev) => Some((0, prev)),
+            Err(e) => Some((e, None)),
         }
     }
 }
 
-/// Removes a provisional EVO memory record inserted by `register_mem` if paired generic RM
+/// Restores a prior EVO memory record or removes a newly inserted record if paired generic RM
 /// registration fails.
 #[inline(never)]
-pub(crate) unsafe fn unregister_mem(gpu_id: u32, h_client: u32, h_memory: u32) {
+pub(crate) unsafe fn restore_mem(
+    gpu_id: u32,
+    h_client: u32,
+    h_memory: u32,
+    prev: Option<EvoMemEntry>,
+) {
     unsafe {
         if let Some(slot) = slot_for_gpu_mut(gpu_id) {
-            slot.rt.unregister_mem(h_client, h_memory);
+            slot.rt.restore_mem(h_client, h_memory, prev);
         }
     }
 }
@@ -1415,7 +1459,22 @@ pub(crate) unsafe fn alloc_ctxdma(
         {
             Ok((ctx_slot, prev, inst_off, desc)) => {
                 if let Err(e) = pramin_write_words(pci, slot.rt.instmem_phys + inst_off, &desc) {
-                    slot.rt.rollback_ctxdma(ctx_slot, prev);
+                    let prev_desc = if prev.in_use {
+                        evo_ctxdma_descriptor(
+                            prev.target,
+                            prev.phys_base,
+                            prev.limit,
+                            prev.pte_kind,
+                        )
+                    } else {
+                        [0u32; 6]
+                    };
+                    // Restore software ownership only after hardware rollback is confirmed;
+                    // otherwise keep the slot reserved so cleanup retries it and it is not reused.
+                    if pramin_write_words(pci, slot.rt.instmem_phys + inst_off, &prev_desc).is_ok()
+                    {
+                        slot.rt.rollback_ctxdma(ctx_slot, prev);
+                    }
                     Some(e)
                 } else {
                     Some(0)
@@ -1446,7 +1505,13 @@ pub(crate) unsafe fn bind_ctxdma(
         {
             Ok((bucket, prev, hash_off, entry)) => {
                 if let Err(e) = pramin_write_words(pci, slot.rt.instmem_phys + hash_off, &entry) {
-                    slot.rt.rollback_hash_slot(bucket, prev);
+                    let prev_words = if prev.in_use { entry } else { [0u32; 2] };
+                    // Restore software bucket ownership only after hardware rollback succeeds;
+                    // otherwise keep the bucket occupied so teardown retries clearing it.
+                    if pramin_write_words(pci, slot.rt.instmem_phys + hash_off, &prev_words).is_ok()
+                    {
+                        slot.rt.rollback_hash_slot(bucket, prev);
+                    }
                     Some(e)
                 } else {
                     Some(0)
@@ -2396,29 +2461,12 @@ pub(crate) unsafe fn read_rg_dpca(gpu_id: u32, head: u32) -> u32 {
 /// Caller holds `nv_rs_rm_api_lock`.
 #[inline(never)]
 pub(crate) unsafe fn try_handle_nv0073_ctrl(
-    gpu_id_hint: Option<u32>,
+    gpu_id: u32,
     cmd: u32,
     params: &mut [u8],
 ) -> Option<u32> {
     unsafe {
-        let slot = if let Some(gpu_id) = gpu_id_hint {
-            slot_for_gpu_mut(gpu_id)?
-        } else {
-            let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
-            let mut found = None;
-            let mut i = 0usize;
-            while i < MAX_EVO_GPUS {
-                let s = &*base.add(i);
-                if s.topo.initialized && !s.pci.is_null() {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(i);
-                }
-                i += 1;
-            }
-            &mut *base.add(found?)
-        };
+        let slot = slot_for_gpu_mut(gpu_id)?;
         let pci = slot.pci;
         if !slot.topo.initialized || pci.is_null() {
             return None;

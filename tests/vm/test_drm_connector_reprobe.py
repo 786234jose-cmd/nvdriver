@@ -54,6 +54,15 @@ int main(void) {
     assert(conn.info.sor_index == 3 && conn.info.type == 5);
     count = 0;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+
+    /* Unforced EVO detection (disp_class = 0x9570) must query once and reflect changed state. */
+    dev.caps.disp_class = 0x9570U;
+    listed[0] = (struct nv_rs_kms_connector_info){8, 1, 2, 4};
+    count = 1;
+    u32 before_calls = calls;
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected);
+    assert(calls == before_calls + 1);
+    assert(conn.info.sor_index == 2 && conn.info.type == 4);
 }
 '''
 

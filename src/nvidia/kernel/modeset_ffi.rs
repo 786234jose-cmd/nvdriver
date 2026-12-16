@@ -695,12 +695,16 @@ unsafe fn try_handle_disp_ctrl(
             return None;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let evo_gpu = crate::evo_display::gpu_for_disp_object(h_client, h_object);
+        let disp_gpu = crate::evo_display::gpu_for_disp_object(h_client, h_object);
         #[cfg(nv_rs_edu_guest)]
-        let evo_gpu: Option<u32> = {
+        let disp_gpu: Option<u32> = {
             let _ = (h_client, h_object);
             None
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        let evo_gpu = disp_gpu.filter(|&gid| crate::evo_display::has_gpu(gid));
+        #[cfg(nv_rs_edu_guest)]
+        let evo_gpu: Option<u32> = None;
         // Preserve GSP routing for non-EVO GPUs when local fallback is disabled, including
         // zero-parameter NV0073 calls where `params_ptr` may be NULL.
         if evo_gpu.is_none() && !allow_local_fallback {
@@ -717,13 +721,7 @@ unsafe fn try_handle_disp_ctrl(
         #[cfg(not(nv_rs_edu_guest))]
         {
             if let Some(gid) = evo_gpu {
-                if let Some(status) =
-                    crate::evo_display::try_handle_nv0073_ctrl(Some(gid), cmd, buf)
-                {
-                    return Some(status);
-                }
-            } else if allow_local_fallback {
-                if let Some(status) = crate::evo_display::try_handle_nv0073_ctrl(None, cmd, buf) {
+                if let Some(status) = crate::evo_display::try_handle_nv0073_ctrl(gid, cmd, buf) {
                     return Some(status);
                 }
             }
@@ -792,19 +790,15 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
             )
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let registered_evo_obj = if target_is_evo {
-            if let Some(gid) = target_gpu_id {
-                match crate::evo_display::register_disp_object(h_client, h_object_new, gid) {
-                    crate::evo_display::RegisterDispObject::Inserted => true,
-                    crate::evo_display::RegisterDispObject::Existing => {
-                        return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
-                    }
-                    crate::evo_display::RegisterDispObject::Full => {
-                        return Some(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0);
-                    }
+        let registered_evo_obj = if let Some(gid) = target_gpu_id {
+            match crate::evo_display::register_disp_object(h_client, h_object_new, gid) {
+                crate::evo_display::RegisterDispObject::Inserted => true,
+                crate::evo_display::RegisterDispObject::Existing => {
+                    return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
                 }
-            } else {
-                false
+                crate::evo_display::RegisterDispObject::Full => {
+                    return Some(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0);
+                }
             }
         } else {
             false
@@ -812,10 +806,9 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
             Ok(_) => {
                 #[cfg(not(nv_rs_edu_guest))]
-                {
-                    let needs_evo_hw_ch = target_is_evo
-                        && nv_rs_core::gpu::evo_v0205::evo_channel_info(h_class, instance)
-                            .is_some();
+                if target_is_evo {
+                    let needs_evo_hw_ch =
+                        nv_rs_core::gpu::evo_v0205::evo_channel_info(h_class, instance).is_some();
                     match crate::evo_display::alloc_channel(
                         target_gpu_id,
                         h_client,
@@ -1493,22 +1486,23 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let (mut rc, evo_inserted) = if let Some((evo_rc, inserted)) =
-            crate::evo_display::register_mem(
-                gpu_id, h_client, h_memory, h_class, phys_addr, size, pte_kind,
-            )
-        {
-            (evo_rc, inserted)
+        let mut evo_prev = None;
+        let mut rc = if let Some((evo_rc, prev)) = crate::evo_display::register_mem(
+            gpu_id, h_client, h_memory, h_class, phys_addr, size, pte_kind,
+        ) {
+            if evo_rc == 0 {
+                evo_prev = Some(prev);
+            }
+            evo_rc
         } else {
-            (
-                crate::gsp_route::modeset_gsp_register_mem(
-                    gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind,
-                    flags,
-                ),
-                false,
+            crate::gsp_route::modeset_gsp_register_mem(
+                gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
             )
         };
-        if rc == 0 && (h_class == 0 || h_class == 0x0040) {
+        if rc == 0
+            && (h_class == 0 || h_class == 0x0040)
+            && !crate::rmapi_node::has_modeset_video_mem(h_client, h_memory, gpu_id, phys_addr, size)
+        {
             let reg_rc = crate::rmapi_node::register_modeset_video_mem(
                 h_client,
                 h_device,
@@ -1519,8 +1513,8 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
                 pte_kind as u8,
             );
             if reg_rc != 0 {
-                if evo_inserted {
-                    crate::evo_display::unregister_mem(gpu_id, h_client, h_memory);
+                if let Some(prev) = evo_prev {
+                    crate::evo_display::restore_mem(gpu_id, h_client, h_memory, prev);
                 }
                 rc = reg_rc;
             }

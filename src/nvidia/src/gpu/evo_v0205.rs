@@ -24,6 +24,7 @@ pub const NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER: u32 = 0x0073_0295;
 /// `NV0073_CTRL_CMD_DFP_ASSIGN_SOR` (`0x00731152`, 80 bytes).
 pub const NV0073_CTRL_CMD_DFP_ASSIGN_SOR: u32 = 0x0073_1152;
 
+pub const NV_ERR_NOT_READY: u32 = 0x55;
 /// Maximum cached EDID payload per output (base block + up to 1 CTA-861 extension = 256 bytes).
 pub const MAX_CACHED_EDID_BYTES: usize = 256;
 
@@ -292,22 +293,32 @@ impl PreGspDisplayTopology {
     /// Probes live PMGR DDC I2C for every queried physical display bit in `query_mask`,
     /// deduplicating reads per physical PMGR I2C port (`0..10`) so shared-connector pairs
     /// (e.g., DVI-I TMDS + CRT or DP++ DP + TMDS) only issue one DDC transfer per port.
+    /// Preserves last confirmed state and returns `Err(NV_ERR_NOT_READY)` if any PMGR
+    /// observation or I2C transfer fails rather than confirming absence.
     #[inline(never)]
     pub fn probe_connect_state<R: RegisterIo, D: FnMut(u32)>(
         &mut self,
         regs: &mut R,
         delay_us: &mut D,
         query_mask: u32,
-    ) -> u32 {
+    ) -> Result<u32, u32> {
         let sup_mask = self.supported_display_mask();
         let target_mask = query_mask & sup_mask;
         if target_mask == 0 {
-            return 0;
+            return Ok(0);
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PortProbe {
+            Connected,
+            Disconnected,
+            Failed,
         }
 
         let mut port_edid_len = [0u16; PMGR_I2C_MAX_PORTS as usize];
-        let mut updated_mask = target_mask;
+        let mut updated_mask = 0u32;
         let mut connected_all = 0u32;
+        let mut any_failed = false;
 
         // Probe one physical PMGR port at a time using `self.probe_buf` in `.bss`.
         let mut port = 0u32;
@@ -329,7 +340,7 @@ impl PreGspDisplayTopology {
             }
             if port_needed {
                 idx::zero(&mut self.probe_buf);
-                let ok = match pmgr_i2c::snapshot_port(regs, port) {
+                let outcome = match pmgr_i2c::snapshot_port(regs, port) {
                     Ok(snap) if snap.lines_idle_high() => {
                         match pmgr_i2c::i2c_read_edid(
                             regs,
@@ -342,50 +353,61 @@ impl PreGspDisplayTopology {
                                     && validate_edid_block0(&self.probe_buf) =>
                             {
                                 port_edid_len[port as usize] = n.min(MAX_CACHED_EDID_BYTES) as u16;
-                                true
+                                PortProbe::Connected
                             }
-                            _ => false,
+                            Ok(_) | Err(pmgr_i2c::I2cError::NoAck) => PortProbe::Disconnected,
+                            Err(_) => PortProbe::Failed,
                         }
                     }
-                    _ => false,
+                    Ok(_) => PortProbe::Disconnected,
+                    Err(_) => PortProbe::Failed,
                 };
 
-                // Update every physical output sharing this DDC port so sibling outputs
-                // (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state when a sink
-                // changes, while only marking outputs in `sup_mask` connected.
-                let mut out_idx = 0usize;
-                while out_idx < self.board.outputs.output_count() && out_idx < 32 {
-                    let bit = 1u32 << out_idx;
-                    if self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8) {
-                        updated_mask |= bit;
-                        if (sup_mask & bit) != 0 {
-                            if let Some(out) = self.board.outputs.get(out_idx) {
-                                if ok && edid_matches_output(&out, &self.probe_buf) {
-                                    let copy_len = usize::from(port_edid_len[port as usize]);
-                                    idx::zero(&mut self.edids[out_idx].data);
-                                    idx::copy(
-                                        &mut self.edids[out_idx].data[..copy_len],
-                                        &self.probe_buf[..copy_len],
-                                    );
-                                    self.edids[out_idx].len = copy_len as u16;
-                                    connected_all |= bit;
-                                } else {
-                                    self.edids[out_idx].len = 0;
+                if outcome == PortProbe::Failed {
+                    any_failed = true;
+                } else {
+                    let ok = outcome == PortProbe::Connected;
+                    // Update every physical output sharing this DDC port so sibling outputs
+                    // (e.g. DVI-I CRT vs TMDS) never retain stale EDID/connect state when a sink
+                    // changes, while only marking outputs in `sup_mask` connected.
+                    let mut out_idx = 0usize;
+                    while out_idx < self.board.outputs.output_count() && out_idx < 32 {
+                        let bit = 1u32 << out_idx;
+                        if self.board.pmgr_i2c_port_for_output(out_idx) == Some(port as u8) {
+                            updated_mask |= bit;
+                            if (sup_mask & bit) != 0 {
+                                if let Some(out) = self.board.outputs.get(out_idx) {
+                                    if ok && edid_matches_output(&out, &self.probe_buf) {
+                                        let copy_len = usize::from(port_edid_len[port as usize]);
+                                        idx::zero(&mut self.edids[out_idx].data);
+                                        idx::copy(
+                                            &mut self.edids[out_idx].data[..copy_len],
+                                            &self.probe_buf[..copy_len],
+                                        );
+                                        self.edids[out_idx].len = copy_len as u16;
+                                        connected_all |= bit;
+                                    } else {
+                                        self.edids[out_idx].len = 0;
+                                    }
                                 }
+                            } else {
+                                self.edids[out_idx].len = 0;
                             }
-                        } else {
-                            self.edids[out_idx].len = 0;
                         }
+                        out_idx += 1;
                     }
-                    out_idx += 1;
                 }
             }
             port += 1;
         }
 
-        // Update all probed bits (including shared-port siblings) in cached `connected_mask`.
+        // Update all confirmed probed bits (including shared-port siblings) in cached `connected_mask`.
         self.connected_mask = (self.connected_mask & !updated_mask) | connected_all;
-        connected_all & target_mask
+        if any_failed {
+            Err(NV_ERR_NOT_READY)
+        } else {
+            Ok(self.connected_mask & target_mask)
+        }
     }
 
     /// Dispatches `NV0073` (`DispCommon`) RM controls backed by live pre-GSP VBIOS DCB and PMGR I2C.
@@ -470,14 +492,24 @@ impl PreGspDisplayTopology {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 let queried = idx::u32(params, 8);
-                let connected = if let Some(io) = regs {
-                    self.probe_connect_state(io, delay_us, queried)
+                if let Some(io) = regs {
+                    match self.probe_connect_state(io, delay_us, queried) {
+                        Ok(connected) => {
+                            idx::put_u32(params, 8, connected);
+                            idx::put_u32(params, 0x0c, 0);
+                            Some(NV_OK)
+                        }
+                        Err(status) => {
+                            idx::put_u32(params, 8, queried & self.connected_mask);
+                            idx::put_u32(params, 0x0c, 20);
+                            Some(status)
+                        }
+                    }
                 } else {
-                    queried & self.connected_mask
-                };
-                idx::put_u32(params, 8, connected);
-                idx::put_u32(params, 0x0c, 0);
-                Some(NV_OK)
+                    idx::put_u32(params, 8, queried & self.connected_mask);
+                    idx::put_u32(params, 0x0c, 0);
+                    Some(NV_OK)
+                }
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE => {
                 let min_len =
@@ -1202,6 +1234,7 @@ pub struct EvoRuntimeState {
     pub bar1_inst_phys: u64,
     pub bar1_pdb_phys: u64,
     pub instmem_phys: u64,
+    pub caps_rebuild_pending: bool,
     pub mems: [EvoMemEntry; EVO_MAX_MEM_HANDLES],
     pub ctxdmas: [EvoCtxDmaEntry; EVO_MAX_CTXDMA_HANDLES],
     pub channels: [EvoChannelEntry; EVO_MAX_CHANNELS],
@@ -1218,6 +1251,7 @@ impl EvoRuntimeState {
             bar1_inst_phys: 0,
             bar1_pdb_phys: 0,
             instmem_phys: 0,
+            caps_rebuild_pending: false,
             mems: [EvoMemEntry::empty(); EVO_MAX_MEM_HANDLES],
             ctxdmas: [EvoCtxDmaEntry::empty(); EVO_MAX_CTXDMA_HANDLES],
             channels: [EvoChannelEntry::empty(); EVO_MAX_CHANNELS],
@@ -1232,6 +1266,7 @@ impl EvoRuntimeState {
         self.bar1_inst_phys = 0;
         self.bar1_pdb_phys = 0;
         self.instmem_phys = 0;
+        self.caps_rebuild_pending = false;
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
             self.mems[i].in_use = false;
@@ -1258,7 +1293,8 @@ impl EvoRuntimeState {
     }
 
     /// Registers or updates `(h_client, h_memory)` in the EVO runtime memory table.
-    /// Returns `Ok(true)` if a new record was inserted, `Ok(false)` if an existing record was updated.
+    /// Returns `Ok(None)` if a new record was inserted, or `Ok(Some(prev))` if an existing
+    /// record was updated so paired callers can restore the previous metadata on failure.
     pub fn register_mem(
         &mut self,
         h_client: u32,
@@ -1267,7 +1303,7 @@ impl EvoRuntimeState {
         size: u64,
         target: EvoAperture,
         pte_kind: u8,
-    ) -> Result<bool, u32> {
+    ) -> Result<Option<EvoMemEntry>, u32> {
         let mut free_slot = None;
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
@@ -1275,11 +1311,12 @@ impl EvoRuntimeState {
                 && self.mems[i].h_client == h_client
                 && self.mems[i].h_memory == h_memory
             {
+                let prev = self.mems[i];
                 self.mems[i].phys_addr = phys_addr;
                 self.mems[i].size = size;
                 self.mems[i].target = target;
                 self.mems[i].pte_kind = pte_kind;
-                return Ok(false);
+                return Ok(Some(prev));
             }
             if !self.mems[i].in_use && free_slot.is_none() {
                 free_slot = Some(i);
@@ -1298,18 +1335,23 @@ impl EvoRuntimeState {
             target,
             pte_kind,
         };
-        Ok(true)
+        Ok(None)
     }
 
-    /// Removes a newly inserted `(h_client, h_memory)` record when paired generic registration fails.
-    pub fn unregister_mem(&mut self, h_client: u32, h_memory: u32) {
+    /// Restores a prior `(h_client, h_memory)` record or removes a newly inserted record when
+    /// paired generic RM registration fails.
+    pub fn restore_mem(&mut self, h_client: u32, h_memory: u32, prev: Option<EvoMemEntry>) {
         let mut i = 0;
         while i < EVO_MAX_MEM_HANDLES {
             if self.mems[i].in_use
                 && self.mems[i].h_client == h_client
                 && self.mems[i].h_memory == h_memory
             {
-                self.mems[i].in_use = false;
+                match prev {
+                    Some(old) => self.mems[i] = old,
+                    None => self.mems[i].in_use = false,
+                }
+                return;
             }
             i += 1;
         }
@@ -2406,5 +2448,61 @@ mod tests {
         assert_eq!(b2_rebound, b2);
         assert!(!rt.hash_slots[b1].in_use);
         assert!(rt.hash_slots[b2].in_use);
+    }
+
+    #[test]
+    fn failed_pmgr_observation_preserves_state_and_returns_not_ready() {
+        struct FailingPmgrIo;
+        impl RegisterIo for FailingPmgrIo {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Ok(u32::MAX)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm200-980ti-dcb.bin");
+        const DCB_OFFSET: usize = 0x5075;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let mut topo = PreGspDisplayTopology::empty();
+        topo.board.outputs =
+            BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        topo.finalize_init(0x0000_0800, ArchFamily::Maxwell2, 4);
+
+        let mut io = MockEdidI2c::new(0, EIZO_S2431W_EDID);
+        let mut delay = |_us: u32| {};
+        let mut conn = [0u8; 16];
+        idx::put_u32(&mut conn, 8, 0x0000_0001);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+                &mut conn,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&conn, 8), 0x0000_0001);
+        assert_eq!(topo.edids[0].len, 128);
+
+        let mut bad_io = FailingPmgrIo;
+        idx::put_u32(&mut conn, 8, 0x0000_0001);
+        idx::put_u32(&mut conn, 0x0c, 0);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+                &mut conn,
+                Some(&mut bad_io),
+                &mut delay,
+            ),
+            Some(NV_ERR_NOT_READY)
+        );
+        // Preserves cached connected state and EDID on failed observation.
+        assert_eq!(topo.connected_mask & 1, 1);
+        assert_eq!(topo.edids[0].len, 128);
+        assert!(idx::u32(&conn, 0x0c) > 0);
     }
 }

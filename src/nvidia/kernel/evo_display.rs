@@ -2254,11 +2254,19 @@ pub(crate) unsafe fn service_supervisor(
         let enable_mode = enable_word & 0xff;
         let proto_hint = (enable_word >> 8) & 0xff;
         if enable_mode == 3 {
-            // Fast Core channel exception check (`0x61009c[0]`) for handle-only flips.
-            return match rd32_checked(slot.pci, 0x61009c) {
-                Ok(v) if v != u32::MAX && (v & 0x1) == 0 => 0,
-                _ => -5,
+            // Fast check for handle-only flips: verify no supervisor stage is pending
+            // (fall through to the supervisor loop to service any pending SV stage)
+            // and reject PRI faults or Core channel exceptions (`0x61009c[0]`).
+            let sv = match rd32_valid(slot.pci, REG_PDISP_DSI_RM_INTR_SV) {
+                Ok(v) => v,
+                Err(_) => return -5,
             };
+            if (sv & 0x7) == 0 {
+                return match rd32_valid(slot.pci, 0x61009c) {
+                    Ok(v) if (v & 0x1) == 0 => 0,
+                    _ => -5,
+                };
+            }
         }
         let vpll_target = if enable_mode == 1 {
             match EvoVpllCoeffs::try_compute(pclk_khz) {
@@ -2370,10 +2378,10 @@ pub(crate) unsafe fn service_supervisor(
                 }
             } else {
                 // Check for a Core exception BEFORE accepting ring completion so an idle ring
-                // cannot mask a detected Core exception or dead-device BAR0 read.
-                let exc = match rd32_checked(pci, 0x61009c) {
-                    Ok(v) if v != u32::MAX => v,
-                    _ => {
+                // cannot mask a detected Core exception or PRI-fault/dead-device BAR0 read.
+                let exc = match rd32_valid(pci, 0x61009c) {
+                    Ok(v) => v,
+                    Err(_) => {
                         rc = -5;
                         break;
                     }
@@ -2386,16 +2394,12 @@ pub(crate) unsafe fn service_supervisor(
                 // For head enable (`enable_mode == 1`), require both SV2 (VPLL/SOR programming)
                 // and SV3 (completion) so we never report success without programming clocks.
                 let (Ok(put), Ok(get)) = (
-                    rd32_checked(pci, REG_PDISP_USER_BASE),
-                    rd32_checked(pci, REG_PDISP_USER_BASE + 4),
+                    rd32_valid(pci, REG_PDISP_USER_BASE),
+                    rd32_valid(pci, REG_PDISP_USER_BASE + 4),
                 ) else {
                     rc = -5;
                     break;
                 };
-                if put == u32::MAX || get == u32::MAX {
-                    rc = -5;
-                    break;
-                }
                 let done = if enable_mode == 1 {
                     put == get && (sv_seen & 0x6) == 0x6
                 } else {
@@ -2410,14 +2414,12 @@ pub(crate) unsafe fn service_supervisor(
             iter += 1;
         }
         if rc == -110 {
-            let exc_ok = rd32_checked(pci, 0x61009c)
-                .is_ok_and(|v| v != u32::MAX && (v & 0x1) == 0);
-            if exc_ok {
-                if let (Ok(put), Ok(get)) = (
-                    rd32_checked(pci, REG_PDISP_USER_BASE),
-                    rd32_checked(pci, REG_PDISP_USER_BASE + 4),
+            match rd32_valid(pci, 0x61009c) {
+                Ok(v) if (v & 0x1) == 0 => match (
+                    rd32_valid(pci, REG_PDISP_USER_BASE),
+                    rd32_valid(pci, REG_PDISP_USER_BASE + 4),
                 ) {
-                    if put != u32::MAX && get != u32::MAX {
+                    (Ok(put), Ok(get)) => {
                         let done = if enable_mode == 1 {
                             put == get && (sv_seen & 0x6) == 0x6
                         } else {
@@ -2427,6 +2429,12 @@ pub(crate) unsafe fn service_supervisor(
                             rc = 0;
                         }
                     }
+                    _ => {
+                        rc = -5;
+                    }
+                },
+                _ => {
+                    rc = -5;
                 }
             }
         }

@@ -5596,6 +5596,10 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 		mutex_unlock(&nv_dev->suspend_lock);
 		if (need_rebuild) {
 			ret = nv_kms.retry_evo_resume(nv_dev->kms_dev);
+			/* Drain any sequence-tagged detach notifications published when
+			 * suspend or rebuild quiesced EVO channels, even if Core rebuild
+			 * failed or no DRM suspend snapshot exists. */
+			nv_rs_drm_release_indirect_detached_fbs(nv_dev);
 			if (ret != 0) {
 				nv_rs_drm_atomic_state_t *drop_st = NULL;
 
@@ -5629,6 +5633,10 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 			mutex_unlock(&nv_dev->suspend_lock);
 		}
 	}
+
+	/* Consume any confirmed EVO detach notifications published during suspend
+	 * quiescence even when no rebuild was pending or no snapshot will replay. */
+	nv_rs_drm_release_indirect_detached_fbs(nv_dev);
 
 	/* Acquire DRM modeset locks BEFORE claiming suspend_state so a concurrent
 	 * userspace atomic commit cannot succeed between claim and commit and be

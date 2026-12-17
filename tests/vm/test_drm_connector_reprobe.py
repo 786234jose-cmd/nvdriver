@@ -21,15 +21,19 @@ static unsigned long jiffies = 1000;
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
+#define READ_ONCE(x) (x)
 struct nv_rs_drm_device {
     void *kms_dev;
     struct { u32 disp_class; } caps;
+    bool removing;
+    bool unplugged;
     int evo_poll_lock;
     struct nv_rs_kms_connector_info evo_poll_conns[NV_RS_KMS_MAX_CONNECTORS];
     u32 evo_poll_count;
     unsigned long evo_poll_jiffies;
     bool evo_poll_valid;
 };
+static inline bool drm_dev_is_unplugged(const struct nv_rs_drm_device *d) { return d && d->unplugged; }
 struct drm_connector { struct nv_rs_drm_device *dev; };
 struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connector_info info; };
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))

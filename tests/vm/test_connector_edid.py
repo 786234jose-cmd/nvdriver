@@ -19,7 +19,9 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 #define NV_RS_KMS_EDID_MAX_BYTES 256
 #define GFP_KERNEL 0
-struct nv_rs_drm_device { void *kms_dev; };
+#define READ_ONCE(x) (x)
+struct nv_rs_drm_device { void *kms_dev; bool removing; bool unplugged; };
+static inline bool drm_dev_is_unplugged(const struct nv_rs_drm_device *d) { return d && d->unplugged; }
 struct drm_connector { struct nv_rs_drm_device *dev; int blob; };
 struct nv_rs_drm_connector {
     struct drm_connector base;

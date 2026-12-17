@@ -207,6 +207,7 @@ struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     bool is_placeholder;
     bool removing;
+    bool poll_torn_down;
     bool mode_config_inited;
     bool evo_resume_committing;
     bool evo_rebuild_pending;

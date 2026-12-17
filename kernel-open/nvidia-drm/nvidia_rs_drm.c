@@ -450,6 +450,7 @@ struct nv_rs_drm_device {
 	bool is_placeholder;
 	bool has_physical_connectors;
 	bool removing;
+	bool poll_torn_down;
 	struct mutex master_lock;
 	struct drm_file *active_master_file;
 	struct file *active_master_filp;
@@ -5312,13 +5313,23 @@ static void nv_rs_drm_stop_polling(struct drm_device *dev)
 		drm_kms_helper_poll_disable(dev);
 }
 
-/* Permanent poll teardown for GPU removal / module exit: callers set
- * nv_dev->removing = true first; synchronizing on mode_config.mutex drains any
- * in-progress .fill_modes probe before drm_kms_helper_poll_fini() clears
- * poll_enabled and cancels output_poll_work so polling cannot be restarted. */
-static void nv_rs_drm_fini_polling(struct drm_device *dev)
+/* Permanent poll teardown for GPU removal / module exit: serializes against
+ * nv_rs_drm_cb_gpu_resume() via suspend_lock (marking removing + poll_torn_down
+ * so no concurrent resume can re-enable polling), drains any in-progress
+ * .fill_modes probe via mode_config.mutex, and calls drm_kms_helper_poll_fini()
+ * outside both locks to clear poll_enabled and cancel output_poll_work. */
+static void nv_rs_drm_fini_polling(struct nv_rs_drm_device *nv_dev,
+				   struct drm_device *dev)
 {
-	if (!dev || !dev->mode_config.poll_enabled)
+	if (!dev)
+		return;
+	if (nv_dev) {
+		mutex_lock(&nv_dev->suspend_lock);
+		WRITE_ONCE(nv_dev->removing, true);
+		nv_dev->poll_torn_down = true;
+		mutex_unlock(&nv_dev->suspend_lock);
+	}
+	if (!dev->mode_config.poll_enabled)
 		return;
 	mutex_lock(&dev->mode_config.mutex);
 	mutex_unlock(&dev->mode_config.mutex);
@@ -5338,7 +5349,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 			found->suspend_state = NULL;
 		}
 		mutex_unlock(&found->suspend_lock);
-		nv_rs_drm_fini_polling(dev);
+		nv_rs_drm_fini_polling(found, dev);
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
@@ -5554,7 +5565,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		}
 		mutex_unlock(&nv_dev->suspend_lock);
 		cancel_delayed_work_sync(&nv_dev->evo_resume_work);
-		nv_rs_drm_fini_polling(nv_dev->dev);
+		nv_rs_drm_fini_polling(nv_dev, nv_dev->dev);
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
@@ -5876,11 +5887,19 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 		mutex_unlock(&nv_dev->evo_poll_lock);
 		WRITE_ONCE(nv_dev->suspended, false);
 		nv_rs_drm_try_restore_suspend_state(nv_dev);
-		if (modeset && devs[idx] && !READ_ONCE(nv_dev->removing) &&
-		    !READ_ONCE(nv_rs_drm_exiting) && !drm_dev_is_unplugged(devs[idx])) {
-			if (devs[idx]->mode_config.poll_enabled)
-				drm_kms_helper_poll_enable(devs[idx]);
-			drm_kms_helper_hotplug_event(devs[idx]);
+		if (modeset && devs[idx]) {
+			bool allow_hotplug = false;
+
+			mutex_lock(&nv_dev->suspend_lock);
+			if (!nv_dev->poll_torn_down && !READ_ONCE(nv_dev->removing) &&
+			    !READ_ONCE(nv_rs_drm_exiting) && !drm_dev_is_unplugged(devs[idx])) {
+				if (devs[idx]->mode_config.poll_enabled)
+					drm_kms_helper_poll_enable(devs[idx]);
+				allow_hotplug = true;
+			}
+			mutex_unlock(&nv_dev->suspend_lock);
+			if (allow_hotplug)
+				drm_kms_helper_hotplug_event(devs[idx]);
 		}
 		if (devs[idx])
 			drm_dev_put(devs[idx]);
@@ -6011,6 +6030,7 @@ static void __exit nv_rs_drm_exit(void)
 	 */
 	if (modeset) {
 		struct drm_device *devs[NV_RS_KMS_MAX_GPUS];
+		struct nv_rs_drm_device *nv_devs[NV_RS_KMS_MAX_GPUS];
 		unsigned int n = 0, i;
 
 		mutex_lock(&nv_rs_drm_list_lock);
@@ -6018,12 +6038,13 @@ static void __exit nv_rs_drm_exit(void)
 			WRITE_ONCE(nv_dev->removing, true);
 			if (nv_dev->dev && n < ARRAY_SIZE(devs)) {
 				drm_dev_get(nv_dev->dev);
+				nv_devs[n] = nv_dev;
 				devs[n++] = nv_dev->dev;
 			}
 		}
 		mutex_unlock(&nv_rs_drm_list_lock);
 		for (i = 0; i < n; i++) {
-			nv_rs_drm_fini_polling(devs[i]);
+			nv_rs_drm_fini_polling(nv_devs[i], devs[i]);
 			drm_atomic_helper_shutdown(devs[i]);
 			drm_dev_put(devs[i]);
 		}

@@ -1544,8 +1544,10 @@ typedef uint64_t u64;
 #ifndef DRM_MODE_FLAG_DBLSCAN
 #define DRM_MODE_FLAG_DBLSCAN (1U << 5)
 #endif
+#define READ_ONCE(x) (x)
 
-struct drm_device { int dummy; };
+struct drm_device { int dummy; bool unplugged; };
+static inline bool drm_dev_is_unplugged(const struct drm_device *d) { return d && d->unplugged; }
 struct drm_format_info { u32 format; };
 struct drm_framebuffer { const struct drm_format_info *format; };
 struct drm_plane_state { struct drm_framebuffer *fb; };
@@ -1559,7 +1561,7 @@ struct drm_display_mode {
     int clock;
     u32 flags;
 };
-enum drm_mode_status { MODE_OK = 0, MODE_CLOCK_HIGH = 1, MODE_CLOCK_LOW = 2 };
+enum drm_mode_status { MODE_OK = 0, MODE_CLOCK_HIGH = 1, MODE_CLOCK_LOW = 2, MODE_BAD = 3 };
 #define NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST 1
 struct drm_crtc_state {
     bool enable;
@@ -1593,6 +1595,7 @@ struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_device *kms_dev;
     bool has_physical_connectors;
+    bool removing;
     u32 num_connectors;
     struct nv_rs_drm_connector connectors[2];
 };

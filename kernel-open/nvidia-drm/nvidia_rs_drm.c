@@ -5502,6 +5502,14 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
 	if (nv_dev->dev) {
+		mutex_lock(&nv_dev->suspend_lock);
+		WRITE_ONCE(nv_dev->removing, true);
+		if (nv_dev->suspend_state) {
+			nv_rs_drm_atomic_state_put(nv_dev->suspend_state);
+			nv_dev->suspend_state = NULL;
+		}
+		mutex_unlock(&nv_dev->suspend_lock);
+		cancel_delayed_work_sync(&nv_dev->evo_resume_work);
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
@@ -5511,6 +5519,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		 * Unquiesced EVO scanout backing stays retained in nvidia_rs_modeset via
 		 * hw_detach_pending -> pending_free_mem_list. */
 		nv_rs_drm_release_active_fbs(nv_dev);
+		cancel_work_sync(&nv_dev->evo_hotplug_work);
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
 		drm_dev_put(nv_dev->dev);

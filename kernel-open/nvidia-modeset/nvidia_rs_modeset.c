@@ -7352,6 +7352,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	bool needs_modeset, will_flip;
 
+	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
+		return -EIO;
 	if (!dev->has_physical_connectors)
 		return 0;
 	if (!dev->hw_channels_ready || dev->evo_needs_rebuild || !core_ctrl ||
@@ -7385,14 +7387,16 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		return 0;
 	}
 
-	/* DRM wants this head enabled; clear any stale pending-disable flag while
-	 * preserving hw_disable_seq until hw_detach_pending is confirmed below.
+	/* DRM wants this head enabled; preserve pending-disable state and hw_disable_seq
+	 * while hw_detach_pending is still set so a failed re-enable never drops the
+	 * pending disable sequence before detach is confirmed below.
 	 * Keep any already-published indirect_detached_head_mask notification until
 	 * DRM consumes it (DRM's fb generation check prevents stale releases). */
 	mutex_lock(&nv_rs_kms_lock);
-	hs->hw_disable_pending = false;
-	if (!hs->hw_detach_pending)
+	if (!hs->hw_detach_pending) {
+		hs->hw_disable_pending = false;
 		hs->hw_disable_seq = 0ULL;
+	}
 	mutex_unlock(&nv_rs_kms_lock);
 
 	if (commit->audio_eld_len > 0 && !hs->hw_evo_audio_warned) {

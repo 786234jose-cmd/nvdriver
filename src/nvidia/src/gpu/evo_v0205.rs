@@ -364,15 +364,75 @@ impl PreGspDisplayTopology {
                 idx::zero(&mut self.probe_buf);
                 let outcome = match pmgr_i2c::snapshot_port(regs, port) {
                     Ok(snap) if snap.lines_idle_high() => {
-                        if fast_presence && port_has_connected_edid {
+                        let mut need_full_read = !(fast_presence && port_has_connected_edid);
+                        let mut fast_outcome = PortProbe::Failed;
+                        if !need_full_read {
                             match pmgr_i2c::i2c_probe_addr(
                                 regs,
                                 port,
                                 pmgr_i2c::DDC_EDID_ADDR,
                                 &mut *delay_us,
                             ) {
-                                pmgr_i2c::I2cProbeOutcome::Ack => PortProbe::FastConnected,
-                                pmgr_i2c::I2cProbeOutcome::NoAck => PortProbe::Disconnected,
+                                pmgr_i2c::I2cProbeOutcome::Ack => {
+                                    // Verify the 18-byte EDID header + vendor/product/serial prefix
+                                    // so a monitor swap between two non-forced polls refreshes the
+                                    // cached EDID instead of keeping stale modes.
+                                    let mut id_prefix = [0u8; 18];
+                                    match pmgr_i2c::i2c_bitbang_read_bytes(
+                                        regs,
+                                        port,
+                                        pmgr_i2c::DDC_EDID_ADDR,
+                                        None,
+                                        0,
+                                        &mut id_prefix,
+                                        &mut *delay_us,
+                                    ) {
+                                        Ok(()) => {
+                                            let mut id_matches = true;
+                                            let mut out_idx = 0usize;
+                                            while out_idx < self.board.outputs.output_count()
+                                                && out_idx < 32
+                                            {
+                                                let bit = 1u32 << out_idx;
+                                                if (self.connected_mask & bit) != 0
+                                                    && self.board.pmgr_i2c_port_for_output(out_idx)
+                                                        == Some(port as u8)
+                                                    && usize::from(self.edids[out_idx].len)
+                                                        >= EDID_BLOCK_BYTES
+                                                {
+                                                    let mut b = 0usize;
+                                                    while b < id_prefix.len() {
+                                                        if self.edids[out_idx].data[b]
+                                                            != id_prefix[b]
+                                                        {
+                                                            id_matches = false;
+                                                            break;
+                                                        }
+                                                        b += 1;
+                                                    }
+                                                    if !id_matches {
+                                                        break;
+                                                    }
+                                                }
+                                                out_idx += 1;
+                                            }
+                                            if id_matches {
+                                                fast_outcome = PortProbe::FastConnected;
+                                            } else {
+                                                need_full_read = true;
+                                            }
+                                        }
+                                        Err(pmgr_i2c::I2cError::NoAck) => {
+                                            fast_outcome = PortProbe::Disconnected;
+                                        }
+                                        Err(_) => {
+                                            fast_outcome = PortProbe::Failed;
+                                        }
+                                    }
+                                }
+                                pmgr_i2c::I2cProbeOutcome::NoAck => {
+                                    fast_outcome = PortProbe::Disconnected;
+                                }
                                 pmgr_i2c::I2cProbeOutcome::NoAckCleanupFailed => {
                                     // Sink NACKed before cleanup failed: invalidate stale cached
                                     // EDID so a replacement monitor never inherits it, while still
@@ -388,11 +448,14 @@ impl PreGspDisplayTopology {
                                         }
                                         out_idx += 1;
                                     }
-                                    PortProbe::Failed
+                                    fast_outcome = PortProbe::Failed;
                                 }
-                                pmgr_i2c::I2cProbeOutcome::Failed(_) => PortProbe::Failed,
+                                pmgr_i2c::I2cProbeOutcome::Failed(_) => {
+                                    fast_outcome = PortProbe::Failed;
+                                }
                             }
-                        } else {
+                        }
+                        if need_full_read {
                             match pmgr_i2c::i2c_read_edid(
                                 regs,
                                 port,
@@ -416,6 +479,8 @@ impl PreGspDisplayTopology {
                                 Ok(_) | Err(pmgr_i2c::I2cError::NoAck) => PortProbe::Disconnected,
                                 Err(_) => PortProbe::Failed,
                             }
+                        } else {
+                            fast_outcome
                         }
                     }
                     // Stuck/busy DDC line (SDA or SCL held low) is an unconfirmed observation,
@@ -2709,5 +2774,71 @@ mod tests {
         assert!(rt.find_channel(0xc2, 0x21).is_some());
         assert!(!rt.channels[new_slot].alloc_quarantined);
         assert!(rt.channels[live_slot].in_use);
+    }
+
+    #[test]
+    fn fast_presence_detects_monitor_swap_and_refreshes_edid() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm200-980ti-dcb.bin");
+        const DCB_OFFSET: usize = 0x5075;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let mut topo = PreGspDisplayTopology::empty();
+        topo.board.outputs =
+            BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        topo.finalize_init(0x0000_0800, ArchFamily::Maxwell2, 4);
+
+        let mut io_a = MockEdidI2c::new(0, EIZO_S2431W_EDID);
+        let mut delay = |_us: u32| {};
+        let mut conn = [0u8; 16];
+        idx::put_u32(&mut conn, 8, 0x0000_0001);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+                &mut conn,
+                Some(&mut io_a),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(topo.edids[0].len, 128);
+
+        // Fast presence with the same monitor keeps cached EDID.
+        let mut io_same = MockEdidI2c::new(0, EIZO_S2431W_EDID);
+        idx::put_u32(&mut conn, 4, EVO_GET_CONNECT_STATE_FLAG_FAST_PRESENCE);
+        idx::put_u32(&mut conn, 8, 0x0000_0001);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+                &mut conn,
+                Some(&mut io_same),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&conn, 8), 0x0000_0001);
+        assert_eq!(topo.edids[0].data[10], EIZO_S2431W_EDID[10]);
+
+        // Fast presence after swapping to a different monitor (changed product/serial + checksum)
+        // detects the prefix mismatch and performs a full EDID refresh.
+        let mut swapped = EIZO_S2431W_EDID;
+        swapped[10] = swapped[10].wrapping_add(1);
+        swapped[54] = swapped[54].wrapping_add(3);
+        swapped[127] = swapped[127].wrapping_sub(4);
+        let mut io_b = MockEdidI2c::new(0, swapped);
+        idx::put_u32(&mut conn, 4, EVO_GET_CONNECT_STATE_FLAG_FAST_PRESENCE);
+        idx::put_u32(&mut conn, 8, 0x0000_0001);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+                &mut conn,
+                Some(&mut io_b),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(idx::u32(&conn, 8), 0x0000_0001);
+        assert_eq!(topo.edids[0].data[10], swapped[10]);
+        assert_eq!(topo.edids[0].data[54], swapped[54]);
     }
 }

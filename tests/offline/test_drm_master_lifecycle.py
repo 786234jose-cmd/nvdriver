@@ -72,6 +72,17 @@ struct mutex { int dummy; };
 #define GFP_KERNEL 0
 #define unlikely(x) (x)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define NV_RS_KMS_MAX_HEADS 4U
+struct work_struct { int dummy; };
+struct delayed_work { struct work_struct work; };
+#define INIT_WORK(w, fn) ((void)(w), (void)(fn))
+#define INIT_DELAYED_WORK(w, fn) ((void)(w), (void)(fn))
+static inline bool cancel_work_sync(struct work_struct *w) { (void)w; return false; }
+static inline bool cancel_delayed_work(struct delayed_work *w) { (void)w; return false; }
+static inline bool cancel_delayed_work_sync(struct delayed_work *w) { (void)w; return false; }
+static inline void nv_rs_drm_evo_resume_work_fn(struct work_struct *w) { (void)w; }
+static inline void nv_rs_drm_evo_hotplug_work_fn(struct work_struct *w) { (void)w; }
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define pr_info(...) do { if (0) printf(__VA_ARGS__); } while (0)
@@ -178,6 +189,7 @@ struct nv_rs_kms_gpu_caps {
     bool display_present;
 };
 
+struct nv_rs_drm_crtc { int dummy; };
 struct nv_rs_drm_device {
     struct list_head link;
     struct drm_device *dev;
@@ -191,12 +203,27 @@ struct nv_rs_drm_device {
     bool is_placeholder;
     bool removing;
     bool mode_config_inited;
+    bool evo_resume_committing;
+    bool evo_rebuild_pending;
+    u32 user_commit_gen;
+    u32 evo_resume_retries;
+    struct mutex suspend_lock;
+    struct mutex evo_poll_lock;
+    nv_rs_drm_atomic_state_t *suspend_state;
+    struct delayed_work evo_resume_work;
+    struct work_struct evo_hotplug_work;
+    struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
     struct mutex master_lock;
     struct drm_file *active_master_file;
     struct file *active_master_filp;
     atomic_t master_pid;
     atomic64_t master_start_time;
 };
+
+static inline void nv_rs_drm_atomic_state_put(nv_rs_drm_atomic_state_t *s) { (void)s; }
+static inline void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { (void)c; }
+static inline void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *c, void *fb) { (void)c; (void)fb; }
+static inline void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *d) { (void)d; }
 
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
     return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;

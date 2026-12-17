@@ -84,15 +84,38 @@ enum drm_plane_type {
 };
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
+#define DRM_FORMAT_MOD_INVALID UINT64_MAX
+#define NV_RS_GEM_DMABUF 2
 
-struct drm_framebuffer { u32 width, height; };
-struct nv_rs_drm_fb { struct drm_framebuffer base; bool has_unscannable_import; };
+struct nv_rs_kms_device { int dummy; };
+struct nv_rs_kms_memory { u32 rm_ctxdma_handle; bool block_linear; };
+struct nv_rs_gem_object { int kind; struct nv_rs_kms_memory *kms_mem; };
+struct nv_rs_drm_device {
+    struct nv_rs_kms_device *kms_dev;
+    bool has_physical_connectors;
+    struct { u32 disp_class; } caps;
+};
+struct drm_device { struct nv_rs_drm_device nv; };
+static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
+    return d ? &d->nv : NULL;
+}
+static struct {
+    int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
+} nv_kms;
+
+struct drm_framebuffer { u32 width, height; u64 modifier; u32 pitches[4], offsets[4]; };
+struct nv_rs_drm_fb {
+    struct drm_framebuffer base;
+    struct nv_rs_gem_object *nv_gem;
+    bool has_unscannable_import;
+    bool has_modifier;
+};
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
-struct drm_plane { enum drm_plane_type type; };
+struct drm_plane { struct drm_device *dev; enum drm_plane_type type; };
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
@@ -168,10 +191,11 @@ int main(void) {
     assert(nvdisp_win_resolve_src_rect(&c, &point_in, &crop_wh) == -EINVAL);
 
     /* 5. nv_rs_plane_atomic_check: integer cropped primary plane passes. */
+    struct drm_device drm_dev = { 0 };
     struct drm_crtc crtc = { 0 };
     struct drm_crtc_state cs = { 0 };
     struct nv_rs_drm_fb fb = { .base = { 3840, 1080 }, .has_unscannable_import = false };
-    struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY };
+    struct drm_plane primary = { .dev = &drm_dev, .type = DRM_PLANE_TYPE_PRIMARY };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,
         .src_x = 1920U << 16, .src_y = 0U,

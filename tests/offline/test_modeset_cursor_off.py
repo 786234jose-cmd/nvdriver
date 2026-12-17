@@ -126,6 +126,9 @@ static int g_cursor_moves = 0;
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
     return dev->caps.core_channel_class >= 0xc97dU;
 }
+static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) {
+    return dev->caps.core_channel_class != 0U && dev->caps.core_channel_class < 0xc37dU;
+}
 
 static unsigned long copy_from_user(void *to, const void *from, unsigned long n) {
     memcpy(to, from, n);

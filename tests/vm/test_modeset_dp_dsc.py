@@ -3789,6 +3789,7 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_CTX_DMA_ISO0 0x0118U
 #define NVDISP_WIN_SET_OFFSET_ISO0 0x011cU
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
+#define NVDISP_WIN_SET_POINT_IN0 0x0290U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
 #define NVDISP_WIN_SET_CONTROL 0x0128U
 #define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
@@ -3860,6 +3861,7 @@ static inline int kms_hw_commit_head_evo(struct nv_rs_kms_device *d, const struc
 struct nv_rs_kms_head_commit {{
     u32 src_x, src_y, src_w, src_h;
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
+    u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr;
     u8 tearing;
     struct nv_rs_kms_mode_timings mode;
@@ -3868,6 +3870,22 @@ struct nv_rs_kms_head_commit {{
     u32 cursor_w, cursor_h;
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
 }};
+static inline int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commit,
+                                              u32 *out_point_in, u32 *out_crop_wh) {{
+    u32 src_x = commit->src_x;
+    u32 src_y = commit->src_y;
+    u32 src_w = commit->src_w ? commit->src_w : commit->fb_width;
+    u32 src_h = commit->src_h ? commit->src_h : commit->fb_height;
+    if (src_w == 0U || src_h == 0U ||
+        src_x >= commit->fb_width || src_y >= commit->fb_height ||
+        src_w > commit->fb_width - src_x || src_h > commit->fb_height - src_y ||
+        src_x > 0xffffU || src_y > 0xffffU ||
+        src_w > 0x7fffU || src_h > 0x7fffU)
+        return -EINVAL;
+    *out_point_in = ((src_y & 0xffffU) << 16) | (src_x & 0xffffU);
+    *out_crop_wh = ((src_h & 0x7fffU) << 16) | (src_w & 0x7fffU);
+    return 0;
+}}
 
 static bool mock_make_room_ok = true;
 static bool mock_idle_ok = true;

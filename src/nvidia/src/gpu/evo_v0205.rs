@@ -365,6 +365,7 @@ impl PreGspDisplayTopology {
                 let outcome = match pmgr_i2c::snapshot_port(regs, port) {
                     Ok(snap) if snap.lines_idle_high() => {
                         let mut need_full_read = !(fast_presence && port_has_connected_edid);
+                        let mut fast_probe_acked = false;
                         let mut fast_outcome = PortProbe::Failed;
                         if !need_full_read {
                             match pmgr_i2c::i2c_probe_addr(
@@ -374,6 +375,7 @@ impl PreGspDisplayTopology {
                                 &mut *delay_us,
                             ) {
                                 pmgr_i2c::I2cProbeOutcome::Ack => {
+                                    fast_probe_acked = true;
                                     // Verify the 18-byte EDID header + vendor/product/serial prefix
                                     // so a monitor swap between two non-forced polls refreshes the
                                     // cached EDID instead of keeping stale modes.
@@ -422,10 +424,10 @@ impl PreGspDisplayTopology {
                                                 need_full_read = true;
                                             }
                                         }
-                                        Err(pmgr_i2c::I2cError::NoAck) => {
-                                            fast_outcome = PortProbe::Disconnected;
-                                        }
                                         Err(_) => {
+                                            // Sink already ACKed the address probe; treat any
+                                            // prefix transaction/STOP error as uncertain so
+                                            // cached state is preserved for retry.
                                             fast_outcome = PortProbe::Failed;
                                         }
                                     }
@@ -476,8 +478,10 @@ impl PreGspDisplayTopology {
                                         PortProbe::Connected
                                     }
                                 }
-                                Ok(_) | Err(pmgr_i2c::I2cError::NoAck) => PortProbe::Disconnected,
-                                Err(_) => PortProbe::Failed,
+                                Ok(_) | Err(pmgr_i2c::I2cError::NoAck) if !fast_probe_acked => {
+                                    PortProbe::Disconnected
+                                }
+                                Ok(_) | Err(_) => PortProbe::Failed,
                             }
                         } else {
                             fast_outcome

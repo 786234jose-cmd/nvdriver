@@ -4818,6 +4818,9 @@ static enum drm_mode_status nv_rs_conn_mode_valid(
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
 
+	if (!nv_dev || drm_dev_is_unplugged(connector->dev) ||
+	    READ_ONCE(nv_dev->removing))
+		return MODE_BAD;
 	if (!mode || mode->clock <= 0)
 		return MODE_CLOCK_LOW;
 	if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev, mode->clock))
@@ -4834,6 +4837,17 @@ static enum drm_mode_status nv_rs_conn_mode_valid(
 	return MODE_OK;
 }
 
+static int nv_rs_conn_fill_modes(struct drm_connector *connector,
+				 uint32_t max_x, uint32_t max_y)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
+
+	if (!nv_dev || drm_dev_is_unplugged(connector->dev) ||
+	    READ_ONCE(nv_dev->removing))
+		return 0;
+	return drm_helper_probe_single_connector_modes(connector, max_x, max_y);
+}
+
 static const struct drm_connector_helper_funcs nv_rs_conn_helper_funcs = {
 	.get_modes  = nv_rs_conn_get_modes,
 	.mode_valid = nv_rs_conn_mode_valid,
@@ -4841,7 +4855,7 @@ static const struct drm_connector_helper_funcs nv_rs_conn_helper_funcs = {
 
 static const struct drm_connector_funcs nv_rs_conn_funcs = {
 	.detect                 = nv_rs_conn_detect,
-	.fill_modes             = drm_helper_probe_single_connector_modes,
+	.fill_modes             = nv_rs_conn_fill_modes,
 	.destroy                = drm_connector_cleanup,
 	.reset                  = drm_atomic_helper_connector_reset,
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
@@ -5290,12 +5304,25 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 
 static void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *nv_dev);
 
-/* Cancel the connector poll worker and wait for any running pass, so no
- * output_poll_execute() -> .detect() runs once teardown has started. */
+/* Reversible poll pause for suspend/resume: cancels the worker while leaving
+ * mode_config.poll_enabled set so resume can re-enable polling. */
 static void nv_rs_drm_stop_polling(struct drm_device *dev)
 {
 	if (dev && dev->mode_config.poll_enabled)
 		drm_kms_helper_poll_disable(dev);
+}
+
+/* Permanent poll teardown for GPU removal / module exit: callers set
+ * nv_dev->removing = true first; synchronizing on mode_config.mutex drains any
+ * in-progress .fill_modes probe before drm_kms_helper_poll_fini() clears
+ * poll_enabled and cancels output_poll_work so polling cannot be restarted. */
+static void nv_rs_drm_fini_polling(struct drm_device *dev)
+{
+	if (!dev || !dev->mode_config.poll_enabled)
+		return;
+	mutex_lock(&dev->mode_config.mutex);
+	mutex_unlock(&dev->mode_config.mutex);
+	drm_kms_helper_poll_fini(dev);
 }
 
 static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
@@ -5311,7 +5338,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 			found->suspend_state = NULL;
 		}
 		mutex_unlock(&found->suspend_lock);
-		nv_rs_drm_stop_polling(dev);
+		nv_rs_drm_fini_polling(dev);
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
@@ -5527,7 +5554,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		}
 		mutex_unlock(&nv_dev->suspend_lock);
 		cancel_delayed_work_sync(&nv_dev->evo_resume_work);
-		nv_rs_drm_stop_polling(nv_dev->dev);
+		nv_rs_drm_fini_polling(nv_dev->dev);
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
@@ -5851,7 +5878,8 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 		nv_rs_drm_try_restore_suspend_state(nv_dev);
 		if (modeset && devs[idx] && !READ_ONCE(nv_dev->removing) &&
 		    !READ_ONCE(nv_rs_drm_exiting) && !drm_dev_is_unplugged(devs[idx])) {
-			drm_kms_helper_poll_enable(devs[idx]);
+			if (devs[idx]->mode_config.poll_enabled)
+				drm_kms_helper_poll_enable(devs[idx]);
 			drm_kms_helper_hotplug_event(devs[idx]);
 		}
 		if (devs[idx])
@@ -5987,6 +6015,7 @@ static void __exit nv_rs_drm_exit(void)
 
 		mutex_lock(&nv_rs_drm_list_lock);
 		list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
+			WRITE_ONCE(nv_dev->removing, true);
 			if (nv_dev->dev && n < ARRAY_SIZE(devs)) {
 				drm_dev_get(nv_dev->dev);
 				devs[n++] = nv_dev->dev;
@@ -5994,7 +6023,7 @@ static void __exit nv_rs_drm_exit(void)
 		}
 		mutex_unlock(&nv_rs_drm_list_lock);
 		for (i = 0; i < n; i++) {
-			nv_rs_drm_stop_polling(devs[i]);
+			nv_rs_drm_fini_polling(devs[i]);
 			drm_atomic_helper_shutdown(devs[i]);
 			drm_dev_put(devs[i]);
 		}

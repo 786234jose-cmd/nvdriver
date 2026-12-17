@@ -177,6 +177,7 @@ struct drm_driver {
     void (*release)(struct drm_device *dev);
 };
 struct drm_mode_config {
+    struct mutex mutex;
     bool poll_enabled;
 };
 struct drm_device {
@@ -331,12 +332,11 @@ static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *d, nv_rs_drm_atomic_s
 static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
 }
-static void drm_kms_helper_poll_disable(struct drm_device *d) {
-    assert(g_event_count < 64);
-    g_events[g_event_count++] = (struct ev){ .kind = EV_POLL_DISABLE, .dev = d };
-}
 static void drm_kms_helper_poll_fini(struct drm_device *d) {
     assert(d->dev_private != NULL);
+    if (!d->mode_config.poll_enabled)
+        return;
+    d->mode_config.poll_enabled = false;
     assert(g_event_count < 64);
     g_events[g_event_count++] = (struct ev){ .kind = EV_POLL_FINI, .dev = d };
 }
@@ -469,16 +469,15 @@ static void test_polling_stops_before_unplug_and_poll_fini_precedes_dev_private_
     live->mode_config_inited = true;
     live->dev->mode_config.poll_enabled = true;
 
-    /* GPU remove must disable polling BEFORE unplugging, and release must run
-     * drm_kms_helper_poll_fini() while dev_private is still non-NULL. */
+    /* GPU remove must finalize polling BEFORE unplugging (clearing poll_enabled so
+     * concurrent probes cannot restart it), while dev_private is still non-NULL. */
     reset_events();
     nv_rs_drm_cb_gpu_remove(GPU_ID);
-    assert(g_event_count == 3);
-    assert(g_events[0].kind == EV_POLL_DISABLE);
+    assert(g_event_count == 2);
+    assert(g_events[0].kind == EV_POLL_FINI);
     assert(g_events[1].kind == EV_UNPLUG);
-    assert(g_events[2].kind == EV_POLL_FINI);
 
-    /* Destroy path (module exit) must also disable polling BEFORE unplugging. */
+    /* Destroy path (module exit) must also finalize polling BEFORE unplugging. */
     reset_events();
     assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
     live = find_device(GPU_ID);
@@ -488,10 +487,9 @@ static void test_polling_stops_before_unplug_and_poll_fini_precedes_dev_private_
     list_del_init(&live->link);
     reset_events();
     nv_rs_drm_destroy_device(live);
-    assert(g_event_count == 3);
-    assert(g_events[0].kind == EV_POLL_DISABLE);
+    assert(g_event_count == 2);
+    assert(g_events[0].kind == EV_POLL_FINI);
     assert(g_events[1].kind == EV_UNPLUG);
-    assert(g_events[2].kind == EV_POLL_FINI);
 }
 
 int main(void) {
@@ -517,7 +515,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
                 extract_function(source, "static void nv_rs_drm_master_set("),
                 extract_function(source, "static void nv_rs_drm_master_drop("),
                 extract_function(source, "static void nv_rs_drm_release("),
-                extract_function(source, "static void nv_rs_drm_stop_polling("),
+                extract_function(source, "static void nv_rs_drm_fini_polling("),
                 extract_function(source, "static void nv_rs_drm_unplug_locked("),
                 "static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);\n",
                 extract_function(source, "static int nv_rs_drm_register_gpu("),
@@ -567,6 +565,8 @@ class TestDrmMasterLifecycle(unittest.TestCase):
             [
                 extract_function(source, "static int nv_rs_conn_get_modes("),
                 extract_function(source, "static enum drm_connector_status nv_rs_conn_detect("),
+                extract_function(source, "static enum drm_mode_status nv_rs_conn_mode_valid("),
+                extract_function(source, "static int nv_rs_conn_fill_modes("),
             ]
         )
         detect_harness = r"""
@@ -599,6 +599,15 @@ enum drm_connector_status {
     connector_status_disconnected = 2,
     connector_status_unknown = 3,
 };
+enum drm_mode_status {
+    MODE_OK = 0,
+    MODE_CLOCK_HIGH = 1,
+    MODE_CLOCK_LOW = 2,
+    MODE_BAD = 3,
+};
+struct drm_display_mode { int clock; };
+typedef const struct drm_display_mode nv_rs_drm_mode_valid_t;
+struct nv_rs_kms_mode_timings { int dummy; };
 struct edid { u8 raw[128]; };
 struct drm_device { void *dev_private; bool unplugged; };
 struct drm_connector { struct drm_device *dev; };
@@ -608,6 +617,10 @@ static inline int drm_add_edid_modes(struct drm_connector *c, struct edid *e) { 
 static inline bool drm_detect_monitor_audio(const struct edid *e) { (void)e; return false; }
 static inline int drm_add_modes_noedid(struct drm_connector *c, int w, int h) { (void)c; (void)w; (void)h; return 1; }
 static inline void drm_set_preferred_mode(struct drm_connector *c, int w, int h) { (void)c; (void)w; (void)h; }
+static int g_probe_single_calls = 0;
+static inline int drm_helper_probe_single_connector_modes(struct drm_connector *c, uint32_t x, uint32_t y) {
+    (void)c; (void)x; (void)y; g_probe_single_calls++; return 1;
+}
 
 struct nv_rs_kms_gpu_caps { u32 disp_class; };
 struct nv_rs_kms_connector_info { u32 dpy_id; u32 sor_index; u32 type; u8 connected; };
@@ -640,15 +653,26 @@ static int stub_query_connectors(void *k, struct nv_rs_kms_connector_info *c, u3
 static int stub_get_edid(void *k, u32 dpy, u8 *b, u32 m, u32 *l) {
     (void)k; (void)dpy; (void)b; (void)m; (void)l; g_kms_calls++; return -1;
 }
+static int stub_validate_mode(void *k, u32 dpy, u32 type, u32 sor, const struct nv_rs_kms_mode_timings *tm, u32 f) {
+    (void)k; (void)dpy; (void)type; (void)sor; (void)tm; (void)f; g_kms_calls++; return 0;
+}
+static inline bool nv_rs_drm_pclk_exceeds_31bit_limit(struct nv_rs_drm_device *d, int clk) {
+    (void)d; (void)clk; return false;
+}
+static inline void nv_rs_drm_mode_to_kms_timings(nv_rs_drm_mode_valid_t *m, struct nv_rs_kms_mode_timings *tm) {
+    (void)m; memset(tm, 0, sizeof(*tm));
+}
 struct nv_kms_ops {
     int (*query_connectors)(void *, struct nv_rs_kms_connector_info *, u32, u32 *);
     int (*query_connectors_poll)(void *, struct nv_rs_kms_connector_info *, u32, u32 *);
     int (*get_edid)(void *, u32, u8 *, u32, u32 *);
+    int (*validate_mode)(void *, u32, u32, u32, const struct nv_rs_kms_mode_timings *, u32);
 };
 static struct nv_kms_ops nv_kms = {
     .query_connectors = stub_query_connectors,
     .query_connectors_poll = stub_query_connectors,
     .get_edid = stub_get_edid,
+    .validate_mode = stub_validate_mode,
 };
 """
         detect_main = r"""
@@ -666,6 +690,8 @@ int main(void) {
     conn.base.dev = &dev;
     conn.info.dpy_id = 1;
 
+    struct drm_display_mode mode = { .clock = 154000 };
+
     /* 1. Released device (dev_private == NULL): must not dereference NULL. */
     dev.dev_private = NULL;
     dev.unplugged = false;
@@ -678,23 +704,36 @@ int main(void) {
     conn.info.connected = 2;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_unknown);
     assert(nv_rs_conn_get_modes(&conn.base) == 0);
-    assert(g_kms_calls == 0);
+    assert(nv_rs_conn_fill_modes(&conn.base, 4096, 4096) == 0);
+    assert(nv_rs_conn_mode_valid(&conn.base, &mode) == MODE_BAD);
+    assert(g_kms_calls == 0 && g_probe_single_calls == 0);
 
-    /* 2. Unplugged device: returns cached state without touching KMS. */
+    /* 2. Unplugged device: returns cached state without touching KMS or helper probe. */
     dev.dev_private = &nv_dev;
     dev.unplugged = true;
     conn.info.connected = 1;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
     assert(nv_rs_conn_get_modes(&conn.base) == 0);
-    assert(g_kms_calls == 0);
+    assert(nv_rs_conn_fill_modes(&conn.base, 4096, 4096) == 0);
+    assert(nv_rs_conn_mode_valid(&conn.base, &mode) == MODE_BAD);
+    assert(g_kms_calls == 0 && g_probe_single_calls == 0);
 
-    /* 3. Removing device: returns cached state without touching KMS. */
+    /* 3. Removing device: returns cached state without touching KMS or helper probe. */
     dev.unplugged = false;
     nv_dev.removing = true;
     conn.info.connected = 0;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
     assert(nv_rs_conn_get_modes(&conn.base) == 0);
-    assert(g_kms_calls == 0);
+    assert(nv_rs_conn_fill_modes(&conn.base, 4096, 4096) == 0);
+    assert(nv_rs_conn_mode_valid(&conn.base, &mode) == MODE_BAD);
+    assert(g_kms_calls == 0 && g_probe_single_calls == 0);
+
+    /* 4. Live device: fill_modes delegates to drm_helper_probe_single_connector_modes. */
+    nv_dev.removing = false;
+    assert(nv_rs_conn_fill_modes(&conn.base, 4096, 4096) == 1);
+    assert(g_probe_single_calls == 1);
+    assert(nv_rs_conn_mode_valid(&conn.base, &mode) == MODE_OK);
+    assert(g_kms_calls == 1);
 
     return 0;
 }

@@ -4652,6 +4652,9 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 	u32 edid_len = 0;
 	int count = 0;
 
+	if (!nv_dev || drm_dev_is_unplugged(connector->dev) || READ_ONCE(nv_dev->removing))
+		return 0;
+
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
 	if (edid_buf && nv_dev->kms_dev &&
 	    nv_kms.get_edid(nv_dev->kms_dev, nv_conn->info.dpy_id,
@@ -4706,7 +4709,11 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
-	bool is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
+	bool is_evo;
+
+	if (!nv_dev || drm_dev_is_unplugged(connector->dev) || READ_ONCE(nv_dev->removing))
+		goto cached_status;
+	is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
 
 	if ((force || is_evo) && nv_dev->kms_dev) {
 		struct nv_rs_kms_connector_info *conns;
@@ -4784,6 +4791,7 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 			kfree(conns);
 		}
 	}
+cached_status:
 	if (nv_conn->info.connected == 1 || nv_conn->info.connected == 3)
 		return connector_status_connected;
 	if (nv_conn->info.connected == 2)
@@ -5282,6 +5290,14 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 
 static void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *nv_dev);
 
+/* Cancel the connector poll worker and wait for any running pass, so no
+ * output_poll_execute() -> .detect() runs once teardown has started. */
+static void nv_rs_drm_stop_polling(struct drm_device *dev)
+{
+	if (dev && dev->mode_config.poll_enabled)
+		drm_kms_helper_poll_disable(dev);
+}
+
 static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 				    struct drm_device *dev)
 {
@@ -5295,6 +5311,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 			found->suspend_state = NULL;
 		}
 		mutex_unlock(&found->suspend_lock);
+		nv_rs_drm_stop_polling(dev);
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
@@ -5510,6 +5527,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		}
 		mutex_unlock(&nv_dev->suspend_lock);
 		cancel_delayed_work_sync(&nv_dev->evo_resume_work);
+		nv_rs_drm_stop_polling(nv_dev->dev);
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
@@ -5769,7 +5787,7 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 		WRITE_ONCE(nv_dev->suspended, true);
 		cancel_delayed_work_sync(&nv_dev->evo_resume_work);
 		if (modeset && devs[idx])
-			drm_kms_helper_poll_disable(devs[idx]);
+			nv_rs_drm_stop_polling(devs[idx]);
 		if (modeset && is_evo && devs[idx] && nv_dev->mode_config_inited) {
 			bool need_snap;
 
@@ -5831,7 +5849,8 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 		mutex_unlock(&nv_dev->evo_poll_lock);
 		WRITE_ONCE(nv_dev->suspended, false);
 		nv_rs_drm_try_restore_suspend_state(nv_dev);
-		if (modeset && devs[idx]) {
+		if (modeset && devs[idx] && !READ_ONCE(nv_dev->removing) &&
+		    !READ_ONCE(nv_rs_drm_exiting) && !drm_dev_is_unplugged(devs[idx])) {
 			drm_kms_helper_poll_enable(devs[idx]);
 			drm_kms_helper_hotplug_event(devs[idx]);
 		}
@@ -5847,7 +5866,8 @@ static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 	(void)dpy_mask;
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
+		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev &&
+		    !READ_ONCE(nv_dev->removing))
 			drm_kms_helper_hotplug_event(nv_dev->dev);
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
@@ -5974,6 +5994,7 @@ static void __exit nv_rs_drm_exit(void)
 		}
 		mutex_unlock(&nv_rs_drm_list_lock);
 		for (i = 0; i < n; i++) {
+			nv_rs_drm_stop_polling(devs[i]);
 			drm_atomic_helper_shutdown(devs[i]);
 			drm_dev_put(devs[i]);
 		}

@@ -176,9 +176,13 @@ struct drm_driver {
     const char *name;
     void (*release)(struct drm_device *dev);
 };
+struct drm_mode_config {
+    bool poll_enabled;
+};
 struct drm_device {
     void *dev_private;
     const struct drm_driver *driver;
+    struct drm_mode_config mode_config;
     int refcount;
     bool unplugged;
 };
@@ -230,8 +234,8 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
 }
 static inline u64 nv_rs_drm_issuer_id(struct drm_file *fp) { (void)fp; return 0; }
 
-/* Event log to verify exact ordering of set_drm_master and unplug calls. */
-enum ev_kind { EV_SET_MASTER = 1, EV_UNPLUG = 2 };
+/* Event log to verify exact ordering of set_drm_master, poll stop/fini, and unplug calls. */
+enum ev_kind { EV_SET_MASTER = 1, EV_UNPLUG = 2, EV_POLL_DISABLE = 3, EV_POLL_FINI = 4 };
 struct ev {
     enum ev_kind kind;
     u32 gpu_id;
@@ -327,7 +331,15 @@ static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *d, nv_rs_drm_atomic_s
 static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
 }
-static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }
+static void drm_kms_helper_poll_disable(struct drm_device *d) {
+    assert(g_event_count < 64);
+    g_events[g_event_count++] = (struct ev){ .kind = EV_POLL_DISABLE, .dev = d };
+}
+static void drm_kms_helper_poll_fini(struct drm_device *d) {
+    assert(d->dev_private != NULL);
+    assert(g_event_count < 64);
+    g_events[g_event_count++] = (struct ev){ .kind = EV_POLL_FINI, .dev = d };
+}
 static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; return 0; }
 static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }
@@ -446,9 +458,46 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
     nv_rs_drm_cb_gpu_remove(GPU_ID);
 }
 
+static void test_polling_stops_before_unplug_and_poll_fini_precedes_dev_private_clear(void) {
+    const u32 GPU_ID = 0x10de0003;
+
+    reset_events();
+    g_next_open_is_live = true;
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+    struct nv_rs_drm_device *live = find_device(GPU_ID);
+    assert(live != NULL && live->dev != NULL);
+    live->mode_config_inited = true;
+    live->dev->mode_config.poll_enabled = true;
+
+    /* GPU remove must disable polling BEFORE unplugging, and release must run
+     * drm_kms_helper_poll_fini() while dev_private is still non-NULL. */
+    reset_events();
+    nv_rs_drm_cb_gpu_remove(GPU_ID);
+    assert(g_event_count == 3);
+    assert(g_events[0].kind == EV_POLL_DISABLE);
+    assert(g_events[1].kind == EV_UNPLUG);
+    assert(g_events[2].kind == EV_POLL_FINI);
+
+    /* Destroy path (module exit) must also disable polling BEFORE unplugging. */
+    reset_events();
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+    live = find_device(GPU_ID);
+    assert(live != NULL && live->dev != NULL);
+    live->mode_config_inited = true;
+    live->dev->mode_config.poll_enabled = true;
+    list_del_init(&live->link);
+    reset_events();
+    nv_rs_drm_destroy_device(live);
+    assert(g_event_count == 3);
+    assert(g_events[0].kind == EV_POLL_DISABLE);
+    assert(g_events[1].kind == EV_UNPLUG);
+    assert(g_events[2].kind == EV_POLL_FINI);
+}
+
 int main(void) {
     test_placeholder_replacement_clears_master();
     test_removing_blocks_commit_master_and_master_drop_clears();
+    test_polling_stops_before_unplug_and_poll_fini_precedes_dev_private_clear();
     return 0;
 }
 """
@@ -468,6 +517,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
                 extract_function(source, "static void nv_rs_drm_master_set("),
                 extract_function(source, "static void nv_rs_drm_master_drop("),
                 extract_function(source, "static void nv_rs_drm_release("),
+                extract_function(source, "static void nv_rs_drm_stop_polling("),
                 extract_function(source, "static void nv_rs_drm_unplug_locked("),
                 "static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);\n",
                 extract_function(source, "static int nv_rs_drm_register_gpu("),
@@ -510,6 +560,168 @@ class TestDrmMasterLifecycle(unittest.TestCase):
         body = m.group(1)
         self.assertRegex(body, r"\.master_set\s*=\s*nv_rs_drm_master_set\s*,")
         self.assertRegex(body, r"\.master_drop\s*=\s*nv_rs_drm_master_drop\s*,")
+
+    def test_compiled_conn_detect_and_get_modes_teardown_guards(self) -> None:
+        source = DRM_SOURCE.read_text(encoding="utf-8")
+        funcs = "\n".join(
+            [
+                extract_function(source, "static int nv_rs_conn_get_modes("),
+                extract_function(source, "static enum drm_connector_status nv_rs_conn_detect("),
+            ]
+        )
+        detect_harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+struct mutex { int dummy; };
+#define GFP_KERNEL 0
+#define READ_ONCE(x) (x)
+#define NV_RS_KMS_MAX_CONNECTORS 8U
+#define NV_RS_KMS_EDID_MAX_BYTES 512U
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+static unsigned long jiffies = 1000;
+static inline unsigned long msecs_to_jiffies(unsigned int m) { return m; }
+static inline bool time_before(unsigned long a, unsigned long b) { return (long)(a - b) < 0; }
+static inline void mutex_lock(struct mutex *m) { (void)m; }
+static inline void mutex_unlock(struct mutex *m) { (void)m; }
+static inline void *kcalloc(size_t n, size_t sz, int f) { (void)f; return calloc(n, sz); }
+static inline void *kzalloc(size_t sz, int f) { (void)f; return calloc(1, sz); }
+static inline void kfree(void *p) { free(p); }
+
+enum drm_connector_status {
+    connector_status_connected = 1,
+    connector_status_disconnected = 2,
+    connector_status_unknown = 3,
+};
+struct edid { u8 raw[128]; };
+struct drm_device { void *dev_private; bool unplugged; };
+struct drm_connector { struct drm_device *dev; };
+static inline bool drm_dev_is_unplugged(struct drm_device *d) { return d && d->unplugged; }
+static inline void drm_connector_update_edid_property(struct drm_connector *c, const struct edid *e) { (void)c; (void)e; }
+static inline int drm_add_edid_modes(struct drm_connector *c, struct edid *e) { (void)c; (void)e; return 1; }
+static inline bool drm_detect_monitor_audio(const struct edid *e) { (void)e; return false; }
+static inline int drm_add_modes_noedid(struct drm_connector *c, int w, int h) { (void)c; (void)w; (void)h; return 1; }
+static inline void drm_set_preferred_mode(struct drm_connector *c, int w, int h) { (void)c; (void)w; (void)h; }
+
+struct nv_rs_kms_gpu_caps { u32 disp_class; };
+struct nv_rs_kms_connector_info { u32 dpy_id; u32 sor_index; u32 type; u8 connected; };
+struct nv_rs_drm_connector {
+    struct drm_connector base;
+    struct nv_rs_kms_connector_info info;
+    bool edid_has_audio;
+};
+struct nv_rs_drm_device {
+    void *kms_dev;
+    struct nv_rs_kms_gpu_caps caps;
+    bool removing;
+    struct mutex evo_poll_lock;
+    bool evo_poll_valid;
+    unsigned long evo_poll_jiffies;
+    u32 evo_poll_count;
+    struct nv_rs_kms_connector_info evo_poll_conns[NV_RS_KMS_MAX_CONNECTORS];
+};
+static inline struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *c) {
+    return container_of(c, struct nv_rs_drm_connector, base);
+}
+static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
+    return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;
+}
+
+static int g_kms_calls = 0;
+static int stub_query_connectors(void *k, struct nv_rs_kms_connector_info *c, u32 m, u32 *out) {
+    (void)k; (void)c; (void)m; (void)out; g_kms_calls++; return 0;
+}
+static int stub_get_edid(void *k, u32 dpy, u8 *b, u32 m, u32 *l) {
+    (void)k; (void)dpy; (void)b; (void)m; (void)l; g_kms_calls++; return -1;
+}
+struct nv_kms_ops {
+    int (*query_connectors)(void *, struct nv_rs_kms_connector_info *, u32, u32 *);
+    int (*query_connectors_poll)(void *, struct nv_rs_kms_connector_info *, u32, u32 *);
+    int (*get_edid)(void *, u32, u8 *, u32, u32 *);
+};
+static struct nv_kms_ops nv_kms = {
+    .query_connectors = stub_query_connectors,
+    .query_connectors_poll = stub_query_connectors,
+    .get_edid = stub_get_edid,
+};
+"""
+        detect_main = r"""
+int main(void) {
+    struct nv_rs_drm_device nv_dev;
+    struct drm_device dev;
+    struct nv_rs_drm_connector conn;
+    int dummy_kms = 1;
+
+    memset(&nv_dev, 0, sizeof(nv_dev));
+    memset(&dev, 0, sizeof(dev));
+    memset(&conn, 0, sizeof(conn));
+    nv_dev.kms_dev = &dummy_kms;
+    nv_dev.caps.disp_class = 0x9570U;
+    conn.base.dev = &dev;
+    conn.info.dpy_id = 1;
+
+    /* 1. Released device (dev_private == NULL): must not dereference NULL. */
+    dev.dev_private = NULL;
+    dev.unplugged = false;
+    conn.info.connected = 1;
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected);
+    conn.info.connected = 3;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
+    conn.info.connected = 0;
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_disconnected);
+    conn.info.connected = 2;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_unknown);
+    assert(nv_rs_conn_get_modes(&conn.base) == 0);
+    assert(g_kms_calls == 0);
+
+    /* 2. Unplugged device: returns cached state without touching KMS. */
+    dev.dev_private = &nv_dev;
+    dev.unplugged = true;
+    conn.info.connected = 1;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
+    assert(nv_rs_conn_get_modes(&conn.base) == 0);
+    assert(g_kms_calls == 0);
+
+    /* 3. Removing device: returns cached state without touching KMS. */
+    dev.unplugged = false;
+    nv_dev.removing = true;
+    conn.info.connected = 0;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+    assert(nv_rs_conn_get_modes(&conn.base) == 0);
+    assert(g_kms_calls == 0);
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_path = Path(tmpdir) / "test_conn_detect_teardown.c"
+            bin_path = Path(tmpdir) / "test_conn_detect_teardown"
+            src_path.write_text(
+                detect_harness + "\n" + funcs + "\n" + detect_main,
+                encoding="utf-8",
+            )
+            compile_res = subprocess.run(
+                [*cc_cmd(), "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(bin_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                compile_res.returncode,
+                0,
+                f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
+            )
+            run_res = subprocess.run([str(bin_path)], capture_output=True, text=True)
+            self.assertEqual(
+                run_res.returncode,
+                0,
+                f"test binary failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}",
+            )
 
 
 if __name__ == "__main__":

@@ -421,6 +421,23 @@ impl PreGspDisplayTopology {
                                             if id_matches {
                                                 fast_outcome = PortProbe::FastConnected;
                                             } else {
+                                                // Confirmed monitor identity change: invalidate
+                                                // cached EDID immediately so a failed follow-up
+                                                // full read cannot keep serving the previous
+                                                // monitor's EDID via GET_EDID_V2.
+                                                let mut clear_idx = 0usize;
+                                                while clear_idx < self.board.outputs.output_count()
+                                                    && clear_idx < 32
+                                                {
+                                                    if self
+                                                        .board
+                                                        .pmgr_i2c_port_for_output(clear_idx)
+                                                        == Some(port as u8)
+                                                    {
+                                                        self.edids[clear_idx].len = 0;
+                                                    }
+                                                    clear_idx += 1;
+                                                }
                                                 need_full_read = true;
                                             }
                                         }

@@ -13554,11 +13554,15 @@ static void kms_revoke_dyn_bar1(u32 gpu_id)
 	kms_revoke_bar1(gpu_id, false);
 }
 
-static bool kms_evo_free_session_objects(struct nv_rs_kms_device *dev)
+static bool kms_evo_free_session_objects(struct nv_rs_kms_device *dev,
+					 bool *out_parents_freed)
 {
 	u32 h, st;
 	bool channels_quiesced = true;
+	bool parents_freed = true;
 
+	if (out_parents_freed)
+		*out_parents_freed = true;
 	if (!dev || !dev->h_client)
 		return true;
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
@@ -13576,11 +13580,23 @@ static bool kms_evo_free_session_objects(struct nv_rs_kms_device *dev)
 	st = kms_rm_free_status(dev->h_client, NV_KMS_H_NVDISPLAY, NV_KMS_H_CORE_CH);
 	if (st != 0U && st != 0x57U)
 		channels_quiesced = false;
-	(void)kms_rm_free_status(dev->h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER);
-	(void)kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY);
-	(void)kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON);
-	(void)kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_CORE_PB_CTX);
-	(void)kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_SYNC_PB_CTX);
+	st = kms_rm_free_status(dev->h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER);
+	if (st != 0U && st != 0x57U)
+		parents_freed = false;
+	st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY);
+	if (st != 0U && st != 0x57U)
+		parents_freed = false;
+	st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON);
+	if (st != 0U && st != 0x57U)
+		parents_freed = false;
+	st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_CORE_PB_CTX);
+	if (st != 0U && st != 0x57U)
+		parents_freed = false;
+	st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_SYNC_PB_CTX);
+	if (st != 0U && st != 0x57U)
+		parents_freed = false;
+	if (out_parents_freed)
+		*out_parents_freed = parents_freed;
 	return channels_quiesced;
 }
 
@@ -13631,7 +13647,7 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 		mutex_unlock(&nv_rs_kms_lock);
 
 		if (do_teardown) {
-			channels_quiesced = kms_evo_free_session_objects(dev);
+			channels_quiesced = kms_evo_free_session_objects(dev, NULL);
 			mutex_lock(&nv_rs_kms_lock);
 			for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
 				dev->win_ready[h] = false;
@@ -13680,6 +13696,7 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 	struct nvdisp_pio_ch_alloc_params cur_p;
 	bool rebuilt = false;
 	bool channels_quiesced;
+	bool parents_freed = false;
 
 	if (!dev || !kms_is_evo(dev) || dev->h_client == 0U)
 		return 0;
@@ -13696,7 +13713,7 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 		mutex_unlock(&dev->commit_lock);
 		return 0;
 	}
-	channels_quiesced = kms_evo_free_session_objects(dev);
+	channels_quiesced = kms_evo_free_session_objects(dev, &parents_freed);
 	if (!channels_quiesced) {
 		pr_warn("nvidia_rs_modeset: EVO channel quiesce unconfirmed on resume for gpu 0x%x; leaving Core ring untouched\n",
 			dev->gpu_id);
@@ -13720,6 +13737,14 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 	}
 	dev->detach_clear_gen++;
 	mutex_unlock(&nv_rs_kms_lock);
+	if (!parents_freed) {
+		pr_warn("nvidia_rs_modeset: EVO parent object teardown incomplete on resume for gpu 0x%x; deferring rebuild for retry\n",
+			dev->gpu_id);
+		mutex_unlock(&dev->scanout_bind_lock);
+		mutex_unlock(&dev->commit_lock);
+		kms_retry_pending_free_mem(dev);
+		return -EIO;
+	}
 
 	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON, 0x0073U, NULL);
 	if (st == 0 && dev->caps.disp_class != 0U)

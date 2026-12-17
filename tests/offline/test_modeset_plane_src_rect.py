@@ -194,7 +194,7 @@ int main(void) {
     struct drm_device drm_dev = { 0 };
     struct drm_crtc crtc = { 0 };
     struct drm_crtc_state cs = { 0 };
-    struct nv_rs_drm_fb fb = { .base = { 3840, 1080 }, .has_unscannable_import = false };
+    struct nv_rs_drm_fb fb = { .base = { .width = 3840, .height = 1080 }, .has_unscannable_import = false };
     struct drm_plane primary = { .dev = &drm_dev, .type = DRM_PLANE_TYPE_PRIMARY };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,

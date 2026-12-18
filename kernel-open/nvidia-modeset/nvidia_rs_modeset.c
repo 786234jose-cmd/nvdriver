@@ -3720,12 +3720,13 @@ static bool kms_bind_fb_ctxdma(struct nv_rs_kms_device *dev,
 					   entry->mem.size - 1) != 0) {
 		/* EVO may keep a ContextDMA slot reserved if descriptor write and rollback
 		 * both failed; confirm cleanup before letting callers retire the handle. */
-		if (ctx_freed_out)
-			*ctx_freed_out = kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
-		else
-			(void)kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
-		if (is_evo)
+		if (is_evo) {
+			if (ctx_freed_out)
+				*ctx_freed_out = kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+			else
+				(void)kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
 			mutex_unlock(&dev->scanout_bind_lock);
+		}
 		return false;
 	}
 	if (dev->hw_channels_ready) {
@@ -4126,9 +4127,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					bool mem_freed = reg_mem_freed;
 
 					if (entry->mem.rm_mem_handle && mem_freed)
-						mem_freed = kms_rm_free_confirmed(
-							dev->h_client, NV_KMS_H_DEVICE,
-							entry->mem.rm_mem_handle);
+						mem_freed = (ctx_freed &&
+							     kms_rm_free_confirmed(
+								     dev->h_client, NV_KMS_H_DEVICE,
+								     entry->mem.rm_mem_handle));
 					if (ctx_freed && mem_freed) {
 						ida_free(&dev->fb_slot_ida, slot);
 						entry->fb_slot = 0;

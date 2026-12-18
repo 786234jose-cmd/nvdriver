@@ -68,13 +68,19 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
 
         funcs = "\n".join(
             [
+                extract_function(source, "static inline bool kms_is_evo("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_rm_free("),
-                extract_function(source, "static void kms_init_mem_entry_sync("),
+                extract_function(source, "static bool kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static bool kms_dev_has_pending_detach("),
+                extract_function(source, "static bool kms_free_memory_entry_try("),
+                "static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev);",
                 extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static void kms_retry_pending_free_mem("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
+                extract_function(source, "static void kms_evo_reconcile_suspended_entry_locked("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
                 extract_function(source, "static void kms_free_memory("),
             ]
@@ -112,6 +118,7 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
 #define READ_ONCE(x) (x)
+#define smp_store_release(p, v) do { *(p) = (v); } while (0)
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kfree free
@@ -130,6 +137,7 @@ typedef struct { int dummy; } spinlock_t;
 #define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
 
 struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
 static inline bool list_empty(const struct list_head *h) { return h->next == h; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
@@ -138,6 +146,40 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
+static inline void list_del_init(struct list_head *e) {
+    list_del(e); INIT_LIST_HEAD(e);
+}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next;
+        struct list_head *last = list->prev;
+        struct list_head *at = head->next;
+        first->prev = head; head->next = first;
+        last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }
+}
+static inline void list_splice_tail(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next;
+        struct list_head *last = list->prev;
+        struct list_head *at = head->prev;
+        first->prev = at; at->next = first;
+        last->next = head; head->prev = last;
+    }
+}
+static inline void list_splice_tail_init(struct list_head *list, struct list_head *head) {
+    list_splice_tail(list, head);
+    INIT_LIST_HEAD(list);
+}
+#define list_first_entry(ptr, type, member) container_of((ptr)->next, type, member)
+#define list_next_entry(pos, member) container_of((pos)->member.next, typeof(*(pos)), member)
+#define list_entry_is_head(pos, head, member) (&(pos)->member == (head))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for ((pos) = list_first_entry(head, typeof(*(pos)), member), \
+         (n) = list_next_entry(pos, member); \
+         !list_entry_is_head(pos, head, member); \
+         (pos) = (n), (n) = list_next_entry(n, member))
 
 struct ida { u32 used_mask; };
 static int live_ida_slots = 0;
@@ -164,6 +206,10 @@ static inline void ida_free(struct ida *ida, unsigned int id) {
 struct page { int dummy; };
 struct sg_table { int dummy; };
 struct device { int dummy; };
+struct nv_rs_retained_dma { int dummy; };
+static struct nv_rs_retained_dma mock_park_desc = { 0 };
+static struct nv_rs_retained_dma *nv_rs_modeset_mem_park_alloc(void) { return &mock_park_desc; }
+static void nv_rs_modeset_mem_park_free(struct nv_rs_retained_dma *r) { (void)r; }
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -187,19 +233,30 @@ struct nv_rs_kms_mem_entry {
     u32 unconfirmed_ctxdma_handle;
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
+    struct nv_rs_retained_dma *park_desc;
     bool exported;
+    bool evo_rebind_on_resume;
+    u64 evo_rebind_attempt_gen;
+    u64 evo_bind_gen;
 };
-struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 disp_class; u32 generic_page_kind; u32 window_channel_class; };
+struct nv_rs_kms_head_state { bool hw_detach_pending; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
     bool rm_open; bool rm_disp_ready; bool hw_channels_ready;
+    bool evo_needs_rebuild; bool has_physical_connectors;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head pending_free_mem_list;
+    u64 detach_clear_gen;
     u64 bar1_revoke_epoch;
+    u64 evo_suspend_gen;
     struct ida fb_slot_ida;
+    struct mutex scanout_bind_lock;
 };
 
 enum mock_ev {
@@ -427,6 +484,7 @@ int run_tests(void) {
     memset(&dev, 0, sizeof(dev));
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
+    INIT_LIST_HEAD(&dev.pending_free_mem_list);
     ida_init(&dev.fb_slot_ida);
     dev.gpu_id = 0x2900U;
     dev.h_client = 0xc1d00001U;
@@ -514,7 +572,15 @@ int run_tests(void) {
     if (find_ev(EV_RM_FREE_MEM) >= 0) return 24;
     if (live_bar1_cookies != 0 || live_rm_ctx != 1 || live_rm_mem != 1 || live_ida_slots != 1)
         return 25;
-    /* Reset mock counters after intentional retained-handle check. */
+    /* Reset mock counters and drain retained pending entry after intentional retained-handle check. */
+    {
+        struct nv_rs_kms_mem_entry *pe, *ptmp;
+        list_for_each_entry_safe(pe, ptmp, &dev.pending_free_mem_list, link) {
+            list_del_init(&pe->link);
+            kms_destroy_mem_entry_sync(pe);
+            kfree(pe);
+        }
+    }
     live_rm_ctx = 0;
     live_rm_mem = 0;
     ida_init(&dev.fb_slot_ida);

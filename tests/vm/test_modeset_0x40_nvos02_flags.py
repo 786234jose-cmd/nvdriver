@@ -56,9 +56,12 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
         self.assertIn("u32 alloc_flags = 0U;", alloc_fn)
 
         # Verify #1272 ordering in the !ctx_ok rollback path: bar1_unmap before RM_FREE.
+        rollback_start = alloc_fn.index(
+            "if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU)"
+        )
         rollback_block = alloc_fn[
-            alloc_fn.index("if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU)") : alloc_fn.index(
-                "mutex_lock(&nv_rs_kms_lock);"
+            rollback_start : alloc_fn.index(
+                "mutex_lock(&nv_rs_kms_lock);", rollback_start
             )
         ]
         self.assertLess(

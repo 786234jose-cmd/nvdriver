@@ -3971,8 +3971,18 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					 * CPU-mapped linear/dumb buffers land in BAR1 or sysmem.
 					 * Block-linear GPU surfaces do not require BAR1 CPU mmap and
 					 * scan out directly from full VRAM with their generic PTE kind. */
-					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
+					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem)) {
 						ida_free(&dev->fb_slot_ida, slot);
+					} else {
+						entry->fb_slot = slot;
+						entry->mem.is_vidmem = 1;
+						entry->mem.rm_mem_handle = h_mem;
+						mutex_lock(&nv_rs_kms_lock);
+						list_add_tail(&entry->link,
+							      &dev->pending_free_mem_list);
+						mutex_unlock(&nv_rs_kms_lock);
+						return NULL;
+					}
 				} else {
 					entry->fb_slot = slot;
 					entry->scanout_vram_valid = 1;

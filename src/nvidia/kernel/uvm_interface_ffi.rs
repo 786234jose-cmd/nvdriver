@@ -1626,13 +1626,22 @@ fn free_retired_access_bits_bufs(ab_bufs: &[MaybeUninit<(u32, u64, u32)>]) {
 }
 #[inline(never)]
 fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64) -> NvStatus {
+    let default_vas = iface.vas_hw_roots(va_space).map(|(gpu_id, default, _)| {
+        (gpu_id, iface.vas_hw_lifetime(va_space), default.phys)
+    });
     let st = match iface.vas_hw_recovery(va_space) {
         Some((gpu_id, old_pde3)) if gpu_id != 0 => unsafe {
             crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(gpu_id, va_space, old_pde3)
         },
         _ => NvStatus::OK,
     };
-    schedule_retirement_retry(st != NvStatus::OK);
+    let vas_freed = match default_vas {
+        Some((gpu_id, lifetime, default_pdb)) if gpu_id != 0 && default_pdb != 0 => unsafe {
+            crate::rmapi_node::uvm_hw_free_vas(gpu_id, lifetime, default_pdb)
+        },
+        _ => true,
+    };
+    schedule_retirement_retry(st != NvStatus::OK || !vas_freed);
     let destroy_st = iface.address_space_destroy(va_space);
     if st != NvStatus::OK { st } else { destroy_st }
 }

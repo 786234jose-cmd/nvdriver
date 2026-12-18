@@ -4326,6 +4326,25 @@ pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64, u64)> 
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_free_vas(gpu_id: u32, lifetime: u64, pdb: u64) -> bool {
+    if gpu_id == 0 || pdb == 0 {
+        return true;
+    }
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
+            Some(engine) => engine.uvm_free_vas(pdb),
+            None => true,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_free_vas(_gpu_id: u32, _lifetime: u64, _pdb: u64) -> bool {
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_map_range(
     gpu_id: u32,
     lifetime: u64,

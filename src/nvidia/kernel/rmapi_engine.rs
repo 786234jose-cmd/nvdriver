@@ -2320,6 +2320,9 @@ pub struct LiveEngine {
     /// before returning to `free_v1_128k` / `free_v1_8k`.
     pending_v1_reclaim_128k: KernelVec<(u64, u64)>,
     pending_v1_reclaim_8k: KernelVec<(u64, u64)>,
+    /// Destroyed Maxwell MMU v1 UVM default page directories (`uvm_create_vas`) waiting to
+    /// be released back to `free_v1_128k` once pending migrations/restores/publishes drain.
+    pending_v1_vas_frees: KernelVec<u64>,
     /// Per-table live-PTE witness cache `(pt_addr, witness_pte_addr)` for engine-owned
     /// Maxwell v1 page tables so small unmaps on populated tables verify non-emptiness in
     /// one checked 64-bit read instead of scanning the full 128 KiB / 8 KiB table.
@@ -2588,6 +2591,7 @@ impl LiveEngine {
             free_v1_8k: KernelVec::new(),
             pending_v1_reclaim_128k: KernelVec::new(),
             pending_v1_reclaim_8k: KernelVec::new(),
+            pending_v1_vas_frees: KernelVec::new(),
             v1_pt_live_hints: KernelVec::new(),
             pending_v1_pt_publishes: KernelVec::new(),
             uncertain_v1_detaches: KernelVec::new(),
@@ -2702,6 +2706,7 @@ impl LiveEngine {
         self.free_pt_8k.clear_and_free();
         self.free_v1_128k.clear_and_free();
         self.free_v1_8k.clear_and_free();
+        self.pending_v1_vas_frees.clear_and_free();
         if self.unresolved_pt_detaches.is_empty() {
             self.owned_pt_4k.clear_and_free();
         }
@@ -3577,6 +3582,11 @@ impl LiveEngine {
             return None;
         }
         if self.arch_mode.is_maxwell() {
+            // Reclaim any previously deferred destroyed UVM VA-space roots before drawing fresh
+            // VRAM from `vram_cursor`.
+            if self.free_v1_128k.is_empty() && !self.pending_v1_vas_frees.is_empty() {
+                let _ = self.drain_pending_v1_vas_frees();
+            }
             // Maxwell MMU v1 (64 KiB big pages): 2-level 40-bit VA, 14-bit PDE index = 16384 PDEs (128 KiB).
             let (pde, prev_cursor) = self.alloc_v1_128k_rollbackable()?;
             if self.pramin_zero_checked(pde, 0x2_0000).is_err()
@@ -3601,6 +3611,60 @@ impl LiveEngine {
         self.pramin_write64(pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2);
         self.flush_bus();
         Some((pde3, pde0))
+    }
+
+    /// Releases a Maxwell MMU v1 default page directory allocated by `uvm_create_vas` back to
+    /// `free_v1_128k` (along with any child page tables) once no unresolved migration, external
+    /// root record, PTE restore, publish, or uncertain detach still references it.
+    /// Returns `true` if freed (or not applicable); queues on `pending_v1_vas_frees` and
+    /// returns `false` when deferred for retry.
+    #[inline(never)]
+    pub fn uvm_free_vas(&mut self, pdb: u64) -> bool {
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() || pdb == 0 {
+            return true;
+        }
+        if pdb == self.rm_default_pdb {
+            return true;
+        }
+        if self.try_free_uvm_v1_vas(pdb) {
+            self.pending_v1_vas_frees.retain_unordered(|p| *p != pdb);
+            return true;
+        }
+        if !self.pending_v1_vas_frees.as_slice().contains(&pdb) {
+            let _ = self.pending_v1_vas_frees.push(pdb);
+        }
+        false
+    }
+
+    fn try_free_uvm_v1_vas(&mut self, pdb: u64) -> bool {
+        if self.pdb_has_unresolved_migration(pdb)
+            || self
+                .external_pd_roots
+                .as_slice()
+                .iter()
+                .any(|r| r.root.vidmem && r.root.phys == pdb)
+        {
+            return false;
+        }
+        self.free_vaspace_page_dir(0, pdb)
+    }
+
+    pub(crate) fn drain_pending_v1_vas_frees(&mut self) -> bool {
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+            return self.pending_v1_vas_frees.is_empty();
+        }
+        let mut i = 0usize;
+        while i < self.pending_v1_vas_frees.len() {
+            let pdb = self.pending_v1_vas_frees.as_slice()[i];
+            if self.try_free_uvm_v1_vas(pdb) {
+                let last = self.pending_v1_vas_frees.len() - 1;
+                self.pending_v1_vas_frees.as_mut_slice().swap(i, last);
+                let _ = self.pending_v1_vas_frees.pop();
+            } else {
+                i += 1;
+            }
+        }
+        self.pending_v1_vas_frees.is_empty()
     }
 
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
@@ -9247,6 +9311,11 @@ impl LiveEngine {
         }
         let st = if old == default {
             status::OK
+        } else if self.arch_mode.is_maxwell() && !channel_insts.is_empty() {
+            // Maxwell MMU v1 has no PDE3 slot-0 branch to share RM's GPFIFO mappings across
+            // roots; refuse switching back from an external root while channels are bound so
+            // PBDMA cannot fault fetching GPFIFO from the default root.
+            return status::NOT_SUPPORTED;
         } else {
             self.uvm_set_page_directory(va_space, old, default, None, recovery_pde3, channel_insts)
         };
@@ -9877,6 +9946,7 @@ impl LiveEngine {
         self.free_pt_8k.clear_and_free();
         self.free_v1_128k.clear_and_free();
         self.free_v1_8k.clear_and_free();
+        self.pending_v1_vas_frees.clear_and_free();
         self.owned_pt_4k.clear_and_free();
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
@@ -12786,6 +12856,7 @@ impl LiveEngine {
         self.free_pt_8k.clear_and_free();
         self.free_v1_128k.clear_and_free();
         self.free_v1_8k.clear_and_free();
+        self.pending_v1_vas_frees.clear_and_free();
         self.owned_pt_4k.clear_and_free();
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
@@ -16759,6 +16830,7 @@ impl LiveEnginePool {
         let mut pending = false;
         for engine in self.engines.iter_mut().filter(|engine| engine.active) {
             pending |= engine.retry_abandoned_page_directories() != status::OK;
+            pending |= !engine.drain_pending_v1_vas_frees();
         }
         pending
     }
@@ -29920,6 +29992,86 @@ mod tests {
             eng.inst_pdb_value_for_root(old),
             0x0000_0000_0020_0000
         );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_uvm_unset_page_directory_refuses_bound_channels_on_external_root() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+
+        let default = video_root(0x20_0000);
+        let ext = video_root(0x40_0000);
+        let inst = 0x10_0000u64;
+        let ext_pdb = inst_pdb_value_v1(ext, true);
+        mock.with(|m| m.write64(inst + 0x200, ext_pdb));
+
+        assert_eq!(
+            eng.uvm_set_registered_page_directory(1, default, ext, default, default.phys, &[]),
+            status::OK
+        );
+        assert_eq!(eng.external_pd_roots.len(), 1);
+
+        // Switching away from an external root while a channel is bound must be refused
+        // without rewriting the channel's instance PDB or dropping the external root record.
+        assert_eq!(
+            eng.uvm_unset_page_directory(1, ext, default, ext.phys, &[inst]),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(mock.with(|m| m.read64(inst + 0x200)), ext_pdb);
+        assert_eq!(eng.external_pd_roots.len(), 1);
+
+        // Once no channels are bound, unset succeeds and retires the external root record.
+        assert_eq!(
+            eng.uvm_unset_page_directory(1, ext, default, ext.phys, &[]),
+            status::OK
+        );
+        assert!(eng.external_pd_roots.is_empty());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_uvm_free_vas_recycles_root_and_defers_while_pte_restore_pending() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1040_0000;
+
+        let (pdb1, _) = eng.uvm_create_vas().expect("first Maxwell UVM VAS");
+        let cursor_after_first = eng.vram_cursor;
+
+        // With a failed PTE restore still targeting `pdb1`, free must defer instead of
+        // returning `pdb1` to `free_v1_128k`.
+        assert!(eng
+            .failed_pte_restores
+            .push(FailedPteRestore {
+                pdb: pdb1,
+                pde0: pdb1,
+                va: 0x1000,
+                pte_addr: 0,
+                state: PteRecoveryState::AwaitingInvalidation,
+            })
+            .is_some());
+        assert!(!eng.uvm_free_vas(pdb1));
+        assert!(!eng.free_v1_128k.as_slice().contains(&pdb1));
+        assert_eq!(eng.pending_v1_vas_frees.as_slice(), &[pdb1]);
+
+        // Once the pending PTE restore clears, draining frees `pdb1` back to `free_v1_128k`
+        // and the next `uvm_create_vas` reuses it without advancing `vram_cursor`.
+        eng.failed_pte_restores.clear_len();
+        assert!(eng.drain_pending_v1_vas_frees());
+        assert!(eng.pending_v1_vas_frees.is_empty());
+        assert!(eng.free_v1_128k.as_slice().contains(&pdb1));
+
+        let (pdb2, _) = eng.uvm_create_vas().expect("second Maxwell UVM VAS");
+        assert_eq!(pdb2, pdb1);
+        assert_eq!(eng.vram_cursor, cursor_after_first);
         eng.clear_and_free();
     }
 }

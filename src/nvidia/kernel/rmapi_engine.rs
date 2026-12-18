@@ -5314,6 +5314,9 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(page_count) else {
             return status::INVALID_ARGUMENT;
         };
+        // Reconcile any pending v1 PT publish debt BEFORE sizing and reserving
+        // rollback capacity so a failed reservation returns NO_MEMORY before any PTE write.
+        self.reconcile_pending_v1_pt_publishes(Some(pdb));
         let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
             return status::NO_MEMORY;
         };
@@ -5327,7 +5330,6 @@ impl LiveEngine {
             old_ptes.clear_and_free();
             return status::NO_MEMORY;
         }
-        self.reconcile_pending_v1_pt_publishes(Some(pdb));
         let aperture = if is_video {
             mmu_v1::PteAperture::VideoMemory
         } else {
@@ -5595,6 +5597,9 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(big_page_count) else {
             return status::INVALID_ARGUMENT;
         };
+        // Reconcile any pending v1 PT publish debt BEFORE sizing and reserving
+        // rollback capacity so a failed reservation returns NO_MEMORY before any PTE write.
+        self.reconcile_pending_v1_pt_publishes(Some(pdb));
         let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
             return status::NO_MEMORY;
         };
@@ -5608,7 +5613,6 @@ impl LiveEngine {
             old_ptes.clear_and_free();
             return status::NO_MEMORY;
         }
-        self.reconcile_pending_v1_pt_publishes(Some(pdb));
         let mut direct_links: KernelVec<(u64, u64, bool)> = KernelVec::new();
         let mut err_st = status::OK;
         for p in 0..big_page_count {
@@ -9423,19 +9427,32 @@ impl LiveEngine {
                     // Never silently clear an uncaptured Maxwell CTXSW_TIMEOUT (or a
                     // PRI-faulted PFIFO_INTR_SCHED_ERROR read) from the ordinary poll path.
                     ack_intr &= !0x0000_0100;
+                    pbdma_ok = false;
                 }
             }
         }
         if ack_intr != 0 && self.pci_write32_checked(0x2100, ack_intr).is_err() {
             pbdma_ok = false;
         }
-        let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 && fstat != u32::MAX {
-            self.wr32(0x10_0e60, 0x8000_0000);
+        match self.pci_read32_checked(0x10_0e60) {
+            Ok(fstat) if !is_pri_fault_word(fstat) => {
+                if fstat != 0 && self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+                    pbdma_ok = false;
+                }
+            }
+            _ => {
+                pbdma_ok = false;
+            }
         }
-        let fid = self.rd32(0x259c);
-        if fid != 0 && fid != u32::MAX {
-            self.wr32(0x259c, fid);
+        match self.pci_read32_checked(0x259c) {
+            Ok(fid) if !is_pri_fault_word(fid) => {
+                if fid != 0 && self.pci_write32_checked(0x259c, fid).is_err() {
+                    pbdma_ok = false;
+                }
+            }
+            _ => {
+                pbdma_ok = false;
+            }
         }
         if self.flush_bus_checked().is_err() {
             pbdma_ok = false;
@@ -9814,6 +9831,11 @@ impl LiveEngine {
                         self.first_err_offset = offset;
                     }
                 }
+            }
+            fn read32_diag(&mut self, offset: u32) -> u32 {
+                self.engine
+                    .pci_read32_checked(u64::from(offset))
+                    .unwrap_or(u32::MAX)
             }
             fn delay_us(&mut self, microseconds: u32) {
                 unsafe { nv_rs_os_busy_us(microseconds) };
@@ -17239,8 +17261,14 @@ impl LiveEnginePool {
             {
                 let _ = eng.resolve_pending_gr0_sched_restore();
             }
-            let ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
+            let mut ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
             eng.service_interrupts();
+            if ctxsw_ok && eng.active && !eng.pci.is_null() && eng.arch_mode.is_maxwell() {
+                // If a Maxwell CTXSW_TIMEOUT arrived after the initial check and was
+                // preserved by clear_pfifo_pbdma_intrs(), capture it now or propagate
+                // ctxsw_ok = false so the bounded non-IRQ retry schedules another poll.
+                ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
+            }
             let non_irq_poll_allowed = if ctxsw_ok {
                 eng.non_irq_retry_budget = 4;
                 false

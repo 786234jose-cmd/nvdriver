@@ -2990,12 +2990,16 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		goto out_put;
 	}
 
-	/* Handle an already-signaled input fence BEFORE reserving a waiter slot so:
-	 *  1) an already-failed producer delivers its error even if the 256-waiter
-	 *     queue is full, and
-	 *  2) an already-signaled producer whose GPU pre_wait_value is already met
-	 *     performs the immediate mapped update without charging a waiter slot. */
-	if (dma_fence_is_signaled(in_fence)) {
+	/* Handle an already-signaled input fence BEFORE reserving a waiter slot only
+	 * when no GPU auto-update waiter can be queued:
+	 *  1) non-GPU-backed contexts (which call nv_rs_kms_semsurf_advance directly), or
+	 *  2) an already-failed producer (status < 0), which only fails matching
+	 *     outbound fences and must succeed even if waiter queues are full.
+	 * Already-signaled successful producers on GPU-backed contexts go through
+	 * per-file admission and waiter reservation below so unmet pre_wait_value
+	 * transitions cannot bypass the per-file or KMS waiter caps. */
+	if (dma_fence_is_signaled(in_fence) &&
+	    (!ctx_gem->fence_ctx_gpu_backed || dma_fence_get_status(in_fence) < 0)) {
 		ret = nv_rs_semsurf_complete_signaled_sync(ctx_gem, ctx_gen, in_fence,
 							   p->pre_wait_value,
 							   p->post_wait_value, NULL);
@@ -3042,7 +3046,8 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 			}
 			if (!admitted) {
 				ret = -ENOSPC;
-				if (dma_fence_is_signaled(in_fence))
+				if (dma_fence_is_signaled(in_fence) &&
+				    dma_fence_get_status(in_fence) < 0)
 					ret = nv_rs_semsurf_complete_signaled_sync(
 						ctx_gem, ctx_gen, in_fence,
 						p->pre_wait_value, p->post_wait_value, NULL);
@@ -3063,7 +3068,8 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 				wcb->owner_fp = NULL;
 			}
 			ret = PTR_ERR(res);
-			if (dma_fence_is_signaled(in_fence))
+			if (dma_fence_is_signaled(in_fence) &&
+			    dma_fence_get_status(in_fence) < 0)
 				ret = nv_rs_semsurf_complete_signaled_sync(
 					ctx_gem, ctx_gen, in_fence,
 					p->pre_wait_value, p->post_wait_value, NULL);
@@ -3077,7 +3083,8 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		wcb->reserved_waiter = nv_kms.semsurf_alloc_auto_update_waiter();
 		if (!wcb->reserved_waiter) {
 			ret = -ENOMEM;
-			if (dma_fence_is_signaled(in_fence))
+			if (dma_fence_is_signaled(in_fence) &&
+			    dma_fence_get_status(in_fence) < 0)
 				ret = nv_rs_semsurf_complete_signaled_sync(
 					ctx_gem, ctx_gen, in_fence,
 					p->pre_wait_value, p->post_wait_value, NULL);

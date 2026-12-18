@@ -8959,8 +8959,9 @@ static bool kms_semsurf_raise_slot_io(struct nv_rs_kms_semsurf *ss,
 		} else {
 			u64 *sem_ptr = (u64 *)(ss->sem_va + off);
 			u64 cur = READ_ONCE(*sem_ptr);
+			int iter;
 
-			for (;;) {
+			for (iter = 0; iter < 16; iter++) {
 				u64 prev;
 
 				if (cur < wait_value) {
@@ -8980,6 +8981,9 @@ static bool kms_semsurf_raise_slot_io(struct nv_rs_kms_semsurf *ss,
 				}
 				cur = prev;
 			}
+			/* Contended: keep the waiter armed so polling retries the raise. */
+			*out_ready = false;
+			return false;
 		}
 	}
 	{
@@ -9394,16 +9398,13 @@ static void kms_drain_pending_semsurfs(bool drop_all)
 			kfree(p);
 		} else if (!drop_all) {
 			bool has_pinned_waiters = !list_empty(&p->unconfirmed_waiters);
-			bool has_alias_only = p->rm_semsurf_handle == 0U &&
-					      (p->rm_sem_mem_handle != 0U ||
-					       p->rm_max_mem_handle != 0U);
 
 			if (p->retries < U32_MAX)
 				p->retries++;
 			list_add_tail(&p->link, &still_pending);
 			/* Keep retrying with bounded backoff while any unconfirmed waiter
-			 * still pins THIS_MODULE or an alias memory handle remains queued
-			 * so RM recovery can always release pins and aliases. */
+			 * still pins THIS_MODULE or any RM handle remains queued so RM
+			 * recovery can always release pins and handles. */
 			if (p->retries < 32U) {
 				need_resched = true;
 				if (resched_ms > 50U)
@@ -9412,7 +9413,7 @@ static void kms_drain_pending_semsurfs(bool drop_all)
 				need_resched = true;
 				if (resched_ms > 1000U)
 					resched_ms = 1000U;
-			} else if (has_alias_only) {
+			} else {
 				need_resched = true;
 				if (resched_ms > 5000U)
 					resched_ms = 5000U;

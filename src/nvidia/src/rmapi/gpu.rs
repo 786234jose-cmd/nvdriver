@@ -9720,7 +9720,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     } else {
                         None
                     };
-                    (self.classes.alloc_space_id(), pdb, va_plain)
+                    (self.classes.alloc_space_id(), pdb, default_geometry)
                 }
             } else {
                 // hClientShare == 0 names the GPU's global space, not this device's own space.
@@ -11299,12 +11299,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     #[inline(never)]
     pub fn drain_pending_unmap_cleanups(&mut self) {
-        if self.classes.dma_maps_pending == 0 {
-            return;
-        }
-        let dtotal = self.classes.dma_maps.len();
-        for idx in 0..dtotal {
-            self.drain_pending_unmap_cleanup_at(idx);
+        if self.classes.dma_maps_pending != 0 {
+            let dtotal = self.classes.dma_maps.len();
+            for idx in 0..dtotal {
+                self.drain_pending_unmap_cleanup_at(idx);
+            }
         }
         self.drain_deferred_pdbs();
     }

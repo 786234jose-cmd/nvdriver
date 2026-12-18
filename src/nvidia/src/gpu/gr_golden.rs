@@ -645,11 +645,13 @@ fn write_cwd_pd_tables<I: Io>(
 }
 
 #[inline]
-fn rmw32_checked<I: Io>(io: &mut I, offset: u32, clear_mask: u32, set_mask: u32) {
+fn rmw32_required<I: Io>(io: &mut I, offset: u32, clear_mask: u32, set_mask: u32) -> NvStatus {
     let v = io.read32(offset);
-    if !is_pri_error(v) {
-        io.write32(offset, (v & !clear_mask) | set_mask);
+    if is_pri_error(v) {
+        return TIMEOUT;
     }
+    io.write32(offset, (v & !clear_mask) | set_mask);
+    NvStatus::OK
 }
 
 /// Maxwell2 (`GM200`) global circular buffers (`PAGEPOOL`, `BUNDLE_CB`, `ATTRIBUTE_CB`),
@@ -676,8 +678,22 @@ pub fn program_global_ctx_buffers_gm200<I: Io>(
     regions: &GoldenRegions<'_>,
     cb: &GlobalCtxBuffers,
 ) -> NvStatus {
-    if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
+    let vas = [cb.bundle_cb_va, cb.pagepool_va, cb.attrib_cb_va];
+    if vas.iter().all(|&va| va == 0) {
         return NvStatus::OK;
+    }
+    // A partially populated set is incomplete setup, not no-buffer mode.
+    if vas.contains(&0) {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    // Each VA must be encodable in its register field without truncation:
+    // pagepool and bundle CB are stored >> 8 in 32 bits, attrib >> 12.
+    if cb.pagepool_va & 0xff != 0
+        || cb.bundle_cb_va & 0xff != 0
+        || cb.attrib_cb_va & 0xfff != 0
+        || vas.iter().any(|&va| va >> 40 != 0)
+    {
+        return NvStatus::INVALID_ARGUMENT;
     }
 
     let gpc_count = usize::from(regions.gpc_count).min(6);
@@ -782,12 +798,19 @@ pub fn program_global_ctx_buffers_gm200<I: Io>(
     }
 
     // `_nv031687rm`: post-CB enables in TPCS, PPCS, PD, DS, GPCS.
-    rmw32_checked(io, 0x41_980c, 0, 0x10);
-    rmw32_checked(io, 0x41_be08, 0, 0x4);
-    rmw32_checked(io, 0x40_64c0, 0, 0x8000_0000);
-    rmw32_checked(io, 0x40_5800, 0, 0x0800_0000);
-    rmw32_checked(io, 0x41_8c6c, 0, 0x1);
-    rmw32_checked(io, 0x41_9c00, 0, 0x8);
+    for (reg, set_mask) in [
+        (0x41_980c, 0x10),
+        (0x41_be08, 0x4),
+        (0x40_64c0, 0x8000_0000),
+        (0x40_5800, 0x0800_0000),
+        (0x41_8c6c, 0x1),
+        (0x41_9c00, 0x8),
+    ] {
+        let st = rmw32_required(io, reg, 0, set_mask);
+        if st != NvStatus::OK {
+            return st;
+        }
+    }
     NvStatus::OK
 }
 
@@ -1327,6 +1350,14 @@ fn replay_init_lists_impl<I: Io>(
     global_cbs: &GlobalCtxBuffers,
     is_gm200: bool,
 ) -> (NvStatus, u32) {
+    if !regions.sw_ctx_load.len().is_multiple_of(12)
+        || !regions.sw_bundle_init.len().is_multiple_of(8)
+        || (!is_gm200 && !regions.sw_veid_bundle_init.len().is_multiple_of(8))
+        || !regions.sw_method_init.len().is_multiple_of(8)
+    {
+        return (NvStatus::INVALID_ARGUMENT, 41);
+    }
+
     let st = wait_gr_idle_for(io, is_gm200);
     if st != NvStatus::OK {
         return (st, 41);
@@ -1342,6 +1373,9 @@ fn replay_init_lists_impl<I: Io>(
     if !is_gm200 {
         // Slot +0xbb0 (_nv033574rm).
         let r = io.read32(0x41_9bd8);
+        if is_pri_error(r) {
+            return (TIMEOUT, 41);
+        }
         io.write32(0x41_9bd8, (r & 0xffff_f8ff) | 0x300);
     }
 
@@ -1350,12 +1384,11 @@ fn replay_init_lists_impl<I: Io>(
         return (st, 42);
     }
 
-    // Save & clear 0x404154.
+    // Save & clear 0x404154; abort before modifying or restoring on failed read.
     let saved_404154 = io.read32(FE_CTXSW_HALT_REG);
-    if is_pri_error(saved_404154) {
+    if is_pri_error(saved_404154) || is_pri_error(io.read32(FE_CTXSW_HALT_REG)) {
         return (TIMEOUT, 42);
     }
-    let _ = io.read32(FE_CTXSW_HALT_REG);
     io.write32(FE_CTXSW_HALT_REG, 0);
 
     if is_gm200 {
@@ -1385,10 +1418,17 @@ fn replay_init_lists_impl<I: Io>(
     }
 
     // Slot +0x1248(0) (_nv033490rm): GV100-only; stub on GM200.
-    if !is_gm200 {
+    let saved_clk = if !is_gm200 {
         let clk = io.read32(GR_CLK_GATE_CTRL);
+        if is_pri_error(clk) {
+            io.write32(FE_CTXSW_HALT_REG, saved_404154);
+            return (TIMEOUT, 43);
+        }
         io.write32(GR_CLK_GATE_CTRL, clk & 0xfff9_ffff);
-    }
+        clk
+    } else {
+        0
+    };
 
     // Enable bundle broadcast and replay sw_bundle_init (+ sw_veid_bundle_init on GV100).
     io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
@@ -1397,7 +1437,8 @@ fn replay_init_lists_impl<I: Io>(
         io.write32(FE_BUNDLE_CONFIG, 0);
         if !is_gm200 {
             let clk = io.read32(GR_CLK_GATE_CTRL);
-            io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+            let restore_clk = if is_pri_error(clk) { saved_clk } else { clk };
+            io.write32(GR_CLK_GATE_CTRL, restore_clk | 0x6_0000);
         }
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return (st, 44);
@@ -1411,7 +1452,8 @@ fn replay_init_lists_impl<I: Io>(
     if st != NvStatus::OK {
         if !is_gm200 {
             let clk = io.read32(GR_CLK_GATE_CTRL);
-            io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+            let restore_clk = if is_pri_error(clk) { saved_clk } else { clk };
+            io.write32(GR_CLK_GATE_CTRL, restore_clk | 0x6_0000);
         }
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return (st, 45);
@@ -1421,7 +1463,8 @@ fn replay_init_lists_impl<I: Io>(
     if st != NvStatus::OK {
         if !is_gm200 {
             let clk = io.read32(GR_CLK_GATE_CTRL);
-            io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+            let restore_clk = if is_pri_error(clk) { saved_clk } else { clk };
+            io.write32(GR_CLK_GATE_CTRL, restore_clk | 0x6_0000);
         }
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return (st, 46);
@@ -1430,6 +1473,11 @@ fn replay_init_lists_impl<I: Io>(
     // Slot +0x1248(1) (_nv033490rm) & restore 0x404154.
     if !is_gm200 {
         let clk = io.read32(GR_CLK_GATE_CTRL);
+        if is_pri_error(clk) {
+            io.write32(GR_CLK_GATE_CTRL, saved_clk | 0x6_0000);
+            io.write32(FE_CTXSW_HALT_REG, saved_404154);
+            return (TIMEOUT, 46);
+        }
         io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
     }
     io.write32(FE_CTXSW_HALT_REG, saved_404154);
@@ -1467,30 +1515,48 @@ fn replay_init_lists_impl<I: Io>(
 
         // Slot +0x1008 (`_nv031590rm` / `_nv031591rm`) + slot +0xfe8 (`_nv031800rm`)
         // + slot +0x1030 (`_nv031598rm`) + `_nv031601rm` (TPC broadcast SM/TEX/L1C) on GM200.
-        rmw32_checked(io, 0x40_8908, 0x1_8000, 0x8000);
-        rmw32_checked(io, 0x41_9a3c, 0x14, 0);
-        rmw32_checked(io, 0x41_9e00, 0, 0x0080_8080);
-        rmw32_checked(io, 0x41_9ccc, 0, 0x8000_0000);
-        rmw32_checked(io, 0x41_9f80, 0, 0x8000_0000);
-        rmw32_checked(io, 0x41_9f88, 0, 0x8000_0000);
-        rmw32_checked(io, 0x41_8800, 0, 0x20_0000);
-        rmw32_checked(io, 0x41_be10, 0, 0x80_0000);
-        rmw32_checked(io, 0x40_8804, 0, 0x0400_0000);
         // `_nv031582rm` (`OBJGR+0x1018`) and `_nv031579rm` (`OBJGR+0x1028`) inside `_nv031591rm`.
-        rmw32_checked(io, 0x41_8e94, 0xffff_0000, 0xc423_0000);
-        rmw32_checked(io, 0x41_8e4c, 0, 0x7000_0000);
-        rmw32_checked(io, 0x40_8840, 3, 0);
+        for (reg, clear_mask, set_mask) in [
+            (0x40_8908, 0x1_8000, 0x8000),
+            (0x41_9a3c, 0x14, 0),
+            (0x41_9e00, 0, 0x0080_8080),
+            (0x41_9ccc, 0, 0x8000_0000),
+            (0x41_9f80, 0, 0x8000_0000),
+            (0x41_9f88, 0, 0x8000_0000),
+            (0x41_8800, 0, 0x20_0000),
+            (0x41_be10, 0, 0x80_0000),
+            (0x40_8804, 0, 0x0400_0000),
+            (0x41_8e94, 0xffff_0000, 0xc423_0000),
+            (0x41_8e4c, 0, 0x7000_0000),
+            (0x40_8840, 3, 0),
+        ] {
+            let st = rmw32_required(io, reg, clear_mask, set_mask);
+            if st != NvStatus::OK {
+                return (st, 47);
+            }
+        }
     } else {
         // Slot +0x1008 (_nv031591rm) post-init enables observed in GV100 transcript.
-        let r = io.read32(0x41_8800);
-        io.write32(0x41_8800, r | 0x20_0000);
-        let r = io.read32(0x41_be10);
-        io.write32(0x41_be10, r | 0x80_0000);
-        let r = io.read32(0x40_8804);
-        io.write32(0x40_8804, r | 0x400_0000);
+        for (reg, mask) in [
+            (0x41_8800, 0x20_0000),
+            (0x41_be10, 0x80_0000),
+            (0x40_8804, 0x400_0000),
+        ] {
+            let r = io.read32(reg);
+            if is_pri_error(r) {
+                return (TIMEOUT, 47);
+            }
+            io.write32(reg, r | mask);
+        }
     }
 
     (wait_gr_idle_for(io, is_gm200), 47)
+}
+
+#[inline]
+fn verify_cur_ctx_retired<I: Io>(io: &mut I) -> bool {
+    let cur = io.read32(GR_CUR_CTX);
+    !is_pri_error(cur) && (cur & 0x8000_0000) == 0
 }
 
 fn create_golden_diag_impl<I: Io>(
@@ -1524,8 +1590,7 @@ fn create_golden_diag_impl<I: Io>(
         let idle_ok = wait_gr_idle(io) == NvStatus::OK;
         // Reset and idle alone do not prove the scratch context is unloaded:
         // GR_CUR_CTX bit 31 stays set while it is live.
-        let cur = io.read32(GR_CUR_CTX);
-        let retired = !is_pri_error(cur) && (cur & 0x8000_0000) == 0;
+        let retired = verify_cur_ctx_retired(io);
         if !(reset_ok && idle_ok && retired) {
             diag.unload_failed = true;
         }
@@ -1534,7 +1599,9 @@ fn create_golden_diag_impl<I: Io>(
     let (st, sub) = replay_init_lists_impl(io, regions, global_cbs, is_gm200);
     if st != NvStatus::OK {
         let mut diag = finish(io, st, sub, false);
-        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
+        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK
+            || wait_gr_idle(io) != NvStatus::OK
+            || !verify_cur_ctx_retired(io)
         {
             diag.unload_failed = true;
             let _ = ctxsw_reset(io);
@@ -1544,7 +1611,9 @@ fn create_golden_diag_impl<I: Io>(
     let st = fecs_golden_save(io, inst_block_phys);
     if st != NvStatus::OK {
         let mut diag = finish(io, st, 5, false);
-        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
+        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK
+            || wait_gr_idle(io) != NvStatus::OK
+            || !verify_cur_ctx_retired(io)
         {
             diag.unload_failed = true;
             let _ = ctxsw_reset(io);
@@ -1560,7 +1629,15 @@ fn create_golden_diag_impl<I: Io>(
         return diag;
     }
     let st = wait_gr_idle_for(io, is_gm200);
-    finish(io, st, 7, st != NvStatus::OK)
+    let retired = st == NvStatus::OK && verify_cur_ctx_retired(io);
+    let final_st = if st != NvStatus::OK {
+        st
+    } else if !retired {
+        TIMEOUT
+    } else {
+        NvStatus::OK
+    };
+    finish(io, final_st, 7, !retired)
 }
 
 /// Complete GV100 golden context creation sequence with per-step diagnostics.
@@ -2365,6 +2442,7 @@ mod tests {
     struct FakeGr {
         writes: Vec<(u32, u32)>,
         last_fecs_method: u32,
+        cur_ctx: u32,
         fail_save: bool,
     }
 
@@ -2373,6 +2451,7 @@ mod tests {
             Self {
                 writes: Vec::new(),
                 last_fecs_method: 0,
+                cur_ctx: 0x807f_db90,
                 fail_save: false,
             }
         }
@@ -2382,7 +2461,7 @@ mod tests {
         fn read32(&mut self, offset: u32) -> u32 {
             match offset {
                 GR_STATUS => 0,
-                GR_CUR_CTX => 0x807f_db90,
+                GR_CUR_CTX => self.cur_ctx,
                 PMC_ENABLE => PMC_ENABLE_GR,
                 GR_ACTIVITY_PENDING => 0,
                 FE_CTXSW_USER_STATE => 0,
@@ -2406,6 +2485,8 @@ mod tests {
             self.writes.push((offset, value));
             if offset == FECS_METHOD_PUSH {
                 self.last_fecs_method = value;
+            } else if offset == GR_CUR_CTX {
+                self.cur_ctx = value;
             }
         }
         fn delay_us(&mut self, _microseconds: u32) {}

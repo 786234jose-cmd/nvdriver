@@ -83,6 +83,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_retry_pending_free_mem_budget("),
                 extract_function(source, "static void kms_retry_pending_free_mem("),
+                extract_function(source, "static void kms_retry_pending_free_mem_budget("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static void kms_evo_reconcile_suspended_entry_locked("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
@@ -152,6 +153,9 @@ static inline void list_del(struct list_head *e) {
 }
 static inline void list_del_init(struct list_head *e) {
     list_del(e); INIT_LIST_HEAD(e);
+}
+static inline void list_move_tail(struct list_head *e, struct list_head *h) {
+    list_del(e); list_add_tail(e, h);
 }
 static inline void list_splice_init(struct list_head *list, struct list_head *head) {
     if (!list_empty(list)) {
@@ -233,6 +237,7 @@ struct nv_rs_kms_mem_entry {
     struct nv_rs_kms_memory mem;
     u64 export_token;
     u32 fb_slot;
+    u32 pte_kind;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
     struct sg_table *sysmem_dma_sgt;

@@ -239,6 +239,7 @@ fn restore_hbm_pfifo_sched(
     crate::rmapi_node::set_hbm_sched_guard_mask(gpu_id, 0);
     let owned = crate::rmapi_node::hbm_sched_pause_mask(gpu_id);
     if owned == 0 {
+        unsafe { crate::rmapi_node::on_hbm_sched_released(gpu_id) };
         return;
     }
     // Caller holds `nv_rs_rmapi_lock`: exclude any bits now also owned by RMAPI/CE
@@ -277,6 +278,7 @@ fn restore_hbm_pfifo_sched(
     if remaining != 0 {
         unsafe { nv_rs_bringup_note(pci_token, NOTE_HBM_PFIFO_RESTORE_FAIL, remaining) };
     }
+    unsafe { crate::rmapi_node::on_hbm_sched_released(gpu_id) };
 }
 /// PMU Load: status, state word, and argument words +0 and +0x28.
 const NOTE_LOAD_STATUS: u32 = 0x504d_0020;

@@ -2927,6 +2927,9 @@ fn alloc_tree(
     token: u64,
     gpu_id: u32,
 ) -> Result<nv_rs_core::uvm::va_space::CreatedGpuVaSpace, NvStatus> {
+    if unsafe { rmapi_node::uvm_gpu_uses_mmu_v1(gpu_id) } {
+        return Err(status::NOT_SUPPORTED);
+    }
     let client = (token >> 32) as u32;
     let handle = token as u32;
     let rm_space_id = unsafe { rmapi_node::uvm_rm_space_id(client, handle) };

@@ -1712,7 +1712,7 @@ unsafe fn set_duplicated_page_directory(
         );
         let st = if gsp {
             let (st, recovery) = GspRootRecovery::after_set(update, previous, || {
-                rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys)
+                rmapi_node::flush_gpu_tlb_for_root_checked(gpu_id, root)
             });
             if let Some(recovery) = recovery {
                 PageDirectoryBacking::defer_gsp_recovery(rm_space_id, root, recovery);
@@ -1722,7 +1722,7 @@ unsafe fn set_duplicated_page_directory(
         } else {
             let st = update.status();
             if st == NvStatus::OK && gpu_id != 0 {
-                if let Err(st) = rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys) {
+                if let Err(st) = rmapi_node::flush_gpu_tlb_for_root_checked(gpu_id, root) {
                     let _ = update_rm_directory(client, handle, previous);
                     return Err(st);
                 }
@@ -2681,14 +2681,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 #[cfg(not(nv_rs_edu_guest))]
                 let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
                     Ok(v) => Some(v),
-                    Err(st)
-                        if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>
-                    {
+                    Err(st) => {
                         let _ = iface.release_channel(h);
                         *retained_out = 0;
                         return st.0;
                     }
-                    Err(_) => None,
                 };
                 #[cfg(not(nv_rs_edu_guest))]
                 {

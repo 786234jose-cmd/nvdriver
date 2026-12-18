@@ -225,7 +225,7 @@ struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, u32 status);
 
 bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
 int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
@@ -302,8 +302,20 @@ struct nv_rs_kms_ops {
 						    u64 size);
 	void (*semsurf_destroy)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_semsurf *ss);
+	u64 (*semsurf_slot_count)(struct nv_rs_kms_semsurf *ss);
 	u64 (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index);
 	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
+	int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *ss,
+				   u64 index, u64 wait_value, u64 new_value);
+	struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
+	struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(
+		struct nv_rs_kms_semsurf *ss);
+	void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *w);
+	int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *ss,
+					    u64 index, u64 wait_value, u64 new_value,
+					    struct nv_rs_kms_semsurf_waiter **reserved);
+	void (*semsurf_cancel_auto_updates)(struct nv_rs_kms_semsurf *ss,
+					    u64 index);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
 				       nv_rs_kms_semsurf_cb_t cb, void *ctx,

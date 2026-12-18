@@ -2010,6 +2010,8 @@ mod tests {
         addr: u8,
         cur_off: usize,
         drive_sda_low: bool,
+        decline_ack: bool,
+        starts: u32,
     }
 
     impl MockEdidI2c {
@@ -2027,7 +2029,15 @@ mod tests {
                 addr: 0,
                 cur_off: 0,
                 drive_sda_low: false,
+                decline_ack: false,
+                starts: 0,
             }
+        }
+
+        fn idle_nack(active_port: u32) -> Self {
+            let mut m = Self::new(active_port, [0u8; 128]);
+            m.decline_ack = true;
+            m
         }
     }
 
@@ -2053,6 +2063,7 @@ mod tests {
 
             if self.prev_scl && scl && self.prev_sda && !sda {
                 // START / repeated START
+                self.starts = self.starts.saturating_add(1);
                 self.phase = 1;
                 self.bit_idx = 0;
                 self.cur_byte = 0;
@@ -2107,7 +2118,8 @@ mod tests {
                 // Falling SCL edge
                 match self.phase {
                     1 | 2 => {
-                        self.drive_sda_low = self.bit_idx == 8
+                        self.drive_sda_low = !self.decline_ack
+                            && self.bit_idx == 8
                             && (self.phase == 2 || (self.cur_byte >> 1) == pmgr_i2c::DDC_EDID_ADDR);
                     }
                     3 if self.bit_idx < 8 => {
@@ -2861,5 +2873,43 @@ mod tests {
         assert_eq!(idx::u32(&conn, 8), 0x0000_0001);
         assert_eq!(topo.edids[0].data[10], swapped[10]);
         assert_eq!(topo.edids[0].data[54], swapped[54]);
+    }
+
+    #[test]
+    fn probe_connect_state_rereads_full_edid_on_hotswap_and_clears_on_idle_nack() {
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm200-980ti-dcb.bin");
+        const DCB_OFFSET: usize = 0x5075;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let mut topo = PreGspDisplayTopology::empty();
+        topo.board.outputs =
+            BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        topo.finalize_init(0x0000_0800, ArchFamily::Maxwell2, 4);
+
+        // 1. Initial probe reads full 128-byte EDID on port 0.
+        let mut io = MockEdidI2c::new(0, EIZO_S2431W_EDID);
+        let mask1 = topo.probe_connect_state(&mut io, &mut |_| {}, 0x1);
+        assert_eq!(mask1, Ok(0x1));
+        assert_eq!(topo.edids[0].len, 128);
+
+        // 2. Changing bytes past the 16-byte header (e.g. timing/byte 54) is picked up on reprobe.
+        let mut swapped = EIZO_S2431W_EDID;
+        swapped[54] = swapped[54].wrapping_add(1);
+        swapped[127] = swapped[127].wrapping_sub(1);
+        let mut io_swapped = MockEdidI2c::new(0, swapped);
+        let mask2 = topo.probe_connect_state(&mut io_swapped, &mut |_| {}, 0x1);
+        assert_eq!(mask2, Ok(0x1));
+        assert_eq!(topo.edids[0].data[54], swapped[54]);
+
+        // 3. Unplugging on idle-high port 0 with NACK attempts the transfer and clears cached EDID.
+        let mut io_unplugged = MockEdidI2c::idle_nack(0);
+        let mask3 = topo.probe_connect_state(&mut io_unplugged, &mut |_| {}, 0x1);
+        assert_eq!(mask3, Ok(0));
+        assert!(
+            io_unplugged.starts > 0,
+            "expected I2C transfer attempt on idle-high bus"
+        );
+        assert_eq!(topo.edids[0].len, 0);
     }
 }

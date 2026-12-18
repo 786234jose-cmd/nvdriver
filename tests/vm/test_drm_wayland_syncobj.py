@@ -52,7 +52,7 @@ class TestDrmSemsurfRefcount(unittest.TestCase):
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
-                extract_function(source, "static int nv_rs_semsurf_signal_retry("),
+                extract_function(source, "static int nv_rs_semsurf_auto_update_retry("),
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
@@ -70,8 +70,22 @@ class TestDrmSemsurfRefcount(unittest.TestCase):
 
 typedef uint64_t u64;
 typedef int atomic_t;
+static inline int atomic_inc_return(atomic_t *p) { return ++(*p); }
+static inline void atomic_dec(atomic_t *p) { --(*p); }
 typedef int spinlock_t;
 typedef struct { int refs; } refcount_t;
+#define NV_RS_DRM_MAX_FILE_PENDING_SEMSURF_WAITS 256
+struct nv_rs_drm_file_priv {
+    refcount_t refs;
+    u64 unique_id;
+    atomic_t pending_semsurf_waits;
+};
+static inline void nv_rs_drm_file_priv_get(struct nv_rs_drm_file_priv *fp) {
+    if (fp) fp->refs.refs++;
+}
+static inline void nv_rs_drm_file_priv_put(struct nv_rs_drm_file_priv *fp) {
+    if (fp && --fp->refs.refs == 0) free(fp);
+}
 struct mutex { int dummy; };
 struct completion { bool done; };
 
@@ -132,16 +146,18 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
          &pos->member != (head); \
          pos = n, n = list_entry(n->member.next, typeof(*n), member))
 
-struct dma_fence { int refs; };
+struct dma_fence { int refs; int error; };
 struct dma_fence_cb { int dummy; };
 struct work_struct { int dummy; };
 struct workqueue_struct { int dummy; };
 struct nv_rs_kms_semsurf { int id; };
+struct nv_rs_kms_semsurf_waiter { int dummy; };
 struct drm_gem_object { int refs; };
 
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     struct nv_rs_kms_semsurf *semsurf;
+    u64 fence_sem_index;
     spinlock_t fence_signal_lock;
     struct list_head fence_signal_list;
     struct mutex fence_signal_mutex;
@@ -150,6 +166,7 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
+    bool fence_ctx_gpu_backed;
 };
 
 struct nv_rs_semsurf_wait_cb {
@@ -166,6 +183,9 @@ struct nv_rs_semsurf_wait_cb {
     u64 index;
     u64 pre_wait_value;
     u64 post_wait_value;
+    struct nv_rs_kms_semsurf_waiter *reserved_waiter;
+    struct nv_rs_drm_file_priv *owner_fp;
+    int fence_err;
     bool fired;
     bool drop_only;
     unsigned int retry_us;
@@ -243,7 +263,65 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
     return 0;
 }
 
+static int mock_waiter_allocs = 0;
+static int mock_auto_update_calls = 0;
+static int mock_auto_update_rc = 0;
+static u64 last_auto_pre = 0, last_auto_post = 0;
 
+static struct nv_rs_kms_semsurf_waiter *mock_alloc_auto_waiter(void) {
+    struct nv_rs_kms_semsurf_waiter *w = calloc(1, sizeof(*w));
+    assert(w);
+    mock_waiter_allocs++;
+    return w;
+}
+static void mock_free_auto_waiter(struct nv_rs_kms_semsurf_waiter *w) {
+    if (w) {
+        assert(mock_waiter_allocs > 0);
+        mock_waiter_allocs--;
+        free(w);
+    }
+}
+static int mock_auto_update_reserved(struct nv_rs_kms_semsurf *ss, u64 idx,
+                                     u64 pre, u64 post,
+                                     struct nv_rs_kms_semsurf_waiter **res) {
+    (void)ss; (void)idx;
+    assert(!in_atomic_ctx);
+    mock_auto_update_calls++;
+    last_auto_pre = pre;
+    last_auto_post = post;
+    if (mock_auto_update_rc != 0)
+        return mock_auto_update_rc;
+    if (res && *res) {
+        mock_free_auto_waiter(*res);
+        *res = NULL;
+    }
+    return 0;
+}
+
+static struct {
+    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
+                                        struct nv_rs_kms_semsurf_waiter **);
+    void (*semsurf_cancel_auto_updates)(struct nv_rs_kms_semsurf *, u64);
+} nv_kms = { 0 };
+
+static int failed_fence_calls;
+static u64 last_failed_fence_post;
+static int last_failed_fence_err;
+static void nv_rs_fail_active_fences_for_value(struct nv_rs_gem_object *ctx_gem,
+                                               u64 ctx_gen,
+                                               u64 post_wait_value,
+                                               int err) {
+    (void)ctx_gem;
+    (void)ctx_gen;
+    failed_fence_calls++;
+    last_failed_fence_post = post_wait_value;
+    last_failed_fence_err = err;
+}
 """
         cases = r"""
 static struct nv_rs_semsurf_wait_cb *alloc_wcb(struct nv_rs_gem_object *gem,
@@ -322,7 +400,7 @@ int main(void) {
     assert(queued_wq_work == &wcb->signal_work);
     /* Inline -ENOENT path drains pending first, then signals val=1. */
     nv_rs_semsurf_drain_pending(&gem);
-    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 1) == 0);
+    assert(nv_rs_semsurf_auto_update_retry(&gem, &ss, 3, 0, 1, NULL) == 0);
     assert(signaled_log_n == 2 && signaled_log[0] == 5 && signaled_log[1] == 1);
     /* Deferred worker runs later on empty list and drops its worker ref cleanly. */
     nv_rs_semsurf_wait_cb_work(queued_wq_work);
@@ -361,7 +439,7 @@ int main(void) {
     gem.fence_ctx_closing = true;
     mock_signal_calls = 0;
     mock_eagain_budget = 20;
-    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 77) == -EAGAIN);
+    assert(nv_rs_semsurf_auto_update_retry(&gem, &ss, 3, 76, 77, NULL) == -EAGAIN);
     assert(mock_signal_calls == 1);
     mock_eagain_budget = 0;
 
@@ -413,6 +491,69 @@ int main(void) {
     nv_rs_semsurf_wait_cb_work(queued_wq_work);
     assert(mock_signal_calls == 0);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
+
+    /* 10. GPU-backed auto-update path: forwards pre/post values, consumes reserved waiter
+     *     on success, releases reserved waiter on failure/cancellation, and skips auto-update
+     *     when producer fence terminated with an error. */
+    gem.fence_ctx_gen = 0;
+    gem.fence_ctx_gpu_backed = true;
+    nv_kms.semsurf_alloc_auto_update_waiter = mock_alloc_auto_waiter;
+    nv_kms.semsurf_free_auto_update_waiter = mock_free_auto_waiter;
+    nv_kms.semsurf_auto_update_reserved = mock_auto_update_reserved;
+
+    mock_auto_update_calls = 0;
+    mock_auto_update_rc = 0;
+    queued_wq_work = NULL;
+    wcb = alloc_wcb(&gem, &ss, &fence, 601);
+    wcb->pre_wait_value = 600;
+    wcb->reserved_waiter = mock_alloc_auto_waiter();
+    assert(mock_waiter_allocs == 1);
+    in_atomic_ctx = true;
+    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
+    in_atomic_ctx = false;
+    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(mock_auto_update_calls == 1 && last_auto_pre == 600 && last_auto_post == 601);
+    assert(mock_waiter_allocs == 0 && live_allocs == 0);
+
+    /* Failure path: reserved waiter released cleanly and error recorded. */
+    gem.fence_signal_err = 0;
+    mock_auto_update_calls = 0;
+    mock_auto_update_rc = -EIO;
+    queued_wq_work = NULL;
+    wcb = alloc_wcb(&gem, &ss, &fence, 603);
+    wcb->pre_wait_value = 602;
+    wcb->reserved_waiter = mock_alloc_auto_waiter();
+    in_atomic_ctx = true;
+    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
+    in_atomic_ctx = false;
+    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(mock_auto_update_calls == 1 && gem.fence_signal_err == -EIO);
+    assert(mock_waiter_allocs == 0 && live_allocs == 0);
+
+    /* Producer error path: fence->error < 0 skips auto-update, notifies matching outbound
+     * fences for post_wait_value without latching ctx_gem->fence_signal_err, and releases
+     * the reserved waiter. */
+    gem.fence_signal_err = 0;
+    failed_fence_calls = 0;
+    last_failed_fence_post = 0;
+    last_failed_fence_err = 0;
+    mock_auto_update_calls = 0;
+    mock_auto_update_rc = 0;
+    fence.error = -ECANCELED;
+    queued_wq_work = NULL;
+    wcb = alloc_wcb(&gem, &ss, &fence, 605);
+    wcb->pre_wait_value = 604;
+    wcb->reserved_waiter = mock_alloc_auto_waiter();
+    in_atomic_ctx = true;
+    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
+    in_atomic_ctx = false;
+    assert(wcb->drop_only && wcb->fence_err == -ECANCELED);
+    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(mock_auto_update_calls == 0 && gem.fence_signal_err == 0);
+    assert(failed_fence_calls == 1 && last_failed_fence_post == 605 &&
+           last_failed_fence_err == -ECANCELED);
+    assert(mock_waiter_allocs == 0 && live_allocs == 0);
+    fence.error = 0;
     return 0;
 }
 """
@@ -439,6 +580,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_fence_release("),
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
+                extract_function(source, "static void nv_rs_fail_active_fences_for_value("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
                 extract_function(source, "static bool nv_rs_prime_fence_read_sem("),
                 extract_function(source, "static void nv_rs_prime_poll_work("),
@@ -449,10 +591,11 @@ int main(void) {
                 extract_function(source, "static bool nv_rs_cancel_pending_waits("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
-                extract_function(source, "static int nv_rs_semsurf_signal_retry("),
+                extract_function(source, "static int nv_rs_semsurf_auto_update_retry("),
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
+                extract_function(source, "static int nv_rs_semsurf_complete_signaled_sync("),
                 extract_function(source, "static int nv_rs_ioctl_semsurf_fence_wait("),
             ]
         )
@@ -471,6 +614,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t  s32;
 typedef int atomic_t;
+static inline int atomic_inc_return(atomic_t *p) { return ++(*p); }
+static inline void atomic_dec(atomic_t *p) { --(*p); }
 typedef long long atomic64_t;
 typedef int spinlock_t;
 typedef struct { int refs; } refcount_t;
@@ -589,7 +734,19 @@ struct delayed_work {
 struct workqueue_struct { int dummy; };
 
 struct drm_device { void *dev_private; };
-struct drm_file { int unused; };
+struct drm_file { void *driver_priv; };
+#define NV_RS_DRM_MAX_FILE_PENDING_SEMSURF_WAITS 256
+struct nv_rs_drm_file_priv {
+    refcount_t refs;
+    u64 unique_id;
+    atomic_t pending_semsurf_waits;
+};
+static inline void nv_rs_drm_file_priv_get(struct nv_rs_drm_file_priv *fp) {
+    if (fp) refcount_inc(&fp->refs);
+}
+static inline void nv_rs_drm_file_priv_put(struct nv_rs_drm_file_priv *fp) {
+    if (fp && refcount_dec_and_test(&fp->refs)) free(fp);
+}
 struct nv_rs_kms_memory {
     void *kmap_addr;
     size_t size;
@@ -621,6 +778,7 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
+    bool fence_ctx_gpu_backed;
 };
 struct nv_rs_semsurf_fence {
     struct dma_fence base;
@@ -632,6 +790,7 @@ struct nv_rs_semsurf_fence {
     struct delayed_work timeout_work;
     struct work_struct release_work;
     u64 ctx_gen;
+    u64 wait_value;
     u32 prime_thresh;
     unsigned long prime_deadline;
     bool done;
@@ -651,6 +810,9 @@ struct nv_rs_semsurf_wait_cb {
     u64 index;
     u64 pre_wait_value;
     u64 post_wait_value;
+    struct nv_rs_kms_semsurf_waiter *reserved_waiter;
+    struct nv_rs_drm_file_priv *owner_fp;
+    int fence_err;
     bool fired;
     bool drop_only;
     unsigned int retry_us;
@@ -829,6 +991,15 @@ static struct dma_fence *sync_file_get_fence(int fd) {
     dma_fence_get(g_sync_fd_fence);
     return g_sync_fd_fence;
 }
+static bool dma_fence_is_signaled(struct dma_fence *f) {
+    return f && f->signaled;
+}
+static int dma_fence_get_status(struct dma_fence *f) {
+    if (!f) return 0;
+    if (f->error < 0) return f->error;
+    return f->signaled ? 1 : 0;
+}
+
 static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
                                   dma_fence_func_t func) {
     if (g_add_cb_mode == 3) return -EINVAL;
@@ -858,7 +1029,7 @@ static bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *
 }
 
 static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u64 wv,
-                                        void (*cb)(void *), void *ctx,
+                                        void (*cb)(void *, u32), void *ctx,
                                         struct nv_rs_kms_semsurf_waiter **out_w) {
     (void)ss; (void)idx; (void)wv;
     *out_w = NULL;
@@ -866,7 +1037,7 @@ static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u
     if (g_reg_waiter_mode == 2) return -EAGAIN;
     if (g_reg_waiter_mode == 3) {
         /* Waiter fires synchronously BEFORE create arms timeout_work! */
-        cb(ctx);
+        cb(ctx, 0U);
         return 0;
     }
     g_waiter_live = true;
@@ -891,10 +1062,18 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
 }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
-                                   void (*)(void *), void *,
+                                   void (*)(void *, u32), void *,
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
+                                        struct nv_rs_kms_semsurf_waiter **);
+    void (*semsurf_cancel_auto_updates)(struct nv_rs_kms_semsurf *, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
@@ -1246,6 +1425,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_fence_release("),
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
+                extract_function(source, "static void nv_rs_fail_active_fences_for_value("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
@@ -1253,10 +1433,11 @@ int main(void) {
                 extract_function(source, "static bool nv_rs_cancel_pending_waits("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
-                extract_function(source, "static int nv_rs_semsurf_signal_retry("),
+                extract_function(source, "static int nv_rs_semsurf_auto_update_retry("),
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
+                extract_function(source, "static int nv_rs_semsurf_complete_signaled_sync("),
                 extract_function(source, "static int nv_rs_ioctl_semsurf_fence_wait("),
             ]
         )
@@ -1317,6 +1498,8 @@ static inline void mutex_lock(struct mutex *mx) {
 #define mutex_unlock(mx) pthread_mutex_unlock(&(mx)->m)
 #define atomic_read(p) atomic_load(p)
 #define atomic_set(p, v) atomic_store((p), (v))
+#define atomic_inc_return(p) (atomic_fetch_add((p), 1) + 1)
+#define atomic_dec(p) ((void)atomic_fetch_sub((p), 1))
 #define atomic_xchg(p, nv) atomic_exchange((p), (nv))
 static inline int atomic_cmpxchg(atomic_t *p, int old, int nv) {
     int exp = old;
@@ -1426,7 +1609,19 @@ struct delayed_work {
 };
 struct workqueue_struct { int dummy; };
 struct drm_device { void *dev_private; };
-struct drm_file { int unused; };
+struct drm_file { void *driver_priv; };
+#define NV_RS_DRM_MAX_FILE_PENDING_SEMSURF_WAITS 256
+struct nv_rs_drm_file_priv {
+    refcount_t refs;
+    u64 unique_id;
+    atomic_t pending_semsurf_waits;
+};
+static inline void nv_rs_drm_file_priv_get(struct nv_rs_drm_file_priv *fp) {
+    if (fp) refcount_inc(&fp->refs);
+}
+static inline void nv_rs_drm_file_priv_put(struct nv_rs_drm_file_priv *fp) {
+    if (fp && refcount_dec_and_test(&fp->refs)) free(fp);
+}
 struct nv_rs_kms_semsurf { int id; };
 struct nv_rs_kms_semsurf_waiter { int id; };
 struct drm_gem_object {
@@ -1448,6 +1643,7 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
+    bool fence_ctx_gpu_backed;
 };
 struct nv_rs_semsurf_fence {
     struct dma_fence base;
@@ -1459,6 +1655,7 @@ struct nv_rs_semsurf_fence {
     struct delayed_work timeout_work;
     struct work_struct release_work;
     u64 ctx_gen;
+    u64 wait_value;
     u32 prime_thresh;
     unsigned long prime_deadline;
     bool done;
@@ -1478,6 +1675,9 @@ struct nv_rs_semsurf_wait_cb {
     u64 index;
     u64 pre_wait_value;
     u64 post_wait_value;
+    struct nv_rs_kms_semsurf_waiter *reserved_waiter;
+    struct nv_rs_drm_file_priv *owner_fp;
+    int fence_err;
     bool fired;
     bool drop_only;
     unsigned int retry_us;
@@ -1697,6 +1897,15 @@ static struct dma_fence *sync_file_get_fence(int fd) {
     dma_fence_get(g_sync_fd_fence);
     return g_sync_fd_fence;
 }
+static bool dma_fence_is_signaled(struct dma_fence *f) {
+    return f && f->signaled;
+}
+static int dma_fence_get_status(struct dma_fence *f) {
+    if (!f) return 0;
+    if (f->error < 0) return f->error;
+    return f->signaled ? 1 : 0;
+}
+
 static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
                                   dma_fence_func_t func) {
     pthread_mutex_lock(&g_fence_lock);
@@ -1731,7 +1940,7 @@ static bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *
     return removed;
 }
 static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u64 wv,
-                                        void (*cb)(void *), void *ctx,
+                                        void (*cb)(void *, u32), void *ctx,
                                         struct nv_rs_kms_semsurf_waiter **out_w) {
     (void)ss; (void)idx; (void)wv; (void)cb; (void)ctx;
     pthread_mutex_lock(&g_waiter_lock);
@@ -1758,10 +1967,18 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
 }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
-                                   void (*)(void *), void *,
+                                   void (*)(void *, u32), void *,
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
+                                        struct nv_rs_kms_semsurf_waiter **);
+    void (*semsurf_cancel_auto_updates)(struct nv_rs_kms_semsurf *, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
@@ -2296,6 +2513,7 @@ struct nv_rs_kms_mem_entry {
     u64 export_token;
     u32 fb_slot;
     u8 scanout_vram_valid;
+    u32 pte_kind;
     u32 unconfirmed_ctxdma_handle;
     void *park_desc;
     bool exported;

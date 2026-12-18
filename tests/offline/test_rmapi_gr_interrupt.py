@@ -22,6 +22,15 @@ type NvStatus = u32;
 mod status {
     pub const INVALID_STATE: u32 = 1;
 }
+mod nv_rs_core {
+    pub mod gpu {
+        pub mod bar0_poll {
+            pub fn is_pri_fault_word(v: u32) -> bool {
+                v == u32::MAX || (v >> 20) == 0xbad
+            }
+        }
+    }
+}
 mod tests {
     use super::{NvStatus, Pci};
     pub fn mock_pci_read32(_: *mut Pci, _: u64) -> Option<Result<u32, NvStatus>> { None }
@@ -32,6 +41,10 @@ mod tests {
 
 struct Pci {
     status: VecDeque<Option<u32>>,
+    trap_addr: u32,
+    trap_data: u32,
+    fifo_ctl: Option<u32>,
+    fail_write_reg: Option<u64>,
     accesses: Vec<(char, u64, u32)>,
 }
 
@@ -39,6 +52,9 @@ unsafe fn nv_rs_pci_read32(pci: *mut Pci, reg: u64, out: *mut u32) -> i32 {
     let pci = unsafe { &mut *pci };
     let value = match reg {
         0x40_0100 => pci.status.pop_front().unwrap_or(Some(0)),
+        0x40_0704 => Some(pci.trap_addr),
+        0x40_0708 => Some(pci.trap_data),
+        0x40_0500 => pci.fifo_ctl,
         _ => Some(0),
     };
     pci.accesses.push(('r', reg, value.unwrap_or(0)));
@@ -51,8 +67,18 @@ unsafe fn nv_rs_pci_read32(pci: *mut Pci, reg: u64, out: *mut u32) -> i32 {
 }
 
 unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
-    unsafe { &mut *pci }.accesses.push(('w', reg, value));
-    0
+    let pci = unsafe { &mut *pci };
+    pci.accesses.push(('w', reg, value));
+    if pci.fail_write_reg == Some(reg) { -5 } else { 0 }
+}
+
+#[derive(Clone, Copy)]
+struct ArchMode {
+    maxwell: bool,
+}
+
+impl ArchMode {
+    fn is_maxwell(self) -> bool { self.maxwell }
 }
 
 struct LiveEngine {
@@ -60,6 +86,7 @@ struct LiveEngine {
     pci: *mut Pci,
     gpu_id: u32,
     runtime_gen: u64,
+    arch_mode: ArchMode,
 }
 
 #[derive(Default)]
@@ -96,7 +123,17 @@ fn clear_pgraph_exceptions_into(
     panic!("fixture has no PGRAPH exception interrupt");
 }
 
+struct LiveIrqContext {
+    pgraph_fifo_enable_pending: std::sync::atomic::AtomicBool,
+}
+
+use std::sync::atomic::Ordering;
+
 impl LiveEngine {
+    fn live_irq_ctx(&self) -> Option<&LiveIrqContext> {
+        None
+    }
+
     fn clear_pfifo_pbdma_intrs(&mut self) {
         panic!("fixture has no PFIFO interrupt");
     }
@@ -105,8 +142,22 @@ impl LiveEngine {
 }
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
-    let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
+    let mut pci = Pci {
+        status: [status, Some(0)].into(),
+        trap_addr: 0,
+        trap_data: 0,
+        fifo_ctl: Some(0),
+        fail_write_reg: None,
+        accesses: Vec::new(),
+    };
+    LiveEngine {
+        active: true,
+        pci: &mut pci,
+        gpu_id: 0,
+        runtime_gen: 1,
+        arch_mode: ArchMode { maxwell: false },
+    }
+    .service_interrupts();
     pci.accesses
 }
 
@@ -134,24 +185,136 @@ fn valid_interrupts_keep_the_ack_and_fifo_enable() {
         assert_eq!(writes, expected);
     }
 }
+
+#[test]
+fn maxwell_sw_method_withholds_ack_when_fifo_ctl_fails() {
+    for (fifo_ctl, fail_write_reg) in [
+        (Some(0xbad0_0001), None),
+        (None, None),
+        (Some(0), Some(0x40_0500)),
+        (Some(0), Some(0x41_9e44)),
+        (Some(0), Some(0x41_9e4c)),
+    ] {
+        let mut pci = Pci {
+            status: [Some(0x10), Some(0)].into(),
+            trap_addr: 0x1528,
+            trap_data: 0x5,
+            fifo_ctl,
+            fail_write_reg,
+            accesses: Vec::new(),
+        };
+        LiveEngine {
+            active: true,
+            pci: &mut pci,
+            gpu_id: 0,
+            runtime_gen: 1,
+            arch_mode: ArchMode { maxwell: true },
+        }
+        .service_interrupts();
+        assert!(!pci.accesses.contains(&('w', 0x40_0100, 0x10)));
+    }
+}
+
+#[test]
+fn maxwell_1528_trap_matches_between_poll_and_threaded_irq_paths() {
+    for (trap_addr, trap_data, expected_mask) in [
+        (0x1528, 1u32, u32::MAX),
+        (0x5528, 1u32, u32::MAX), // bits 14/15 set (outside 0x3ffc method mask)
+        (0xd528, 0u32, 0u32),
+    ] {
+        // Polled path (`LiveEngine::service_interrupts`)
+        let mut poll_pci = Pci {
+            status: [Some(0x10), Some(0)].into(),
+            trap_addr,
+            trap_data,
+            fifo_ctl: Some(0),
+            fail_write_reg: None,
+            accesses: Vec::new(),
+        };
+        LiveEngine {
+            active: true,
+            pci: &mut poll_pci,
+            gpu_id: 0,
+            runtime_gen: 1,
+            arch_mode: ArchMode { maxwell: true },
+        }
+        .service_interrupts();
+        let poll_writes: Vec<_> = poll_pci
+            .accesses
+            .iter()
+            .copied()
+            .filter(|&(op, _, _)| op == 'w')
+            .collect();
+        assert_eq!(
+            poll_writes,
+            vec![
+                ('w', 0x41_9e44, expected_mask),
+                ('w', 0x41_9e4c, expected_mask),
+                ('w', 0x40_0500, 0x1_0000),
+                ('w', 0x40_0100, 0x10),
+                ('w', 0x40_0500, 1),
+            ]
+        );
+
+        // Threaded IRQ path helper (`service_maxwell_pgraph_sw_method`)
+        let mut irq_writes: Vec<(u32, u32)> = Vec::new();
+        let ok = service_maxwell_pgraph_sw_method(
+            &mut irq_writes,
+            |_, reg| match reg {
+                0x40_0704 => Ok(trap_addr),
+                0x40_0708 => Ok(trap_data),
+                0x40_0500 => Ok(0),
+                _ => Ok(0),
+            },
+            |writes, reg, val| {
+                writes.push((reg, val));
+                Ok(())
+            },
+        );
+        assert!(ok);
+        assert_eq!(
+            irq_writes,
+            vec![
+                (0x41_9e44, expected_mask),
+                (0x41_9e4c, expected_mask),
+                (0x40_0500, 0x1_0000),
+            ]
+        );
+    }
+}
 """
 
 
 class GrInterruptServiceTests(unittest.TestCase):
     def test_mmio_accesses(self):
         engine = ENGINE.read_text()
+        # Both threaded IRQ and polled paths must share the exact Maxwell SW-method helper.
+        self.assertGreaterEqual(engine.count("service_maxwell_pgraph_sw_method("), 2)
         live = engine.split("impl LiveEngine {", 1)[1].split("\n}", 1)[0]
         methods = re.findall(
-            r"^    (?:pub )?fn (?:rd32|wr32|pci_read32_checked|read_pci_checked|read_pri_register|"
-            r"service_interrupts)\(.*?^    \}",
+            r"^    (?:pub )?fn (?:rd32|wr32|pci_read32_checked|pci_write32_checked|"
+            r"read_pci_checked|read_pri_register|service_interrupts)\(.*?^    \}",
             live, re.MULTILINE | re.DOTALL,
         )
         reader = re.search(
             r"^pub\(crate\) fn pci_read32_checked\(.*?^\}",
             engine, re.MULTILINE | re.DOTALL,
         )
+        writer = re.search(
+            r"^pub\(crate\) fn pci_write32_checked\(.*?^\}",
+            engine, re.MULTILINE | re.DOTALL,
+        )
+        sw_method = re.search(
+            r"^pub\(crate\) fn service_maxwell_pgraph_sw_method<.*?^\}",
+            engine, re.MULTILINE | re.DOTALL,
+        )
         self.assertIsNotNone(reader)
-        harness = HARNESS.replace("/* PCI_READER */", reader.group())
+        self.assertIsNotNone(writer)
+        self.assertIsNotNone(sw_method)
+        harness = HARNESS.replace(
+            "/* PCI_READER */",
+            reader.group() + "\n" + writer.group() + "\n" + sw_method.group(),
+        )
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "gr_interrupt.rs"
             runner = Path(directory) / "gr_interrupt"

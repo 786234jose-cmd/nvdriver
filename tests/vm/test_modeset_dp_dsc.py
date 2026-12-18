@@ -1811,6 +1811,8 @@ struct nv_rs_kms_head_state {
     u64  hw_cursor_handle_id;
     u32  hw_cursor_w;
     u32  hw_fb_format;
+    u32  hw_evo_wh;
+    u32  hw_evo_storage;
     struct nv_rs_kms_mode_timings hw_mode;
     bool crc_notifier_ready;
 };
@@ -2491,6 +2493,10 @@ struct nv_rs_kms_head_state {{
     int vblank_enabled, hw_vblank_seq;
     u32 vblank_seq;
     int vblank_irq_slot;
+    int vblank_work_lock;
+    int vblank_timer;
+    bool vblank_closing;
+    bool vblank_work_pending;
     int vblank_work;
     bool hw_active;
     bool hw_detach_pending;
@@ -2502,6 +2508,7 @@ struct nv_rs_kms_head_state {{
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
+static inline int hrtimer_cancel(int *t) {{ (void)t; return 0; }}
 struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
@@ -2533,6 +2540,7 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {{
     return dev && dev->caps.core_channel_class >= 0xc97dU;
 }}
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) {{ (void)dev; return false; }}
+static void kms_settle_client_pending_semsurfs(u32 rm_client) {{ (void)rm_client; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
 }}
@@ -3256,12 +3264,28 @@ struct nv_rs_kms_head_state {{
     u32 vblank_seq;
     spinlock_t vblank_work_lock;
     mutex_t vblank_deliver_lock;
+    int vblank_timer;
+    u64 vblank_next;
+    bool vblank_closing, vblank_work_pending;
     int vblank_work;
     struct list_head vblank_waiters;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
+#ifndef LINUX_VERSION_CODE
+#define LINUX_VERSION_CODE 0x060f00
+#endif
+#ifndef KERNEL_VERSION
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#endif
+#ifndef HRTIMER_MODE_ABS
+#define HRTIMER_MODE_ABS 0
+#endif
+#define kms_vblank_timer_cb NULL
+static inline int hrtimer_cancel(int *t) {{ (void)t; return 0; }}
+static inline void hrtimer_setup(int *t, void *cb, int clk, int mode) {{ (void)t; (void)cb; (void)clk; (void)mode; }}
+static inline void hrtimer_init(int *t, int clk, int mode) {{ (void)t; (void)clk; (void)mode; }}
 struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
@@ -3285,6 +3309,7 @@ struct nv_rs_kms_device {{
     mutex_t commit_lock;
 }};
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) {{ (void)dev; return false; }}
+static void kms_settle_client_pending_semsurfs(u32 rm_client) {{ (void)rm_client; }}
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
 static mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3765,6 +3790,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 hw_evo_wh, hw_evo_storage;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;

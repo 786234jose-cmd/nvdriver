@@ -171,6 +171,7 @@ struct EvoGpuSlot {
     pci: *mut c_void,
     bar1_attempted: bool,
     bar1_identity_bytes: u64,
+    bar1_big_page_shift: u32,
     quiesce_pending: bool,
 }
 
@@ -183,6 +184,7 @@ impl EvoGpuSlot {
             pci: ptr::null_mut(),
             bar1_attempted: false,
             bar1_identity_bytes: 0,
+            bar1_big_page_shift: 17,
             quiesce_pending: false,
         }
     }
@@ -388,6 +390,7 @@ unsafe fn setup_maxwell_bar1(
     rt: &mut EvoRuntimeState,
     bar1_attempted: &mut bool,
     bar1_identity_bytes: &mut u64,
+    bar1_big_page_shift: &mut u32,
     vram_bytes: u64,
     bar1_size: u64,
     is_gm20x: bool,
@@ -399,13 +402,22 @@ unsafe fn setup_maxwell_bar1(
         if vram_bytes < 0x2000_0000 || mapped < 0x0800_0000 {
             return;
         }
-        let Ok(mmu_ctrl) = rd32_valid(pci, REG_PFB_PRI_MMU_CTRL) else {
+        let Ok(mut mmu_ctrl) = rd32_valid(pci, REG_PFB_PRI_MMU_CTRL) else {
             return;
         };
-        // On Maxwell2 (`GM20x`), `NV_PFB_PRI_MMU_CTRL[11]` (`0x800`, `USE_PDB_BIG_PAGE_SIZE`)
-        // selects per-VAS big page size from `RAMIN+0x200[11]` (`0 = 128 KiB`, `1 = 64 KiB`),
-        // ignoring legacy `NV_PFB_PRI_MMU_CTRL[0]`. On Maxwell1 (`GM10x`), bit 11 does not exist
-        // and global bit 0 (`1 = 64 KiB`, `0 = 128 KiB`) governs all V1 VASes.
+        // On Maxwell2 (`GM20x`), enable `NV_PFB_PRI_MMU_CTRL[11]` (`0x800`,
+        // `USE_PDB_BIG_PAGE_SIZE`) so per-VAS big page size comes from `RAMIN+0x200[11]`
+        // (`0 = 128 KiB` for BAR1 here, `1 = 64 KiB` for RM/GL VA spaces). On Maxwell1
+        // (`GM10x`), bit 11 does not exist and global bit 0 governs all V1 VASes.
+        if is_gm20x && (mmu_ctrl & 0x800) == 0 {
+            if wr32_checked(pci, REG_PFB_PRI_MMU_CTRL, mmu_ctrl | 0x800).is_err() {
+                return;
+            }
+            let Ok(v) = rd32_valid(pci, REG_PFB_PRI_MMU_CTRL) else {
+                return;
+            };
+            mmu_ctrl = v;
+        }
         let use_pdb_big_page_size = is_gm20x && (mmu_ctrl & 0x800) != 0;
         let big_page_shift: u32 = if !use_pdb_big_page_size && (mmu_ctrl & 1) != 0 {
             16
@@ -573,7 +585,149 @@ unsafe fn setup_maxwell_bar1(
         rt.bar1_bound = true;
         rt.bar1_inst_phys = inst_phys;
         rt.bar1_pdb_phys = pdb_phys;
+        *bar1_big_page_shift = big_page_shift;
         *bar1_identity_bytes = mapped;
+    }
+}
+
+/// Computes a 16 MiB-aligned BAR1 virtual base inside the published Maxwell BAR1 identity
+/// extent (`[0 .. bar1_identity_bytes)`) for PFIFO USERD (`240 MiB` on 256 MiB BAR1, `112 MiB`
+/// on 128 MiB BAR1, etc.), ensuring `[va_base .. va_base + bytes)` stays within one V1 PDE
+/// (`pde_span` = 64 MiB for 64 KiB big pages, 128 MiB for 128 KiB big pages) and leaves at
+/// least `16 MiB` of 1:1 identity space below `va_base`.
+#[inline]
+fn maxwell_userd_bar1_va(bar1_identity_bytes: u64, bytes: u64, pde_span: u64) -> Option<u64> {
+    const WINDOW_ALIGN: u64 = 0x0100_0000; // 16 MiB
+    if bytes == 0
+        || bytes > 0x0040_0000
+        || pde_span < WINDOW_ALIGN
+        || bar1_identity_bytes < 2 * WINDOW_ALIGN
+    {
+        return None;
+    }
+    let va_base = bar1_identity_bytes.checked_sub(WINDOW_ALIGN)? & !(WINDOW_ALIGN - 1);
+    let end_va = va_base.checked_add(bytes)?;
+    if va_base < WINDOW_ALIGN || end_va > bar1_identity_bytes {
+        return None;
+    }
+    if (va_base % pde_span).checked_add(bytes)? > pde_span {
+        return None;
+    }
+    Some(va_base)
+}
+
+/// Remaps `[va_base .. va_base + bytes)` at the top 16 MiB slot of the active Maxwell BAR1
+/// identity page tables (`setup_maxwell_bar1`) to `userd_vram_phys`, verifies FB flush and
+/// BAR1 TLB invalidation complete, and shrinks `bar1_identity_bytes` to `va_base` so user
+/// VRAM allocations cannot alias the remapped USERD window.
+/// Returns `Ok(va_base)` on success, or `Err(Some(va_base))` if any BAR1 PTE may have been
+/// modified (otherwise `Err(None)`) so the caller only rewinds its VRAM reservation when no
+/// BAR1 PTE was modified.
+#[inline(never)]
+pub(crate) fn map_maxwell_bar1_userd(
+    gpu_id: u32,
+    pci: *mut c_void,
+    userd_vram_phys: u64,
+    bytes: u64,
+) -> Result<u64, Option<u64>> {
+    if pci.is_null() || bytes == 0 || bytes > 0x0040_0000 {
+        return Err(None);
+    }
+    unsafe {
+        let slot = slot_for_gpu_mut(gpu_id).ok_or(None)?;
+        if !slot.rt.bar1_bound || slot.rt.bar1_pdb_phys == 0 {
+            return Err(None);
+        }
+        let big_page_shift = if slot.bar1_big_page_shift == 16 { 16 } else { 17 };
+        let page_bytes = 1u64 << big_page_shift;
+        let pde_span: u64 = 1u64 << (big_page_shift + 10);
+        let va_base =
+            maxwell_userd_bar1_va(slot.bar1_identity_bytes, bytes, pde_span).ok_or(None)?;
+        if (userd_vram_phys & (page_bytes - 1)) != 0 || (bytes & (page_bytes - 1)) != 0 {
+            return Err(None);
+        }
+        let pdb_phys = slot.rt.bar1_pdb_phys;
+        let pt_base = pdb_phys + 0x3000;
+        let pde_idx = va_base / pde_span;
+        let first_entry = (va_base % pde_span) / page_bytes;
+        let count = bytes / page_bytes;
+        let pt_phys = pt_base + pde_idx * 0x4000;
+
+        let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map_err(|_| None)?;
+        let mut cur_win = u32::MAX;
+        let mut wrote_any_pte = false;
+        let mut write_ok = true;
+        let mut i = 0u64;
+        while i < count {
+            let pa = userd_vram_phys + i * page_bytes;
+            let pte = v1_pte_vidmem(pa, true);
+            let addr = pt_phys + (first_entry + i) * 8;
+            let win = (addr >> 16) as u32;
+            if win != cur_win {
+                if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
+                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                {
+                    write_ok = false;
+                    break;
+                }
+                cur_win = win;
+            }
+            if !wrote_any_pte {
+                // Shrink the static 1:1 BAR1 identity extent BEFORE mutating the first USERD PTE
+                // so partial publication can never expose `[va_base..)` as user VRAM.
+                slot.bar1_identity_bytes = slot.bar1_identity_bytes.min(va_base);
+                publish_slot_bar1(slot);
+                wrote_any_pte = true;
+            }
+            let off = REG_PRAMIN_BASE + ((addr & 0xffff) as u32);
+            if wr32_checked(pci, off, pte[0]).is_err()
+                || wr32_checked(pci, off + 4, pte[1]).is_err()
+            {
+                write_ok = false;
+                break;
+            }
+            i += 1;
+        }
+        let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
+            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_ok();
+        if !write_ok || !restore_ok {
+            return Err(wrote_any_pte.then_some(va_base));
+        }
+
+        // Flush FB and verify completion before invalidating BAR1 PDB TLB.
+        wr32_checked(pci, 0x0007_0000, 1).map_err(|_| Some(va_base))?;
+        let mut flushed = false;
+        for _ in 0..10_000 {
+            if (rd32_valid(pci, 0x0007_0000).map_err(|_| Some(va_base))? & 1) == 0 {
+                flushed = true;
+                break;
+            }
+        }
+        if !flushed {
+            return Err(Some(va_base));
+        }
+        wr32_checked(
+            pci,
+            REG_PFB_PRI_MMU_INVALIDATE_PDB,
+            mmu_invalidate_pdb_vidmem(pdb_phys),
+        )
+        .map_err(|_| Some(va_base))?;
+        wr32_checked(pci, REG_PFB_PRI_MMU_INVALIDATE, MMU_INVALIDATE_BAR1)
+            .map_err(|_| Some(va_base))?;
+        let mut inv_done = false;
+        for _ in 0..10_000 {
+            if (rd32_valid(pci, REG_PFB_PRI_MMU_CTRL).map_err(|_| Some(va_base))?
+                & MMU_CTRL_INVALIDATE_DONE)
+                != 0
+            {
+                inv_done = true;
+                break;
+            }
+        }
+        if !inv_done {
+            return Err(Some(va_base));
+        }
+        Ok(va_base)
     }
 }
 
@@ -631,6 +785,12 @@ unsafe fn quiesce_channel(
             }
             return false;
         }
+        let Ok(cur) = rd32_checked(pci, chnctl_reg) else {
+            return false;
+        };
+        if cur != u32::MAX && (cur & 0x001f_0003) == 0 {
+            return true;
+        }
         // Clear any stuck exception or halted supervisor first so hardware can advance into shutdown.
         clear_channel_exception(pci, chn_num);
         resume_supervisor(pci);
@@ -638,7 +798,7 @@ unsafe fn quiesce_channel(
         // Base/Overlay uses 0x4f00. Apply TRASH_AND_ABORT first while keeping ALLOC/CONNECT so an active
         // or halted channel drains to IDLE/EMPTY, then clear ALLOC/CONNECT to reach DEALLOC (0).
         let trash = if is_core { 0x0000_4b00 } else { 0x0000_4f00 };
-        if rd32_checked(pci, chnctl_reg).is_ok_and(|v| ((v >> 16) & 0x1f) != 0) {
+        if ((cur >> 16) & 0x1f) != 0 {
             wr32(pci, chnctl_reg, trash | 0x3);
             let mut drain = 0u32;
             while drain < 400 {
@@ -1114,7 +1274,7 @@ pub(crate) unsafe fn retry_retained_pci_lease(gpu_id: u32) -> bool {
         let Some(slot) = slot_for_gpu_mut(gpu_id) else {
             return true;
         };
-        if slot.rt.active || slot.pci.is_null() {
+        if slot.pci.is_null() || (slot.rt.active && !nv_rs_pci_is_removed(slot.pci)) {
             return true;
         }
         unregister_slot(slot, gpu_id);
@@ -1245,6 +1405,7 @@ pub(crate) unsafe fn configure_pre_gsp_display(
                 &mut slot.rt,
                 &mut slot.bar1_attempted,
                 &mut slot.bar1_identity_bytes,
+                &mut slot.bar1_big_page_shift,
                 vram_bytes,
                 bar1_size,
                 is_gm20x,
@@ -1331,6 +1492,17 @@ pub(crate) unsafe fn bar1_identity_window(gpu_id: u32) -> Option<u64> {
     }
 }
 
+/// Returns the 1:1 Maxwell BAR1 identity window extent (bytes from VRAM 0) bound by EVO runtime.
+/// Reads the atomic seqlock mirror so callers under `nv_rs_rmapi_lock` cannot race with
+/// `nv_rs_rm_api_lock` writers.
+#[inline]
+pub(crate) unsafe fn bar1_identity_bytes(gpu_id: u32) -> u64 {
+    match read_published_bar1(gpu_id) {
+        Some(sb) if (sb & BAR1_PUB_ACTIVE_BOUND) != 0 => sb & BAR1_PUB_BYTES_MASK,
+        _ => 0,
+    }
+}
+
 /// Returns true if `gpu_id` has an active EVO pre-GSP topology or hardware runtime slot.
 #[inline]
 pub(crate) unsafe fn has_gpu(gpu_id: u32) -> bool {
@@ -1338,6 +1510,14 @@ pub(crate) unsafe fn has_gpu(gpu_id: u32) -> bool {
         slot_for_gpu_mut(gpu_id)
             .is_some_and(|s| (s.topo.initialized || s.rt.active) && !s.pci.is_null())
     }
+}
+
+/// Returns true if the EVO slot for `gpu_id` still retains an unconfirmed Maxwell BAR1
+/// binding that failed to unbind during teardown.
+#[inline(never)]
+#[cfg_attr(any(test, nv_rs_edu_guest), allow(dead_code))]
+pub(crate) unsafe fn has_retained_bar1_binding(gpu_id: u32) -> bool {
+    unsafe { slot_for_gpu_mut(gpu_id).is_some_and(|s| s.rt.bar1_bound) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1420,7 +1600,6 @@ pub(crate) unsafe fn unregister_disp_object(h_client: u32, h_object: u32) -> boo
         removed
     }
 }
-
 /// Registers an EVO VRAM or sysmem handle. Returns `Some((status, prev_entry))` when handled
 /// by an active EVO slot (`prev_entry` is `None` for a fresh insert and `Some(old)` for an
 /// in-place update), or `None` when `gpu_id` is not an active EVO GPU.

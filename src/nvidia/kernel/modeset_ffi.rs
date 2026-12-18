@@ -809,14 +809,18 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
                 if target_is_evo {
                     let needs_evo_hw_ch =
                         nv_rs_core::gpu::evo_v0205::evo_channel_info(h_class, instance).is_some();
-                    match crate::evo_display::alloc_channel(
-                        target_gpu_id,
-                        h_client,
-                        h_object_new,
-                        h_class,
-                        instance,
-                        h_pb_ctx,
-                    ) {
+                    let evo_alloc = {
+                        let _node_guard = RmapiNodeLockGuard::acquire();
+                        crate::evo_display::alloc_channel(
+                            target_gpu_id,
+                            h_client,
+                            h_object_new,
+                            h_class,
+                            instance,
+                            h_pb_ctx,
+                        )
+                    };
+                    match evo_alloc {
                         Some(evo_rc) if evo_rc != NV_OK => {
                             let _ = disp_mut().free_object_for(h_client, h_object_new);
                             if registered_evo_obj {
@@ -1115,10 +1119,17 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     retire_client = h_client;
                 }
                 #[cfg(not(nv_rs_edu_guest))]
-                let evo_free = if h_client != 0 && h_object_old == h_client {
-                    crate::evo_display::free_client(h_client)
-                } else {
-                    crate::evo_display::free_object(h_client, h_object_old)
+                let evo_free = {
+                    // `evo_display::free_{client,object}` clears EVO hash-table entries via
+                    // `NV_PBUS_BAR0_WINDOW` (`0x1700`) / `NV_PRAMIN` (`0x700000`), so it must
+                    // hold `nv_rs_rmapi_lock` (strict order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`)
+                    // to serialize against concurrent `RM_MAP_MEMORY_DMA` / MMU PRAMIN writes.
+                    let _node_guard = RmapiNodeLockGuard::acquire();
+                    if h_client != 0 && h_object_old == h_client {
+                        crate::evo_display::free_client(h_client)
+                    } else {
+                        crate::evo_display::free_object(h_client, h_object_old)
+                    }
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let evo_free = (false, false);
@@ -1383,6 +1394,48 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
             *out = NvRsModesetVramAlloc::default();
             -19
         }
+    }
+}
+
+/// Authorizes the calling userspace process against `(src_client, src_object)` and atomically
+/// duplicates the `0x00da` (`NV_SEMAPHORE_SURFACE`) handle into the kernel modeset client.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_dup_user_semsurf(
+    dst_client: u32,
+    dst_parent: u32,
+    dst_handle: u32,
+    src_client: u32,
+    src_object: u32,
+    out_is_64bit: *mut u8,
+    out_slot_count: *mut u64,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::dup_user_semsurf_for_modeset(
+            dst_client,
+            dst_parent,
+            dst_handle,
+            src_client,
+            src_object,
+            out_is_64bit,
+            out_slot_count,
+        )
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        if !out_is_64bit.is_null() {
+            unsafe { *out_is_64bit = 0 };
+        }
+        if !out_slot_count.is_null() {
+            unsafe { *out_slot_count = 0 };
+        }
+        let _ = (dst_client, dst_parent, dst_handle, src_client, src_object);
+        -19
     }
 }
 

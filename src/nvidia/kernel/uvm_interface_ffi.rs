@@ -1653,7 +1653,7 @@ fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64)
         Some((gpu_id, lifetime, default_pdb)) if gpu_id != 0 && default_pdb != 0 => unsafe {
             crate::rmapi_node::uvm_hw_free_vas(gpu_id, lifetime, va_space, default_pdb)
         },
-        _ => UvmVasFreeOutcome::Freed,
+        _ => UvmVasFreeOutcome::NotApplicable,
     };
     match vas_outcome {
         UvmVasFreeOutcome::Freed => {
@@ -1663,6 +1663,11 @@ fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64)
             {
                 iface.detach_freed_sysmem_root(va_space, gpu_id, lifetime, default_pdb);
             }
+            schedule_retirement_retry(st != NvStatus::OK);
+            let destroy_st = iface.address_space_destroy(va_space);
+            if st != NvStatus::OK { st } else { destroy_st }
+        }
+        UvmVasFreeOutcome::NotApplicable => {
             schedule_retirement_retry(st != NvStatus::OK);
             let destroy_st = iface.address_space_destroy(va_space);
             if st != NvStatus::OK { st } else { destroy_st }

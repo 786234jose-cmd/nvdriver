@@ -2142,9 +2142,12 @@ fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus>
 /// Outcome of attempting to release a Maxwell MMU v1 default UVM VAS root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UvmVasFreeOutcome {
-    /// Root (and any child tables) was cleared, TLB-invalidated, and returned to `free_v1_128k`,
-    /// or no Maxwell root needed to be freed.
+    /// Maxwell MMU v1 root (and any child tables) was cleared, TLB-invalidated, and returned
+    /// to `free_v1_128k`; caller may detach surviving sysmem backings targeting this root.
     Freed,
+    /// No Maxwell MMU v1 root was reclaimed (e.g. MMU v2, `rm_default_pdb`, or inactive/retired
+    /// engine lifetime); caller must NOT detach surviving sysmem backings.
+    NotApplicable,
     /// Root could not be freed yet and is retained in `pending_v1_vas_frees` for retry.
     Deferred,
     /// Root could not be freed immediately and `pending_v1_vas_frees` could not grow; caller
@@ -3646,11 +3649,13 @@ impl LiveEngine {
     /// `pending_v1_vas_frees` for retry, or `EnqueueFailed` if the retry queue could not grow.
     #[inline(never)]
     pub(crate) fn uvm_free_vas(&mut self, va_space: u64, pdb: u64) -> UvmVasFreeOutcome {
-        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() || pdb == 0 {
-            return UvmVasFreeOutcome::Freed;
-        }
-        if pdb == self.rm_default_pdb {
-            return UvmVasFreeOutcome::Freed;
+        if !self.active
+            || self.pci.is_null()
+            || !self.arch_mode.is_maxwell()
+            || pdb == 0
+            || pdb == self.rm_default_pdb
+        {
+            return UvmVasFreeOutcome::NotApplicable;
         }
         if self.try_free_uvm_v1_vas(pdb) {
             self.pending_v1_vas_frees
@@ -3664,6 +3669,9 @@ impl LiveEngine {
             .any(|&(_, p)| p == pdb)
             || self.pending_v1_vas_frees.push((va_space, pdb)).is_some()
         {
+            // Transfer ownership out of `live_v1_vas_roots` once `pending_v1_vas_frees` holds
+            // the root so future queue reservations count each root exactly once.
+            self.live_v1_vas_roots.retain_unordered(|p| *p != pdb);
             UvmVasFreeOutcome::Deferred
         } else {
             UvmVasFreeOutcome::EnqueueFailed

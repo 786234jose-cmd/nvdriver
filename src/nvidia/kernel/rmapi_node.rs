@@ -4326,22 +4326,32 @@ pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64, u64)> 
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_free_vas(gpu_id: u32, lifetime: u64, pdb: u64) -> bool {
+pub(crate) unsafe fn uvm_hw_free_vas(
+    gpu_id: u32,
+    lifetime: u64,
+    va_space: u64,
+    pdb: u64,
+) -> crate::rmapi_engine::UvmVasFreeOutcome {
     if gpu_id == 0 || pdb == 0 {
-        return true;
+        return crate::rmapi_engine::UvmVasFreeOutcome::Freed;
     }
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
         match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine_with_lifetime(gpu_id, lifetime) {
-            Some(engine) => engine.uvm_free_vas(pdb),
-            None => true,
+            Some(engine) => engine.uvm_free_vas(va_space, pdb),
+            None => crate::rmapi_engine::UvmVasFreeOutcome::Freed,
         }
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_free_vas(_gpu_id: u32, _lifetime: u64, _pdb: u64) -> bool {
-    true
+pub(crate) unsafe fn uvm_hw_free_vas(
+    _gpu_id: u32,
+    _lifetime: u64,
+    _va_space: u64,
+    _pdb: u64,
+) -> crate::rmapi_engine::UvmVasFreeOutcome {
+    crate::rmapi_engine::UvmVasFreeOutcome::Freed
 }
 
 #[cfg(not(nv_rs_edu_guest))]

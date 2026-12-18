@@ -2324,8 +2324,6 @@ struct nv_rs_kms_device {
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
 static inline int kms_evo_rebind_entry_locked(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem_entry *e) { (void)dev; (void)e; return 0; }
 static inline bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
-static inline void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
-static inline void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) { (void)e; }
 static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev);
 static u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,
                                           u32 h_memory, u32 h_class,

@@ -3974,6 +3974,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem)) {
 						ida_free(&dev->fb_slot_ida, slot);
 					} else {
+						struct nv_rs_kms_mem_entry *fallback_entry;
+
 						entry->fb_slot = slot;
 						entry->mem.is_vidmem = 1;
 						entry->mem.rm_mem_handle = h_mem;
@@ -3981,7 +3983,14 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						list_add_tail(&entry->link,
 							      &dev->pending_free_mem_list);
 						mutex_unlock(&nv_rs_kms_lock);
-						return NULL;
+						fallback_entry = kzalloc(sizeof(*fallback_entry), GFP_KERNEL);
+						if (!fallback_entry)
+							return NULL;
+						if (!kms_init_mem_entry_sync(fallback_entry)) {
+							kfree(fallback_entry);
+							return NULL;
+						}
+						entry = fallback_entry;
 					}
 				} else {
 					entry->fb_slot = slot;

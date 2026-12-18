@@ -575,19 +575,19 @@ int run_tests(void) {
     if (find_ev(EV_RM_FREE_MEM) >= 0) return 24;
     if (live_bar1_cookies != 0 || live_rm_ctx != 1 || live_rm_mem != 1 || live_ida_slots != 1)
         return 25;
-    /* Reset mock counters and drain retained pending entry after intentional retained-handle check. */
-    {
-        struct nv_rs_kms_mem_entry *pe, *ptmp;
-        list_for_each_entry_safe(pe, ptmp, &dev.pending_free_mem_list, link) {
-            list_del_init(&pe->link);
-            kms_destroy_mem_entry_sync(pe);
-            kfree(pe);
-        }
-    }
-    live_rm_ctx = 0;
-    live_rm_mem = 0;
-    ida_init(&dev.fb_slot_ida);
-    live_ida_slots = 0;
+    /* Verify deferred pending-free recovery reclaims the retained ContextDMA before h_mem,
+     * releases the IDA slot, and empties pending_free_mem_list without manual counter resets. */
+    if (list_empty(&dev.pending_free_mem_list))
+        return 38;
+    reset_evs();
+    kms_retry_pending_free_mem(&dev);
+    if (find_ev(EV_RM_FREE_CTX) < 0 || find_ev(EV_RM_FREE_MEM) < 0)
+        return 39;
+    if (!(find_ev(EV_RM_FREE_CTX) < find_ev(EV_RM_FREE_MEM)))
+        return 40;
+    if (!list_empty(&dev.pending_free_mem_list) ||
+        live_rm_ctx != 0 || live_rm_mem != 0 || live_ida_slots != 0)
+        return 41;
 
     /* 5. Concurrent bar1_revoke_epoch race during nv_rs_modeset_bar1_map:
      *    must unmap bar1_cookie BEFORE kms_free_memory_entry frees h_ctx/h_mem. */

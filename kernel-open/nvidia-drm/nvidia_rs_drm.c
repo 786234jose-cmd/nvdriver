@@ -4983,10 +4983,10 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 
 		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
 					       crtc_mask, &nv_rs_plane_funcs,
-					       is_evo ? nv_rs_evo_primary_formats
-						      : nv_rs_primary_formats,
-					       is_evo ? ARRAY_SIZE(nv_rs_evo_primary_formats)
-						      : ARRAY_SIZE(nv_rs_primary_formats),
+					       is_phys_evo ? nv_rs_evo_primary_formats
+							   : nv_rs_primary_formats,
+					       is_phys_evo ? ARRAY_SIZE(nv_rs_evo_primary_formats)
+							   : ARRAY_SIZE(nv_rs_primary_formats),
 					       nv_dev->modifiers,
 					       DRM_PLANE_TYPE_PRIMARY, NULL);
 		if (ret) {
@@ -5644,6 +5644,7 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 	nv_rs_drm_atomic_state_t *st = NULL;
 	struct drm_modeset_acquire_ctx ctx;
 	u64 restore_gen = 0;
+	bool delayed_rebuild_recovered = false;
 	int ret = 0;
 
 	if (!dev || !modeset || !nv_dev->mode_config_inited ||
@@ -5693,6 +5694,7 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 				return;
 			}
 			mutex_lock(&nv_dev->suspend_lock);
+			delayed_rebuild_recovered = nv_dev->evo_rebuild_retries > 0U;
 			nv_dev->evo_rebuild_pending = false;
 			nv_dev->evo_rebuild_retries = 0;
 			mutex_unlock(&nv_dev->suspend_lock);
@@ -5742,8 +5744,12 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 	}
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
 
-	if (!st)
+	if (!st) {
+		if (delayed_rebuild_recovered && !READ_ONCE(nv_dev->removing) &&
+		    !READ_ONCE(nv_dev->suspended))
+			schedule_work(&nv_dev->evo_hotplug_work);
 		return;
+	}
 
 	if (ret == 0) {
 		if (READ_ONCE(nv_dev->evo_resume_hw_failed))

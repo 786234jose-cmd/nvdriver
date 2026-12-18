@@ -674,6 +674,27 @@ pub(crate) fn bar1_identity_unmapped(gpu_id: u32) -> bool {
     }
 }
 
+/// Single-snapshot BAR1 identity extent for RM video-memory mapping: returns
+/// `Err(NOT_SUPPORTED)` when Volta/GSP runtime BAR1 is unmapped or when EVO attempted
+/// Maxwell BAR1 binding without establishing a valid mapping (`Some(0)`), `Ok(bytes)`
+/// when a runtime/EVO identity window is active, or `Ok(0)` for legacy GPUs without
+/// runtime-managed BAR1.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_identity_bytes_checked(gpu_id: u32) -> Result<u64, NvStatus> {
+    if bar1_identity_unmapped(gpu_id) {
+        return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+    }
+    let bytes = bar1_identity_bytes(gpu_id);
+    if bytes != 0 {
+        return Ok(bytes);
+    }
+    match unsafe { crate::evo_display::bar1_identity_window(gpu_id) } {
+        Some(0) => Err(nv_rs_core::rmapi::status::NOT_SUPPORTED),
+        Some(evo_bytes) => Ok(evo_bytes),
+        None => Ok(0),
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
     // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing all `LIVE_ENGINES` access.

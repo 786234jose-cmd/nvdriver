@@ -312,12 +312,12 @@ pub struct KernelOs;
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
+        let id_bytes = super::bar1_identity_bytes_checked(gpu)?;
         let bar1_base = super::bar1_identity_base(gpu);
-        let id_bytes = super::bar1_identity_bytes(gpu);
         let (gsp_bar1_base, gsp_bar1_len) = crate::gsp_bringup::bar1_identity_window_locked(gpu);
         if gsp_bar1_base != 0
             && bar1_base == gsp_bar1_base
@@ -377,15 +377,16 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
     let mut address = 0u64;
     let mut owner = 0u64;
     #[cfg(not(nv_rs_edu_guest))]
-    if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-        // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+    if super::pascal_userd_bar1_active(gpu) {
+        // The dedicated root has no framebuffer identity mapping.
         return Err(status::NOT_SUPPORTED);
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    let id_bytes = super::bar1_identity_bytes_checked(gpu)?;
     #[cfg(not(nv_rs_edu_guest))]
     let bar1_base = super::bar1_identity_base(gpu);
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let id_bytes = super::bar1_identity_bytes(gpu);
         let (gsp_bar1_base, gsp_bar1_len) =
             crate::gsp_bringup::bar1_identity_window_locked(gpu);
         let use_gsp_window =

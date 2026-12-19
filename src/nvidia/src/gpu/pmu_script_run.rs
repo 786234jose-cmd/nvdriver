@@ -251,6 +251,110 @@ impl SessionError {
     }
 }
 
+/// Liveness and DMEM bound passed alongside [`Route`] so kernel callers can keep
+/// `Sequences` in zeroed heap memory without constructing `Session` on the stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteMeta {
+    pub running: bool,
+    pub dmem_bytes: u32,
+}
+
+/// Verifies software and hardware preconditions for `route` without sending any command.
+pub fn preflight_route(
+    meta: RouteMeta,
+    route: &Route<'_>,
+    registers: &mut impl RegisterIo,
+) -> Result<(), SessionError> {
+    if !meta.running {
+        return Err(SessionError::NotRunning);
+    }
+    if route.sequences.has_in_flight() || route.publisher.uncertain_head().is_some() {
+        return Err(SessionError::CommandInFlight);
+    }
+    let available = route.init.command_memory.largest_free_bytes();
+    let required = rpc::SIZE as u32;
+    if available < required {
+        return Err(SessionError::MemoryTooSmall {
+            available,
+            required,
+        });
+    }
+    let read_checked = |regs: &mut dyn RegisterIo, reg: u32| -> Result<u32, SessionError> {
+        let value = regs.read32(reg).map_err(SessionError::Io)?;
+        if is_pri_fault_word(value) {
+            return Err(SessionError::Io(NvStatus(0xffff)));
+        }
+        Ok(value)
+    };
+    let pmc = read_checked(registers, PMC_ENABLE)?;
+    if pmc & PMC_ENABLE_PMU == 0 {
+        return Err(SessionError::NotRunning);
+    }
+    let cpuctl = read_checked(registers, PMU_CPUCTL)?;
+    if cpuctl & CPUCTL_HALTED != 0 {
+        return Err(SessionError::NotRunning);
+    }
+    let dmem_limit = meta.dmem_bytes.min(GM200_DMEM_MAX);
+    // Queue register bases from `_nv052160rm` (stock 580.178.04): HPQ 0x10a4a0/0x10a4b0,
+    // LPQ 0x10a4a4/0x10a4b4, MSGQ 0x10a4c8/0x10a4cc.
+    let queue_regs = [
+        (GM200_QUEUES.head, GM200_QUEUES.tail, true),
+        (GM200_QUEUES.head + 4, GM200_QUEUES.tail + 4, true),
+        (MESSAGE_HEAD, MESSAGE_TAIL, false),
+    ];
+    for (queue, (head_reg, tail_reg, is_cmdq)) in route.init.queues.iter().zip(queue_regs) {
+        let Some(end) = queue
+            .offset
+            .checked_add(queue.bytes)
+            .filter(|&end| end <= dmem_limit)
+        else {
+            return Err(SessionError::NotRunning);
+        };
+        if queue.bytes <= 4 || !queue.offset.is_multiple_of(4) || !end.is_multiple_of(4) {
+            return Err(SessionError::NotRunning);
+        }
+        let head = read_checked(registers, head_reg)?;
+        let tail = read_checked(registers, tail_reg)?;
+        let valid = |cursor: u32| cursor.is_multiple_of(4) && (queue.offset..end).contains(&cursor);
+        if !valid(head) || !valid(tail) {
+            return Err(SessionError::NotRunning);
+        }
+        if is_cmdq && head != tail {
+            return Err(SessionError::CommandInFlight);
+        }
+    }
+    Ok(())
+}
+
+/// Validates `script` and all PMU preconditions for `route`, then submits it through [`run`].
+pub fn run_script_route(
+    meta: RouteMeta,
+    route: &mut Route<'_>,
+    registers: &mut impl RegisterIo,
+    script: &[u32],
+    expired: &mut dyn FnMut() -> bool,
+    command: &mut [u8; rpc::SIZE],
+    frame: &mut [u8; MAX_FRAME],
+) -> Result<rpc::Reply, SessionError> {
+    validate_script(script)?;
+    preflight_route(meta, route, registers)?;
+    run(registers, route, script, expired, command, frame).map_err(SessionError::Run)
+}
+
+/// Sends the harmless delay+END smoke-test script (no register writes) through [`run`].
+pub fn run_noop_route(
+    meta: RouteMeta,
+    route: &mut Route<'_>,
+    registers: &mut impl RegisterIo,
+    expired: &mut dyn FnMut() -> bool,
+    command: &mut [u8; rpc::SIZE],
+    frame: &mut [u8; MAX_FRAME],
+) -> Result<rpc::Reply, SessionError> {
+    let mut words = [0u32; NOOP_SCRIPT_WORDS];
+    let script = build_noop_script(&mut words).map_err(|_| SessionError::InvalidScript)?;
+    run_script_route(meta, route, registers, script, expired, command, frame)
+}
+
 /// Persistent GM200 DMEM-queue PMU state kept after boot for opt-in script execution through [`run`].
 pub struct Session {
     pub layout: Layout,
@@ -295,67 +399,18 @@ impl Session {
     }
 
     /// Verifies software and hardware preconditions without sending any command.
-    pub fn preflight(&self, registers: &mut impl RegisterIo) -> Result<(), SessionError> {
-        if !self.running {
-            return Err(SessionError::NotRunning);
-        }
-        if self.has_in_flight() {
-            return Err(SessionError::CommandInFlight);
-        }
-        let available = self.largest_free_bytes();
-        let required = rpc::SIZE as u32;
-        if available < required {
-            return Err(SessionError::MemoryTooSmall {
-                available,
-                required,
-            });
-        }
-        let read_checked = |regs: &mut dyn RegisterIo, reg: u32| -> Result<u32, SessionError> {
-            let value = regs.read32(reg).map_err(SessionError::Io)?;
-            if is_pri_fault_word(value) {
-                return Err(SessionError::Io(NvStatus(0xffff)));
-            }
-            Ok(value)
+    pub fn preflight(&mut self, registers: &mut impl RegisterIo) -> Result<(), SessionError> {
+        let meta = RouteMeta {
+            running: self.running,
+            dmem_bytes: self.dmem_bytes,
         };
-        let pmc = read_checked(registers, PMC_ENABLE)?;
-        if pmc & PMC_ENABLE_PMU == 0 {
-            return Err(SessionError::NotRunning);
-        }
-        let cpuctl = read_checked(registers, PMU_CPUCTL)?;
-        if cpuctl & CPUCTL_HALTED != 0 {
-            return Err(SessionError::NotRunning);
-        }
-        let dmem_limit = self.dmem_bytes.min(GM200_DMEM_MAX);
-        // Queue register bases from `_nv052160rm` (stock 580.178.04): HPQ 0x10a4a0/0x10a4b0,
-        // LPQ 0x10a4a4/0x10a4b4, MSGQ 0x10a4c8/0x10a4cc.
-        let queue_regs = [
-            (GM200_QUEUES.head, GM200_QUEUES.tail, true),
-            (GM200_QUEUES.head + 4, GM200_QUEUES.tail + 4, true),
-            (MESSAGE_HEAD, MESSAGE_TAIL, false),
-        ];
-        for (queue, (head_reg, tail_reg, is_cmdq)) in self.init.queues.iter().zip(queue_regs) {
-            let Some(end) = queue
-                .offset
-                .checked_add(queue.bytes)
-                .filter(|&end| end <= dmem_limit)
-            else {
-                return Err(SessionError::NotRunning);
-            };
-            if queue.bytes <= 4 || !queue.offset.is_multiple_of(4) || !end.is_multiple_of(4) {
-                return Err(SessionError::NotRunning);
-            }
-            let head = read_checked(registers, head_reg)?;
-            let tail = read_checked(registers, tail_reg)?;
-            let valid =
-                |cursor: u32| cursor.is_multiple_of(4) && (queue.offset..end).contains(&cursor);
-            if !valid(head) || !valid(tail) {
-                return Err(SessionError::NotRunning);
-            }
-            if is_cmdq && head != tail {
-                return Err(SessionError::CommandInFlight);
-            }
-        }
-        Ok(())
+        let route = Route {
+            init: &mut self.init,
+            sequences: &mut self.sequences,
+            publisher: &mut self.publisher,
+            replies: &mut self.replies,
+        };
+        preflight_route(meta, &route, registers)
     }
 
     /// Validates `script` and all PMU preconditions, then submits it through [`run`].
@@ -367,22 +422,17 @@ impl Session {
         command: &mut [u8; rpc::SIZE],
         frame: &mut [u8; MAX_FRAME],
     ) -> Result<rpc::Reply, SessionError> {
-        validate_script(script)?;
-        self.preflight(registers)?;
-        run(
-            registers,
-            &mut Route {
-                init: &mut self.init,
-                sequences: &mut self.sequences,
-                publisher: &mut self.publisher,
-                replies: &mut self.replies,
-            },
-            script,
-            expired,
-            command,
-            frame,
-        )
-        .map_err(SessionError::Run)
+        let meta = RouteMeta {
+            running: self.running,
+            dmem_bytes: self.dmem_bytes,
+        };
+        let mut route = Route {
+            init: &mut self.init,
+            sequences: &mut self.sequences,
+            publisher: &mut self.publisher,
+            replies: &mut self.replies,
+        };
+        run_script_route(meta, &mut route, registers, script, expired, command, frame)
     }
 
     /// Sends the harmless delay+END smoke-test script (no register writes) through [`run`].
@@ -393,9 +443,17 @@ impl Session {
         command: &mut [u8; rpc::SIZE],
         frame: &mut [u8; MAX_FRAME],
     ) -> Result<rpc::Reply, SessionError> {
-        let mut words = [0u32; NOOP_SCRIPT_WORDS];
-        let script = build_noop_script(&mut words).map_err(|_| SessionError::InvalidScript)?;
-        self.run_script(registers, script, expired, command, frame)
+        let meta = RouteMeta {
+            running: self.running,
+            dmem_bytes: self.dmem_bytes,
+        };
+        let mut route = Route {
+            init: &mut self.init,
+            sequences: &mut self.sequences,
+            publisher: &mut self.publisher,
+            replies: &mut self.replies,
+        };
+        run_noop_route(meta, &mut route, registers, expired, command, frame)
     }
 }
 

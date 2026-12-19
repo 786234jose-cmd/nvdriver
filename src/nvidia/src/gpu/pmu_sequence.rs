@@ -46,9 +46,10 @@ struct Entry {
     phase: Phase,
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Free,
+    Free = 0,
     Reserved,
     TransferFailed,
     Staged,
@@ -66,6 +67,8 @@ const SEQUENCE_COUNT: u8 = 64;
 
 /// Owned by one serialized boot epoch. Admission and firmware dispatch share
 /// this table. Reset can discard it after quiescing the old Falcon.
+/// All-zero bytes represent a valid empty table (every slot `Phase::Free = 0`,
+/// `last = 0`, `next_cookie = 0`), so kernel callers may allocate it with `kvzalloc`.
 pub struct Sequences {
     entries: [Entry; SEQUENCE_COUNT as usize],
     last: u8,
@@ -242,6 +245,18 @@ impl Sequences {
     /// True if any sequence slot has not been discarded or retired yet.
     pub fn has_in_flight(&self) -> bool {
         self.entries.iter().any(|entry| entry.phase != Phase::Free)
+    }
+
+    /// Resets every slot to `Phase::Free` in place without staging a table copy on the stack.
+    pub fn reset(&mut self) {
+        for entry in &mut self.entries {
+            entry.cookie = core::hint::black_box(0);
+            entry.offset = core::hint::black_box(0);
+            entry.input_bytes = core::hint::black_box(0);
+            entry.phase = Phase::Free;
+        }
+        self.last = 0;
+        self.next_cookie = 0;
     }
 
     /// Cancel host delivery without releasing firmware-owned DMEM.

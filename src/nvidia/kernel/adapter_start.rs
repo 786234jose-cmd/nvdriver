@@ -4594,10 +4594,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 &mut gm200_pmu_layout,
             )
             .and_then(|sz| {
-                // Keep the PMU DMEM queue/pool state after GM200 start for opt-in script callers.
-                // Default-off mode (0) ignores save errors and does zero extra MMIO or logging.
-                let saved = gm200_pmu_layout
-                    .map(|(layout, dmem_bytes)| gm200_pmu.save_layout(layout, dmem_bytes));
+                // Keep default-off mode (0) 100% free of extra allocations, MMIO, or logs.
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     unsafe extern "C" {
@@ -4606,16 +4603,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     let mode = unsafe { nv_rs_gm200_pmu_script_test() };
                     if mode != 0 {
                         if mode == 1 {
-                            if let Some(Err(err)) = saved {
-                                crate::gm200_pmu_script::log_save_error(pci, err);
-                                return Err(err);
+                            if let Some((layout, dmem_bytes)) = gm200_pmu_layout {
+                                if let Err(err) = gm200_pmu.save_layout(layout, dmem_bytes) {
+                                    crate::gm200_pmu_script::log_save_error(pci, err);
+                                    return Err(err);
+                                }
                             }
                         }
                         crate::gm200_pmu_script::run_smoke_test(&mut guard, &mut gm200_pmu, mode)?;
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
-                let _ = saved;
+                let _ = gm200_pmu_layout;
                 Ok(sz)
             });
             match gm200_boot {

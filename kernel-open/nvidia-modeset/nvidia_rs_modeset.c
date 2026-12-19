@@ -2460,7 +2460,36 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			{
 				int open_rc = nv_rs_modeset_open_gpu(gpu_id, NULL);
 
-				if (open_rc != 0) {
+				if (open_rc == 0) {
+					dev->rm_open = true;
+					/* A teardown whose client free GSP-RM refused parked its
+					 * buffers in the core module.  Retry that free here: the RM
+					 * path is alive again, and no client of this open exists yet,
+					 * so the numeric handle the parked entry names cannot belong
+					 * to a live client of ours. */
+					nv_rs_modeset_dma_reclaim(gpu_id);
+					if (nv_rs_modeset_has_unconfirmed_evo_client(gpu_id)) {
+						nv_rs_modeset_close_gpu(gpu_id, NULL);
+						if (dev->disp_bar0) {
+							iounmap(dev->disp_bar0);
+							dev->disp_bar0 = NULL;
+						}
+						if (dev->disp_fe) {
+							iounmap(dev->disp_fe);
+							dev->disp_fe = NULL;
+						}
+						ida_destroy(&dev->fb_slot_ida);
+						mutex_destroy(&dev->scanout_bind_lock);
+						mutex_destroy(&dev->commit_lock);
+						nv_rs_modeset_mem_park_free(
+							dev->session_retention->evo_gate_park_desc);
+						kfree(dev->session_retention);
+						kfree(dev);
+						mutex_unlock(&nv_rs_kms_open_lock);
+						return -EBUSY;
+					}
+					kms_init_rm_display_session(dev);
+				} else if (kms_is_evo(dev)) {
 					if (dev->disp_bar0) {
 						iounmap(dev->disp_bar0);
 						dev->disp_bar0 = NULL;
@@ -2479,34 +2508,6 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 					mutex_unlock(&nv_rs_kms_open_lock);
 					return open_rc < 0 ? open_rc : -EIO;
 				}
-				dev->rm_open = true;
-				/* A teardown whose client free GSP-RM refused parked its
-				 * buffers in the core module.  Retry that free here: the RM
-				 * path is alive again, and no client of this open exists yet,
-				 * so the numeric handle the parked entry names cannot belong
-				 * to a live client of ours. */
-				nv_rs_modeset_dma_reclaim(gpu_id);
-				if (nv_rs_modeset_has_unconfirmed_evo_client(gpu_id)) {
-					nv_rs_modeset_close_gpu(gpu_id, NULL);
-					if (dev->disp_bar0) {
-						iounmap(dev->disp_bar0);
-						dev->disp_bar0 = NULL;
-					}
-					if (dev->disp_fe) {
-						iounmap(dev->disp_fe);
-						dev->disp_fe = NULL;
-					}
-					ida_destroy(&dev->fb_slot_ida);
-					mutex_destroy(&dev->scanout_bind_lock);
-					mutex_destroy(&dev->commit_lock);
-					nv_rs_modeset_mem_park_free(
-						dev->session_retention->evo_gate_park_desc);
-					kfree(dev->session_retention);
-					kfree(dev);
-					mutex_unlock(&nv_rs_kms_open_lock);
-					return -EBUSY;
-				}
-				kms_init_rm_display_session(dev);
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -3557,13 +3558,19 @@ static int kms_query_connectors_impl(struct nv_rs_kms_device *dev,
 					mutex_unlock(&dev->conn_probe_lock);
 					if (uncertain_mask == 0U)
 						break;
-					msleep(conn.retry_time_ms ? min_t(u32, conn.retry_time_ms, 100U) : 20U);
+					if (retries + 1 < 5)
+						msleep(conn.retry_time_ms
+							       ? min_t(u32, conn.retry_time_ms, 100U)
+							       : 20U);
 					continue;
 				}
 				mutex_unlock(&dev->conn_probe_lock);
 				if (st != 0x55U) /* NV_ERR_NOT_READY */
 					break;
-				msleep(conn.retry_time_ms ? min_t(u32, conn.retry_time_ms, 100U) : 20U);
+				if (retries + 1 < 5)
+					msleep(conn.retry_time_ms
+						       ? min_t(u32, conn.retry_time_ms, 100U)
+						       : 20U);
 			}
 			if (!conn_state_ok) {
 				if (kms_is_evo(dev) && last_st == 0x55U) {
@@ -10963,10 +10970,11 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		memset(stop, 0, sizeof(stop));
 		goto reply;
 	}
-	mutex_lock(&nv_rs_kms_lock);
 	if (kms_is_evo(kms_dev)) {
 		bool hw_busy_selected = false;
 
+		mutex_lock(&kms_dev->commit_lock);
+		mutex_lock(&nv_rs_kms_lock);
 		if (kms_dev->has_physical_connectors) {
 			for (head = 0; head < kms_dev->num_heads && head < 4u; head++) {
 				if ((req[1 + head] & 1u) &&
@@ -10978,6 +10986,7 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 			}
 		}
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&kms_dev->commit_lock);
 		kms_close_device(kms_dev);
 		if (!hw_busy_selected) {
 			memset(stop, 0, sizeof(stop));
@@ -10985,7 +10994,6 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		}
 		return -EOPNOTSUPP;
 	}
-	mutex_unlock(&nv_rs_kms_lock);
 	deadline = ktime_add_us(ktime_get(), NV_RS_KMS_IDLE_TIMEOUT_US);
 	for (;;) {
 		all_idle = true;
@@ -11936,6 +11944,43 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 		if (kms_dev)
 			kms_close_device(kms_dev);
 		return -ENOMEM;
+	}
+
+	/* If QUERY_DISP cached stale/uncertain EVO presence (3), recheck live
+	 * presence here so a recovered DDC line or monitor swap can publish a
+	 * confirmed EDID without requiring another QUERY_DISP, while still
+	 * suppressing stale EDID if presence remains uncertain. */
+	if (ci.connected == 3 && kms_dev && !force_disconn) {
+		struct nv_rs_kms_connector_info *fresh_conns;
+		u32 fresh_n = 0, j;
+
+		fresh_conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*fresh_conns),
+				      GFP_KERNEL);
+		if (fresh_conns) {
+			if (kms_query_connectors(kms_dev, fresh_conns,
+						 NV_RS_KMS_MAX_CONNECTORS,
+						 &fresh_n) == 0) {
+				for (j = 0; j < fresh_n; j++) {
+					if (fresh_conns[j].dpy_id == dpy_id) {
+						ci.connected = fresh_conns[j].connected;
+						mutex_lock(&f->lock);
+						dev = nv_rs_modeset_find_device_locked(f, dev_h);
+						if (dev) {
+							for (i = 0; i < dev->num_conns; i++) {
+								if (dev->conns[i].dpy_id == dpy_id) {
+									dev->conns[i].connected =
+										ci.connected;
+									break;
+								}
+							}
+						}
+						mutex_unlock(&f->lock);
+						break;
+					}
+				}
+			}
+			kfree(fresh_conns);
+		}
 	}
 
 	connected = (ci.connected == 1 || ci.connected == 3) ? 1u : 0u;
@@ -13697,8 +13742,14 @@ static bool kms_evo_free_session_objects(struct nv_rs_kms_device *dev,
 			channels_quiesced = false;
 	}
 	st = kms_rm_free_status(dev->h_client, NV_KMS_H_NVDISPLAY, NV_KMS_H_CORE_CH);
-	if (st != 0U && st != 0x57U)
+	if (st != 0U && st != 0x57U) {
 		channels_quiesced = false;
+		parents_freed = false;
+	} else {
+		st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_CORE_PB_CTX);
+		if (st != 0U && st != 0x57U)
+			parents_freed = false;
+	}
 	st = kms_rm_free_status(dev->h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER);
 	if (st != 0U && st != 0x57U)
 		parents_freed = false;
@@ -13706,9 +13757,6 @@ static bool kms_evo_free_session_objects(struct nv_rs_kms_device *dev,
 	if (st != 0U && st != 0x57U)
 		parents_freed = false;
 	st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON);
-	if (st != 0U && st != 0x57U)
-		parents_freed = false;
-	st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_CORE_PB_CTX);
 	if (st != 0U && st != 0x57U)
 		parents_freed = false;
 	st = kms_rm_free_status(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_SYNC_PB_CTX);
@@ -13729,8 +13777,7 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
-		if (dev->gpu_id != gpu_id || !kms_is_evo(dev) ||
-		    dev->refcount == 0 || dev->evo_needs_rebuild)
+		if (dev->gpu_id != gpu_id || !kms_is_evo(dev) || dev->refcount == 0)
 			continue;
 		if (n < NV_RS_KMS_MAX_GPUS) {
 			dev->refcount++;
@@ -13754,9 +13801,9 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 		mutex_lock(&dev->commit_lock);
 		mutex_lock(&dev->scanout_bind_lock);
 		mutex_lock(&nv_rs_kms_lock);
+		WRITE_ONCE(dev->evo_suspended, true);
 		if (!dev->evo_needs_rebuild) {
 			WRITE_ONCE(dev->evo_needs_rebuild, true);
-			WRITE_ONCE(dev->evo_suspended, true);
 			dev->evo_suspend_gen++;
 			dev->hw_channels_ready = false;
 			dev->core_ch_ready = false;

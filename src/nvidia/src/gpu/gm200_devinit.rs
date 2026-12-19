@@ -427,7 +427,11 @@ pub fn pmu_falcon_reset<I: RegisterIo, D: FnMut(u32)>(
     mask(io, PMU + 0x040, 0, 0)?;
     let mut scrubbed = false;
     for _ in 0..100 {
-        if io.read32(PMU + 0x10c)? & 0x6 == 0 {
+        let state = io.read32(PMU + 0x10c)?;
+        if super::bar0_poll::is_pri_fault_word(state) {
+            return Err(Error::Io(NvStatus(0xffff)));
+        }
+        if state & 0x6 == 0 {
             scrubbed = true;
             break;
         }
@@ -570,7 +574,11 @@ pub fn post<I: RegisterIo, D: FnMut(u32)>(
     pmu_exec(io, app.init_addr_pmu)?;
     let mut done = false;
     for _ in 0..20_000 {
-        if io.read32(PMU + 0x040)? & 0x2000 != 0 {
+        let status = io.read32(PMU + 0x040)?;
+        if super::bar0_poll::is_pri_fault_word(status) {
+            return Err(Error::Io(NvStatus(0xffff)));
+        }
+        if status & 0x2000 != 0 {
             done = true;
             break;
         }

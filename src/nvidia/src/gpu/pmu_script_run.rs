@@ -2,23 +2,49 @@
 //! low-priority command queue and waits for its reply.
 //!
 //! The command is the inline form (`rpc::encode_inline`, 0x720 bytes). It has to fit the command
-//! memory the PMU announces in its INIT message: 0x800 bytes on a Tesla M40 24 GB. Nothing calls
-//! this yet.
+//! memory the PMU announces in its INIT message: 0x800 bytes on a Tesla M40 24 GB.
 
 use nv_rs_abi::NvStatus;
 
 use super::{
+    bar0_poll::is_pri_fault_word,
+    pmu_dmem::{MESSAGE_HEAD, MESSAGE_TAIL},
     pmu_fbq::STATUS_PRESET,
-    pmu_init::{Init, MAX_FRAME},
-    pmu_queue::Publisher,
+    pmu_init::{self, rebuild, Init, Layout, MAX_FRAME},
+    pmu_ls_start,
+    pmu_queue::{Publisher, GM200_QUEUES},
     pmu_reply::{self, Message, Receiver},
-    pmu_seq_script::{self, rpc},
+    pmu_seq_script::{self, commands, op, rpc, Builder},
     pmu_sequence::{self, Request, Sequences, Submitted},
     registers::RegisterIo,
 };
 
 /// Index of the low-priority command queue.
 const LOW_PRIORITY: u8 = 1;
+
+/// `NV_PMC_ENABLE` (source: `src/nvidia/kernel/adapter_start.rs`, GM200 bring-up).
+pub const PMC_ENABLE: u32 = 0x0000_0200;
+/// PMU enable bit in `NV_PMC_ENABLE` (source: `src/nvidia/kernel/adapter_start.rs`, GM200 bring-up).
+pub const PMC_ENABLE_PMU: u32 = 1 << 13;
+/// `NV_PPWR_FALCON_CPUCTL` (`0x10_a100`; source: `pmu_ls_start.rs`, stock 580.178.04).
+pub const PMU_CPUCTL: u32 = pmu_ls_start::CPUCTL;
+/// `CPUCTL` bit 4: Falcon halted (source: `pmu_ls_start.rs` / `gsp_hs_falcon.rs`, stock 580.178.04).
+pub const CPUCTL_HALTED: u32 = 1 << 4;
+/// `NV_PPWR_FALCON_DMEM_BOUNDARY` (`0x10_a268`; source: `pmu_ls_start.rs`, stock 580.178.04;
+/// absent on GM200 where it reads 0 per `adapter_start.rs`).
+pub const PMU_DMEM_BOUNDARY: u32 = pmu_ls_start::DMEM_BOUNDARY;
+/// GM200 PMU Falcon register window; writing `0x10_a250` (`SCTL1`) halts the PMU
+/// (source: `pmu_seq_script.rs` IMEM `0x1f1b`/`0x3d8c` and `m40_memclk_script.rs`).
+const PMU_REG_START: u32 = 0x10_a000;
+const PMU_REG_END: u32 = 0x10_afff;
+/// Maximum addressable 16-bit DMEM offset (source: `pmu_init.rs` / `pmu_dmem.rs`).
+const GM200_DMEM_MAX: u32 = 0x1_0000;
+/// `DMEM_BOUNDARY` value meaning "no protected DMEM below 0x10000" (`0x100 << 8 == 0x10000`).
+const GM200_UNPROTECTED_BOUNDARY: u32 = 0x100;
+/// Harmless smoke-test delay in microseconds (chosen guess: short non-zero wait, no register writes).
+pub const NOOP_DELAY_US: u32 = 100;
+/// Words in the harmless smoke-test script: `[DELAY header, ns, END header, 0]`.
+pub const NOOP_SCRIPT_WORDS: usize = 4;
 
 /// The state of one PMU boot that a command needs. The caller serializes its use.
 pub struct Route<'a> {
@@ -118,6 +144,258 @@ pub fn run(
         if expired() {
             return Err(Error::Expired(sent));
         }
+    }
+}
+
+/// Normalizes a GM200 read of `NV_PPWR_FALCON_DMEM_BOUNDARY` (`0x10_a268`) for `pmu_dmem`.
+///
+/// On GM200, `0x10_a268` does not exist and reads `0` (source: `adapter_start.rs`
+/// `gm200_pmu_write_dmem`), and setting bit 28 (`PROTECTED`) causes Level-0 CPU DMEM writes to
+/// fail. Map `0` and `0xbad0_0000..=0xbadf_ffff` PRI-error words to `0x100` (unprotected below
+/// `0x1_0000`), while rejecting `0xffff_ffff` so PCIe bus loss is never masked.
+pub fn normalize_gm200_dmem_boundary(raw: u32) -> Result<u32, NvStatus> {
+    if raw == u32::MAX {
+        return Err(NvStatus(0xffff));
+    }
+    if raw == 0 || (raw & 0xfff0_0000) == 0xbad0_0000 {
+        return Ok(GM200_UNPROTECTED_BOUNDARY);
+    }
+    Ok(raw)
+}
+
+/// Builds the harmless smoke-test script: a [`NOOP_DELAY_US`] microsecond delay (`op::DELAY`,
+/// `0x13`, stock 580.178.04 `_nv056267rm`) followed by `op::END` (`0x16`, `_nv056265rm`).
+/// Contains no register reads, writes, polls, or gates.
+pub fn build_noop_script(
+    out: &mut [u32; NOOP_SCRIPT_WORDS],
+) -> Result<&[u32], pmu_seq_script::Error> {
+    let mut builder = Builder::new(out, 0);
+    builder.delay_us(NOOP_DELAY_US)?;
+    builder.end()?;
+    builder.finish()
+}
+
+/// Rejects empty, malformed, unterminated scripts, and any `op::WRITE` targeting the PMU Falcon
+/// register window (`0x10_a000..=0x10_afff`, which contains forbidden `0x10_a250` `SCTL1`).
+pub fn validate_script(script: &[u32]) -> Result<(), SessionError> {
+    let mut last_opcode = None;
+    for entry in commands(script) {
+        let command = entry.map_err(|_| SessionError::InvalidScript)?;
+        if command.opcode == op::WRITE {
+            if !command.operands.len().is_multiple_of(2) {
+                return Err(SessionError::InvalidScript);
+            }
+            for &[reg, _value] in command.operands.as_chunks::<2>().0 {
+                if (PMU_REG_START..=PMU_REG_END).contains(&reg) {
+                    return Err(SessionError::ForbiddenRegister(reg));
+                }
+            }
+        }
+        last_opcode = Some(command.opcode);
+    }
+    if last_opcode != Some(op::END) {
+        return Err(SessionError::InvalidScript);
+    }
+    Ok(())
+}
+
+/// Refusal or runtime error from [`Session`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionError {
+    /// PMU session is stopped/absent, PMU is held in reset or halted, or queue pointers are invalid.
+    NotRunning,
+    /// Free command memory is smaller than one inline script command (`rpc::SIZE`).
+    MemoryTooSmall { available: u32, required: u32 },
+    /// A sequence slot is live, the publisher head is uncertain, or a command queue is non-empty.
+    CommandInFlight,
+    /// Script attempted to write a PMU Falcon register (including `0x10_a250`).
+    ForbiddenRegister(u32),
+    /// Script is empty, malformed, has odd `WRITE` operands, or does not end with `op::END`.
+    InvalidScript,
+    /// Register read failed or returned a PRI fault / bus-loss word during preflight.
+    Io(NvStatus),
+    /// [`run`] failed after preflight passed.
+    Run(Error),
+}
+
+impl SessionError {
+    /// Compact error code for `MAXWELL-STAGE` logging.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::NotRunning => 1,
+            Self::MemoryTooSmall { available, .. } => (2 << 12) | (available & 0xfff),
+            Self::CommandInFlight => 3,
+            Self::ForbiddenRegister(reg) => (4 << 12) | (reg & 0xfff),
+            Self::InvalidScript => 5,
+            Self::Io(status) => (6 << 12) | (status.0 & 0xfff),
+            Self::Run(Error::Encode(_)) => 0x7001,
+            Self::Run(Error::Send(_)) => 0x7002,
+            Self::Run(Error::Receive(_, status)) => 0x8000 | (status.0 & 0xfff),
+            Self::Run(Error::Expired(_)) => 0x7003,
+            Self::Run(Error::Firmware(reply)) => 0x9000 | (reply.interpreter as u32),
+        }
+    }
+
+    /// Linux errno equivalent for kernel callers.
+    pub const fn errno(self) -> i32 {
+        match self {
+            Self::MemoryTooSmall { .. } => -28,
+            Self::CommandInFlight => -16,
+            Self::ForbiddenRegister(_) | Self::InvalidScript => -22,
+            Self::Run(Error::Expired(_)) => -110,
+            Self::Run(Error::Encode(_)) => -22,
+            Self::NotRunning
+            | Self::Io(_)
+            | Self::Run(Error::Send(_) | Error::Receive(..) | Error::Firmware(_)) => -5,
+        }
+    }
+}
+
+/// Persistent GM200 DMEM-queue PMU state kept after boot for opt-in script execution through [`run`].
+pub struct Session {
+    pub layout: Layout,
+    pub dmem_bytes: u32,
+    pub init: Init,
+    pub sequences: Sequences,
+    pub publisher: Publisher,
+    pub replies: Receiver,
+    running: bool,
+}
+
+impl Session {
+    /// Builds a live session from the INIT queue/pool layout parsed during GM200 PMU LS start.
+    pub fn from_layout(layout: Layout, dmem_bytes: u32) -> Result<Self, pmu_init::Error> {
+        let init = rebuild(layout, dmem_bytes)?;
+        Ok(Self {
+            layout,
+            dmem_bytes,
+            init,
+            sequences: Sequences::default(),
+            publisher: Publisher::new(GM200_QUEUES),
+            replies: Receiver::default(),
+            running: true,
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Marks the session stopped before ACR unload or PMU reset so no script can be sent afterwards.
+    pub fn mark_stopped(&mut self) {
+        self.running = false;
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        self.sequences.has_in_flight() || self.publisher.uncertain_head().is_some()
+    }
+
+    pub fn largest_free_bytes(&self) -> u32 {
+        self.init.command_memory.largest_free_bytes()
+    }
+
+    /// Verifies software and hardware preconditions without sending any command.
+    pub fn preflight(&self, registers: &mut impl RegisterIo) -> Result<(), SessionError> {
+        if !self.running {
+            return Err(SessionError::NotRunning);
+        }
+        if self.has_in_flight() {
+            return Err(SessionError::CommandInFlight);
+        }
+        let available = self.largest_free_bytes();
+        let required = rpc::SIZE as u32;
+        if available < required {
+            return Err(SessionError::MemoryTooSmall {
+                available,
+                required,
+            });
+        }
+        let read_checked = |regs: &mut dyn RegisterIo, reg: u32| -> Result<u32, SessionError> {
+            let value = regs.read32(reg).map_err(SessionError::Io)?;
+            if is_pri_fault_word(value) {
+                return Err(SessionError::Io(NvStatus(0xffff)));
+            }
+            Ok(value)
+        };
+        let pmc = read_checked(registers, PMC_ENABLE)?;
+        if pmc & PMC_ENABLE_PMU == 0 {
+            return Err(SessionError::NotRunning);
+        }
+        let cpuctl = read_checked(registers, PMU_CPUCTL)?;
+        if cpuctl & CPUCTL_HALTED != 0 {
+            return Err(SessionError::NotRunning);
+        }
+        let dmem_limit = self.dmem_bytes.min(GM200_DMEM_MAX);
+        // Queue register bases from `_nv052160rm` (stock 580.178.04): HPQ 0x10a4a0/0x10a4b0,
+        // LPQ 0x10a4a4/0x10a4b4, MSGQ 0x10a4c8/0x10a4cc.
+        let queue_regs = [
+            (GM200_QUEUES.head, GM200_QUEUES.tail, true),
+            (GM200_QUEUES.head + 4, GM200_QUEUES.tail + 4, true),
+            (MESSAGE_HEAD, MESSAGE_TAIL, false),
+        ];
+        for (queue, (head_reg, tail_reg, is_cmdq)) in self.init.queues.iter().zip(queue_regs) {
+            let Some(end) = queue
+                .offset
+                .checked_add(queue.bytes)
+                .filter(|&end| end <= dmem_limit)
+            else {
+                return Err(SessionError::NotRunning);
+            };
+            if queue.bytes <= 4 || !queue.offset.is_multiple_of(4) || !end.is_multiple_of(4) {
+                return Err(SessionError::NotRunning);
+            }
+            let head = read_checked(registers, head_reg)?;
+            let tail = read_checked(registers, tail_reg)?;
+            let valid =
+                |cursor: u32| cursor.is_multiple_of(4) && (queue.offset..end).contains(&cursor);
+            if !valid(head) || !valid(tail) {
+                return Err(SessionError::NotRunning);
+            }
+            if is_cmdq && head != tail {
+                return Err(SessionError::CommandInFlight);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates `script` and all PMU preconditions, then submits it through [`run`].
+    pub fn run_script(
+        &mut self,
+        registers: &mut impl RegisterIo,
+        script: &[u32],
+        expired: &mut dyn FnMut() -> bool,
+        command: &mut [u8; rpc::SIZE],
+        frame: &mut [u8; MAX_FRAME],
+    ) -> Result<rpc::Reply, SessionError> {
+        validate_script(script)?;
+        self.preflight(registers)?;
+        run(
+            registers,
+            &mut Route {
+                init: &mut self.init,
+                sequences: &mut self.sequences,
+                publisher: &mut self.publisher,
+                replies: &mut self.replies,
+            },
+            script,
+            expired,
+            command,
+            frame,
+        )
+        .map_err(SessionError::Run)
+    }
+
+    /// Sends the harmless delay+END smoke-test script (no register writes) through [`run`].
+    pub fn run_noop_script(
+        &mut self,
+        registers: &mut impl RegisterIo,
+        expired: &mut dyn FnMut() -> bool,
+        command: &mut [u8; rpc::SIZE],
+        frame: &mut [u8; MAX_FRAME],
+    ) -> Result<rpc::Reply, SessionError> {
+        let mut words = [0u32; NOOP_SCRIPT_WORDS];
+        let script = build_noop_script(&mut words).map_err(|_| SessionError::InvalidScript)?;
+        self.run_script(registers, script, expired, command, frame)
     }
 }
 

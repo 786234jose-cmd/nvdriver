@@ -239,6 +239,11 @@ impl Sequences {
             .is_some_and(|entry| entry.phase == Phase::Free || entry.cookie != ticket.cookie)
     }
 
+    /// True if any sequence slot has not been discarded or retired yet.
+    pub fn has_in_flight(&self) -> bool {
+        self.entries.iter().any(|entry| entry.phase != Phase::Free)
+    }
+
     /// Cancel host delivery without releasing firmware-owned DMEM.
     pub fn cancel(&mut self, ticket: Ticket) -> Result<(), NvStatus> {
         let entry = self.entry_mut(ticket)?;

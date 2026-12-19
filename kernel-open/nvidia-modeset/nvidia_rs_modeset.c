@@ -911,6 +911,7 @@ struct nv_rs_kms_head_state {
 	atomic64_t hw_vblank_seq;
 	atomic64_t hw_vblank_irq_ts;
 	u64 last_hw_vblank_seq;
+	u64 vblank_enable_gen;
 	ktime_t last_hw_vblank_ts;
 	ktime_t last_synth_vblank_start_ts;
 	ktime_t last_synth_vblank_end_ts;
@@ -1280,7 +1281,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	struct nv_rs_kms_device *dev = hs->dev;
 	LIST_HEAD(pending);
 	struct nv_rs_vblank_waiter *w, *tmp;
-	u64 cur_hw_seq, period_ns, watchdog_ns;
+	u64 cur_hw_seq, period_ns, watchdog_ns, enable_gen = 0;
 	ktime_t now, synth_start_ts = 0;
 	bool keep_running, hw_triggered, suppress_stale_timer = false;
 	bool suppress_dup_drm_vblank = false;
@@ -1298,20 +1299,17 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	{
 		unsigned long flags;
 
-		/* Sample hw_vblank_seq once under vblank_work_lock (synchronized with
-		 * kms_enable_vblank) and classify physical vblank solely from sequence
-		 * progression so one IRQ can never produce two DRM vblank callbacks. */
+		/* Sample (hw_vblank_seq, hw_vblank_irq_ts) together under vblank_work_lock
+		 * (synchronized with kms_vblank_irq_trampoline and kms_enable_vblank) so
+		 * sequence progression and IRQ arrival time always match the same IRQ. */
 		spin_lock_irqsave(&hs->vblank_work_lock, flags);
 		cur_hw_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
 		hw_triggered = dev->has_physical_connectors &&
 			       (cur_hw_seq != hs->last_hw_vblank_seq);
 		if (hw_triggered) {
-			s64 irq_ns;
-			ktime_t irq_ts;
+			s64 irq_ns = atomic64_read(&hs->hw_vblank_irq_ts);
+			ktime_t irq_ts = irq_ns > 0 ? ns_to_ktime(irq_ns) : now;
 
-			smp_rmb();
-			irq_ns = atomic64_read(&hs->hw_vblank_irq_ts);
-			irq_ts = irq_ns > 0 ? ns_to_ktime(irq_ns) : now;
 			hs->last_hw_vblank_seq = cur_hw_seq;
 			hs->last_hw_vblank_ts = now;
 			if (hs->last_synth_vblank_end_ts != 0) {
@@ -1321,11 +1319,10 @@ static void kms_vblank_work_fn(struct work_struct *work)
 					ktime_to_ns(ktime_sub(irq_ts, hs->last_synth_vblank_end_ts));
 
 				/* An IRQ arrived during a blocked synthetic DRM vblank callback
-				 * or within half a frame after it returned (measured from IRQ
-				 * arrival time, immune to worker scheduling delay): keep waiter
-				 * delivery and watchdog backoff, but suppress the duplicate
-				 * DRM vblank callback. */
-				if (since_start >= 0 &&
+				 * or within half a frame after return, strictly bounded to the
+				 * represented frame (< period_ns from synth_start_ts) so a next-
+				 * frame IRQ is never suppressed by post-callback scheduling delay. */
+				if (since_start >= 0 && (u64)since_start < period_ns &&
 				    (since_end <= 0 || (u64)since_end < (period_ns / 2ULL)))
 					suppress_dup_drm_vblank = true;
 				hs->last_synth_vblank_start_ts = 0;
@@ -1387,27 +1384,36 @@ static void kms_vblank_work_fn(struct work_struct *work)
 
 		/* Coordinate synthetic delivery with the physical IRQ pass under
 		 * vblank_work_lock: if an IRQ already arrived, skip synthetic delivery;
-		 * otherwise record the pre-callback start time and publish the window
-		 * after the callback returns so an IRQ arriving during or right after
-		 * the callback does not emit a second DRM vblank for the same frame. */
+		 * otherwise record the pre-callback start time and enable generation so
+		 * returning after a disable/re-enable cycle never publishes stale state. */
 		spin_lock_irqsave(&hs->vblank_work_lock, flags);
-		if ((u64)atomic64_read(&hs->hw_vblank_seq) != cur_hw_seq)
+		if ((u64)atomic64_read(&hs->hw_vblank_seq) != cur_hw_seq) {
 			suppress_stale_timer = true;
-		else
+		} else {
 			synth_start_ts = ktime_get();
+			enable_gen = hs->vblank_enable_gen;
+		}
 		spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	}
 	if (keep_running && !suppress_stale_timer && !suppress_dup_drm_vblank) {
+		ktime_t synth_end_ts = 0;
+
 		down_read(&nv_rs_drm_cbs_rwsem);
-		if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank)
+		if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank) {
 			nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head);
+			if (!hw_triggered && dev->has_physical_connectors)
+				synth_end_ts = ktime_get();
+		}
 		up_read(&nv_rs_drm_cbs_rwsem);
-		if (!hw_triggered && dev->has_physical_connectors) {
+		if (synth_end_ts != 0) {
 			unsigned long flags;
 
 			spin_lock_irqsave(&hs->vblank_work_lock, flags);
-			hs->last_synth_vblank_start_ts = synth_start_ts;
-			hs->last_synth_vblank_end_ts = ktime_get();
+			if (hs->vblank_enable_gen == enable_gen &&
+			    atomic_read(&hs->vblank_enabled) != 0) {
+				hs->last_synth_vblank_start_ts = synth_start_ts;
+				hs->last_synth_vblank_end_ts = synth_end_ts;
+			}
 			spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 		}
 	}
@@ -1440,13 +1446,15 @@ static void kms_vblank_work_fn(struct work_struct *work)
 static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
+	unsigned long flags;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return;
+	spin_lock_irqsave(&dev->heads[head].vblank_work_lock, flags);
 	atomic64_set(&dev->heads[head].hw_vblank_irq_ts, ktime_to_ns(ktime_get()));
-	smp_wmb();
 	atomic_set(&dev->heads[head].hw_vblank_seen, 1);
 	atomic64_inc(&dev->heads[head].hw_vblank_seq);
+	spin_unlock_irqrestore(&dev->heads[head].vblank_work_lock, flags);
 	smp_mb__after_atomic();
 	if ((atomic_read(&dev->heads[head].vblank_enabled) ||
 	     atomic_read(&dev->heads[head].vblank_waiters_count) > 0) &&
@@ -8764,6 +8772,7 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	hs = &dev->heads[head];
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->hw_vblank_seen, 0);
+	hs->vblank_enable_gen++;
 	hs->last_hw_vblank_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
 	hs->last_hw_vblank_ts = 0;
 	hs->last_synth_vblank_start_ts = 0;

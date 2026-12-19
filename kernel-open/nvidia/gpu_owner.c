@@ -651,6 +651,10 @@ static unsigned int maxwell_devinit = 0;
 module_param(maxwell_devinit, uint, 0444);
 MODULE_PARM_DESC(maxwell_devinit, "Opt-in GM200 cold start at first open, nouveau-derived (0=off default, 1=dry run: parse PROM and log, 2=run VBIOS DEVINIT on the PMU if not posted, 3=also start the VBIOS PRE_OS app)");
 u32 nv_rs_maxwell_devinit(void) { return maxwell_devinit; }
+static unsigned int gm200_pmu_script_test = 0;
+module_param(gm200_pmu_script_test, uint, 0444);
+MODULE_PARM_DESC(gm200_pmu_script_test, "Opt-in GM200 PMU sequencer smoke test at first open after PMU start (0=off default, 1=send a harmless delay+END script with no register writes through pmu_script_run::run)");
+u32 nv_rs_gm200_pmu_script_test(void) { return gm200_pmu_script_test; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");

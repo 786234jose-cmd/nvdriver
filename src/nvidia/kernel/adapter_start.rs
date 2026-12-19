@@ -2714,7 +2714,7 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     wpr_start: u64,
     pmu_bl_imem_off: u32,
     expected_args_off: u32,
-) -> Result<(), i32> {
+) -> Result<Option<(nv_rs_core::gpu::pmu_init::Layout, u32)>, i32> {
     use nv_rs_core::gpu::{
         evo_v0205::{
             mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem, v1_pte_vidmem,
@@ -2970,7 +2970,7 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
         {
             return Err(-5);
         }
-        return Ok(());
+        return Ok(None);
     }
 
     // DMEM queue transport (GM200 `0x114f668`): validate DMEM cursor, `pmu_init::decode`
@@ -3078,7 +3078,17 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     {
         return Err(-5);
     }
-    Ok(())
+    let pmu_layout = nv_rs_core::gpu::pmu_init::Layout {
+        base: u16::from_le_bytes([hdr[0x1c], hdr[0x1d]]),
+        queue_bytes: [
+            u16::from_le_bytes([hdr[0x14], hdr[0x15]]),
+            u16::from_le_bytes([hdr[0x16], hdr[0x17]]),
+            u16::from_le_bytes([hdr[0x18], hdr[0x19]]),
+        ],
+        pool_offset: u16::from_le_bytes([hdr[0x20], hdr[0x21]]),
+        pool_bytes: u16::from_le_bytes([hdr[0x22], hdr[0x23]]),
+    };
+    Ok(Some((pmu_layout, dmem_bytes)))
 }
 
 #[inline(never)]
@@ -3214,6 +3224,7 @@ fn gm200_boot_acr_and_fecs(
     acr_scratch: &mut LegacyAcrScratch,
     wpr1_locked: &mut bool,
     acr_falcon_halted: &mut bool,
+    pmu_layout_out: &mut Option<(nv_rs_core::gpu::pmu_init::Layout, u32)>,
 ) -> Result<u64, i32> {
     use nv_rs_core::gpu::{
         gr_images::{Architecture, Images},
@@ -3651,7 +3662,8 @@ fn gm200_boot_acr_and_fecs(
 
     // 5b. Start PMU LS (bootstrapped into LS mode by ACR_LOAD) and send UNIT_ACR
     //     region + FECS/GPCCS bootstrap requests so PMU loads FECS & GPCCS in LS mode.
-    gm200_boot_pmu_ls_and_bootstrap_gr(guard, wpr_start, pmu_bl_imem_off, pmu_args_off)?;
+    let pmu_layout =
+        gm200_boot_pmu_ls_and_bootstrap_gr(guard, wpr_start, pmu_bl_imem_off, pmu_args_off)?;
 
     // 6. Start LS-bootstrapped FECS & GPCCS (`falcon_ls_start::fecs_start` / `gpccs_start` +
     //    `gr_fecs_start`: clear mailbox 0 via 0x409840, program 0x409a20 = 0x80000002,
@@ -3830,6 +3842,7 @@ fn gm200_boot_acr_and_fecs(
             scratch.preempt_ctx_size = 0;
         }
     }
+    *pmu_layout_out = pmu_layout;
     Ok(main_size)
 }
 
@@ -4507,6 +4520,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut gm200_scratch = Gm200GrScratchGuard(core::ptr::null_mut());
     let mut gm200_acr_scratch = LegacyAcrScratchGuard(core::ptr::null_mut());
+    let mut gm200_pmu = crate::gm200_pmu_script::StoreGuard::empty();
     let mut gm200_fecs_ready = false;
     let mut gm200_wpr1_locked = false;
     let mut runtime_vram_bytes = vram_bytes;
@@ -4567,7 +4581,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let acr_scratch = unsafe { &mut *acr_ptr };
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0x10_a000) };
             let mut gm200_acr_halted = true;
-            match gm200_boot_acr_and_fecs(
+            let mut gm200_pmu_layout = None;
+            let gm200_boot = gm200_boot_acr_and_fecs(
                 pci,
                 &mut guard,
                 &pack,
@@ -4576,7 +4591,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 acr_scratch,
                 &mut gm200_wpr1_locked,
                 &mut gm200_acr_halted,
-            ) {
+                &mut gm200_pmu_layout,
+            )
+            .and_then(|sz| {
+                // Keep the PMU DMEM queue/pool state after GM200 start for opt-in script callers.
+                // Default-off mode (0) ignores save errors and does zero extra MMIO or logging.
+                let saved = gm200_pmu_layout
+                    .map(|(layout, dmem_bytes)| gm200_pmu.save_layout(layout, dmem_bytes));
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    unsafe extern "C" {
+                        fn nv_rs_gm200_pmu_script_test() -> u32;
+                    }
+                    let mode = unsafe { nv_rs_gm200_pmu_script_test() };
+                    if mode != 0 {
+                        if mode == 1 {
+                            if let Some(Err(err)) = saved {
+                                crate::gm200_pmu_script::log_save_error(pci, err);
+                                return Err(err);
+                            }
+                        }
+                        crate::gm200_pmu_script::run_smoke_test(&mut guard, &mut gm200_pmu, mode)?;
+                    }
+                }
+                #[cfg(nv_rs_edu_guest)]
+                let _ = saved;
+                Ok(sz)
+            });
+            match gm200_boot {
                 Ok(sz) => {
                     gm200_fecs_ready = true;
                     runtime_vram_bytes =
@@ -4588,6 +4630,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     return Ok(sz);
                 }
                 Err(err) => {
+                    gm200_pmu.mark_stopped();
                     unsafe { nv_rs_bringup_note(pci, 0x4c47_00a1, err as u32) };
                     if gm200_wpr1_locked {
                         if gm200_acr_halted && gm200_read_wpr1_locked(&mut guard) == Ok(false) {
@@ -4795,12 +4838,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     } else {
                         let unload_res = match &legacy_fw {
                             Ok(loaded) => match (loaded.pack(), lease.lock_register_io()) {
-                                (Ok(pack), Ok(mut g)) => gm200_acr_unload_verified(
-                                    pci,
-                                    &mut g,
-                                    &pack,
-                                    gm200_acr_scratch.as_mut(),
-                                ),
+                                (Ok(pack), Ok(mut g)) => {
+                                    gm200_pmu.mark_stopped();
+                                    gm200_acr_unload_verified(
+                                        pci,
+                                        &mut g,
+                                        &pack,
+                                        gm200_acr_scratch.as_mut(),
+                                    )
+                                }
                                 (Err(_), _) => Err(-22),
                                 (_, Err(e)) => Err(e),
                             },
@@ -4931,12 +4977,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 } else {
                     let res = match &legacy_fw {
                         Ok(loaded) => match (loaded.pack(), lease.lock_register_io()) {
-                            (Ok(pack), Ok(mut g)) => gm200_acr_unload_verified(
-                                pci,
-                                &mut g,
-                                &pack,
-                                gm200_acr_scratch.as_mut(),
-                            ),
+                            (Ok(pack), Ok(mut g)) => {
+                                gm200_pmu.mark_stopped();
+                                gm200_acr_unload_verified(
+                                    pci,
+                                    &mut g,
+                                    &pack,
+                                    gm200_acr_scratch.as_mut(),
+                                )
+                            }
                             (Err(_), _) => Err(-22),
                             (_, Err(e)) => Err(e),
                         },

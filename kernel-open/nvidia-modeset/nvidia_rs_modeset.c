@@ -909,9 +909,11 @@ struct nv_rs_kms_head_state {
 	struct list_head vblank_waiters;
 	atomic_t vblank_waiters_count;
 	atomic64_t hw_vblank_seq;
+	atomic64_t hw_vblank_irq_ts;
 	u64 last_hw_vblank_seq;
 	ktime_t last_hw_vblank_ts;
-	ktime_t last_synth_vblank_ts;
+	ktime_t last_synth_vblank_start_ts;
+	ktime_t last_synth_vblank_end_ts;
 	spinlock_t vblank_work_lock;
 	struct mutex vblank_deliver_lock;
 	struct nv_rs_kms_mode_timings mode;
@@ -1279,7 +1281,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	LIST_HEAD(pending);
 	struct nv_rs_vblank_waiter *w, *tmp;
 	u64 cur_hw_seq, period_ns, watchdog_ns;
-	ktime_t now;
+	ktime_t now, synth_start_ts = 0;
 	bool keep_running, hw_triggered, suppress_stale_timer = false;
 	bool suppress_dup_drm_vblank = false;
 
@@ -1304,19 +1306,30 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		hw_triggered = dev->has_physical_connectors &&
 			       (cur_hw_seq != hs->last_hw_vblank_seq);
 		if (hw_triggered) {
+			s64 irq_ns;
+			ktime_t irq_ts;
+
+			smp_rmb();
+			irq_ns = atomic64_read(&hs->hw_vblank_irq_ts);
+			irq_ts = irq_ns > 0 ? ns_to_ktime(irq_ns) : now;
 			hs->last_hw_vblank_seq = cur_hw_seq;
 			hs->last_hw_vblank_ts = now;
-			if (hs->last_synth_vblank_ts != 0) {
-				s64 since_synth =
-					ktime_to_ns(ktime_sub(now, hs->last_synth_vblank_ts));
+			if (hs->last_synth_vblank_end_ts != 0) {
+				s64 since_start =
+					ktime_to_ns(ktime_sub(irq_ts, hs->last_synth_vblank_start_ts));
+				s64 since_end =
+					ktime_to_ns(ktime_sub(irq_ts, hs->last_synth_vblank_end_ts));
 
-				/* An IRQ arrived right after a watchdog pass committed a
-				 * synthetic DRM vblank for this frame interval: keep waiter
+				/* An IRQ arrived during a blocked synthetic DRM vblank callback
+				 * or within half a frame after it returned (measured from IRQ
+				 * arrival time, immune to worker scheduling delay): keep waiter
 				 * delivery and watchdog backoff, but suppress the duplicate
 				 * DRM vblank callback. */
-				if (since_synth >= 0 && (u64)since_synth < (period_ns / 2ULL))
+				if (since_start >= 0 &&
+				    (since_end <= 0 || (u64)since_end < (period_ns / 2ULL)))
 					suppress_dup_drm_vblank = true;
-				hs->last_synth_vblank_ts = 0;
+				hs->last_synth_vblank_start_ts = 0;
+				hs->last_synth_vblank_end_ts = 0;
 			}
 		} else if (dev->has_physical_connectors && hs->last_hw_vblank_ts != 0) {
 			s64 elapsed_ns = ktime_to_ns(ktime_sub(now, hs->last_hw_vblank_ts));
@@ -1374,13 +1387,14 @@ static void kms_vblank_work_fn(struct work_struct *work)
 
 		/* Coordinate synthetic delivery with the physical IRQ pass under
 		 * vblank_work_lock: if an IRQ already arrived, skip synthetic delivery;
-		 * otherwise stamp last_synth_vblank_ts so an IRQ arriving immediately
-		 * after lock release does not emit a second DRM vblank for the same frame. */
+		 * otherwise record the pre-callback start time and publish the window
+		 * after the callback returns so an IRQ arriving during or right after
+		 * the callback does not emit a second DRM vblank for the same frame. */
 		spin_lock_irqsave(&hs->vblank_work_lock, flags);
 		if ((u64)atomic64_read(&hs->hw_vblank_seq) != cur_hw_seq)
 			suppress_stale_timer = true;
 		else
-			hs->last_synth_vblank_ts = ktime_get();
+			synth_start_ts = ktime_get();
 		spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	}
 	if (keep_running && !suppress_stale_timer && !suppress_dup_drm_vblank) {
@@ -1388,6 +1402,14 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank)
 			nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head);
 		up_read(&nv_rs_drm_cbs_rwsem);
+		if (!hw_triggered && dev->has_physical_connectors) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&hs->vblank_work_lock, flags);
+			hs->last_synth_vblank_start_ts = synth_start_ts;
+			hs->last_synth_vblank_end_ts = ktime_get();
+			spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+		}
 	}
 
 	{
@@ -1421,6 +1443,8 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return;
+	atomic64_set(&dev->heads[head].hw_vblank_irq_ts, ktime_to_ns(ktime_get()));
+	smp_wmb();
 	atomic_set(&dev->heads[head].hw_vblank_seen, 1);
 	atomic64_inc(&dev->heads[head].hw_vblank_seq);
 	smp_mb__after_atomic();
@@ -8742,7 +8766,8 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	atomic_set(&hs->hw_vblank_seen, 0);
 	hs->last_hw_vblank_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
 	hs->last_hw_vblank_ts = 0;
-	hs->last_synth_vblank_ts = 0;
+	hs->last_synth_vblank_start_ts = 0;
+	hs->last_synth_vblank_end_ts = 0;
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
 		kms_vblank_arm_timer_locked(hs, kms_vblank_period_ns(hs), true);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
@@ -9063,9 +9088,12 @@ static bool kms_semsurf_advance_slot_checked_locked(struct nv_rs_kms_semsurf *ss
 		*out_contended = false;
 	io_flags = nv_rs_modeset_semsurf_io_lock();
 	if (has_new_value) {
-		advanced = kms_semsurf_raise_slot_checked_io(ss, index, wait_value,
-							     new_value, &ready,
-							     out_contended);
+		advanced = out_contended
+			? kms_semsurf_raise_slot_checked_io(ss, index, wait_value,
+							    new_value, &ready,
+							    out_contended)
+			: kms_semsurf_raise_slot_io(ss, index, wait_value,
+						    new_value, &ready);
 	} else {
 		ready = (kms_semsurf_read_slot_io(ss, index) >= wait_value);
 	}

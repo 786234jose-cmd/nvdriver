@@ -24,22 +24,27 @@ Documentation: ``docs/m40-stock-snapshot.md``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import mmap
 import os
 import pathlib
 import re
+import stat
 import struct
 import subprocess
 import sys
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 
 EXPECTED_VENDOR = 0x10DE
 EXPECTED_DEVICE = 0x17FD
 EXPECTED_DRIVER = "nvidia"
 BAR0_BYTES = 16 << 20
 MAX_FBPA_PARTS = 16
+LOCK_PATH = pathlib.Path("/tmp/m40.lock")
+NVIDIA_SMI_TIMEOUT_S = 30
 REG_PMC_BOOT_0 = 0x000000
 REG_CRYSTAL_STRAP = 0x101000
 REG_PARTS = 0x022438
@@ -160,23 +165,23 @@ STATIC_REGISTERS: tuple[tuple[int, str, str, str, str], ...] = (
     (0x100770, "FBHUB_CFG_770", "fb_timings", "stock _nv045806rm; mclk.py:536", "FBHUB config latch; pure read."),
     (0x100778, "FBHUB_CFG_778", "fb_timings", "stock _nv045806rm; mclk.py:543", "FBHUB config latch; pure read."),
     # P0_EXTRA: 26 regs observed on M40 under stock 580 P0 (b-vbios-crosscheck open item #3)
-    (0x10F288, "P0_EXTRA_288", "p0_extra", "mclk.py:20; mclk_run.log:146; M40 580 note:3543", "Extended timing latch (580 P0); pure read."),
-    (0x10F2C4, "P0_EXTRA_2C4", "p0_extra", "mclk.py:20; mclk_run.log:147; M40 580 note:3543", "Extended timing latch (580 P0); pure read."),
-    (0x10F2C8, "P0_EXTRA_2C8", "p0_extra", "mclk.py:20; mclk_run.log:148; M40 580 note:3543", "Extended timing latch (580 P0); pure read."),
-    (0x10F2E0, "P0_EXTRA_2E0", "p0_extra", "mclk.py:20; mclk_run.log:149; M40 580 note:3543", "Extended timing latch (580 P0); pure read."),
-    (0x10F2EC, "P0_EXTRA_2EC", "p0_extra", "mclk.py:21; mclk_run.log:150; M40 580 note:3543", "Extended timing latch (580 P0); pure read."),
-    (0x10F67C, "P0_EXTRA_67C", "p0_extra", "mclk.py:21; mclk_run.log:151", "Pad/drive config latch (580 P0); pure read."),
-    (0x10F6A8, "P0_EXTRA_6A8", "p0_extra", "mclk.py:21; mclk_run.log:152; M40 580 note:3543", "Pad config latch (580 P0); pure read."),
-    (0x10F6AC, "P0_EXTRA_6AC", "p0_extra", "mclk.py:21; mclk_run.log:153; M40 580 note:3543", "Pad config latch (580 P0); pure read."),
-    (0x10F6B0, "P0_EXTRA_6B0", "p0_extra", "mclk.py:22; mclk_run.log:154; M40 580 note:3543", "Pad config latch (580 P0); pure read."),
-    (0x10F6B4, "P0_EXTRA_6B4", "p0_extra", "mclk.py:22; mclk_run.log:155; M40 580 note:3543", "Pad config latch (580 P0); pure read."),
+    (0x10F288, "P0_EXTRA_288", "p0_extra", "mclk.py:20; mclk_run.log:146; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
+    (0x10F2C4, "P0_EXTRA_2C4", "p0_extra", "mclk.py:20; mclk_run.log:147; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
+    (0x10F2C8, "P0_EXTRA_2C8", "p0_extra", "mclk.py:20; mclk_run.log:148; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
+    (0x10F2E0, "P0_EXTRA_2E0", "p0_extra", "mclk.py:20; mclk_run.log:149; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
+    (0x10F2EC, "P0_EXTRA_2EC", "p0_extra", "mclk.py:21; mclk_run.log:150; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
+    (0x10F67C, "P0_EXTRA_67C", "p0_extra", "mclk.py:21; mclk_run.log:151", "Assumed latch; not read by mclk.py or _nv045806rm (absent from M40 580 note:3543)."),
+    (0x10F6A8, "P0_EXTRA_6A8", "p0_extra", "mclk.py:21; mclk_run.log:152; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
+    (0x10F6AC, "P0_EXTRA_6AC", "p0_extra", "mclk.py:21; mclk_run.log:153; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
+    (0x10F6B0, "P0_EXTRA_6B0", "p0_extra", "mclk.py:22; mclk_run.log:154; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
+    (0x10F6B4, "P0_EXTRA_6B4", "p0_extra", "mclk.py:22; mclk_run.log:155; M40 580 note:3543", "Assumed latch; not read by mclk.py or _nv045806rm."),
 ) + tuple(
     (
         0x10F6C0 + i * 4,
         f"P0_EXTRA_{0x6C0 + i * 4:03X}",
         "p0_extra",
         f"mclk.py:22; mclk_run.log:{156 + i}; M40 580 note:3543",
-        "Pad config latch (580 P0); pure read.",
+        "Assumed latch; not read by mclk.py or _nv045806rm.",
     )
     for i in range(16)
 )
@@ -291,7 +296,16 @@ def query_nvidia_smi(bdf: str) -> dict[str, str]:
         "--query-gpu=pci.bus_id,driver_version,pstate,clocks.gr,clocks.mem,power.draw,temperature.gpu,memory.used",
         "--format=csv,noheader,nounits",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=NVIDIA_SMI_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SnapshotAbort(f"nvidia-smi timed out after {NVIDIA_SMI_TIMEOUT_S}s") from exc
     if proc.returncode != 0:
         raise SnapshotAbort(f"nvidia-smi failed (rc={proc.returncode}): {proc.stderr.strip()}")
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
@@ -416,15 +430,67 @@ def capture_from_reader(
     return results, boot0_after, crystal_after
 
 
+@contextlib.contextmanager
+def acquire_m40_lock(lock_path: pathlib.Path = LOCK_PATH) -> Iterator[None]:
+    """Acquire non-blocking exclusive flock on ``/tmp/m40.lock`` (refuses symlinks)."""
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    except OSError as exc:
+        raise SnapshotAbort(f"cannot open lock file {lock_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SnapshotAbort(f"lock path {lock_path} is not a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SnapshotAbort(f"lock {lock_path} is busy (another M40 operation is running)") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def open_bar0_readonly(pci_dir: pathlib.Path) -> tuple[int, mmap.mmap]:
     res0 = pci_dir / "resource0"
-    fd = os.open(str(res0), os.O_RDONLY)
     try:
+        fd = os.open(str(res0), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise SnapshotAbort(f"cannot open {res0} read-only without following symlinks: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SnapshotAbort(f"{res0} is not a regular file")
+        if st.st_size < BAR0_BYTES:
+            raise SnapshotAbort(
+                f"{res0} size {st.st_size} < expected BAR0 aperture {BAR0_BYTES}"
+            )
         mm = mmap.mmap(fd, BAR0_BYTES, mmap.MAP_SHARED, mmap.PROT_READ)
     except Exception:
         os.close(fd)
         raise
     return fd, mm
+
+
+def write_snapshot_json(out_path: pathlib.Path, text: str) -> None:
+    """Write snapshot JSON without following symlinks or overwriting existing files."""
+    if out_path.is_symlink():
+        raise SnapshotAbort(f"refusing symlink output path {out_path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(str(out_path), flags, 0o644)
+    except OSError as exc:
+        raise SnapshotAbort(f"cannot create output file {out_path}: {exc}") from exc
+    try:
+        data = text.encode("utf-8")
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            n = os.write(fd, view[sent:])
+            if n <= 0:
+                raise SnapshotAbort(f"short write to {out_path}")
+            sent += n
+    finally:
+        os.close(fd)
 
 
 def snapshot_diff(snap_a: dict[str, object], snap_b: dict[str, object]) -> list[tuple[str, str, str, str, bool]]:
@@ -462,32 +528,33 @@ def print_dry_run(args: argparse.Namespace) -> int:
 
 def run_selftest() -> int:
     """Offline unit checks using an in-memory mock BAR0 (no hardware access)."""
-    # 1. Static AST check: no write flags, write helpers, or /dev/mem in executable code.
-    import ast
+    # 1. Static AST check: no write flags, write helpers, or /dev/mem in BAR0/read paths.
+    import ast, tempfile
     src = pathlib.Path(__file__).read_text()
     tree = ast.parse(src)
-    forbidden_attrs = {"O_RDWR", "O_WRONLY", "PROT_WRITE", "pack_into", "pwrite"}
+    # `O_WRONLY` is allowed strictly inside `write_snapshot_json` (for `--out`), never elsewhere.
+    bar0_forbidden = {"O_RDWR", "O_WRONLY", "PROT_WRITE", "pack_into", "pwrite"}
+    out_forbidden = {"O_RDWR", "PROT_WRITE", "pack_into", "pwrite"}
     forbidden_strs = {"/dev/mem"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "run_selftest":
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "run_selftest":
             continue
-        if isinstance(node, ast.Attribute) and node.attr in forbidden_attrs:
-            raise AssertionError(f"forbidden write attribute found: {node.attr}")
-        if isinstance(node, ast.Name) and node.id in forbidden_attrs:
-            raise AssertionError(f"forbidden write name found: {node.id}")
-    # Also check string constants outside docstrings and `run_selftest`.
-    def check_consts(body: list[ast.stmt]) -> None:
-        for stmt in body:
-            if isinstance(stmt, ast.FunctionDef) and stmt.name == "run_selftest":
-                continue
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-                continue
-            for sub in ast.walk(stmt):
-                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                    for s in forbidden_strs:
-                        if s in sub.value:
-                            raise AssertionError(f"forbidden string literal found: {s}")
-    check_consts(tree.body)
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        disallow = (
+            out_forbidden
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == "write_snapshot_json"
+            else bar0_forbidden
+        )
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Attribute) and node.attr in disallow:
+                raise AssertionError(f"forbidden write attribute found: {node.attr}")
+            if isinstance(node, ast.Name) and node.id in disallow:
+                raise AssertionError(f"forbidden write name found: {node.id}")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for s in forbidden_strs:
+                    if s in node.value:
+                        raise AssertionError(f"forbidden string literal found: {s}")
 
     # 2. PCI validation rejects wrong vendor, device, driver, disabled, or suspended.
     validate_pci_identity(0x10DE, 0x17FD, "nvidia", "1", "active")
@@ -584,7 +651,73 @@ def run_selftest() -> int:
     rows = snapshot_diff({"registers": snap405_regs}, {"registers": snap3004_regs})
     assert [(r[0], r[4]) for r in rows] == [("0x10f348", True), ("0x132024", True)]
 
-    print("selftest: ok (read-only static check + identity + fault abort + drift + diff)")
+    # 8. Lock, resource0 O_NOFOLLOW/size, --out symlink/excl, and nvidia-smi timeout checks.
+    with tempfile.TemporaryDirectory() as td:
+        tdir = pathlib.Path(td)
+        lock_file = tdir / "m40.lock"
+        with acquire_m40_lock(lock_file):
+            try:
+                with acquire_m40_lock(lock_file):
+                    pass
+            except SnapshotAbort:
+                pass
+            else:
+                raise AssertionError("contented lock did not abort")
+        real_target = tdir / "real"
+        real_target.write_text("x")
+        sym_lock = tdir / "sym.lock"
+        sym_lock.symlink_to(real_target)
+        try:
+            with acquire_m40_lock(sym_lock):
+                pass
+        except SnapshotAbort:
+            pass
+        else:
+            raise AssertionError("symlink lock did not abort")
+
+        sym_res = tdir / "resource0"
+        sym_res.symlink_to(real_target)
+        try:
+            open_bar0_readonly(tdir)
+        except SnapshotAbort:
+            pass
+        else:
+            raise AssertionError("symlink resource0 did not abort")
+
+        small_dir = tdir / "small"
+        small_dir.mkdir()
+        (small_dir / "resource0").write_bytes(b"\x00" * 64)
+        try:
+            open_bar0_readonly(small_dir)
+        except SnapshotAbort:
+            pass
+        else:
+            raise AssertionError("undersized resource0 did not abort")
+
+        out_ok = tdir / "snap.json"
+        write_snapshot_json(out_ok, "{}\n")
+        for bad_out in (out_ok, sym_lock):
+            try:
+                write_snapshot_json(bad_out, "{}\n")
+            except SnapshotAbort:
+                pass
+            else:
+                raise AssertionError(f"write_snapshot_json unexpectedly allowed {bad_out}")
+
+    orig_run = subprocess.run
+    def timeout_run(*_a: object, **_kw: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=["nvidia-smi"], timeout=NVIDIA_SMI_TIMEOUT_S)
+    subprocess.run = timeout_run  # type: ignore[assignment]
+    try:
+        query_nvidia_smi("0000:01:00.0")
+    except SnapshotAbort as exc:
+        assert "timed out" in str(exc)
+    else:
+        raise AssertionError("nvidia-smi timeout did not abort")
+    finally:
+        subprocess.run = orig_run
+
+    print("selftest: ok (AST read-only + identity + fault + drift + lock/symlink/size/timeout + diff)")
     return 0
 
 
@@ -620,7 +753,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Iterable[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     try:
-        validate_bdf(args.pci)
+        args.pci = validate_bdf(args.pci)
         if args.selftest:
             return run_selftest()
         if args.diff:
@@ -642,25 +775,26 @@ def main(argv: Iterable[str] | None = None) -> int:
             return 2
 
         pci_dir = pathlib.Path("/sys/bus/pci/devices") / args.pci
-        pci_before = read_pci_sysfs_state(pci_dir)
-        smi_before = query_nvidia_smi(args.pci)
+        with acquire_m40_lock():
+            pci_before = read_pci_sysfs_state(pci_dir)
+            smi_before = query_nvidia_smi(args.pci)
 
-        fd, mm = open_bar0_readonly(pci_dir)
-        try:
-            def read32(off: int) -> int:
-                return struct.unpack_from("<I", mm, off)[0]
+            fd, mm = open_bar0_readonly(pci_dir)
+            try:
+                def read32(off: int) -> int:
+                    return struct.unpack_from("<I", mm, off)[0]
 
-            regs, boot0_after, crystal_after = capture_from_reader(
-                read32,
-                include_p0_extra=not args.skip_p0_extra,
-                include_fbpa_status=not args.skip_fbpa_status,
-            )
-        finally:
-            mm.close()
-            os.close(fd)
+                regs, boot0_after, crystal_after = capture_from_reader(
+                    read32,
+                    include_p0_extra=not args.skip_p0_extra,
+                    include_fbpa_status=not args.skip_fbpa_status,
+                )
+            finally:
+                mm.close()
+                os.close(fd)
 
-        pci_after = read_pci_sysfs_state(pci_dir)
-        smi_after = query_nvidia_smi(args.pci)
+            pci_after = read_pci_sysfs_state(pci_dir)
+            smi_after = query_nvidia_smi(args.pci)
         if pci_before != pci_after:
             raise SnapshotAbort(f"PCI sysfs state changed: {pci_before} -> {pci_after}")
         boot0_before = int(str(regs[f"0x{REG_PMC_BOOT_0:06x}"]["value"]), 16)
@@ -685,7 +819,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         text = json.dumps(payload, indent=2) + "\n"
         if args.out:
             out_path = pathlib.Path(args.out)
-            out_path.write_text(text)
+            write_snapshot_json(out_path, text)
             print(f"Wrote {len(regs)} registers to {out_path}")
         else:
             sys.stdout.write(text)

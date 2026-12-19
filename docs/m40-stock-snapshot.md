@@ -17,7 +17,8 @@ From `docs/m40-vbios-crosscheck.md` (`agent/b-vbios-crosscheck`, section 5):
 
 ## Safety rules enforced by the script
 
-- **Read-only only:** opens `/sys/bus/pci/devices/<bdf>/resource0` with `os.O_RDONLY` and maps with `mmap.PROT_READ`. Zero write helpers, zero `O_RDWR`/`O_WRONLY`/`PROT_WRITE`/`struct.pack_into`, zero `/dev/mem` fallback.
+- **Read-only BAR0 only:** opens `/sys/bus/pci/devices/<bdf>/resource0` with `os.O_RDONLY | os.O_NOFOLLOW`, verifies regular file and size `>= 16 MiB`, and maps with `mmap.PROT_READ`. Zero BAR0 write helpers, zero `O_RDWR`/`PROT_WRITE`/`struct.pack_into`, zero `/dev/mem` fallback (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` is allowed strictly in `write_snapshot_json` for `--out`, refusing symlinks and overwrites).
+- **Concurrency lock & subprocess timeout:** acquires non-blocking exclusive `flock` on `/tmp/m40.lock` (refusing symlinks/non-regular files) around live snapshots per `HANDOFF.md`, and enforces `timeout=30` on `nvidia-smi` queries.
 - **Explicit dual flag:** defaults to `--dry-run` (touches no hardware files). Live reading requires **both** `--run-on-tower` and `--owner-approved`.
 - **Before-and-after checks:** verifies `vendor=0x10de`, `device=0x17fd` (Tesla M40), bound driver `nvidia`, `enable=1`, `power/runtime_status=active` (when present), `PMC_BOOT_0` (`0x120xxxxx` GM200), and read-only `nvidia-smi` (`driver_version`, `pstate`, `clocks.gr`, `clocks.mem`, `power.draw`, `temperature.gpu`, `memory.used`). Aborts if `driver_version`, `pstate`, `clocks.gr`, `clocks.mem`, `PMC_BOOT_0`, or `CRYSTAL_STRAP` changes between start and end.
 - **Immediate fault abort:** stops on the first `0xffffffff` or `0xbadx_xxxx` read (same mask as `src/nvidia/src/gpu/bar0_poll.rs::is_pri_fault_word`).
@@ -93,7 +94,7 @@ Every register below is already read by our code, stock `580.196.07` (`nv-kernel
 - `0x10f288`, `0x10f2c4`, `0x10f2c8`, `0x10f2e0`, `0x10f2ec`
 - `0x10f67c`, `0x10f6a8`, `0x10f6ac`, `0x10f6b0`, `0x10f6b4`
 - `0x10f6c0..0x10f6fc` (16 consecutive 32-bit regs, stride `4`)
-- **Provenance note (honesty check):** `mclk.py:20-22,485` writes these with `fuc.wr` rather than reading them, and `_nv045806rm` in 580.196.07 does not reference them directly. They come from earlier live M40 observation under stock 580 P0 (`What I told Colab - Qwen4 on the M40.md:3543`, `[O]`) and are explicitly requested by `b-vbios-crosscheck` open item #3. Use `--skip-p0-extra` if you want to skip them on a first pass.
+- **Provenance & harmlessness note (honesty check):** `mclk.py:20-22,485` writes these with `fuc.wr` rather than reading them, and `_nv045806rm` in 580.196.07 does not reference them directly. All except `0x10f67c` appear in the earlier live M40 stock 580 P0 note (`What I told Colab - Qwen4 on the M40.md:3543`, `[O]`); `0x10f67c` appears only in `mclk.py:21` / `mclk_run.log:151`. Treat them as **assumed latches (not read by `mclk.py` or `_nv045806rm`)**, and use `--skip-p0-extra` if you want to skip them on a first pass.
 
 ### 8. Active FBPA Training Status (`fbpa_train_status`, dynamic, optional `--skip-fbpa-status`)
 
@@ -109,6 +110,7 @@ Every register below is already read by our code, stock `580.196.07` (`nv-kernel
 | `0x10f210` | Self-refresh / precharge command trigger (written `0`/`0x80000000` only). |
 | `0x10f090` | Sequencer / FBPA command latch (write-only sequence in `mclk.py` and stock). |
 | `0x10f910`, `0x10f914` | Bit 31 launches GDDR5 link training. Excluded conservatively even though stock `_nv020816rm` Phase A reads `0x914`. |
+| `0x10f900`/`904`, `0x10f918`/`91c`, `0x10f920`/`924`, `0x10f968`/`96c` | Indirect link-training table index/data ports (`mclk.py:722-729`); reading/writing interacts with indexed table access and is unneeded for clock/FB diff. |
 | `0x100710`, `0x100750` | FBHUB training handshake/trigger (`0x100750 |= 8`, `0x100710 = 0`, polled for bit 31); unproven whether reading clears status. |
 | `0x002100`, `0x00254c` | PFIFO interrupt and scheduler error status registers (`mclk.py:856`); excluded to avoid any read-to-clear risk. |
 | `0x001620`, `0x002630`, `0x002640`, `0x0026f0`, `0x002a0c`, `0x409c18`, `0x409c24`, `0x41ac24` | PFIFO / host-interface quiesce and FECS ctxctl status registers; outside clock/FB scope. |
@@ -142,5 +144,5 @@ python3 tools/m40-stock-snapshot.py --diff /tmp/m40-snap-405.json /tmp/m40-snap-
 
 ## Local Mac verification vs unproven
 
-- **Verified on Mac:** `python3 -m py_compile`, `--selftest` (static check confirming zero write flags/tokens, PCI identity rejection, GM200 `PMC_BOOT_0` check, immediate fault abort on `0xffffffff`/`0xbad00100`/`0xbadf1200`, `PARTS`/`PMASK` filtering, before/after state-drift detection, offline `--diff`), `--dry-run`, and CLI refusal when missing either `--run-on-tower` or `--owner-approved`.
+- **Verified on Mac:** `python3 -m py_compile`, `--selftest` (AST read-only check keeping `O_WRONLY` strictly inside `write_snapshot_json`, PCI identity rejection, GM200 `PMC_BOOT_0` check, immediate fault abort on `0xffffffff`/`0xbad00100`/`0xbadf1200`, `PARTS`/`PMASK` filtering, before/after state-drift detection, `/tmp/m40.lock` contention & symlink rejection, `resource0` symlink/size checks, `--out` symlink/overwrite refusal, `nvidia-smi` timeout abort, offline `--diff`), `--dry-run`, and CLI refusal when missing either `--run-on-tower` or `--owner-approved`.
 - **Unproven (needs owner on tower):** actual sysfs `resource0` read permissions/behavior under stock `580.196.07` (whether any of the 26 `P0_EXTRA` or `fb_timings` regs return `0xbadfxxxx` under stock P8/P0 clock gating), and the live 405 MHz / 3004 MHz register values themselves.

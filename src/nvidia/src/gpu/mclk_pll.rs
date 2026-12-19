@@ -405,10 +405,17 @@ pub fn search_two_stage(
                                                                     }
                                                                 }
                                                             }
-                                                            n2 = n2.wrapping_add(1);
+                                                            let Some(next) = n2.checked_add(1)
+                                                            else {
+                                                                break;
+                                                            };
+                                                            n2 = next;
                                                         }
                                                     }
-                                                    m2 = m2.wrapping_add(1);
+                                                    let Some(next) = m2.checked_add(1) else {
+                                                        break;
+                                                    };
+                                                    m2 = next;
                                                     if b10 < m2 {
                                                         break;
                                                     }
@@ -419,13 +426,19 @@ pub fn search_two_stage(
                                                 }
                                             }
                                         }
-                                        p2 = p2.wrapping_sub(1);
+                                        let Some(next) = p2.checked_sub(1) else {
+                                            break;
+                                        };
+                                        p2 = next;
                                         if p2 < p2_lo {
                                             break;
                                         }
                                     }
                                 }
-                                n1 = n1.wrapping_add(1);
+                                let Some(next) = n1.checked_add(1) else {
+                                    break;
+                                };
+                                n1 = next;
                                 if a14 < n1 {
                                     break;
                                 }
@@ -437,7 +450,10 @@ pub fn search_two_stage(
                             }
                         }
                     }
-                    m1 = m1.wrapping_add(1);
+                    let Some(next) = m1.checked_add(1) else {
+                        break;
+                    };
+                    m1 = next;
                     if a10 < m1 {
                         break;
                     }
@@ -447,7 +463,10 @@ pub fn search_two_stage(
                     }
                 }
             }
-            p1 = p1.wrapping_sub(1);
+            let Some(next) = p1.checked_sub(1) else {
+                break;
+            };
+            p1 = next;
             if p1 < a16 {
                 break;
             }

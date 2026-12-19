@@ -25,14 +25,18 @@ typedef uint8_t u8;
 #define mutex_unlock(l) ((void)0)
 #define nv_rs_nvkms_validate_query_dpy_dynamic_data(...) 0
 #define nv_rs_nvkms_validate_query_connector_static_data(...) 0
+#define GFP_KERNEL 0
 #define kvzalloc(n,g) calloc(1,n)
 #define kzalloc kvzalloc
+#define kcalloc(n,s,g) calloc(n,s)
 #define kfree free
 #define kvfree free
 #define kms_dev_get(x) (x)
 #define kms_close_device(x) ((void)(x))
 #define kms_get_edid(...) 0
+#define kms_query_connectors(...) (-ENODEV)
 #define strscpy(d,s,n) snprintf(d,n,"%s",s)
+#define NV_RS_KMS_MAX_CONNECTORS 16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
 static size_t nv_rs_nvkms_edid_name(const u8 *edid, u32 len, u8 *name, size_t max) {
     return len >= 128 && edid[57] == 0xfc

@@ -11946,11 +11946,14 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 		return -ENOMEM;
 	}
 
-	/* If QUERY_DISP cached stale/uncertain EVO presence (3), recheck live
-	 * presence here so a recovered DDC line or monitor swap can publish a
-	 * confirmed EDID without requiring another QUERY_DISP, while still
-	 * suppressing stale EDID if presence remains uncertain. */
-	if (ci.connected == 3 && kms_dev && !force_disconn) {
+	/* If QUERY_DISP cached uncertain EVO presence (2 = unknown, 3 = stale connected),
+	 * recheck live presence when the reply still depends on live presence or hardware
+	 * EDID (skipping when force_disconn or force_conn + override/ignore already fixes
+	 * both fields). Use the fresh sample for this reply without overwriting the file's
+	 * shared snapshot so concurrent QUERY_DISP updates are never clobbered and a
+	 * transient unplug does not suppress future dynamic rechecks. */
+	if ((ci.connected == 2 || ci.connected == 3) && kms_dev && !force_disconn &&
+	    !(force_conn && (ignore_edid || override_edid))) {
 		struct nv_rs_kms_connector_info *fresh_conns;
 		u32 fresh_n = 0, j;
 
@@ -11963,18 +11966,6 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 				for (j = 0; j < fresh_n; j++) {
 					if (fresh_conns[j].dpy_id == dpy_id) {
 						ci.connected = fresh_conns[j].connected;
-						mutex_lock(&f->lock);
-						dev = nv_rs_modeset_find_device_locked(f, dev_h);
-						if (dev) {
-							for (i = 0; i < dev->num_conns; i++) {
-								if (dev->conns[i].dpy_id == dpy_id) {
-									dev->conns[i].connected =
-										ci.connected;
-									break;
-								}
-							}
-						}
-						mutex_unlock(&f->lock);
 						break;
 					}
 				}
@@ -12003,7 +11994,7 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 				return -EFAULT;
 			}
 			edid_len = ov_edid_len;
-		} else if (kms_dev && ci.connected != 3) {
+		} else if (kms_dev && ci.connected != 2 && ci.connected != 3) {
 			(void)kms_get_edid(kms_dev, dpy_id, edid_buf,
 					   NV_RS_KMS_EDID_MAX_BYTES, &edid_len);
 		}

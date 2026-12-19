@@ -695,6 +695,18 @@ static unsigned int gm200_elcg = 0;
 module_param(gm200_elcg, uint, 0444);
 MODULE_PARM_DESC(gm200_elcg, "Opt-in GM200 ELCG (0x20200..0x2025c + 0x20288/8c) per 580 _nv019188rm/_nv019186rm (0=off default, 1=init+enable bit0, 2=dump-only + speedo/NAPLL, 3=init only bit4)");
 u32 nv_rs_gm200_elcg(void) { return gm200_elcg; }
+static unsigned int gm200_hub2 = 0;
+module_param(gm200_hub2, uint, 0444);
+MODULE_PARM_DESC(gm200_hub2, "Opt-in GM200 HUB2CLK (0x137270) + HW freq counter probe (0=off default, 1=set 0x87100001 1080/540MHz per 580 P0 + measure, 2=measure/dump-only, restore on teardown)");
+u32 nv_rs_gm200_hub2(void) { return gm200_hub2; }
+static unsigned int gm200_ltc244 = 0;
+module_param(gm200_ltc244, uint, 0444);
+MODULE_PARM_DESC(gm200_ltc244, "Opt-in GM200 LTC 0x17e244 |= 0x180000 per 580 _nv045438rm (0=off default, 1=apply + restore on teardown)");
+u32 nv_rs_gm200_ltc244(void) { return gm200_ltc244; }
+static unsigned int gm200_gpio6 = 0;
+module_param(gm200_gpio6, uint, 0444);
+MODULE_PARM_DESC(gm200_gpio6, "Opt-in M40 GPIO 6/10 boot-time test (0=off default, 1=control: 0x00d638=0x2000 + 0x00d604=1, 2=test: 0x00d638=0x2000 + 0x00d628=0x3000 + 0x00d604=1; verifies all 32 pins, 20us settle, restores GPIO 6 w/ GPIO 10 low then stages 0x3000 unlatched)");
+u32 nv_rs_gm200_gpio6(void) { return gm200_gpio6; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");

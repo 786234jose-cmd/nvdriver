@@ -117,6 +117,9 @@ pub struct KernelGpu {
     // Sticky per-device flag set once a PMU GATE-bearing script fails after submit without
     // confirmed completion; blocks subsequent ACR unload / PMU reset across open() retries.
     gm200_gate_uncertain: Cell<bool>,
+    // Per-device heap-allocated saved ELCG / HUB2CLK / LTC 0x17e244 state (serialized by
+    // LockedGpuRegisters; zero global statics, freed once all domains are cleanly restored).
+    gm200_gating_ptr: Cell<*mut c_void>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -1062,6 +1065,14 @@ impl LockedGpuRegisters {
                 .set(uncertain);
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn gm200_gating_ptr(&self) -> *mut c_void {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).gm200_gating_ptr.get() }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn set_gm200_gating_ptr(&mut self, ptr: *mut c_void) {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).gm200_gating_ptr.set(ptr) };
+    }
     pub(crate) fn retained_gv100_pmu_volt(&self) -> Option<PendingPmuVoltRestore> {
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
@@ -1305,6 +1316,7 @@ impl KernelGpu {
                 retained_gv100_idle_pcie_gen: Cell::new(None),
                 retained_gm200_clocks: Cell::new(None),
                 gm200_gate_uncertain: Cell::new(false),
+                gm200_gating_ptr: Cell::new(core::ptr::null_mut()),
             })
         }
     }

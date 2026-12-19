@@ -2119,39 +2119,57 @@ pub fn enable_m40_hub_plls(
     note: &mut impl FnMut(u32, u32),
 ) -> Result<SavedGm200HubPlls, u32> {
     if pci_device != PCI_DEVICE_TESLA_M40 {
+        note(0x4c47_04df, 0x8001);
         return Err(0x8001);
     }
-    let vid_duty = rd(io, 0x02_0344).ok_or(0x8002u32)?;
+    let vid_duty = rd(io, 0x02_0344).ok_or_else(|| {
+        note(0x4c47_04df, 0x8002);
+        0x8002u32
+    })?;
     if (vid_duty & 0x8000_0000) != 0 || (vid_duty & 0xfff) < 0x50 {
         note(0x4c47_04df, 0x8003_0000 | (vid_duty & 0xfff));
         return Err(0x8003);
     }
-    let sp0_cfg = rd(io, SPPLL0_CFG).ok_or(0x8004u32)?;
-    let sp0_coeff = rd(io, SPPLL0_COEFF).ok_or(0x8005u32)?;
+    let sp0_cfg = rd(io, SPPLL0_CFG).ok_or_else(|| {
+        note(0x4c47_04df, 0x8004);
+        0x8004u32
+    })?;
+    let sp0_coeff = rd(io, SPPLL0_COEFF).ok_or_else(|| {
+        note(0x4c47_04df, 0x8005);
+        0x8005u32
+    })?;
     if (sp0_cfg & SPPLL0_LOCKED_MASK) != SPPLL0_LOCKED_VAL || sp0_coeff != SPPLL0_1620_COEFF {
         note(0x4c47_04df, 0x8006);
         return Err(0x8006);
     }
-    let orig_sel_vco = rd(io, SEL_VCO).ok_or(0x8007u32)?;
-    let orig_xbar_src = rd(io, XBAR_ALT_SRC).ok_or(0x8008u32)?;
-    let orig_xbar_ref_src = rd(io, XBAR_REF_SRC).ok_or(0x8009u32)?;
-    let orig_xbar_ref_div = rd(io, XBAR_REF_DIV).ok_or(0x800au32)?;
-    let orig_xbar_pll = rd(io, XBAR_PLL).ok_or(0x800bu32)?;
-    let orig_xbar_coeff = rd(io, XBAR_COEFF).ok_or(0x800cu32)?;
-    let xbar_cfg2 = rd(io, XBAR_CFG2).ok_or(0x800du32)?;
-    let orig_ltc_src = rd(io, LTC_ALT_SRC).ok_or(0x800eu32)?;
-    let orig_ltc_ref_src = rd(io, LTC_REF_SRC).ok_or(0x800fu32)?;
-    let orig_ltc_ref_div = rd(io, LTC_REF_DIV).ok_or(0x8010u32)?;
-    let orig_ltc_pll = rd(io, LTC_PLL).ok_or(0x8011u32)?;
-    let orig_ltc_coeff = rd(io, LTC_COEFF).ok_or(0x8012u32)?;
-    let ltc_cfg2 = rd(io, LTC_CFG2).ok_or(0x8013u32)?;
-    let orig_sys_src = rd(io, SYS_ALT_SRC).ok_or(0x8014u32)?;
-    let orig_sys_div = rd(io, SYS_ALT_DIV).ok_or(0x8015u32)?;
-    let orig_sys_ref_src = rd(io, SYS_REF_SRC).ok_or(0x8016u32)?;
-    let orig_sys_ref_div = rd(io, SYS_REF_DIV).ok_or(0x8017u32)?;
-    let orig_sys_pll = rd(io, SYS_PLL).ok_or(0x8018u32)?;
-    let orig_sys_coeff = rd(io, SYS_COEFF).ok_or(0x8019u32)?;
-    let sys_cfg2 = rd(io, SYS_CFG2).ok_or(0x801au32)?;
+    macro_rules! rd_hub {
+        ($reg:expr, $code:expr) => {
+            rd(io, $reg).ok_or_else(|| {
+                note(0x4c47_04df, $code);
+                $code as u32
+            })?
+        };
+    }
+    let orig_sel_vco = rd_hub!(SEL_VCO, 0x8007u32);
+    let orig_xbar_src = rd_hub!(XBAR_ALT_SRC, 0x8008u32);
+    let orig_xbar_ref_src = rd_hub!(XBAR_REF_SRC, 0x8009u32);
+    let orig_xbar_ref_div = rd_hub!(XBAR_REF_DIV, 0x800au32);
+    let orig_xbar_pll = rd_hub!(XBAR_PLL, 0x800bu32);
+    let orig_xbar_coeff = rd_hub!(XBAR_COEFF, 0x800cu32);
+    let xbar_cfg2 = rd_hub!(XBAR_CFG2, 0x800du32);
+    let orig_ltc_src = rd_hub!(LTC_ALT_SRC, 0x800eu32);
+    let orig_ltc_ref_src = rd_hub!(LTC_REF_SRC, 0x800fu32);
+    let orig_ltc_ref_div = rd_hub!(LTC_REF_DIV, 0x8010u32);
+    let orig_ltc_pll = rd_hub!(LTC_PLL, 0x8011u32);
+    let orig_ltc_coeff = rd_hub!(LTC_COEFF, 0x8012u32);
+    let ltc_cfg2 = rd_hub!(LTC_CFG2, 0x8013u32);
+    let orig_sys_src = rd_hub!(SYS_ALT_SRC, 0x8014u32);
+    let orig_sys_div = rd_hub!(SYS_ALT_DIV, 0x8015u32);
+    let orig_sys_ref_src = rd_hub!(SYS_REF_SRC, 0x8016u32);
+    let orig_sys_ref_div = rd_hub!(SYS_REF_DIV, 0x8017u32);
+    let orig_sys_pll = rd_hub!(SYS_PLL, 0x8018u32);
+    let orig_sys_coeff = rd_hub!(SYS_COEFF, 0x8019u32);
+    let sys_cfg2 = rd_hub!(SYS_CFG2, 0x801au32);
 
     note(0x4c47_04d0, orig_sel_vco);
     note(0x4c47_04d1, orig_xbar_pll);
@@ -2211,6 +2229,16 @@ pub fn enable_m40_hub_plls(
         sys_mux_touched: false,
     };
 
+    macro_rules! rollback_hub {
+        ($code:expr) => {{
+            if !restore_m40_hub_plls(io, &mut saved, &mut delay_us) {
+                note(0x4c47_04df, 0x80ff_0000 | $code);
+            }
+            note(0x4c47_04df, $code);
+            return Err($code);
+        }};
+    }
+
     // 1. XBARPLL (`1002.86 MHz`, `SEL_VCO` bit 2).
     saved.xbar_pll_touched = true;
     if !enable_single_hub_pll(
@@ -2222,9 +2250,7 @@ pub fn enable_m40_hub_plls(
         M40_P0_XBAR_COEFF,
         &mut delay_us,
     ) {
-        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
-        note(0x4c47_04df, 0x8031);
-        return Err(0x8031);
+        rollback_hub!(0x8031);
     }
     saved.xbar_mux_touched = true;
     let cur_mux = rd(io, SEL_VCO).unwrap_or(orig_sel_vco);
@@ -2233,9 +2259,7 @@ pub fn enable_m40_hub_plls(
         || !wr(io, XBAR_ALT_SRC, orig_xbar_src | SOURCE_PLL_BIT)
         || rd(io, XBAR_ALT_SRC).is_none_or(|v| (v & SOURCE_PLL_BIT) == 0)
     {
-        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
-        note(0x4c47_04df, 0x8032);
-        return Err(0x8032);
+        rollback_hub!(0x8032);
     }
 
     // 2. LTCPLL (`979.84 MHz`, `SEL_VCO` bit 1).
@@ -2249,9 +2273,7 @@ pub fn enable_m40_hub_plls(
         M40_P0_LTC_COEFF,
         &mut delay_us,
     ) {
-        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
-        note(0x4c47_04df, 0x8041);
-        return Err(0x8041);
+        rollback_hub!(0x8041);
     }
     saved.ltc_mux_touched = true;
     let cur_mux = rd(io, SEL_VCO).unwrap_or(orig_sel_vco | XBAR_MUX_BIT);
@@ -2260,9 +2282,7 @@ pub fn enable_m40_hub_plls(
         || !wr(io, LTC_ALT_SRC, orig_ltc_src | SOURCE_PLL_BIT)
         || rd(io, LTC_ALT_SRC).is_none_or(|v| (v & SOURCE_PLL_BIT) == 0)
     {
-        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
-        note(0x4c47_04df, 0x8042);
-        return Err(0x8042);
+        rollback_hub!(0x8042);
     }
 
     // 3. SYSPLL (`1025.16 MHz`, `SYS_ALT_SRC` bit 8 — NOT `SEL_VCO`!).
@@ -2276,9 +2296,7 @@ pub fn enable_m40_hub_plls(
         M40_P0_SYS_COEFF,
         &mut delay_us,
     ) {
-        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
-        note(0x4c47_04df, 0x8051);
-        return Err(0x8051);
+        rollback_hub!(0x8051);
     }
     saved.sys_mux_touched = true;
     let sys_div_target = orig_sys_div & !0x3f00;
@@ -2289,9 +2307,7 @@ pub fn enable_m40_hub_plls(
         || !wr(io, SYS_ALT_SRC, sys_src_final)
         || rd(io, SYS_ALT_SRC).is_none_or(|v| (v & SYS_SOURCE_PLL_BIT) == 0)
     {
-        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
-        note(0x4c47_04df, 0x8052);
-        return Err(0x8052);
+        rollback_hub!(0x8052);
     }
 
     note(0x4c47_04dc, rd(io, SEL_VCO).unwrap_or(u32::MAX));

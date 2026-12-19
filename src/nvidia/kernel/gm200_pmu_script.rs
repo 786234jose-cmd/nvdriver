@@ -73,6 +73,7 @@ struct Store {
     i2c_ids_ok: bool,
     i2c_disabled: bool,
     i2c_mask_once_done: bool,
+    i2c_glitch_count: u32,
     layout: Layout,
     dmem_bytes: u32,
     init: MaybeUninit<Init>,
@@ -138,6 +139,7 @@ impl StoreGuard {
         store_ref.i2c_ids_ok = false;
         store_ref.i2c_disabled = false;
         store_ref.i2c_mask_once_done = false;
+        store_ref.i2c_glitch_count = 0;
         store_ref.layout = layout;
         store_ref.dmem_bytes = dmem_bytes;
         store_ref.init.write(init);
@@ -815,6 +817,22 @@ pub(crate) fn poll_m40_ina3221_via_unit_i2c(
     }
     let post_d794 = guard.read(0x00_d794).unwrap_or(u32::MAX);
     let post_1e0 = guard.read(0x02_01e0).unwrap_or(u32::MAX);
+    // TI INA3221 SBOS576: bits [2:0] of shunt/bus registers (0x01..=0x06) are always 0.
+    // Reject single-sample I2C/PMU bit-flips (e.g. 0x779d) without disabling polling.
+    for (i, &v) in raw[..6].iter().enumerate() {
+        if (v & 0x7) != 0 {
+            store_ref.i2c_glitch_count = store_ref.i2c_glitch_count.saturating_add(1);
+            let cnt = store_ref.i2c_glitch_count.min(0x1fff);
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_070d,
+                    (cnt << 19) | ((i as u32) << 16) | u32::from(v),
+                );
+            }
+            return None;
+        }
+    }
     let shunts = [
         u32::from(cfg.shunts_fxp8_8[0]),
         u32::from(cfg.shunts_fxp8_8[1]),

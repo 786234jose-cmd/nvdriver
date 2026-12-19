@@ -125,7 +125,9 @@ fn effects(script: &[u32]) -> Vec<Step> {
             op::LOAD_B => b = o[0],
             op::DELAY => out.push(Delay(o[0])),
             op::POLL => out.push(Wait(b, o[0], a, o[1])),
-            op::GATE => out.push(if o[0] == 0 { Hold } else { Release }),
+            // GM200 PMU LS `0x0fdb4` -> `0x10173` (`docs/m40-gate-polarity-a.md`):
+            // `imm0 & 0xff != 0` holds, `== 0` releases.
+            op::GATE => out.push(if o[0] & 0xff != 0 { Hold } else { Release }),
             op::WRITE => {
                 for pair in o.chunks(2) {
                     out.push(Write(pair[0], pair[1]));
@@ -218,4 +220,17 @@ fn unsafe_lists_are_refused() {
         run(&[Write(0x10f400, 0); 40]),
         Err(Error::Script(ScriptError::Full))
     );
+}
+
+#[test]
+fn hold_and_release_emit_firmware_gate_operands() {
+    // GM200 PMU LS `0x0fdb4` -> `0x10173` (`docs/m40-gate-polarity-a.md`) and
+    // 580.196.07 `_nv056282rm`/`_nv056280rm`: Hold = GATE(1, 0), Release = GATE(0, 0).
+    let mut words = [0; 16];
+    let script = encode(&[Hold, Release], &mut |_| None, &mut words).unwrap();
+    let cmds: Vec<_> = commands(script).map(Result::unwrap).collect();
+    assert_eq!(cmds.len(), 3);
+    assert_eq!((cmds[0].opcode, cmds[0].operands), (op::GATE, &[1, 0][..]));
+    assert_eq!((cmds[1].opcode, cmds[1].operands), (op::GATE, &[0, 0][..]));
+    assert_eq!((cmds[2].opcode, cmds[2].operands), (op::END, &[0][..]));
 }

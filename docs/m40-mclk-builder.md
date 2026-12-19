@@ -8,15 +8,12 @@ All register values below are **stock disassembly** unless explicitly marked oth
 
 ## 1. Key Findings & Warnings
 
-1. **`op::GATE` (`0x20`) `imm0` polarity disagrees with existing repo code/comments.**
+1. **`op::GATE` (`0x20`) `imm0` polarity settled against GM200 PMU LS firmware (`docs/m40-gate-polarity-a.md`).**
    - In 580.196.07, `_nv056272rm` (`0xa4b2c0`) passes its `esi` argument directly as `imm0` (`edx`) to `_nv056251rm` with `opcode = 0x20` and `imm1 = 0`.
      - `_nv056251rm` (`0xa496d0`) writes header `[0x20, 0x00, 0x01, 0x00]` (then bumps count via `_nv056252rm`), appends `imm0` (`r14d` = `edx`), then appends `imm1` (`r13d` = `ecx` = `0`).
    - `_nv056282rm` (`0xa4a550`, called at `_nv020816rm+0a7d`, **before** the FB/PLL writes) ends by calling `_nv056272rm(seq, 1)` -> **`GATE(1, 0)`**.
    - `_nv056280rm` (`0xa4ab90`, called at `_nv020816rm+1e7c`, **after** the FB/PLL writes) begins by calling `_nv056272rm(seq, 0)` -> **`GATE(0, 0)`**.
-   - Contrast with current repo files:
-     - `src/nvidia/src/gpu/pmu_seq_script.rs:45` and `:243-246`: documents `imm0 == 0` as gate/hold and `imm0 != 0` (`1`) as ungate/release, emitting `gate(false) -> GATE(0, 0)` first.
-     - `src/nvidia/src/gpu/m40_memclk_script.rs:108-115` and `m40_memclk_script_tests.rs:128`: `Hold` emits `GATE(0, 0)`, `Release` emits `GATE(1, 0)`.
-   - **Status:** Unverified against the PMU LS firmware image (not present in `inputs/`). Do **not** flip `pmu_seq_script.rs` / `m40_memclk_script.rs` until the PMU LS firmware handler for opcode `0x20` is re-checked directly (possible bug in either our firmware reading or 580.178.04 vs 580.196.07).
+   - **Resolved from `inputs/gm20x.fw` (`GM200_PMU_LS_BUNDLE`, `0x0fdb4 -> 0x10173`):** `imm0 & 0xff != 0` **holds** (enters critical section, clears `0x001620`/`0x0026f0`, writes `0x10a7e0 = 4`, waits `0x10a7c4 & 4 == 4`) and `imm0 & 0xff == 0` **releases** (`0x10a7e4 = 4`, waits `0x10a7c4 & 4 == 0`, restores `0x0026f0`/`0x001620`, exits critical section). `pmu_seq_script.rs` and `m40_memclk_script_tests.rs` have been corrected to match.
 
 2. **GDDR5 link-training poll (`0x10f974` / `0x110974..0x115974`) is inside `fb+0x608` (`_nv044272rm`).**
    - Stock never hardcodes `0x10f974`; it passes offset `0x974` to `fb+0x6d0(mode=1, fbpa_bit, 0x974)` -> `(0x110 + bit) * 0x1000 + 0x974`.
@@ -287,7 +284,7 @@ Unless `[rbx+0x638] != 0` (jumps to `+2918`):
 | `RECORDED` indices | Steps in `RECORDED` | Matching stock location | Notes / Differences |
 |---|---|---|---|
 | `0..6` | 7 masked writes to `0x10f468/420/430/400/410/440/444` | Outside `_nv020816rm` | Pre-script setup (not emitted inside `_nv020816rm`). |
-| `7` | `Hold` (`GATE(0, 0)` in repo) | `_nv056282rm` (`+0a7d`) | **POLARITY DIFF:** stock emits **`GATE(1, 0)`** after unit wait `0x200`. |
+| `7` | `Hold` (now `GATE(1, 0)`) | `_nv056282rm` (`+0a7d`) | Exact polarity match (after `GATE` fix; stock also emits unit wait `0x200`). |
 | `8..9` | `0x10f910`, `0x10f914` = `0x240c0000` | `fb+0x618` (`+0d35`) | Exact match. |
 | `10..13` | `0x10f210=0`, `1us`, `0x10f310=1`, `1us` | `+0d5d..+0da2` | Exact match (`DELAY_ALT` `0x2e` in stock). |
 | `14..19` | `0x10f200|=0x80000000`, `0x10f314=1`, `0x10f200&=~0x80000000`, `0x10f090=0x61`, `0xc000007f`, `1us` | `+0eed..+0fbe` | Exact match (`DELAY_ALT` in stock). |
@@ -303,7 +300,7 @@ Unless `[rbx+0x638] != 0` (jumps to `+2918`):
 | `81..84` | `0x10f200|=0x80000000`, `0x10f318=1`, `0x10f200&=~0x80000000`, `1us` | `fb+0x6a8` (`_nv044704rm`, `+1be0`) | Exact match. |
 | `85..95` | `0x10f978`, `0x10f830`, `0x10f910/914`, 6x `Wait(0x110974..0x115974, 0xf, 0, 500us)`, `1us` | `fb+0x650` -> `fb+0x658` (`_nv044275rm`, `+1c70`) -> `fb+0x668`, `fb+0x618`, `fb+0x608` | **Exact match** on all 6 unicast `0x974` polls (`[89..94]`) and `500 us` (`0x1f4`) timeout! |
 | `96..99` | `0x10f340=0x500004`, `1us`, `0x10f830=0x1271011`, `0x10f830=0x271011` | `+1d1e..+1dbf` | Exact match. |
-| `100` | `Release` (`GATE(1, 0)` in repo) | `_nv056280rm` (`+1e7c`) | **POLARITY DIFF:** stock emits **`GATE(0, 0)`**. |
+| `100` | `Release` (now `GATE(0, 0)`) | `_nv056280rm` (`+1e7c`) | Exact polarity match (after `GATE` fix). |
 | `101` | `0x10f200=0x3cf9800` (sets bit 11) | `+1edb` | Exact match. |
 
 ---
@@ -316,8 +313,10 @@ Unless `[rbx+0x638] != 0` (jumps to `+2918`):
 - Complete step order, register offsets, masks, and delays in `_nv020816rm` Phases A-E (main flow) and helpers `_nv056279rm`, `_nv056282rm`, `_nv056280rm`, `_nv056269rm`, `_nv056271rm`, `_nv056274rm`, `_nv056264rm`, `_nv012779rm`, `_nv012780rm`, `_nv020855rm`, `_nv020832rm`, `_nv020670rm`, `_nv020680rm`, `_nv020682rm`, `_nv021104rm`, `_nv020090rm`, `_nv020092rm`, `_nv044272rm`, `_nv044275rm`, `_nv044277rm`, `_nv044270rm`, `_nv044704rm`, `_nv045021rm`, `_nv045235rm`, `_nv045581rm`, `_nv045586rm`, `_nv045589rm`, `_nv045703rm`, `_nv045740rm`, `_nv045782rm`, `_nv045783rm`, `_nv045806rm` (call/reg outline + `0x100750/710` poll), `_nv045820rm`, `_nv045822rm`, `_nv045829rm`, `_nv045944rm`, `_nv045975rm`, `_nv046054rm`.
 - Confirmed `fb+0x7e0..0x830` are all 5-byte no-op stubs on GM200.
 
+### Verified (from `inputs/gm20x.fw` PMU LS image — see `docs/m40-gate-polarity-a.md`)
+- `op::GATE` (`0x20`) handler (`0x0fdb4 -> 0x10173`): `imm0 & 0xff != 0` holds (`1` in `_nv056282rm`), `imm0 & 0xff == 0` releases (`0` in `_nv056280rm`); `imm1` is unused. Neither `END`, `POLL` timeout, loop exhaustion, nor fault halts auto-release.
+
 ### Unproven / Not Yet Disassembled or Runtime-Dependent
-- **PMU LS firmware handling of `op::GATE` (`0x20`)**: LS image is not in `inputs/`, so the polarity conflict between 580.196.07 host (`1` enter, `0` exit) and `pmu_seq_script.rs:45` (`0` gate, `1` ungate) cannot be resolved locally without re-inspecting the PMU LS image.
 - **Why `RECORDED` timed out on `0x110974..0x115974`**: stock emits the same 6 polls with `timeout = 500 us`, so timeout likely stems from CPU vs PMU execution, wrong `GATE` polarity, missing/different `0x100750/710` or `0x10f248..0x10fec4` values, or pre-switch state — unproven without GPU testing.
 - **Runtime values on the Tesla M40**: `[clk + 0x1300]` (PLL lock poll timeout in ns; `RECORDED` used `64 us`), `[fb + 0x438c]` (expected `0x8` GDDR5, not yet read back in this session), `[fb + 0x4df4]` (gates `0x100710` poll), `[fb + 0x8a8c]`, `[fb + 0x8ab0]`, `[fb + 0x8ce0]`, `[fb + 0x8cf1]`, `[gpu + 0x4df5]`, `[state + 0x1d0]`, `[state + 0x658/65c]`, GPIO `0x3f` / `0x19` entries.
 - **Not yet read in full detail**: `_nv020819rm` (alternate MCLK builder `clk+0x250`, only call summary collected), `_nv021172rm` (`clk+0x230`), `_nv020541rm` (`clk+0x278`), `_nv045838rm` (`fb+0x6e8`), `_nv045941rm` (`fb+0x6e0`), `_nv045949rm` (`fb+0x6f8`), `_nv045841rm` (`fb+0x740`), `_nv012827rm`/`_nv012830rm`, and the exact branch details inside `_nv020816rm`'s rare secondary paths (`+2848..+2917`, `+2918..+2a6f`, `+2a70..+2c07`, `+3220..+37cb`) and `_nv045806rm` lines `+01d5..+0b4f`.

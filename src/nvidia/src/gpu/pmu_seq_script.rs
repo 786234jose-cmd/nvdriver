@@ -42,7 +42,9 @@ pub mod op {
     pub const POLL: u8 = 0x15;
     /// End of script; `imm` is the script's result.
     pub const END: u8 = 0x16;
-    /// Gate (`imm0 == 0`) or ungate (`imm0 != 0`) around a sequence; `imm1` is zero.
+    /// Gate (`imm0 & 0xff != 0`) or ungate (`imm0 & 0xff == 0`) around a sequence; `imm1` is ignored.
+    ///
+    /// Verified in the GM200 PMU LS image (`docs/m40-gate-polarity-a.md`, `0x0fdb4` -> `0x10173`).
     pub const GATE: u8 = 0x20;
     /// `WR32(reg, value)` for each `(reg, value)` operand pair; then `B = reg`, `A = value` of the last pair.
     pub const WRITE: u8 = 0x21;
@@ -240,9 +242,16 @@ impl<'a> Builder<'a> {
         self.command(op::DELAY_ALT, &[ns])
     }
 
-    /// Gate (`ungate == false`) or ungate around a sequence (`_nv056266rm`).
+    /// Gate (`ungate == false`, emits `imm0 = 1`) or ungate (`ungate == true`, emits `imm0 = 0`)
+    /// around a sequence (`_nv056266rm` / 580.196.07 `_nv056272rm`).
+    ///
+    /// Polarity verified from the GM200 PMU LS image (`docs/m40-gate-polarity-a.md`):
+    /// `0x0fdb4` passes `imm0 & 0xff` to `0x10173`, where `!= 0` holds (`enter_critical`,
+    /// clears `0x001620`/`0x0026f0`, writes `0x10a7e0 = 4`, waits `0x10a7c4 & 4 == 4`) and
+    /// `== 0` releases (`0x10a7e4 = 4`, waits `0x10a7c4 & 4 == 0`, restores `0x0026f0`/`0x001620`,
+    /// `exit_critical`). Neither `END` nor a timeout/halt auto-releases.
     pub fn gate(&mut self, ungate: bool) -> Result<(), Error> {
-        self.command(op::GATE, &[u32::from(ungate), 0])
+        self.command(op::GATE, &[u32::from(!ungate), 0])
     }
 
     fn variable(&mut self, opcode: u8, index: u8, indirect: bool) -> Result<(), Error> {

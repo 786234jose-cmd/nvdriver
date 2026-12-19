@@ -3190,15 +3190,21 @@ fn map_peer_bar1(
     };
     let mut cur = 0u64;
     while cur < length {
+        let Some(addr) = bus.checked_add(cur) else {
+            return Err((cur, status::INVALID_ARGUMENT));
+        };
+        if tree.v1 && !mmu_v1::sys_non_coherent_phys_fits(addr) {
+            return Err((cur, status::INVALID_ARGUMENT));
+        }
         if !tree.v1
             && (base + cur) & (PAGE_2M - 1) == 0
-            && (bus + cur) & (PAGE_2M - 1) == 0
+            && addr & (PAGE_2M - 1) == 0
             && length - cur >= PAGE_2M
         {
             // Peer BAR1 is PCIe MMIO: use SYSTEM_NON_COHERENT_MEMORY (aperture=3) so SM reads
             // do not issue coherent snoops that stall/return 0xFFFFFFFF (#522).
             let pte = tree.encode_pte_sys_non_coherent_4k_kind(
-                bus + cur,
+                addr,
                 p,
                 false,
                 mmu_v2::PTE_KIND_PITCH,
@@ -3213,7 +3219,7 @@ fn map_peer_bar1(
             }
         }
         let pte = tree.encode_pte_sys_non_coherent_4k_kind(
-            bus + cur,
+            addr,
             p,
             false,
             mmu_v2::PTE_KIND_PITCH,
@@ -3243,7 +3249,9 @@ fn overlaps_global_ctx_buffers(
         if g_va == 0 || g_size == 0 {
             return false;
         }
-        let g_end = g_va.saturating_add(g_size);
+        let Some(g_end) = g_va.checked_add(g_size) else {
+            return true;
+        };
         base < g_end && end > g_va
     })
 }
@@ -4147,6 +4155,24 @@ impl Backend for KernelUvmBackend {
                                 peer_id = Some(pid);
                             }
                         }
+                        if tree.v1 && seg_len > 0 {
+                            let aperture = if is_peer_vram {
+                                mmu_v1::Aperture::Peer(peer_id.unwrap_or(0))
+                            } else {
+                                mmu_v1::Aperture::Video
+                            };
+                            let Some(last) = seg_len
+                                .checked_sub(PAGE_4K)
+                                .and_then(|off| seg_phys.checked_add(off))
+                            else {
+                                return Err(status::INVALID_ARGUMENT);
+                            };
+                            if !mmu_v1::phys_fits(aperture, seg_phys)
+                                || !mmu_v1::phys_fits(aperture, last)
+                            {
+                                return Err(status::INVALID_ARGUMENT);
+                            }
+                        }
                         Ok(())
                     },
                 )
@@ -4686,6 +4712,9 @@ impl Backend for KernelUvmBackend {
                 let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
                 if dma == 0 {
                     return Ok(status::NO_MEMORY);
+                }
+                if !mmu_v1::phys_fits(mmu_v1::Aperture::SystemCoherent, dma) {
+                    return Ok(status::INVALID_ARGUMENT);
                 }
                 if !tree.map_page_4k_in(va, dma, protection, cached, SplitTlb::Locked) {
                     return Ok(status::NO_MEMORY);
@@ -11966,6 +11995,30 @@ mod tests {
         assert_eq!(read_pte_v1(&tree, va_batch), 0);
         assert_eq!(read_pte_v1(&tree, va_batch + PAGE_4K), 0);
 
+        // Peer BAR1 map on v1 rejects >= 40-bit and overflowing bus addresses without writing PTEs.
+        let va_peer_bar1 = 0x2003_0000u64;
+        assert_eq!(
+            map_peer_bar1(
+                &mut tree,
+                va_peer_bar1,
+                1u64 << 40,
+                PAGE_4K,
+                Protection::ReadWriteAtomic,
+            ),
+            Err((0, status::INVALID_ARGUMENT))
+        );
+        assert_eq!(
+            map_peer_bar1(
+                &mut tree,
+                va_peer_bar1,
+                u64::MAX - PAGE_4K + 1,
+                2 * PAGE_4K,
+                Protection::ReadWrite,
+            ),
+            Err((0, status::INVALID_ARGUMENT))
+        );
+        assert_eq!(read_pte_v1(&tree, va_peer_bar1), 0);
+
         // Global GR context buffer overlap detection (covers exact, partial, 64 KiB spanning,
         // adjacent, zero-size, and overflow cases).
         let globals = [
@@ -11979,6 +12032,11 @@ mod tests {
         assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_8000, PAGE_4K, &globals));
         assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0100_0000, PAGE_4K, &globals));
         assert!(overlaps_global_ctx_buffers(u64::MAX - PAGE_4K + 1, 2 * PAGE_4K, &globals));
+        assert!(overlaps_global_ctx_buffers(
+            0x2000_0000,
+            PAGE_4K,
+            &[(u64::MAX - PAGE_4K + 1, 0x1000, 2 * PAGE_4K), (0, 0, 0), (0, 0, 0)],
+        ));
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();

@@ -30253,8 +30253,7 @@ mod tests {
 
     #[test]
     fn userd_clear_non_internal_returns_invalid_state_on_pramin_write_error() {
-        use nv_rs_core::rmapi::channel::Engine as _;
-        let mut mock = MockBar0::new();
+        let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
         eng.pci = mock.pci();
         eng.active = true;
@@ -30264,7 +30263,15 @@ mod tests {
             eng.userd_clear(0, userd_addr, 512),
             status::INVALID_STATE
         );
-        mock.with(|m| m.fail_write_phys = None);
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_bus_flush_after = Some(m.bus_flushes);
+        });
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
+        mock.with(|m| m.fail_bus_flush_after = None);
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
 }

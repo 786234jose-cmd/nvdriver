@@ -3464,6 +3464,17 @@ pub(crate) unsafe fn update_live_telemetry(
                 _ => (false, Ok(None)),
             };
             if decoder_attempted {
+                unsafe extern "C" {
+                    fn nv_rs_gm200_core_clock() -> u32;
+                }
+                let gm200_clock_active = matches!(profile.map(|p| p.id), Some(ChipId::Gm200))
+                    && matches!(
+                        nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::from_param(
+                            unsafe { nv_rs_gm200_core_clock() },
+                            0,
+                        ),
+                        Some(m) if m != nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::Off
+                    );
                 match live_mclk_khz {
                     Ok(Some(khz)) => {
                         f.live_mclk_khz = khz;
@@ -3471,17 +3482,33 @@ pub(crate) unsafe fn update_live_telemetry(
                         mclk_state = nv_rs_core::gpu::telemetry_validity::State::Valid;
                     }
                     Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable) => {
+                        if gm200_clock_active {
+                            f.live_mclk_khz = 0;
+                            f.live_mclk_observed = false;
+                        }
                         mclk_state = nv_rs_core::gpu::telemetry_validity::State::Failed;
                         invalidate_hwmon_mem_clk = true;
                     }
                     Ok(None) => {
-                        // Readable but undecodable: a failed read stays suppressed until a
-                        // successful sample, otherwise the architecture seed is served.
-                        mclk_state = nv_rs_core::gpu::telemetry_validity::undecodable_sample_state(
-                            f.mclk_state,
-                        );
-                        invalidate_hwmon_mem_clk = mclk_state
-                            == nv_rs_core::gpu::telemetry_validity::State::Failed;
+                        if gm200_clock_active {
+                            // Only when `gm200_core_clock` is opted in: GM200 passes `0` when
+                            // DRAM is not confirmed on the verified OneSrc bypass, so invalidate
+                            // the stored sample if live PLL decoding fails. When mode is 0 (or
+                            // invalid/fail-closed), preserve baseline `61de21ed` telemetry.
+                            f.live_mclk_khz = 0;
+                            f.live_mclk_observed = false;
+                            mclk_state = nv_rs_core::gpu::telemetry_validity::State::Failed;
+                            invalidate_hwmon_mem_clk = true;
+                        } else {
+                            // Readable but undecodable: a failed read stays suppressed until a
+                            // successful sample, otherwise the architecture seed is served.
+                            mclk_state =
+                                nv_rs_core::gpu::telemetry_validity::undecodable_sample_state(
+                                    f.mclk_state,
+                                );
+                            invalidate_hwmon_mem_clk = mclk_state
+                                == nv_rs_core::gpu::telemetry_validity::State::Failed;
+                        }
                     }
                 }
             } else if boot_id.boot0_arch == 0x140 && boot_id.boot0_impl == 0 {

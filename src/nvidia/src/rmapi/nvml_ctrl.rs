@@ -31,7 +31,7 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
 
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
 const PROM_BASE: u64 = 0x30_0000;
-const PROM_BYTES: u32 = 0x10_0000;
+pub(crate) const PROM_BYTES: u32 = 0x10_0000;
 
 /// 4 KiB-paged PROM reader over `PROM_BASE..PROM_BASE + PROM_BYTES`.
 ///
@@ -99,7 +99,7 @@ impl<'a> CachedPromPage<'a> {
 
 /// Reads PROM byte `off` through 32-bit BAR0 reads.
 #[inline(always)]
-fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
+pub(crate) fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     let w = rd32(PROM_BASE + u64::from(off & !3));
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
@@ -152,7 +152,11 @@ fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, 
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
-fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
+pub(crate) fn prom_bit_token_pointer(
+    rd32: &mut impl FnMut(u64) -> u32,
+    p: u32,
+    tok_sz: u32,
+) -> u32 {
     if tok_sz >= 8 {
         u32::from_le_bytes([
             prom_u8(rd32, p + 4),
@@ -310,7 +314,9 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
 
 /// Finds the BIT header when its 8-bit checksum
 /// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
-fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn prom_bit_header_checked(
+    rd32: &mut impl FnMut(u64) -> u32,
+) -> Option<(u32, u32, u32, u32)> {
     prom_bit_scan(rd32, true)
 }
 
@@ -330,12 +336,12 @@ pub struct VbiosP0Clocks {
 }
 
 #[inline(always)]
-fn prom_u16(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u16 {
+pub(crate) fn prom_u16(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u16 {
     u16::from_le_bytes([prom_u8(rd32, off), prom_u8(rd32, off + 1)])
 }
 
 #[inline(always)]
-fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
+pub(crate) fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
     u32::from_le_bytes([
         prom_u8(rd32, off),
         prom_u8(rd32, off + 1),
@@ -346,7 +352,7 @@ fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
 
 /// Computes `(image0_end, expansion_delta)` from the PCI ROM `PCIR` chain (`_nv060069rm`:
 /// BIT pointers past `image0_end` are shifted by the total UEFI/expansion image length).
-fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
+pub(crate) fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
     let mut off = 0u32;
     let mut image0_end = 0u32;
     let mut expansion_delta = 0u32;
@@ -393,7 +399,7 @@ fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
 }
 
 #[inline(always)]
-fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Option<u32> {
+pub(crate) fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Option<u32> {
     if raw_ptr == 0 {
         return None;
     }

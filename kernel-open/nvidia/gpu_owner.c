@@ -651,6 +651,14 @@ static unsigned int maxwell_devinit = 0;
 module_param(maxwell_devinit, uint, 0444);
 MODULE_PARM_DESC(maxwell_devinit, "Opt-in GM200 cold start at first open, nouveau-derived (0=off default, 1=dry run: parse PROM and log, 2=run VBIOS DEVINIT on the PMU if not posted, 3=also start the VBIOS PRE_OS app)");
 u32 nv_rs_maxwell_devinit(void) { return maxwell_devinit; }
+static unsigned int gm200_core_clock = 0;
+module_param(gm200_core_clock, uint, 0444);
+MODULE_PARM_DESC(gm200_core_clock, "Opt-in GM200 clock boost with VBIOS limits and teardown restore (0=off default, 1=OneSrc bypass dividers only, 2=OneSrc + VBIOS-checked integer GPCPLL without MCLK, 3=legacy GTX 980 Ti full boost incl. REFMPLL 486 MHz, refused on M40 0x17fd)");
+u32 nv_rs_gm200_core_clock(void) { return gm200_core_clock; }
+static unsigned int gm200_gpc_khz = 0;
+module_param(gm200_gpc_khz, uint, 0444);
+MODULE_PARM_DESC(gm200_gpc_khz, "Target 1x GPC clock in kHz for gm200_core_clock=2 (0=safe default 1012500 kHz, clamped to VBIOS limits)");
+u32 nv_rs_gm200_gpc_khz(void) { return gm200_gpc_khz; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");

@@ -14377,7 +14377,11 @@ impl Engine for LiveEngine {
     }
 
     fn alloc_vaspace_page_dir(&mut self, _gpu: u32) -> Result<Option<u64>, NvStatus> {
-        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+        if !self.active
+            || self.pci.is_null()
+            || !self.arch_mode.is_maxwell()
+            || self.maxwell_uvm_big_page_shift().is_err()
+        {
             return Ok(None);
         }
         let Some((root, prev_cursor)) = self.alloc_v1_128k_rollbackable() else {

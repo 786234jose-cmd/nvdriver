@@ -4311,6 +4311,23 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_vas_supported(gpu_id: u32) -> bool {
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let engines = &*ptr::addr_of!(LIVE_ENGINES);
+        match engines.by_gpu(gpu_id) {
+            Some(eng) => !eng.arch_mode.is_maxwell() || eng.is_maxwell_per_vas_big_page(),
+            None => true,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_vas_supported(_gpu_id: u32) -> bool {
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64, u64)> {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();

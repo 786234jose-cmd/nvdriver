@@ -103,13 +103,14 @@ pub fn locate_consumed(
     window: u32,
     scratch: &mut [u8; MAX_FRAME],
 ) -> Result<Init, Error> {
+    let limit = dmem_bytes.min(0x10000);
     let tail = io.read_tail().map_err(Error::Read)?;
-    if !tail.is_multiple_of(4) || tail > dmem_bytes {
+    if !tail.is_multiple_of(4) || tail > limit {
         return Err(Error::InvalidDmem);
     }
     let lowest = tail.saturating_sub(window);
     let mut at = tail;
-    while at >= lowest + 4 {
+    while at.checked_sub(4).is_some_and(|prev| prev >= lowest) {
         at -= 4;
         if io.read_dmem(at, &mut scratch[..HEADER]).is_err() {
             continue;
@@ -118,16 +119,16 @@ pub fn locate_consumed(
         if scratch[0] != INIT_UNIT || length < HEADER + INIT_PAYLOAD {
             continue;
         }
-        if at + length as u32 > tail {
+        if at.checked_add(length as u32).is_none_or(|end| end > tail) {
             continue;
         }
-        if io
-            .read_dmem(at + HEADER as u32, &mut scratch[HEADER..length])
-            .is_err()
-        {
+        let Some(body) = at.checked_add(HEADER as u32) else {
+            continue;
+        };
+        if io.read_dmem(body, &mut scratch[HEADER..length]).is_err() {
             continue;
         }
-        let Ok(init) = decode(&scratch[HEADER..length], dmem_bytes) else {
+        let Ok(init) = decode(&scratch[HEADER..length], limit) else {
             continue;
         };
         let messages = init.queues[2];
@@ -139,17 +140,22 @@ pub fn locate_consumed(
     // 0x9700..0x9800 queue) and overwrote the frame at its start: look for
     // another copy of the INIT message anywhere in DMEM (the RTOS builds it
     // outside the queue), one whose message queue holds the tail.
-    let mut at = 0;
-    while at + (HEADER + INIT_PAYLOAD) as u32 <= dmem_bytes {
-        let found = frame_at(io, at, dmem_bytes, scratch);
-        at += 4;
-        let Some(init) = found else {
-            continue;
-        };
-        let messages = init.queues[2];
-        if messages.offset <= tail && tail < messages.offset + messages.bytes {
-            return Ok(init);
+    let mut at = 0u32;
+    while at
+        .checked_add((HEADER + INIT_PAYLOAD) as u32)
+        .is_some_and(|end| end <= limit)
+    {
+        let found = frame_at(io, at, limit, scratch);
+        if let Some(init) = found {
+            let messages = init.queues[2];
+            if messages.offset <= tail && tail < messages.offset + messages.bytes {
+                return Ok(init);
+            }
         }
+        let Some(next) = at.checked_add(4) else {
+            break;
+        };
+        at = next;
     }
     Err(Error::InvalidFrame)
 }
@@ -196,12 +202,16 @@ fn frame_at(
 ) -> Option<Init> {
     io.read_dmem(at, &mut scratch[..HEADER]).ok()?;
     let length = usize::from(scratch[1]);
-    if scratch[0] != INIT_UNIT || length < HEADER + INIT_PAYLOAD || at + length as u32 > dmem_bytes
+    if scratch[0] != INIT_UNIT
+        || length < HEADER + INIT_PAYLOAD
+        || at
+            .checked_add(length as u32)
+            .is_none_or(|end| end > dmem_bytes)
     {
         return None;
     }
-    io.read_dmem(at + HEADER as u32, &mut scratch[HEADER..length])
-        .ok()?;
+    let body = at.checked_add(HEADER as u32)?;
+    io.read_dmem(body, &mut scratch[HEADER..length]).ok()?;
     decode(&scratch[HEADER..length], dmem_bytes).ok()
 }
 
@@ -244,7 +254,7 @@ fn decode(payload: &[u8], dmem_bytes: u32) -> Result<Init, Error> {
     let pool_end = pool_offset
         .checked_add(pool_bytes)
         .ok_or(Error::InvalidDmem)?;
-    if pool_end > dmem_bytes
+    if pool_end > dmem_bytes.min(0x10000)
         || (pool_bytes != 0 && pool_offset < offset && pool_end > queues[0].offset)
     {
         return Err(Error::InvalidDmem);

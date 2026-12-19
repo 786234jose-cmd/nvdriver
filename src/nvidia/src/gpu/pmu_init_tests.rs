@@ -298,3 +298,41 @@ fn rebuilds_a_known_layout() {
         Some(Error::InvalidDmem)
     );
 }
+
+#[test]
+fn locate_consumed_and_decode_bound_dmem_and_avoid_overflow() {
+    // Pool extending past the 64 KiB DMEM port ceiling must be rejected even if dmem_bytes > 0x10000.
+    let past_port = Layout {
+        base: 0x9600,
+        queue_bytes: [0x80, 0x80, 0x100],
+        pool_offset: 0xfe00,
+        pool_bytes: 0x400,
+    };
+    assert_eq!(rebuild(past_port, 0x20000).err(), Some(Error::InvalidDmem));
+
+    // Extreme dmem_bytes / tail values must fail cleanly without overflow or infinite loop.
+    struct EmptyTail(u32);
+    impl DmemInitIo for EmptyTail {
+        fn read_tail(&mut self) -> Result<u32, NvStatus> {
+            Ok(self.0)
+        }
+        fn read_dmem(&mut self, _offset: u32, _output: &mut [u8]) -> Result<(), NvStatus> {
+            Err(NvStatus(0x1f))
+        }
+        fn publish_tail(&mut self, _tail: u32) -> Result<(), NvStatus> {
+            panic!("locate_consumed must never write tail");
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut scratch = [0; MAX_FRAME];
+        let r1 = locate_consumed(&mut EmptyTail(0xffff_fffc), u32::MAX, 0, &mut scratch).err();
+        let r2 = locate_consumed(&mut EmptyTail(0), u32::MAX, 0, &mut scratch).err();
+        let _ = tx.send((r1, r2));
+    });
+    let (r1, r2) = rx
+        .recv_timeout(std::time::Duration::from_millis(500))
+        .expect("locate_consumed hung or panicked on extreme dmem_bytes");
+    assert_eq!(r1, Some(Error::InvalidDmem));
+    assert_eq!(r2, Some(Error::InvalidFrame));
+}

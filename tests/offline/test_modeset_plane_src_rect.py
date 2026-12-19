@@ -115,6 +115,7 @@ static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
 }
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
+struct drm_rect { int x1, y1, x2, y2; };
 struct drm_plane { struct drm_device *dev; enum drm_plane_type type; };
 struct drm_plane_state {
     struct drm_crtc *crtc;
@@ -122,6 +123,8 @@ struct drm_plane_state {
     u32 src_x, src_y, src_w, src_h;
     s32 crtc_x, crtc_y;
     u32 crtc_w, crtc_h;
+    bool visible;
+    struct drm_rect src;
 };
 typedef struct drm_atomic_state {
     struct drm_plane_state *ps;

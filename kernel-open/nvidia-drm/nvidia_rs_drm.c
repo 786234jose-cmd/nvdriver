@@ -3576,14 +3576,17 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
 	struct drm_crtc_state *crtc_state;
+	bool is_phys_evo = plane->type == DRM_PLANE_TYPE_PRIMARY &&
+			   nv_dev->has_physical_connectors &&
+			   nv_dev->caps.disp_class != 0U &&
+			   nv_dev->caps.disp_class < 0xc370U;
+	int ret;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
-	if (plane->type == DRM_PLANE_TYPE_PRIMARY &&
-	    nv_dev->has_physical_connectors &&
-	    nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U) {
+	if (is_phys_evo) {
 		struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
 		u64 mod = nv_fb->has_modifier ?
 			  new_state->fb->modifier : DRM_FORMAT_MOD_INVALID;
@@ -3636,11 +3639,20 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
 	if (!crtc_state)
 		return 0;
-	return drm_atomic_helper_check_plane_state(new_state, crtc_state,
-						   DRM_PLANE_NO_SCALING,
-						   DRM_PLANE_NO_SCALING,
-						   plane->type != DRM_PLANE_TYPE_PRIMARY,
-						   true);
+	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state,
+						  DRM_PLANE_NO_SCALING,
+						  DRM_PLANE_NO_SCALING,
+						  plane->type != DRM_PLANE_TYPE_PRIMARY,
+						  true);
+	if (ret != 0)
+		return ret;
+	/* Physical EVO programs viewport point-in at (0, 0) on both modesets and
+	 * flips; reject clipped commits whose effective source origin shifted
+	 * away from (0, 0) (e.g. negative crtc_x/crtc_y clipping). */
+	if (is_phys_evo && new_state->visible &&
+	    (new_state->src.x1 != 0 || new_state->src.y1 != 0))
+		return -EINVAL;
+	return 0;
 }
 
 static void nv_rs_plane_atomic_update(struct drm_plane *plane,
@@ -5759,6 +5771,9 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 		mutex_lock(&nv_dev->suspend_lock);
 		nv_dev->evo_resume_retries = 0;
 		mutex_unlock(&nv_dev->suspend_lock);
+		if (delayed_rebuild_recovered && !READ_ONCE(nv_dev->removing) &&
+		    !READ_ONCE(nv_dev->suspended))
+			schedule_work(&nv_dev->evo_hotplug_work);
 		return;
 	}
 
@@ -5779,6 +5794,8 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 	pr_err("nvidia_rs_drm: EVO display restore failed for gpu_id=0x%x (ret=%d); saved display configuration lost\n",
 	       nv_dev->gpu_id, ret);
 	nv_rs_drm_atomic_state_put(st);
+	if (!READ_ONCE(nv_dev->removing) && !READ_ONCE(nv_dev->suspended))
+		schedule_work(&nv_dev->evo_hotplug_work);
 }
 
 static void nv_rs_drm_evo_resume_work_fn(struct work_struct *work)

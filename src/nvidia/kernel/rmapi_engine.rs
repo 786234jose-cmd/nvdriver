@@ -3603,6 +3603,9 @@ impl LiveEngine {
             return None;
         }
         if self.arch_mode.is_maxwell() {
+            let Ok(shift) = self.maxwell_uvm_big_page_shift() else {
+                return None;
+            };
             // Pre-reserve deferred-free tracking capacity for every live Maxwell root so
             // `uvm_free_vas` cannot lose a root to OOM during address-space teardown.
             let needed = self
@@ -3615,9 +3618,13 @@ impl LiveEngine {
             {
                 return None;
             }
-            // Maxwell MMU v1 (64 KiB big pages): 2-level 40-bit VA, 14-bit PDE index = 16384 PDEs (128 KiB).
+            // Maxwell MMU v1 (64 KiB big pages, shift=16): 2-level 40-bit VA, 14-bit PDE index = 16384 PDEs (128 KiB).
+            let pde_bytes = (1u64 << u32::from(40 - (shift + 10))) * 8;
+            if pde_bytes != 0x2_0000 {
+                return None;
+            }
             let (pde, prev_cursor) = self.alloc_v1_128k_rollbackable()?;
-            if self.pramin_zero_checked(pde, 0x2_0000).is_err()
+            if self.pramin_zero_checked(pde, pde_bytes).is_err()
                 || self.flush_bus_checked().is_err()
             {
                 self.release_unpublished_v1_128k(pde, prev_cursor);
@@ -3776,9 +3783,11 @@ impl LiveEngine {
         physical_page: impl Fn(u64) -> u64,
     ) -> Result<(), NvStatus> {
         if self.arch_mode.is_maxwell() {
+            let shift = self.maxwell_uvm_big_page_shift()?;
+            let small_pt_bytes = (1u64 << u32::from(shift - 2)) * 8;
             for p in 0..total_pages {
                 let va = va_base + p * 0x1000;
-                let walk = mmu_v1::walk_va(va, 16)?;
+                let walk = mmu_v1::walk_va(va, shift)?;
                 let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
                 let raw_pde = self.uvm_read_pde_checked(pde_addr)?;
                 let dec = mmu_v1::decode_pde_multi(raw_pde);
@@ -3787,9 +3796,11 @@ impl LiveEngine {
                 {
                     dec.addr_small
                 } else {
-                    // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000).ok_or(status::NO_MEMORY)?;
-                    self.pramin_zero_checked(pt, 0x2_0000)?;
+                    // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full) for shift=16.
+                    let pt = self
+                        .alloc_vram(small_pt_bytes, 0x1000)
+                        .ok_or(status::NO_MEMORY)?;
+                    self.pramin_zero_checked(pt, small_pt_bytes)?;
                     let mut next = dec;
                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
                     next.addr_small = pt;
@@ -3863,7 +3874,8 @@ impl LiveEngine {
 
     fn unmap_leaf_checked(&self, pdb: u64, pde0: u64, va: u64) -> Result<(u64, u64, u64), NvStatus> {
         if self.arch_mode.is_maxwell() {
-            let walk = mmu_v1::walk_va(va, 16)?;
+            let shift = self.maxwell_uvm_big_page_shift()?;
+            let walk = mmu_v1::walk_va(va, shift)?;
             let pde = self.uvm_read_pde_checked(pdb + u64::from(walk.pde_index) * 8)?;
             let pde = mmu_v1::decode_pde_multi(pde);
             let table = match pde.aperture_small {
@@ -3871,7 +3883,8 @@ impl LiveEngine {
                 mmu_v1::PdeAperture::VideoMemory if pde.addr_small != 0 => pde.addr_small,
                 _ => return Err(status::INVALID_STATE),
             };
-            Ok((table, u64::from(walk.small_pte_index), 0x4000))
+            let small_entries = 1u64 << u32::from(shift - 2);
+            Ok((table, u64::from(walk.small_pte_index), small_entries))
         } else {
             let table = if pde0 == 0 {
                 self.walk_v2_pte4k_with_slot_checked(pdb, va)?.map_or(0, |(_, table)| table)
@@ -3900,8 +3913,14 @@ impl LiveEngine {
             Err(st) => return st,
         };
         let va_end = va_base + pages * 0x1000;
-        if self.arch_mode.is_maxwell() && let Err(st) = mmu_v1::walk_va(va_end - 0x1000, 16) {
-            return st;
+        if self.arch_mode.is_maxwell() {
+            let shift = match self.maxwell_uvm_big_page_shift() {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            if let Err(st) = mmu_v1::walk_va(va_end - 0x1000, shift) {
+                return st;
+            }
         }
         let maxwell = self.arch_mode.is_maxwell();
         let prior_pte = |r: &FailedPteRestore| {
@@ -9067,6 +9086,17 @@ impl LiveEngine {
             self.arch_mode,
             EngineArchMode::Maxwell(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206)
         )
+    }
+
+    /// Returns the Maxwell MMU v1 big-page shift (`16` for 64 KiB on GM20x) or
+    /// `NOT_SUPPORTED` for 128 KiB Maxwell1 chips (GM107/GM108) where 128 KiB UVM
+    /// page tables are not yet implemented.
+    fn maxwell_uvm_big_page_shift(&self) -> Result<u8, NvStatus> {
+        if self.is_maxwell_per_vas_big_page() {
+            Ok(16)
+        } else {
+            Err(status::NOT_SUPPORTED)
+        }
     }
 
     fn inst_pdb_value_for_root(&self, root: UvmPageDirectoryRoot) -> u64 {
@@ -14418,10 +14448,14 @@ impl Engine for LiveEngine {
         // Pass 1 (read-only): scan all PDEs and collect (pde_addr, small_pt, big_pt) triples,
         // and reserve BOTH free-pool and post-invalidation reclaim capacity BEFORE mutating any
         // PDE so a transient read, write, or memory failure never leaks a detached page table.
+        let Ok(shift) = self.maxwell_uvm_big_page_shift() else {
+            return false;
+        };
+        let pde_count = 1u64 << u32::from(40 - (shift + 10));
         let mut pdes: KernelVec<(u64, u64, u64)> = KernelVec::new();
         let mut pde_idx = 0u64;
         let mut scan_ok = true;
-        while pde_idx < 16384 {
+        while pde_idx < pde_count {
             let pde_addr = pdb + pde_idx * 8;
             let Ok(raw) = self.uvm_read_pde_checked(pde_addr) else {
                 scan_ok = false;

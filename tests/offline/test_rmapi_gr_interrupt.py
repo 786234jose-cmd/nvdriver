@@ -308,12 +308,17 @@ class GrInterruptServiceTests(unittest.TestCase):
             r"^pub\(crate\) fn service_maxwell_pgraph_sw_method<.*?^\}",
             engine, re.MULTILINE | re.DOTALL,
         )
+        gpc_esr = re.search(
+            r"^pub\(crate\) fn clear_maxwell_pgraph_gpc_esr<.*?^\}",
+            engine, re.MULTILINE | re.DOTALL,
+        )
         self.assertIsNotNone(reader)
         self.assertIsNotNone(writer)
         self.assertIsNotNone(sw_method)
+        self.assertIsNotNone(gpc_esr)
         harness = HARNESS.replace(
             "/* PCI_READER */",
-            reader.group() + "\n" + writer.group() + "\n" + sw_method.group(),
+            reader.group() + "\n" + writer.group() + "\n" + sw_method.group() + "\n" + gpc_esr.group(),
         )
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "gr_interrupt.rs"

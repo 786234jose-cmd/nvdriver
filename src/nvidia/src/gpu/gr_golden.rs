@@ -687,11 +687,15 @@ pub fn program_global_ctx_buffers_gm200<I: Io>(
         return NvStatus::INVALID_ARGUMENT;
     }
     // Each VA must be encodable in its register field without truncation:
-    // pagepool and bundle CB are stored >> 8 in 32 bits, attrib >> 12.
+    // pagepool and bundle CB are stored >> 8 in 32 bits, attrib >> 12,
+    // and bundle_cb_size must fit in the 11-bit 256-byte block field (1..=0x7ff).
     if cb.pagepool_va & 0xff != 0
         || cb.bundle_cb_va & 0xff != 0
         || cb.attrib_cb_va & 0xfff != 0
         || vas.iter().any(|&va| va >> 40 != 0)
+        || cb.bundle_cb_size == 0
+        || (cb.bundle_cb_size & 0xff) != 0
+        || (cb.bundle_cb_size >> 8) > 0x7ff
     {
         return NvStatus::INVALID_ARGUMENT;
     }
@@ -827,35 +831,25 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) ->
     if gpc_count == 0 || total_tpcs == 0 {
         return NvStatus::OK;
     }
-    // `_nv033211rm`: distribute `total_tpcs` tiles evenly across active GPCs proportional to
-    // each GPC's active TPC count, and pick the first odd prime not dividing `total_tpcs`.
-    let mut tiles = [0u8; 32];
-    let mut max_tpc = 0u8;
-    for &c in regions.gpc_tpc_counts.iter().take(gpc_count) {
-        if c > max_tpc {
-            max_tpc = c;
-        }
+    // `_nv033211rm`: reuse the reconstructed stock tile-map distribution and row-offset
+    // selection (`gr_init::compute_tile_map`) across the active GPC TPC counts.
+    let mut counts = [0u32; 6];
+    let mut sum = 0u32;
+    for (slot, &c) in counts
+        .iter_mut()
+        .zip(regions.gpc_tpc_counts.iter())
+        .take(gpc_count)
+    {
+        *slot = u32::from(c);
+        sum = sum.saturating_add(*slot);
     }
-    let mut idx = 0usize;
-    for pass in 0..max_tpc {
-        for (gpc, &cnt) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
-            if pass < cnt && idx < total_tpcs {
-                tiles[idx] = gpc as u8;
-                idx += 1;
-            }
-        }
-    }
-    let n = idx as u32;
+    let n = sum.min(total_tpcs as u32);
     if n == 0 {
         return NvStatus::OK;
     }
-    let mut row_offset = 1u32;
-    for p in [3u32, 5, 7, 11, 13] {
-        if !n.is_multiple_of(p) {
-            row_offset = p;
-            break;
-        }
-    }
+    let mut tiles = [0u8; 32];
+    let row_offset =
+        super::gr_init::compute_tile_map(&counts[..gpc_count], n, &mut tiles[..n as usize]);
     // `_nv033637rm`: pack 6 x 5-bit (3-bit GPC ID) entries per register across 6 registers.
     let mut packed = [0u32; 6];
     for (word, slot) in packed.iter_mut().enumerate() {
@@ -903,9 +897,10 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) ->
     // PPC(0,0)+0x18 |= 1, GPC tile-local map (`0x418980..`), per-GPC ZCULL/TPCM counts & share
     // (`gpc+0x910/0x914/0x918`, `0x41bfd4`), and GPC_BROADCAST+0x1d0.
     let p0 = io.read32(GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18);
-    if !is_pri_error(p0) {
-        io.write32(GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18, p0 | 1);
+    if is_pri_error(p0) {
+        return TIMEOUT;
     }
+    io.write32(GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18, p0 | 1);
     let tile_words = (n as usize).div_ceil(8);
     let mut entry = 0usize;
     for wi in 0..tile_words {
@@ -1302,18 +1297,39 @@ pub fn create_golden_diag_gm200<I: Io>(
     regions: &GoldenRegions<'_>,
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
+    if regions.sw_ctx_load.is_empty()
+        || !regions.sw_ctx_load.len().is_multiple_of(12)
+        || regions.sw_bundle_init.is_empty()
+        || !regions.sw_bundle_init.len().is_multiple_of(8)
+        || regions.sw_method_init.is_empty()
+        || !regions.sw_method_init.len().is_multiple_of(8)
+    {
+        return GoldenOutcome {
+            status: NvStatus::INVALID_ARGUMENT,
+            step: 0,
+            fecs_mailbox0: 0,
+            gr_status: 0,
+            unload_failed: false,
+        };
+    }
     create_golden_diag_impl(io, inst_block_phys, regions, global_cbs, true)
 }
 
 /// Maxwell/Pascal (`_nv033728rm`) GR idle poll: `(GR_STATUS & 0xffff_ff7e) == 0`.
 pub fn wait_gr_idle_gm200<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
-        let status = io.read32(GR_STATUS);
         let pmc = io.read32(PMC_ENABLE);
-        if is_pri_error(status) || is_pri_error(pmc) {
+        if is_pri_error(pmc) {
             return TIMEOUT;
         }
-        if (pmc & PMC_ENABLE_GR) == 0 || (status & 0xffff_ff7e) == 0 {
+        if (pmc & PMC_ENABLE_GR) == 0 {
+            return NvStatus::OK;
+        }
+        let status = io.read32(GR_STATUS);
+        if is_pri_error(status) {
+            return TIMEOUT;
+        }
+        if (status & 0xffff_ff7e) == 0 {
             return NvStatus::OK;
         }
         io.delay_us(1);
@@ -1360,6 +1376,10 @@ fn replay_init_lists_impl<I: Io>(
         || !regions.sw_bundle_init.len().is_multiple_of(8)
         || (!is_gm200 && !regions.sw_veid_bundle_init.len().is_multiple_of(8))
         || !regions.sw_method_init.len().is_multiple_of(8)
+        || (is_gm200
+            && (regions.sw_ctx_load.is_empty()
+                || regions.sw_bundle_init.is_empty()
+                || regions.sw_method_init.is_empty()))
     {
         return (NvStatus::INVALID_ARGUMENT, 41);
     }
@@ -4182,6 +4202,9 @@ mod tests {
 
     #[test]
     fn gm200_golden_appends_post_method_init_2d_fe_methods() {
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let method = [0u8; 8];
         let global_cbs = GlobalCtxBuffers {
             bundle_cb_va: 0x0000_00f0_0000_6000,
             bundle_cb_size: 0x3000,
@@ -4192,6 +4215,9 @@ mod tests {
         let mut gpc_tpc_counts = [0u8; 32];
         gpc_tpc_counts[..6].copy_from_slice(&[4, 4, 4, 4, 3, 3]);
         let regions_multi = GoldenRegions {
+            sw_ctx_load: &ctx_load,
+            sw_bundle_init: &bundle,
+            sw_method_init: &method,
             gpc_tpc_counts,
             gpc_count: 6,
             tpc_count: 22,
@@ -4212,6 +4238,9 @@ mod tests {
         let mut single_tpc = [0u8; 32];
         single_tpc[0] = 4;
         let regions_single = GoldenRegions {
+            sw_ctx_load: &ctx_load,
+            sw_bundle_init: &bundle,
+            sw_method_init: &method,
             gpc_tpc_counts: single_tpc,
             gpc_count: 1,
             tpc_count: 4,
@@ -4229,6 +4258,99 @@ mod tests {
                 (FE_METHOD_ADDR, 0x8d05_902d),
             ]
         }));
+
+        // Empty required regions are rejected at step 0 before reset/bind with zero MMIO writes.
+        let empty_regions = GoldenRegions {
+            gpc_tpc_counts: single_tpc,
+            gpc_count: 1,
+            tpc_count: 4,
+            ..GoldenRegions::default()
+        };
+        let mut gr_empty = FakeGr::new();
+        let out_empty =
+            create_golden_diag_gm200(&mut gr_empty, 0x1_0000_0000, &empty_regions, &global_cbs);
+        assert_eq!(out_empty.status, NvStatus::INVALID_ARGUMENT);
+        assert_eq!(out_empty.step, 0);
+        assert!(gr_empty.writes.is_empty());
+
+        // Oversized bundle_cb_size (wraps 11-bit block count) is rejected with zero writes.
+        let mut gr_wrap = FakeGr::new();
+        let bad_cb = GlobalCtxBuffers {
+            bundle_cb_size: 0x8_0000,
+            ..global_cbs
+        };
+        assert_eq!(
+            program_global_ctx_buffers_gm200(&mut gr_wrap, &regions_single, &bad_cb),
+            NvStatus::INVALID_ARGUMENT
+        );
+        assert!(gr_wrap.writes.is_empty());
+
+        // Stock compute_tile_map ordering for asymmetric [3, 4] and 22-TPC [4,4,4,4,3,3]
+        // and row_offset = 2 for 3 TPCs.
+        let mut asym = [0u8; 32];
+        asym[..2].copy_from_slice(&[3, 4]);
+        let regions_asym = GoldenRegions {
+            gpc_tpc_counts: asym,
+            gpc_count: 2,
+            tpc_count: 7,
+            ..GoldenRegions::default()
+        };
+        let mut gr_asym = FakeGr::new();
+        assert_eq!(
+            program_tile_map_gm200(&mut gr_asym, &regions_asym),
+            NvStatus::OK
+        );
+        let mut expected_tiles = [0u8; 7];
+        let expected_off = crate::gpu::gr_init::compute_tile_map(&[3, 4], 7, &mut expected_tiles);
+        assert_eq!(expected_off, 1);
+        assert_eq!(expected_tiles[0], 1);
+        assert!(gr_asym
+            .writes
+            .contains(&(0x41_8bb8, (7 << 8) | expected_off)));
+        let expected_word0 = expected_tiles[..6]
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &g)| acc | (u32::from(g & 7) << (i * 5)));
+        assert!(gr_asym.writes.contains(&(0x41_8b08, expected_word0)));
+
+        // PRI fault on PPC(0,0)+0x18 propagates TIMEOUT instead of silently skipping enable.
+        struct Ppc0FaultIo(FakeGr);
+        impl Io for Ppc0FaultIo {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18 {
+                    0xbadf_1000
+                } else {
+                    self.0.read32(offset)
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.0.write32(offset, value);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.0.delay_us(us);
+            }
+        }
+        let mut ppc_fault = Ppc0FaultIo(FakeGr::new());
+        assert_eq!(
+            program_tile_map_gm200(&mut ppc_fault, &regions_single),
+            TIMEOUT
+        );
+
+        // wait_gr_idle_gm200 checks PMC_ENABLE first and returns OK without reading GR_STATUS
+        // when GR is disabled.
+        struct GrDisabledIo;
+        impl Io for GrDisabledIo {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == PMC_ENABLE {
+                    0
+                } else {
+                    0xbadf_1000
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        assert_eq!(wait_gr_idle_gm200(&mut GrDisabledIo), NvStatus::OK);
     }
 
     #[test]
@@ -4269,9 +4391,15 @@ mod tests {
             attrib_cb_va: 0x0000_00f0_0100_0000,
             attrib_cb_size: 0x0052_9000,
         };
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let method = [0u8; 8];
         let mut gpc_tpc_counts = [0u8; 32];
         gpc_tpc_counts[0] = 3;
         let regions_3tpc = GoldenRegions {
+            sw_ctx_load: &ctx_load,
+            sw_bundle_init: &bundle,
+            sw_method_init: &method,
             gpc_tpc_counts,
             gpc_count: 1,
             tpc_count: 3,

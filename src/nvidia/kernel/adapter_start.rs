@@ -3286,7 +3286,13 @@ fn gm200_boot_acr_and_fecs(
     let r4 = netlist.get(4).ok_or(-22)?;
     let r5 = netlist.get(5).ok_or(-22)?;
     let r7 = netlist.get(7).ok_or(-22)?;
-    if (r4.bytes.len() & 7) != 0 || (r5.bytes.len() % 12) != 0 || (r7.bytes.len() & 7) != 0 {
+    if r4.bytes.is_empty()
+        || r5.bytes.is_empty()
+        || r7.bytes.is_empty()
+        || (r4.bytes.len() & 7) != 0
+        || (r5.bytes.len() % 12) != 0
+        || (r7.bytes.len() & 7) != 0
+    {
         return Err(-22);
     }
     if let Some(nonctx) = netlist.get(6) {

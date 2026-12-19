@@ -288,8 +288,14 @@ fn maxwell_1528_trap_matches_between_poll_and_threaded_irq_paths() {
 class GrInterruptServiceTests(unittest.TestCase):
     def test_mmio_accesses(self):
         engine = ENGINE.read_text()
-        # Both threaded IRQ and polled paths must share the exact Maxwell SW-method helper.
+        # Both threaded IRQ (inside the bit 0x10 software-method branch) and polled paths
+        # must share the exact Maxwell SW-method helper.
         self.assertGreaterEqual(engine.count("service_maxwell_pgraph_sw_method("), 2)
+        threaded = engine.split("fn service_maxwell_thread(", 1)[1].split("\n    }", 1)[0]
+        self.assertRegex(
+            threaded,
+            r"if\s*\(gr_intr\s*&\s*0x10\)\s*!=\s*0[\s\S]*?service_maxwell_pgraph_sw_method\(",
+        )
         live = engine.split("impl LiveEngine {", 1)[1].split("\n}", 1)[0]
         methods = re.findall(
             r"^    (?:pub )?fn (?:rd32|wr32|pci_read32_checked|pci_write32_checked|"

@@ -448,6 +448,13 @@ fn log_gv100_service_outcome(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PfifoDrainResult {
+    Clean,
+    DeferredCtxswTimeout,
+    Failed,
+}
+
 /// Atomic per-`LiveEngine` IRQ callback context kept completely separate from
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
 /// NEVER borrow `&mut LiveEngine` or `&LiveEngine`, eliminating aliasing UB with
@@ -458,6 +465,8 @@ struct LiveIrqContext {
     runtime_gen: AtomicU64,
     is_maxwell: AtomicBool,
     armed: AtomicBool,
+    quiescing: AtomicBool,
+    pmc_lock: AtomicBool,
     rearm_failed: AtomicBool,
     pgraph_fifo_enable_pending: AtomicBool,
     rearm_retry_budget: AtomicU32,
@@ -474,6 +483,8 @@ impl LiveIrqContext {
             runtime_gen: AtomicU64::new(0),
             is_maxwell: AtomicBool::new(false),
             armed: AtomicBool::new(false),
+            quiescing: AtomicBool::new(false),
+            pmc_lock: AtomicBool::new(false),
             rearm_failed: AtomicBool::new(false),
             pgraph_fifo_enable_pending: AtomicBool::new(false),
             rearm_retry_budget: AtomicU32::new(4),
@@ -481,6 +492,22 @@ impl LiveIrqContext {
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
         }
+    }
+
+    #[inline]
+    fn lock_pmc(&self) {
+        while self
+            .pmc_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn unlock_pmc(&self) {
+        self.pmc_lock.store(false, Ordering::Release);
     }
 
     fn sync_from_engine(
@@ -750,20 +777,18 @@ impl LiveIrqContext {
                     && (raw & mask) == 0
                     && !self.pgraph_fifo_enable_pending.load(Ordering::Acquire)
                 {
-                    if !self.armed.load(Ordering::SeqCst) {
+                    // Serialize the final `armed`/`quiescing` check and PMC rearm write against
+                    // `live_irq_mask` so a confirmed mask can never be undone by a racing thread.
+                    self.lock_pmc();
+                    if !self.armed.load(Ordering::SeqCst) || self.quiescing.load(Ordering::SeqCst) {
+                        self.unlock_pmc();
                         closed_intentionally = true;
                         break;
                     }
                     let wrote = (0..2).any(|_| {
                         io.write32(XVE_EOI, 0).is_ok() && io.write32(PMC_INTR_EN_0, 1).is_ok()
                     });
-                    if wrote && !self.armed.load(Ordering::SeqCst) {
-                        // Concurrent IRQ close masked PMC while we were rearming: re-mask immediately.
-                        let _ = io.write32(PMC_INTR_EN_0, 0);
-                        let _ = io.write32(0x640, 0);
-                        let _ = io.read32(PMC_INTR_EN_0);
-                        return;
-                    }
+                    self.unlock_pmc();
                     rearmed = wrote;
                     break;
                 }
@@ -1245,17 +1270,31 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
         let mut irq_io = IrqTopIo(pci);
         let is_maxwell = irq.is_maxwell.load(Ordering::Acquire);
         if is_maxwell {
-            // Publish disarm before masking PMC so a concurrent Maxwell IRQ thread's
-            // post-rearm check always observes `armed == false` and re-masks immediately.
-            irq.armed.store(false, Ordering::SeqCst);
+            // Set `quiescing` (not `armed = false`) and serialize under `pmc_lock` against
+            // `service_maxwell_thread`'s rearm write:
+            // - A confirmed mask sets `armed = false` before releasing `pmc_lock`.
+            // - A failed mask clears `quiescing` while leaving `armed` intact so the C owner's
+            //   still-armed handler can continue servicing live interrupt sources.
+            irq.quiescing.store(true, Ordering::SeqCst);
+            irq.lock_pmc();
+            let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
+            let tree_ok = irq_io.write32(0x640, 0).is_ok();
+            let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
+                !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
+            });
+            let masked = en_ok && tree_ok && rb_ok;
+            if masked {
+                irq.armed.store(false, Ordering::SeqCst);
+            } else {
+                irq.quiescing.store(false, Ordering::SeqCst);
+            }
+            irq.unlock_pmc();
+            if !masked {
+                return -5;
+            }
+            return 0;
         }
-        let masked = if is_maxwell {
-            irq_io.write32(PMC_INTR_EN_0, 0).is_ok()
-                && irq_io.write32(0x640, 0).is_ok()
-                && irq_io.read32(PMC_INTR_EN_0).is_ok()
-        } else {
-            StormGuardedServicer::mask_all(&mut irq_io).is_ok()
-        };
+        let masked = StormGuardedServicer::mask_all(&mut irq_io).is_ok();
         if !masked {
             return -5;
         }
@@ -1311,6 +1350,7 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             // raced out of order; recheck `armed`/`rearm_failed` after enabling with a SeqCst fence,
             // and replenish `rearm_retry_budget` only once arming is confirmed.
             irq.stuck_mask.fetch_and(!mask, Ordering::SeqCst);
+            irq.quiescing.store(false, Ordering::SeqCst);
             irq.rearm_failed.store(false, Ordering::SeqCst);
             irq.armed.store(true, Ordering::SeqCst);
             if irq_io.write32(XVE_EOI, 0).is_err() || irq_io.write32(PMC_INTR_EN_0, 1).is_err() {
@@ -2886,6 +2926,7 @@ impl LiveEngine {
             return Err(-16);
         }
         irq_ctx.is_maxwell.store(true, Ordering::Release);
+        irq_ctx.quiescing.store(false, Ordering::Release);
         irq_ctx.rearm_failed.store(false, Ordering::Release);
         irq_ctx.pgraph_fifo_enable_pending.store(false, Ordering::Release);
         irq_ctx.rearm_retry_budget.store(4, Ordering::Release);
@@ -5496,6 +5537,7 @@ impl LiveEngine {
             } else {
                 // Retire superseded MapRollback records for leaves this checked retry
                 // has now cleanly rewritten and invalidated, preserving other leaves/roots.
+                let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
                         && restore.state == PteRecoveryState::MapRollback
@@ -5504,7 +5546,14 @@ impl LiveEngine {
                             .iter()
                             .any(|e| e.pte_addr == restore.pte_addr))
                 });
+                let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
                 let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+                if cleared_rollback {
+                    crate::uvm_interface_ffi::notify_backing_retirement();
+                }
+                #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+                let _ = cleared_rollback;
             }
         }
         if err_st != status::OK {
@@ -5782,6 +5831,7 @@ impl LiveEngine {
             } else {
                 // Retire superseded MapRollback records for leaves this checked retry
                 // has now cleanly rewritten and invalidated, preserving other leaves/roots.
+                let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
                         && restore.state == PteRecoveryState::MapRollback
@@ -5790,7 +5840,14 @@ impl LiveEngine {
                             .iter()
                             .any(|e| e.pte_addr == restore.pte_addr))
                 });
+                let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
                 let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+                if cleared_rollback {
+                    crate::uvm_interface_ffi::notify_backing_retirement();
+                }
+                #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+                let _ = cleared_rollback;
             }
         }
         if err_st != status::OK {
@@ -9342,20 +9399,20 @@ impl LiveEngine {
 
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) -> bool {
-        self.clear_pfifo_pbdma_intrs_inner(true)
+        self.clear_pfifo_pbdma_intrs_inner(true) == PfifoDrainResult::Clean
     }
 
     #[inline(never)]
-    fn drain_pfifo_pbdma_checked(&self) -> bool {
+    fn drain_pfifo_pbdma_checked(&self) -> PfifoDrainResult {
         use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         if !self.active || self.pci.is_null() {
-            return true;
+            return PfifoDrainResult::Clean;
         }
         let Ok(fifo) = self.pci_read32_checked(0x2100) else {
-            return false;
+            return PfifoDrainResult::Failed;
         };
         if is_pri_fault_word(fifo) {
-            return false;
+            return PfifoDrainResult::Failed;
         }
         let mut ok = true;
         if (fifo & 0x4000_0000) != 0 {
@@ -9370,20 +9427,30 @@ impl LiveEngine {
                 }
             }
         }
-        if (fifo & !0x4000_0000) != 0 && !self.clear_pfifo_pbdma_intrs() {
-            ok = false;
+        let inner = if (fifo & !0x4000_0000) != 0 {
+            self.clear_pfifo_pbdma_intrs_inner(true)
+        } else {
+            PfifoDrainResult::Clean
+        };
+        if !ok || inner == PfifoDrainResult::Failed {
+            PfifoDrainResult::Failed
+        } else {
+            inner
         }
-        ok
     }
 
     #[inline(never)]
-    fn clear_pfifo_pbdma_intrs_inner(&self, preserve_maxwell_ctxsw_timeout: bool) -> bool {
+    fn clear_pfifo_pbdma_intrs_inner(
+        &self,
+        preserve_maxwell_ctxsw_timeout: bool,
+    ) -> PfifoDrainResult {
         use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 
         if self.pci.is_null() {
-            return true;
+            return PfifoDrainResult::Clean;
         }
         let mut pbdma_ok = true;
+        let mut deferred_ctxsw_timeout = false;
         if self.arch_mode.is_maxwell() {
             for p in 0..3u32 {
                 let base = 0x4_0000 + p * 0x2000;
@@ -9465,10 +9532,10 @@ impl LiveEngine {
             }
         }
         let Ok(intr) = self.pci_read32_checked(0x2100) else {
-            return false;
+            return PfifoDrainResult::Failed;
         };
         if is_pri_fault_word(intr) {
-            return false;
+            return PfifoDrainResult::Failed;
         }
         let mut ack_intr = if pbdma_ok {
             intr
@@ -9483,9 +9550,15 @@ impl LiveEngine {
                 Ok(se)
                     if !is_pri_fault_word(se)
                         && (se & 0xff) != PFIFO_SCHED_ERROR_CTXSW_TIMEOUT => {}
+                Ok(se) if !is_pri_fault_word(se) => {
+                    // Preserve an uncaptured Maxwell CTXSW_TIMEOUT for the caller's capture step
+                    // without marking it as an I/O failure.
+                    ack_intr &= !0x0000_0100;
+                    deferred_ctxsw_timeout = true;
+                }
                 _ => {
-                    // Never silently clear an uncaptured Maxwell CTXSW_TIMEOUT (or a
-                    // PRI-faulted PFIFO_INTR_SCHED_ERROR read) from the ordinary poll path.
+                    // PRI-faulted or failed PFIFO_INTR_SCHED_ERROR read: keep bit 8 pending
+                    // and report genuine drain failure for bounded retry.
                     ack_intr &= !0x0000_0100;
                     pbdma_ok = false;
                 }
@@ -9517,7 +9590,13 @@ impl LiveEngine {
         if self.flush_bus_checked().is_err() {
             pbdma_ok = false;
         }
-        pbdma_ok
+        if !pbdma_ok {
+            PfifoDrainResult::Failed
+        } else if deferred_ctxsw_timeout {
+            PfifoDrainResult::DeferredCtxswTimeout
+        } else {
+            PfifoDrainResult::Clean
+        }
     }
 
     /// Activates the live engine for `gpu_id` with a live PCI lease, FECS context sizes,
@@ -9707,6 +9786,7 @@ impl LiveEngine {
         // Fail-closed: only expose live channel scheduling if golden context creation succeeded
         // and, when dynamic BAR1 mode was selected, dynamic BAR1 initialized cleanly.
         if !golden_ok {
+            GOLDEN_SCRATCH_INST.store(0, Ordering::Release);
             self.active = false;
             return Err(-5);
         }
@@ -11667,7 +11747,7 @@ impl LiveEngine {
             && self.pending_v1_pt_publishes.is_empty()
             && self.uncertain_v1_detaches.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
-        let pbdma_clean = self.clear_pfifo_pbdma_intrs_inner(false);
+        let pbdma_clean = self.clear_pfifo_pbdma_intrs_inner(false) == PfifoDrainResult::Clean;
         let bar1_clean = match self.restore_pascal_userd_bar1() {
             Ok(()) => true,
             Err(error) => {
@@ -13208,7 +13288,10 @@ impl LiveEngine {
                     } else if res_epoch != 0 {
                         unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, res_epoch, 1) };
                     }
+                    let invalid_maxwell_snapshot =
+                        self.arch_mode.is_maxwell() && summary.exception == u32::MAX;
                     if clear_res.is_err()
+                        || invalid_maxwell_snapshot
                         || (self.arch_mode.is_maxwell()
                             && (summary.exception & 0x0100_0000) != 0
                             && !clear_maxwell_pgraph_gpc_esr(
@@ -17476,10 +17559,16 @@ impl LiveEnginePool {
                 sched_restore_ok = false;
             }
             let mut ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
-            let mut pbdma_ok = eng.drain_pfifo_pbdma_checked();
+            let mut pbdma_res = eng.drain_pfifo_pbdma_checked();
             eng.service_interrupts();
-            if pbdma_ok {
-                pbdma_ok = eng.drain_pfifo_pbdma_checked();
+            if pbdma_res != PfifoDrainResult::Failed {
+                let post = eng.drain_pfifo_pbdma_checked();
+                if post == PfifoDrainResult::Failed
+                    || (pbdma_res == PfifoDrainResult::Clean
+                        && post == PfifoDrainResult::DeferredCtxswTimeout)
+                {
+                    pbdma_res = post;
+                }
             }
             let pgraph_ok = if eng.active && !eng.pci.is_null() {
                 eng.read_pri_register(0x40_0100) == Some(0)
@@ -17491,7 +17580,13 @@ impl LiveEnginePool {
                 // preserved by clear_pfifo_pbdma_intrs(), capture it now or propagate
                 // ctxsw_ok = false so the bounded non-IRQ retry schedules another poll.
                 ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
+                if ctxsw_ok && pbdma_res == PfifoDrainResult::DeferredCtxswTimeout {
+                    // Timeout was captured and acknowledged in this pass; confirm PFIFO/PBDMA
+                    // is clean without spending a poll retry on the already-serviced timeout.
+                    pbdma_res = eng.drain_pfifo_pbdma_checked();
+                }
             }
+            let pbdma_ok = pbdma_res == PfifoDrainResult::Clean;
             let pgraph_fifo_pending = eng
                 .live_irq_ctx()
                 .is_some_and(|irq| irq.pgraph_fifo_enable_pending.load(Ordering::Acquire));

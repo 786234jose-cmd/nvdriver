@@ -219,3 +219,19 @@ fn unsafe_lists_are_refused() {
         Err(Error::Script(ScriptError::Full))
     );
 }
+
+#[test]
+fn masked_pmu_register_is_refused_without_reading_it() {
+    let mut read_count = 0usize;
+    let mut words = [0; 64];
+    let res = encode(
+        &[Mask(0x10a250, 0x1, 0x0)],
+        &mut |_| {
+            read_count += 1;
+            None
+        },
+        &mut words,
+    );
+    assert_eq!(res, Err(Error::PmuRegister(0x10a250)));
+    assert_eq!(read_count, 0);
+}

@@ -17,7 +17,7 @@ use super::pmu_seq_script::{rpc, Builder, Error as ScriptError};
 
 /// The PMU Falcon's own registers. A script that writes `0x10a250` halts the PMU
 /// (see `pmu_seq_script`), and none of the steps needs the others.
-const PMU_REGISTERS: RangeInclusive<u32> = 0x10_a000..=0x10_afff;
+pub(super) const PMU_REGISTERS: RangeInclusive<u32> = 0x10_a000..=0x10_afff;
 
 /// Most words a script can have and still travel inside the command.
 pub const MAX_WORDS: usize = rpc::PAYLOAD / 4;
@@ -115,6 +115,9 @@ pub fn encode<'a>(
             }
             Step::Write(register, value) => write(&mut script, register, value)?,
             Step::Mask(register, mask, bits) => {
+                if PMU_REGISTERS.contains(&register) {
+                    return Err(Error::PmuRegister(register));
+                }
                 let old = value_before(steps, at, register, read)?;
                 write(&mut script, register, (old & !mask) | bits)?;
             }

@@ -150,6 +150,7 @@ pub mod lpwr_pg;
 pub mod lsf_entry;
 pub mod lsf_image;
 pub mod lsfm_mask;
+pub mod m40_memclk_script;
 pub mod maxwell_clock;
 pub mod mc_init;
 pub mod mc_load;

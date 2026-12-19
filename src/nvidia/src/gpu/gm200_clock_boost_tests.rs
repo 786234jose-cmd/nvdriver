@@ -1,0 +1,942 @@
+extern crate std;
+
+use super::*;
+use crate::gpu::gm107_clock::live_mclk_khz;
+use crate::gpu::maxwell_clock::{live_core_clocks_khz, MaxwellCoreClocks};
+use nv_rs_abi::NvStatus;
+use std::vec::Vec;
+
+const PWM_PERIOD: u32 = 0x02_0340;
+const PWM_DUTY: u32 = 0x02_0344;
+
+/// Tesla M40 (`10de:17fd`, VBIOS `84.00.56.00.03`) GPCPLL limits decoded from `0x4d19`
+/// entry `id=0x08` (`reg=0x137000`), `0x6ebc` VPSTATE v1.0 row 0 (`1_112_000 kHz`), and
+/// `0x75a0` Voltage Device Table v5.0 (values only, not the ROM image).
+fn m40_vbios_limits() -> GpcVbiosLimits {
+    GpcVbiosLimits {
+        ref_min_mhz: 405,
+        ref_max_mhz: 405,
+        rec0: PllInfoRecord {
+            min_vco_mhz: 1400,
+            max_vco_mhz: 2800,
+            min_u_mhz: 50,
+            max_u_mhz: 110,
+            min_m: 8,
+            max_m: 8,
+            min_n: 8,
+            max_n: 255,
+            min_pl: 1,
+            max_pl: 2,
+            flags: 0x0238,
+        },
+        rec1: Some(PllInfoRecord {
+            min_vco_mhz: 900,
+            max_vco_mhz: 1800,
+            min_u_mhz: 40,
+            max_u_mhz: 110,
+            min_m: 10,
+            max_m: 10,
+            min_n: 8,
+            max_n: 255,
+            min_pl: 1,
+            max_pl: 2,
+            flags: 0x0238,
+        }),
+        vpstate_boost_khz: Some(1_112_000),
+        volt_pwm: Some(VbiosVoltPwmV50 {
+            min_uv: 600_090,
+            max_uv: 1_275_000,
+            base_uv: 600_090,
+            offset_scale_uv: 674_390,
+        }),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MockGm200Regs {
+    regs: [(u32, u32); 37],
+    reads: Vec<u32>,
+    writes: Vec<(u32, u32)>,
+    fail_gpc_lock: bool,
+    stick_gpc_active: bool,
+    gpc_lock_pri_fault: bool,
+    ignore_gpc_coeff_write: bool,
+    ignore_gpc_dvfs1_write: bool,
+    ignore_gpc_alt_src_revert: bool,
+    ignore_xbar_div_write: bool,
+    ignore_xbar_div_810_write: bool,
+    ignore_gpc_div_324_write: bool,
+    ignore_dram_alt_src_write: bool,
+    ignore_dram_ldiv_restore: bool,
+    fail_refm_boost_lock: bool,
+    fail_refm_all_locks: bool,
+    ignore_refm_coeff_write: bool,
+    ignore_bypass_ctrl_write: bool,
+    drift_ref_div_after_gpc_enable: bool,
+    fail_fbio_after_writes: Option<u32>,
+    fbio_write_count: u32,
+    refm_iddq_writes: u32,
+}
+
+impl MockGm200Regs {
+    fn idle_p8() -> Self {
+        Self {
+            regs: [
+                (CRYSTAL_STRAP, 0x8040_008a), // XTAL = 27 MHz
+                (SPPLL0_CFG, 0x0103_0005),
+                (SPPLL0_COEFF, SPPLL0_1620_COEFF),
+                (0x00_e820, 0x0103_0005),
+                (0x00_e824, SPPLL0_1620_COEFF),
+                (SEL_VCO, 0),
+                (GPC_PLL, 0x0001_0020),
+                (GPC_COEFF, 0x0001_4201), // Preset observed on GM200 (unsafe to enable!)
+                (GPC_DVFS1, 0xe600_1e00),
+                (GPC_REF_SRC, 3),
+                (GPC_REF_DIV, GPC_REF_DIV_405),
+                (GPC_ALT_SRC, 3),
+                (LTC_ALT_SRC, 3),
+                (XBAR_ALT_SRC, 3),
+                (SYS_ALT_SRC, 3),
+                (GPC_ALT_DIV, ONESRC_DIV_405),
+                (LTC_ALT_DIV, ONESRC_DIV_405),
+                (XBAR_ALT_DIV, ONESRC_DIV_405),
+                (SYS_ALT_DIV, ONESRC_DIV_405),
+                (0x13_7180, 0x2000_0003), // NVDCLK_SRC
+                (0x13_7270, 0x8710_0003), // NVDCLK_LDIV
+                (DRAMCLK_ALT_SWITCH, 0x0000_0000),
+                (DRAMCLK_ALT_LDIV, 0x8710_0002),
+                (REFMPLL_REF_SRC, 0),
+                (DRAMCLK_ALT_SRC, 1),
+                (DRAMCLK_ALT_MODE, 0),
+                (FBPA_PLL_STATUS, 0x0003_0001),
+                (DRAMCLK_BYPASS_CTRL, 0x0000_0002),
+                (FBIO_MODE_SWITCH, 0x0000_0011),
+                (REFMPLL_CFG, REFMPLL_BOOT_CFG),
+                (REFMPLL_COEFF, REFMPLL_BOOT_COEFF),
+                (REFMPLL_CFG2_STEP, 0xf000_0000),
+                (REFMPLL_MODE, REFMPLL_BOOT_MODE),
+                (REFMPLL_SSD0, 0x1000_0003),
+                (REFMPLL_SSD1, 0x0b34_1000),
+                (PWM_PERIOD, 0x0000_006c), // M40 cold boot: period 108 (2026-12-06)
+                (PWM_DUTY, 0x0000_003c),   // M40 cold boot: duty 60 -> 974,751 uV
+            ],
+            reads: Vec::new(),
+            writes: Vec::new(),
+            fail_gpc_lock: false,
+            stick_gpc_active: false,
+            gpc_lock_pri_fault: false,
+            ignore_gpc_coeff_write: false,
+            ignore_gpc_dvfs1_write: false,
+            ignore_gpc_alt_src_revert: false,
+            ignore_xbar_div_write: false,
+            ignore_xbar_div_810_write: false,
+            ignore_gpc_div_324_write: false,
+            ignore_dram_alt_src_write: false,
+            ignore_dram_ldiv_restore: false,
+            fail_refm_boost_lock: false,
+            fail_refm_all_locks: false,
+            ignore_refm_coeff_write: false,
+            ignore_bypass_ctrl_write: false,
+            drift_ref_div_after_gpc_enable: false,
+            fail_fbio_after_writes: None,
+            fbio_write_count: 0,
+            refm_iddq_writes: 0,
+        }
+    }
+
+    fn m40_cold_boot() -> Self {
+        let mut s = Self::idle_p8();
+        s.set(GPC_ALT_DIV, ONESRC_DIV_324); // 324 MHz measured on M40 (2026-12-06)
+        s
+    }
+
+    fn get(&self, offset: u32) -> Option<u32> {
+        self.regs
+            .iter()
+            .find(|&&(r, _)| r == offset)
+            .map(|&(_, v)| v)
+    }
+
+    fn set(&mut self, offset: u32, value: u32) {
+        if let Some(slot) = self.regs.iter_mut().find(|(r, _)| *r == offset) {
+            slot.1 = value;
+        }
+    }
+}
+
+impl RegisterIo for MockGm200Regs {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.reads.push(offset);
+        if offset == GPC_PLL && self.gpc_lock_pri_fault && (self.get(offset).unwrap_or(0) & 1) != 0
+        {
+            return Ok(0xbad0_0100);
+        }
+        Ok(self.get(offset).unwrap_or(0))
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.writes.push((offset, value));
+        if offset == DRAMCLK_BYPASS_CTRL && self.ignore_bypass_ctrl_write {
+            return Ok(());
+        }
+        if offset == REFMPLL_COEFF && self.ignore_refm_coeff_write {
+            return Ok(());
+        }
+        if offset == GPC_COEFF && self.ignore_gpc_coeff_write {
+            return Ok(());
+        }
+        if offset == GPC_DVFS1 && self.ignore_gpc_dvfs1_write {
+            return Ok(());
+        }
+        if offset == GPC_ALT_SRC && self.ignore_gpc_alt_src_revert && value == 3 {
+            return Ok(());
+        }
+        if offset == XBAR_ALT_DIV
+            && (self.ignore_xbar_div_write
+                || (self.ignore_xbar_div_810_write && value == ONESRC_DIV_810))
+        {
+            return Ok(());
+        }
+        if offset == GPC_ALT_DIV && self.ignore_gpc_div_324_write && value == ONESRC_DIV_324 {
+            return Ok(());
+        }
+        if offset == DRAMCLK_ALT_SRC && self.ignore_dram_alt_src_write {
+            return Ok(());
+        }
+        if offset == DRAMCLK_ALT_LDIV && self.ignore_dram_ldiv_restore && value == 0x8710_0002 {
+            return Ok(());
+        }
+        if offset == FBIO_MODE_SWITCH {
+            self.fbio_write_count = self.fbio_write_count.saturating_add(1);
+            if self
+                .fail_fbio_after_writes
+                .is_some_and(|n| self.fbio_write_count > n)
+            {
+                return Err(NvStatus(0x22));
+            }
+        }
+        let stored = match offset {
+            GPC_PLL => {
+                if self.drift_ref_div_after_gpc_enable && (value & PLL_ENABLE) != 0 {
+                    self.set(GPC_REF_DIV, 0x8710_0404);
+                }
+                if self.stick_gpc_active {
+                    value | PLL_ENABLE | PLL_LOCKED
+                } else if (value & PLL_ENABLE) != 0 && !self.fail_gpc_lock {
+                    value | PLL_LOCKED
+                } else {
+                    value & !PLL_LOCKED
+                }
+            }
+            REFMPLL_CFG => {
+                let prev_status = self.get(FBPA_PLL_STATUS).unwrap_or(0) & 0xffff;
+                let refm_lock_blocked = self.fail_refm_all_locks
+                    || (self.fail_refm_boost_lock
+                        && self.get(REFMPLL_COEFF) == Some(REFMPLL_COEFF_486_MHZ));
+                if (value & PLL_IDDQ) != 0 {
+                    self.refm_iddq_writes = self.refm_iddq_writes.saturating_add(1);
+                    self.set(FBPA_PLL_STATUS, prev_status);
+                    value & !PLL_LOCKED
+                } else if (value & PLL_ENABLE) != 0 && !refm_lock_blocked {
+                    self.set(
+                        FBPA_PLL_STATUS,
+                        prev_status | FBPA_REFMPLL_READY | FBPA_REFMPLL_LOCKED,
+                    );
+                    value | PLL_LOCKED
+                } else {
+                    self.set(FBPA_PLL_STATUS, prev_status | FBPA_REFMPLL_READY);
+                    value & !PLL_LOCKED
+                }
+            }
+            _ => value,
+        };
+        self.set(offset, stored);
+        Ok(())
+    }
+}
+
+// --- New M40 safety, default-off gating, and VBIOS limit tests ---
+
+#[test]
+fn default_off_and_unknown_modes_touch_no_registers() {
+    assert_eq!(Gm200ClockMode::from_param(0, 0), Some(Gm200ClockMode::Off));
+    assert_eq!(
+        Gm200ClockMode::from_param(1, 0),
+        Some(Gm200ClockMode::OneSrcOnly)
+    );
+    assert_eq!(
+        Gm200ClockMode::from_param(2, 1_012_500),
+        Some(Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 1_012_500
+        })
+    );
+    assert_eq!(
+        Gm200ClockMode::from_param(3, 0),
+        Some(Gm200ClockMode::LegacyFullWithMclk)
+    );
+    assert_eq!(Gm200ClockMode::from_param(4, 0), None);
+    assert_eq!(Gm200ClockMode::from_param(u32::MAX, 1_012_500), None);
+
+    let mut io = MockGm200Regs::m40_cold_boot();
+    let limits = m40_vbios_limits();
+    assert_eq!(
+        boost_gm200_clocks_mode(
+            &mut io,
+            PCI_DEVICE_TESLA_M40,
+            Gm200ClockMode::Off,
+            Some(&limits),
+            |_| {}
+        ),
+        None
+    );
+    assert!(io.reads.is_empty(), "Off mode must issue zero reads");
+    assert!(io.writes.is_empty(), "Off mode must issue zero writes");
+}
+
+#[test]
+fn refuses_legacy_direct_mclk_boost_on_tesla_m40() {
+    let mut io = MockGm200Regs::idle_p8();
+    assert_eq!(
+        boost_gm200_clocks_mode(
+            &mut io,
+            PCI_DEVICE_TESLA_M40,
+            Gm200ClockMode::LegacyFullWithMclk,
+            None,
+            |_| {}
+        ),
+        None
+    );
+    assert!(io.reads.is_empty());
+    assert!(io.writes.is_empty());
+}
+
+#[test]
+fn rejects_m40_preset_coeff_and_clamps_to_vbios_limits() {
+    let limits = m40_vbios_limits();
+
+    // 2026-12-06 wedge regression: preset 0x0001_4201 (M=1, N=66, PL=1) must be rejected.
+    assert!(validate_gpc_pll_coeff(405_000, 0x0001_4201, &limits).is_err());
+    // Even under the wrong 27 MHz reference assumption, M40 VBIOS ref range rejects it.
+    assert_eq!(
+        validate_gpc_pll_coeff(27_000, 0x0001_4201, &limits),
+        Err(GpcPlanError::RefOutOfRange {
+            ref_khz: 27_000,
+            min_khz: 405_000,
+            max_khz: 405_000,
+        })
+    );
+    // Reject missing VPSTATE boost limit (fail closed).
+    let mut no_cap = limits;
+    no_cap.vpstate_boost_khz = None;
+    assert_eq!(
+        plan_gpc_pll_coeff(405_000, 0, &no_cap),
+        Err(GpcPlanError::MissingBoostLimit)
+    );
+    assert_eq!(
+        validate_gpc_pll_coeff(405_000, 0x0001_2808, &no_cap),
+        Err(GpcPlanError::MissingBoostLimit)
+    );
+    // Reject upper garbage bits outside PL/N/M fields.
+    assert_eq!(
+        validate_gpc_pll_coeff(405_000, 0x0041_2808, &limits),
+        Err(GpcPlanError::InvalidCoeff)
+    );
+    // Reject N=44 (1_113_750 kHz) as strictly above VPSTATE v1.0 row 0 (1_112_000 kHz).
+    assert_eq!(
+        validate_gpc_pll_coeff(405_000, 0x0001_2c08, &limits),
+        Err(GpcPlanError::ExceedsVbiosMax {
+            out_1x_khz: 1_113_750,
+            max_khz: 1_112_000,
+        })
+    );
+    // Default target (0) selects 1_012_500 kHz (M=8, N=40, PL=1 -> 0x0001_2808).
+    let def_plan = plan_gpc_pll_coeff(405_000, 0, &limits).expect("default M40 plan");
+    assert_eq!(def_plan.coeff, 0x0001_2808);
+    assert_eq!(def_plan.out_1x_khz, 1_012_500);
+    assert_eq!(def_plan.u_khz, 50_625);
+    assert_eq!(def_plan.vco_khz, 2_025_000);
+    // Requesting 1_113_750 or 1_500_000 clamps down to 1_112_000 -> N=43 (1_088_437 kHz).
+    let top_plan = plan_gpc_pll_coeff(405_000, 1_500_000, &limits).expect("clamped M40 plan");
+    assert_eq!(top_plan.coeff, 0x0001_2b08);
+    assert_eq!(top_plan.m, 8);
+    assert_eq!(top_plan.n, 43);
+    assert_eq!(top_plan.pl, 1);
+    assert_eq!(top_plan.out_1x_khz, 1_088_437);
+    assert!(top_plan.out_1x_khz <= 1_112_000);
+}
+
+#[test]
+fn m40_onesrc_only_steps_from_324_caps_alt_at_540_and_restores_exact_boot_state() {
+    let mut io = MockGm200Regs::m40_cold_boot();
+    let boot_snap = io.regs;
+    assert_eq!(
+        live_core_clocks_khz(|r| io.get(r)).gpc_khz,
+        Some(324_000),
+        "M40 cold boot starts at 324 MHz"
+    );
+
+    let mut saved = boost_gm200_clocks_mode(
+        &mut io,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::OneSrcOnly,
+        None,
+        |_| {},
+    )
+    .expect("M40 OneSrcOnly must succeed from 324 MHz");
+    assert!(!saved.gpc_pll_active);
+    assert!(!saved.mclk_boosted);
+    assert!(!saved.mclk_restore_needed);
+    assert_eq!(
+        live_core_clocks_khz(|r| io.get(r)),
+        MaxwellCoreClocks {
+            gpc_khz: Some(810_000),
+            xbar_khz: Some(540_000),
+            sys_khz: Some(540_000),
+            nvd_khz: Some(648_000),
+        }
+    );
+    assert_eq!(io.get(LTC_ALT_DIV), Some(ONESRC_DIV_540));
+    assert!(io.writes.iter().all(|&(r, _)| !matches!(
+        r,
+        GPC_PLL
+            | GPC_COEFF
+            | GPC_DVFS1
+            | SEL_VCO
+            | REFMPLL_CFG
+            | FBIO_MODE_SWITCH
+            | DRAMCLK_BYPASS_CTRL
+    )));
+
+    // Dropping the final 324 MHz restore write must report OneSrcRestoreIncomplete.
+    io.ignore_gpc_div_324_write = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io, &mut saved, |_| {}),
+        Err(Gm200RestoreError::OneSrcRestoreIncomplete)
+    );
+    assert_eq!(io.get(GPC_ALT_DIV), Some(ONESRC_DIV_405));
+    io.ignore_gpc_div_324_write = false;
+
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+    assert_eq!(io.regs, boot_snap);
+}
+
+#[test]
+fn m40_gpcpll_mode_enforces_vbios_prechecks_and_never_enables_preset_coeff() {
+    let limits = m40_vbios_limits();
+
+    // 1. Missing VBIOS limits rejects with zero writes.
+    let mut no_vbios = MockGm200Regs::m40_cold_boot();
+    assert_eq!(
+        boost_gm200_clocks_mode(
+            &mut no_vbios,
+            PCI_DEVICE_TESLA_M40,
+            Gm200ClockMode::GpcPllNoMclk {
+                requested_gpc_khz: 0
+            },
+            None,
+            |_| {}
+        ),
+        None
+    );
+    assert!(no_vbios.writes.is_empty());
+
+    // 2. Unreadable / out-of-bounds PWM voltage rejects with zero writes.
+    let mut bad_volt = MockGm200Regs::m40_cold_boot();
+    bad_volt.set(PWM_DUTY, 0xbad0_0100);
+    assert_eq!(
+        boost_gm200_clocks_mode(
+            &mut bad_volt,
+            PCI_DEVICE_TESLA_M40,
+            Gm200ClockMode::GpcPllNoMclk {
+                requested_gpc_khz: 0
+            },
+            Some(&limits),
+            |_| {}
+        ),
+        None
+    );
+    assert!(bad_volt.writes.is_empty());
+
+    // 3. Dropped GPC_COEFF write (leaving preset 0x0001_4201) aborts BEFORE GPC_PLL enable or SEL_VCO.
+    let mut preset_stuck = MockGm200Regs::m40_cold_boot();
+    preset_stuck.ignore_gpc_coeff_write = true;
+    let mut saved_stuck = boost_gm200_clocks_mode(
+        &mut preset_stuck,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 1_500_000,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .expect("OneSrc step remains active");
+    assert!(!saved_stuck.gpc_pll_active);
+    assert!(preset_stuck
+        .writes
+        .iter()
+        .all(|&(r, v)| !(r == GPC_PLL && (v & PLL_ENABLE) != 0) && r != SEL_VCO));
+    assert_eq!(
+        restore_gm200_clocks(&mut preset_stuck, &mut saved_stuck, |_| {}),
+        Ok(())
+    );
+
+    // 4. Drifting GPC_REF_DIV after enable aborts BEFORE SEL_VCO.
+    let mut drift = MockGm200Regs::m40_cold_boot();
+    drift.drift_ref_div_after_gpc_enable = true;
+    let mut saved_drift = boost_gm200_clocks_mode(
+        &mut drift,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .unwrap();
+    assert!(!saved_drift.gpc_pll_active);
+    assert!(drift.writes.iter().all(|&(r, _)| r != SEL_VCO));
+    assert_eq!(
+        restore_gm200_clocks(&mut drift, &mut saved_drift, |_| {}),
+        Ok(())
+    );
+
+    // 5a. Transient PRI fault 0xbad00100 during GPCPLL lock poll aborts BEFORE SEL_VCO and
+    //     recovers cleanly once disabling clears the fault.
+    let mut pri_fault = MockGm200Regs::m40_cold_boot();
+    pri_fault.gpc_lock_pri_fault = true;
+    let saved_fault = boost_gm200_clocks_mode(
+        &mut pri_fault,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .unwrap();
+    assert!(!saved_fault.gpc_pll_active);
+    assert!(!saved_fault.gpc_restore_needed);
+    assert!(pri_fault.writes.iter().all(|&(r, _)| r != SEL_VCO));
+    assert_eq!(pri_fault.get(GPC_COEFF), Some(0x0001_4201));
+
+    // 5b. Persistent PRI fault + stuck-active GPCPLL leaves `gpc_restore_needed == true` and never touches SEL_VCO.
+    let mut pri_stuck = MockGm200Regs::m40_cold_boot();
+    pri_stuck.gpc_lock_pri_fault = true;
+    pri_stuck.stick_gpc_active = true;
+    let saved_stuck_pri = boost_gm200_clocks_mode(
+        &mut pri_stuck,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .unwrap();
+    assert!(!saved_stuck_pri.gpc_pll_active);
+    assert!(saved_stuck_pri.gpc_restore_needed);
+    assert!(pri_stuck.writes.iter().all(|&(r, _)| r != SEL_VCO));
+
+    // 6. Full valid M40 mode 2 run (requested 1_500_000 -> clamped to 1_088_437 kHz, N=43)
+    //    writes GPC_COEFF BEFORE GPC_PLL ENABLE, never touches MCLK/PWM, and restores exact state.
+    let mut ok_io = MockGm200Regs::m40_cold_boot();
+    let boot_snap = ok_io.regs;
+    let mut saved = boost_gm200_clocks_mode(
+        &mut ok_io,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 1_500_000,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .expect("M40 mode 2 must succeed");
+    assert!(saved.gpc_pll_active);
+    assert!(!saved.mclk_boosted);
+    assert_eq!(ok_io.get(GPC_COEFF), Some(0x0001_2b08));
+    assert_eq!(
+        live_core_clocks_khz(|r| ok_io.get(r)),
+        MaxwellCoreClocks {
+            gpc_khz: Some(1_088_437),
+            xbar_khz: Some(540_000),
+            sys_khz: Some(540_000),
+            nvd_khz: Some(648_000),
+        }
+    );
+    let coeff_idx = ok_io
+        .writes
+        .iter()
+        .position(|&(r, v)| r == GPC_COEFF && v == 0x0001_2b08)
+        .expect("target coeff write");
+    let enable_idx = ok_io
+        .writes
+        .iter()
+        .position(|&(r, v)| r == GPC_PLL && (v & PLL_ENABLE) != 0)
+        .expect("GPC_PLL enable write");
+    let sel_idx = ok_io
+        .writes
+        .iter()
+        .position(|&(r, v)| r == SEL_VCO && (v & GPC_MUX_BIT) != 0)
+        .expect("SEL_VCO write");
+    assert!(coeff_idx < enable_idx && enable_idx < sel_idx);
+    assert!(ok_io.writes.iter().all(|&(r, _)| !matches!(
+        r,
+        REFMPLL_CFG | FBIO_MODE_SWITCH | DRAMCLK_BYPASS_CTRL | PWM_PERIOD | PWM_DUTY
+    )));
+
+    assert_eq!(restore_gm200_clocks(&mut ok_io, &mut saved, |_| {}), Ok(()));
+    assert_eq!(ok_io.regs, boot_snap);
+}
+
+#[test]
+fn parses_synthetic_m40_style_prom_vbios_limits_and_rejects_pri_faults() {
+    let mut rom = std::vec![0u8; 0x2000];
+    // Minimal PCI ROM header + PCIR (single image of 0x2000 bytes).
+    rom[0] = 0x55;
+    rom[1] = 0xaa;
+    rom[0x18..0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+    rom[0x40..0x44].copy_from_slice(b"PCIR");
+    rom[0x50..0x52].copy_from_slice(&16u16.to_le_bytes()); // 16 * 512 = 0x2000
+    rom[0x55] = 0x80; // last image
+
+    // BIT header at 0x100: hdr_sz=12, tok_sz=6, tok_cnt=2, checksummed.
+    rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+    rom[0x106..0x108].copy_from_slice(&0x0100u16.to_le_bytes());
+    rom[0x108] = 12;
+    rom[0x109] = 6;
+    rom[0x10a] = 2;
+    let sum = rom[0x100..0x10b]
+        .iter()
+        .fold(0u8, |acc, &b| acc.wrapping_add(b));
+    rom[0x10b] = 0u8.wrapping_sub(sum);
+
+    // Token 0: BIT 'C' v1, size=16, ptr=0x200 -> pll_info_ptr at +0x08 = 0x400.
+    rom[0x10c] = b'C';
+    rom[0x10d] = 1;
+    rom[0x10e..0x110].copy_from_slice(&16u16.to_le_bytes());
+    rom[0x110..0x112].copy_from_slice(&0x200u16.to_le_bytes());
+    rom[0x208..0x20a].copy_from_slice(&0x400u16.to_le_bytes());
+
+    // Token 1: BIT 'P' v2, size=0x3c, ptr=0x220 -> volt v50 at +0x0c = 0x600, vpstate at +0x38 = 0x500.
+    rom[0x112] = b'P';
+    rom[0x113] = 2;
+    rom[0x114..0x116].copy_from_slice(&0x3cu16.to_le_bytes());
+    rom[0x116..0x118].copy_from_slice(&0x220u16.to_le_bytes());
+    rom[0x22c..0x230].copy_from_slice(&0x600u32.to_le_bytes());
+    rom[0x258..0x25c].copy_from_slice(&0x500u32.to_le_bytes());
+
+    // PLL Info Table v0x40 at 0x400: 1 entry (id=0x08, reg=0x137000, rptr=0x440, w1=405, w2=405, rcnt=2).
+    rom[0x400..0x405].copy_from_slice(&[0x40, 5, 16, 1, 16]);
+    rom[0x405] = 0x08;
+    rom[0x406..0x408].copy_from_slice(&0x440u16.to_le_bytes());
+    rom[0x408..0x40c].copy_from_slice(&GPC_PLL.to_le_bytes());
+    rom[0x40c..0x40e].copy_from_slice(&405u16.to_le_bytes());
+    rom[0x40e..0x410].copy_from_slice(&405u16.to_le_bytes());
+    rom[0x410] = 2;
+    // rec[0]
+    rom[0x440..0x448].copy_from_slice(&[
+        0x78, 0x05, 0xf0, 0x0a, 50, 0, 110, 0, // 1400, 2800, 50, 110
+    ]);
+    rom[0x448..0x44e].copy_from_slice(&[8, 8, 8, 255, 1, 2]);
+    rom[0x44e..0x450].copy_from_slice(&0x0238u16.to_le_bytes());
+    // rec[1]
+    rom[0x450..0x458].copy_from_slice(&[
+        0x84, 0x03, 0x08, 0x07, 40, 0, 110, 0, // 900, 1800, 40, 110
+    ]);
+    rom[0x458..0x45e].copy_from_slice(&[10, 10, 8, 255, 1, 2]);
+    rom[0x45e..0x460].copy_from_slice(&0x0238u16.to_le_bytes());
+
+    // VPSTATE v1.0 at 0x500: hdr_sz=24, row 0 = P0 (0x0f), 0x08b0 -> 1_112_000 kHz.
+    rom[0x500..0x506].copy_from_slice(&[0x10, 24, 5, 2, 1, 1]);
+    rom[0x510] = 0; // boost_row = 0
+    rom[0x518] = 0x0f;
+    rom[0x51d..0x51f].copy_from_slice(&0x08b0u16.to_le_bytes());
+
+    // Voltage Device Table v5.0 at 0x600: mode 3 (PWM), M40 bounds.
+    rom[0x600] = 0x50;
+    rom[0x601] = 29;
+    rom[0x604] = 3;
+    rom[0x60a..0x60e].copy_from_slice(&600_090u32.to_le_bytes());
+    rom[0x60e..0x612].copy_from_slice(&1_275_000u32.to_le_bytes());
+    rom[0x612..0x616].copy_from_slice(&600_090u32.to_le_bytes());
+    rom[0x616..0x61a].copy_from_slice(&674_390u32.to_le_bytes());
+
+    let rd = |addr: u64| -> u32 {
+        let off = (addr - 0x30_0000) as usize;
+        if off + 4 <= rom.len() {
+            u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+        } else {
+            0
+        }
+    };
+    assert_eq!(read_prom_gpc_vbios_limits(rd), Some(m40_vbios_limits()));
+    assert_eq!(
+        read_prom_gpc_vbios_limits(|addr| if addr == 0x30_0440 {
+            0xbad0_0100
+        } else {
+            rd(addr)
+        }),
+        None
+    );
+}
+
+#[test]
+#[ignore = "requires a Tesla M40 VBIOS dump in NV_RS_GM200_VBIOS"]
+fn tesla_m40_gpc_vbios_limits_from_dump() {
+    let path = std::env::var_os("NV_RS_GM200_VBIOS").expect("NV_RS_GM200_VBIOS");
+    let dump = std::fs::read(path).unwrap();
+    let rd = |addr: u64| -> u32 {
+        let off = (addr - 0x30_0000) as usize;
+        if off + 4 <= dump.len() {
+            u32::from_le_bytes(dump[off..off + 4].try_into().unwrap())
+        } else {
+            0
+        }
+    };
+    let limits = read_prom_gpc_vbios_limits(rd).expect("M40 GPC VBIOS limits");
+    assert_eq!(limits, m40_vbios_limits());
+}
+
+// --- Original PR #1602 tests (preserved for non-M40 LegacyFullWithMclk parity) ---
+
+#[test]
+fn boosts_gm200_clocks_and_restores_exact_p8_state() {
+    let mut io = MockGm200Regs::idle_p8();
+    let boot_snapshot = io.regs;
+
+    let before_core = live_core_clocks_khz(|r| io.get(r));
+    assert_eq!(
+        before_core,
+        MaxwellCoreClocks {
+            gpc_khz: Some(405_000),
+            xbar_khz: Some(405_000),
+            sys_khz: Some(405_000),
+            nvd_khz: Some(648_000),
+        }
+    );
+    assert_eq!(live_mclk_khz(|r| io.get(r)), Some(405_000));
+
+    let mut saved = boost_gm200_clocks(&mut io, |_| {}).expect("GM200 idle P8 must boost");
+    assert!(saved.ltc_boosted);
+    assert!(saved.gpc_pll_active);
+    assert!(saved.mclk_boosted);
+    assert!(saved.mclk_restore_needed);
+    assert!(!saved.mclk_on_bypass_fallback);
+    assert_eq!(saved.fallback_mclk_khz(), 0);
+    assert_eq!(verified_onesrc_mclk_khz(&mut io), None);
+
+    let boosted_core = live_core_clocks_khz(|r| io.get(r));
+    assert_eq!(
+        boosted_core,
+        MaxwellCoreClocks {
+            gpc_khz: Some(1_012_500),
+            xbar_khz: Some(810_000),
+            sys_khz: Some(810_000),
+            nvd_khz: Some(648_000),
+        }
+    );
+    assert_eq!(live_mclk_khz(|r| io.get(r)), Some(486_000));
+    assert_eq!(io.get(DRAMCLK_BYPASS_CTRL).unwrap() & 3, 2);
+
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+    assert_eq!(io.regs, boot_snapshot);
+    assert_eq!(live_mclk_khz(|r| io.get(r)), Some(405_000));
+
+    let mut saved2 = boost_gm200_clocks(&mut io, |_| {}).expect("second cycle must boost");
+    assert_eq!(live_mclk_khz(|r| io.get(r)), Some(486_000));
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved2, |_| {}), Ok(()));
+    assert_eq!(io.regs, boot_snapshot);
+}
+
+#[test]
+fn rolls_back_cleanly_and_retries_recovery_after_double_lock_timeout() {
+    let mut io = MockGm200Regs::idle_p8();
+    io.fail_gpc_lock = true;
+    io.fail_refm_boost_lock = true;
+
+    let mut saved = boost_gm200_clocks(&mut io, |_| {}).expect("OneSrc step still succeeds");
+    assert!(!saved.gpc_pll_active);
+    assert!(!saved.mclk_boosted);
+    assert!(!saved.mclk_restore_needed);
+    assert_eq!(live_core_clocks_khz(|r| io.get(r)).gpc_khz, Some(810_000));
+    assert_eq!(io.get(GPC_COEFF), Some(0x0001_4201));
+    assert_eq!(io.get(REFMPLL_COEFF), Some(REFMPLL_BOOT_COEFF));
+    assert_eq!(io.get(FBIO_MODE_SWITCH), Some(0x0000_0011));
+    assert_eq!(live_mclk_khz(|r| io.get(r)), Some(405_000));
+
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+    assert_eq!(live_core_clocks_khz(|r| io.get(r)).gpc_khz, Some(405_000));
+
+    let mut io_no_refm = MockGm200Regs::idle_p8();
+    let boot_snap = io_no_refm.regs;
+    io_no_refm.fail_refm_all_locks = true;
+    let mut saved2 = boost_gm200_clocks(&mut io_no_refm, |_| {}).unwrap();
+    assert!(!saved2.mclk_boosted);
+    assert!(saved2.mclk_restore_needed);
+    assert!(saved2.mclk_on_bypass_fallback);
+    assert_eq!(saved2.fallback_mclk_khz(), ONESRC_BYPASS_MCLK_KHZ);
+    assert_eq!(
+        verified_onesrc_mclk_khz(&mut io_no_refm),
+        Some(ONESRC_BYPASS_MCLK_KHZ)
+    );
+    assert_eq!(io_no_refm.get(FBIO_MODE_SWITCH), Some(0x0001_0000));
+    assert_eq!(io_no_refm.get(DRAMCLK_BYPASS_CTRL).unwrap() & 3, 1);
+
+    assert_eq!(
+        restore_gm200_clocks(&mut io_no_refm, &mut saved2, |_| {}),
+        Err(Gm200RestoreError::MclkRestoreIncomplete)
+    );
+    assert!(!saved2.gpc_restore_needed);
+    assert!(!saved2.onesrc_restore_needed);
+    assert_eq!(
+        live_core_clocks_khz(|r| io_no_refm.get(r)).gpc_khz,
+        Some(405_000)
+    );
+    assert_eq!(io_no_refm.get(FBIO_MODE_SWITCH), Some(0x0001_0000));
+
+    io_no_refm.fail_refm_all_locks = false;
+    io_no_refm.ignore_xbar_div_write = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io_no_refm, &mut saved2, |_| {}),
+        Ok(())
+    );
+    assert_eq!(io_no_refm.regs, boot_snap);
+    assert_eq!(verified_onesrc_mclk_khz(&mut io_no_refm), None);
+}
+
+#[test]
+fn verifies_handoff_pll_programming_selector_and_inactive_poll() {
+    let mut fault_dvfs = MockGm200Regs::idle_p8();
+    fault_dvfs.set(GPC_DVFS1, 0xbadf_5000);
+    let snap = fault_dvfs.regs;
+    assert_eq!(boost_gm200_clocks(&mut fault_dvfs, |_| {}), None);
+    assert_eq!(fault_dvfs.regs, snap);
+
+    let mut sel0 = MockGm200Regs::idle_p8();
+    sel0.set(DRAMCLK_BYPASS_CTRL, 0);
+    let sel0_snap = sel0.regs;
+    let mut saved = boost_gm200_clocks(&mut sel0, |_| {}).unwrap();
+    assert!(!saved.mclk_boosted);
+    assert!(!saved.mclk_restore_needed);
+    assert_eq!(sel0.get(DRAMCLK_BYPASS_CTRL), Some(0));
+    assert_eq!(restore_gm200_clocks(&mut sel0, &mut saved, |_| {}), Ok(()));
+    assert_eq!(sel0.regs, sel0_snap);
+
+    let mut stuck_bypass = MockGm200Regs::idle_p8();
+    stuck_bypass.ignore_bypass_ctrl_write = true;
+    let saved_bypass = boost_gm200_clocks(&mut stuck_bypass, |_| {}).unwrap();
+    assert!(!saved_bypass.mclk_boosted);
+    assert!(!saved_bypass.mclk_restore_needed);
+    assert_eq!(stuck_bypass.get(REFMPLL_COEFF), Some(REFMPLL_BOOT_COEFF));
+    assert_eq!(stuck_bypass.get(FBIO_MODE_SWITCH), Some(0x0000_0011));
+
+    let mut stuck_alt_src = MockGm200Regs::idle_p8();
+    stuck_alt_src.ignore_dram_alt_src_write = true;
+    let saved_alt_src = boost_gm200_clocks(&mut stuck_alt_src, |_| {}).unwrap();
+    assert!(!saved_alt_src.mclk_boosted);
+    assert!(!saved_alt_src.mclk_restore_needed);
+    assert_eq!(stuck_alt_src.refm_iddq_writes, 0);
+    assert_eq!(verified_onesrc_mclk_khz(&mut stuck_alt_src), None);
+
+    let mut dropped_coeff = MockGm200Regs::idle_p8();
+    dropped_coeff.ignore_refm_coeff_write = true;
+    dropped_coeff.ignore_gpc_coeff_write = true;
+    let saved_coeff = boost_gm200_clocks(&mut dropped_coeff, |_| {}).unwrap();
+    assert!(!saved_coeff.gpc_pll_active);
+    assert!(!saved_coeff.mclk_boosted);
+
+    let mut stuck_gpc = MockGm200Regs::idle_p8();
+    let mut saved_gpc = boost_gm200_clocks(&mut stuck_gpc, |_| {}).unwrap();
+    assert!(saved_gpc.gpc_pll_active);
+    stuck_gpc.stick_gpc_active = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut stuck_gpc, &mut saved_gpc, |_| {}),
+        Err(Gm200RestoreError::GpcRestoreIncomplete)
+    );
+    assert_eq!(stuck_gpc.get(GPC_COEFF), Some(GPC_COEFF_1012_MHZ));
+}
+
+#[test]
+fn preflight_rejects_non_idle_or_pri_fault_state_without_writes() {
+    let mut io = MockGm200Regs::idle_p8();
+    io.set(SEL_VCO, 1);
+    let snap = io.regs;
+    assert_eq!(boost_gm200_clocks(&mut io, |_| {}), None);
+    assert_eq!(io.regs, snap);
+
+    let mut fault_io = MockGm200Regs::idle_p8();
+    fault_io.set(SPPLL0_CFG, 0xbadf_5000);
+    let snap2 = fault_io.regs;
+    assert_eq!(boost_gm200_clocks(&mut fault_io, |_| {}), None);
+    assert_eq!(fault_io.regs, snap2);
+}
+
+#[test]
+fn onesrc_step_and_restore_verify_every_domain() {
+    let mut io = MockGm200Regs::idle_p8();
+    let boot_snap = io.regs;
+    io.ignore_xbar_div_write = true;
+    assert_eq!(boost_gm200_clocks(&mut io, |_| {}), None);
+    assert_eq!(io.regs, boot_snap);
+
+    let mut io810 = MockGm200Regs::idle_p8();
+    let boot_snap810 = io810.regs;
+    io810.ignore_xbar_div_810_write = true;
+    assert_eq!(boost_gm200_clocks(&mut io810, |_| {}), None);
+    assert_eq!(io810.regs, boot_snap810);
+
+    let mut io2 = MockGm200Regs::idle_p8();
+    let mut saved = boost_gm200_clocks(&mut io2, |_| {}).unwrap();
+    io2.ignore_xbar_div_write = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io2, &mut saved, |_| {}),
+        Err(Gm200RestoreError::OneSrcRestoreIncomplete)
+    );
+    assert_eq!(io2.get(XBAR_ALT_DIV), Some(ONESRC_DIV_810));
+}
+
+#[test]
+fn rollback_and_teardown_confirm_handoffs_and_programming() {
+    let mut io_gpc = MockGm200Regs::idle_p8();
+    let mut saved = boost_gm200_clocks(&mut io_gpc, |_| {}).unwrap();
+    io_gpc.ignore_gpc_coeff_write = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io_gpc, &mut saved, |_| {}),
+        Err(Gm200RestoreError::GpcRestoreIncomplete)
+    );
+
+    let mut io_fbio = MockGm200Regs::idle_p8();
+    io_fbio.fail_fbio_after_writes = Some(1);
+    let mut saved_fbio = boost_gm200_clocks(&mut io_fbio, |_| {}).unwrap();
+    assert!(!saved_fbio.mclk_boosted);
+    assert!(saved_fbio.mclk_restore_needed);
+    assert!(!saved_fbio.mclk_refmpll_touched);
+    assert!(!saved_fbio.mclk_on_bypass_fallback);
+    assert_eq!(saved_fbio.fallback_mclk_khz(), 0);
+    assert_eq!(io_fbio.refm_iddq_writes, 0);
+    io_fbio.fail_fbio_after_writes = None;
+    io_fbio.fail_refm_all_locks = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io_fbio, &mut saved_fbio, |_| {}),
+        Ok(())
+    );
+    assert_eq!(io_fbio.refm_iddq_writes, 0);
+    assert_eq!(io_fbio.get(FBIO_MODE_SWITCH), Some(0x0000_0011));
+
+    let mut io_rev = MockGm200Regs::idle_p8();
+    io_rev.fail_fbio_after_writes = Some(4);
+    let saved_rev = boost_gm200_clocks(&mut io_rev, |_| {}).unwrap();
+    assert!(!saved_rev.mclk_boosted);
+    assert!(saved_rev.mclk_restore_needed);
+    assert!(!saved_rev.mclk_on_bypass_fallback);
+    assert_eq!(saved_rev.fallback_mclk_khz(), 0);
+    assert_eq!(io_rev.refm_iddq_writes, 1);
+
+    let mut io_ldiv = MockGm200Regs::idle_p8();
+    let mut saved_ldiv = boost_gm200_clocks(&mut io_ldiv, |_| {}).unwrap();
+    io_ldiv.ignore_dram_ldiv_restore = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io_ldiv, &mut saved_ldiv, |_| {}),
+        Err(Gm200RestoreError::MclkRestoreIncomplete)
+    );
+}

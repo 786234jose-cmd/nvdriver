@@ -279,3 +279,72 @@ fn a_script_that_is_too_long_is_not_sent() {
     );
     assert_eq!(pmu.head, COMMANDS);
 }
+
+#[test]
+fn unsafe_or_malformed_scripts_are_refused_before_submit() {
+    let cases: &[&[u32]] = &[
+        &[],
+        // Unterminated: missing op::END.
+        &[pmu_seq_script::header(op::WRITE, 3), 0x10f400, 1],
+        // Malformed: header count is 0.
+        &[0],
+        // Malformed: WRITE with odd number of operand words.
+        &[
+            pmu_seq_script::header(op::WRITE, 2),
+            0x10f400,
+            pmu_seq_script::header(op::END, 2),
+            0,
+        ],
+        // Writes the PMU halt register 0x10a250.
+        &[
+            pmu_seq_script::header(op::WRITE, 3),
+            0x10a250,
+            0,
+            pmu_seq_script::header(op::END, 2),
+            0,
+        ],
+        // Leaves memory traffic gated (unbalanced GATE).
+        &[
+            pmu_seq_script::header(op::GATE, 3),
+            0,
+            0,
+            pmu_seq_script::header(op::END, 2),
+            0,
+        ],
+    ];
+    for script in cases {
+        let (mut boot, mut pmu) = (Boot::new(), Pmu::new(Answer::EventFirst));
+        let res = boot.run(&mut pmu, script);
+        assert!(
+            matches!(res, Err(Error::Encode(_))),
+            "script {script:#x?} returned {res:?}"
+        );
+        assert_eq!(pmu.head, COMMANDS, "script {script:#x?} was published");
+        assert_eq!(boot.free(), 0x800);
+    }
+}
+
+#[test]
+fn invalid_message_queue_is_refused_before_submit() {
+    let mut words = [0; 8];
+    let script = short(&mut words);
+    let (mut boot, mut pmu) = (Boot::new(), Pmu::new(Answer::EventFirst));
+    boot.0.queues[2].index = 1;
+    let res = boot.run(&mut pmu, script);
+    assert!(matches!(res, Err(Error::Send(_))), "returned {res:?}");
+    assert_eq!(pmu.head, COMMANDS);
+    assert_eq!(boot.free(), 0x800);
+}
+
+#[test]
+fn expired_run_cancels_sequence_while_keeping_memory_reserved() {
+    let mut words = [0; 8];
+    let script = short(&mut words);
+    let (mut boot, mut pmu) = (Boot::new(), Pmu::new(Answer::Nothing));
+    let sent = match boot.run(&mut pmu, script) {
+        Err(Error::Expired(sent)) => sent,
+        other => panic!("expected Expired, got {other:?}"),
+    };
+    assert!(boot.1.is_cancelled(sent.ticket.sequence));
+    assert!(boot.free() < rpc::SIZE as u32);
+}

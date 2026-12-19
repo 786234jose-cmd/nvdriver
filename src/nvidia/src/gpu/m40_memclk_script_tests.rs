@@ -376,3 +376,19 @@ fn the_recorded_step_up_fits_one_command_and_keeps_every_step() {
         (Some(1), Some(2))
     );
 }
+
+#[test]
+fn masked_pmu_register_is_refused_without_reading_it() {
+    let mut read_count = 0usize;
+    let mut words = [0; 64];
+    let res = encode(
+        &[Mask(0x10a250, 0x1, 0x0)],
+        &mut |_| {
+            read_count += 1;
+            None
+        },
+        &mut words,
+    );
+    assert_eq!(res, Err(Error::PmuRegister(0x10a250)));
+    assert_eq!(read_count, 0);
+}

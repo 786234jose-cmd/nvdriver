@@ -11436,12 +11436,17 @@ fn fast_semsurf_control_with(
                             ST_ALREADY_SIGNALLED
                         });
                     }
-                    // Another CPU already claimed and fired this waiter -> return NV_OK
-                    // so `kms_semsurf_register_waiter` never double-fires the callback.
+                    // Another CPU already claimed and fired this waiter (or it retains an
+                    // initial partial 32-bit raise owned by the pump) -> schedule event
+                    // service if needed and return NV_OK so `kms_semsurf_register_waiter`
+                    // never double-fires the callback.
+                    if initial_partial_32bit_raise {
+                        schedule_engine_events_now();
+                    }
                     return Some(0);
                 }
             }
-            if need_threshold_retry {
+            if need_threshold_retry || initial_partial_32bit_raise {
                 schedule_engine_events_now();
             }
             Some(0)
@@ -11505,14 +11510,27 @@ fn fast_semsurf_control_with(
                     wait_val,
                     notify_handle,
                 );
-                if let Some((_, idx)) = first {
-                    retire_fast_semsurf_waiter(&mut waiters[idx]);
-                    true
-                } else {
-                    if let Some((_, idx)) = first_firing {
-                        return Some(cancel_firing_waiter(&mut waiters[idx]));
+                let mut best_ord = u64::MAX;
+                let mut best_kind = 2u8;
+                let mut best_idx = 0usize;
+                if let Some((ord, idx)) = first {
+                    best_ord = ord;
+                    best_kind = 0;
+                    best_idx = idx;
+                }
+                if let Some((ord, idx)) = first_firing {
+                    if best_kind == 2 || ord < best_ord {
+                        best_kind = 1;
+                        best_idx = idx;
                     }
-                    false
+                }
+                match best_kind {
+                    0 => {
+                        retire_fast_semsurf_waiter(&mut waiters[best_idx]);
+                        true
+                    }
+                    1 => return Some(cancel_firing_waiter(&mut waiters[best_idx])),
+                    _ => false,
                 }
             };
             if removed {
@@ -17045,8 +17063,13 @@ mod tests {
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 20, 0));
 
         // C. Firing fast waiter under overflow:
-        //    C1: when RM also has a same-key waiter, pre_semsurf_unregister_with defers to RM
-        //        WITHOUT marking the firing fast waiter canceled.
+        //    C1: when RM has an OLDER same-key waiter, pre_semsurf_unregister_with defers to RM
+        //        WITHOUT marking the newer firing fast waiter canceled.
+        assert_eq!(
+            node.classes
+                .register_semsurf_waiter(&rec, mk_rm_waiter(30, 0), &mut rm_os),
+            status::OK
+        );
         reg[8..16].copy_from_slice(&30u64.to_le_bytes());
         reg[16..24].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(
@@ -17059,11 +17082,6 @@ mod tests {
             waiters[0].firing = true;
             waiters[0].order
         };
-        assert_eq!(
-            node.classes
-                .register_semsurf_waiter(&rec, mk_rm_waiter(30, 0), &mut rm_os),
-            status::OK
-        );
         unreg[8..16].copy_from_slice(&30u64.to_le_bytes());
         assert_eq!(
             pre_semsurf_unregister_with(&node, owner, client, 0x104, &unreg, &mut fast_os),
@@ -17076,18 +17094,28 @@ mod tests {
         }
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 30, 0));
 
-        //    C2: once no RM waiter matches, pre_semsurf_unregister_with atomically marks the
-        //        firing fast waiter canceled and returns ST_OBJECT_NOT_FOUND (zero gap); rollback
-        //        then retires it immediately.
+        //    C1b: when a newer RM waiter shares the key with an OLDER firing fast waiter,
+        //         oldest-waiter arbitration cancels the firing fast waiter and keeps the newer RM waiter.
+        assert_eq!(
+            node.classes
+                .register_semsurf_waiter(&rec, mk_rm_waiter(30, 0), &mut rm_os),
+            status::OK
+        );
         assert_eq!(
             pre_semsurf_unregister_with(&node, owner, client, 0x104, &unreg, &mut fast_os),
             Some(ST_OBJECT_NOT_FOUND)
         );
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
+            assert!(waiters[0].cancel_requested);
+        }
         assert_eq!(
             rollback_firing_waiter(0, firing_ord, false, false),
             FiringRollback::RetiredOnCancel
         );
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+        assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 30, 0));
 
         //    C3: if rollback ran BEFORE pre_semsurf_unregister_with, unregister sees it as
         //        non-firing and removes it cleanly returning Some(0).

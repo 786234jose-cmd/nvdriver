@@ -2130,6 +2130,7 @@ pub struct LiveEngine {
     /// retirement for the scratch context; retained into rollback/deactivation until
     /// quiesced GR teardown confirms retirement.
     golden_scratch_unretired: bool,
+    golden_scratch_inst: u64,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
     /// deferred RC recovery work from a prior runtime activation never targets a recycled
     /// instance-block address in a successor activation.
@@ -2439,6 +2440,7 @@ impl LiveEngine {
             irq_ctx_slot: u8::MAX,
             non_irq_retry_budget: 4,
             golden_scratch_unretired: false,
+            golden_scratch_inst: 0,
             runtime_gen: 0,
             scrub_ce: ScrubCeState::empty(),
             ce_pce2lce_key: u64::MAX,
@@ -9870,6 +9872,7 @@ impl LiveEngine {
         let first_err_offset = checked_io.first_err_offset;
         if out.unload_failed {
             self.golden_scratch_unretired = true;
+            self.golden_scratch_inst = scratch_inst;
         }
         let io_ok = first_err.is_none();
         let flush_res = if io_ok && out.status == NvStatus::OK {
@@ -11579,11 +11582,20 @@ impl LiveEngine {
             let _ = self.resolve_pending_gr0_sched_restore();
             if self.golden_scratch_unretired && quiesced {
                 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-                if self
-                    .pci_read32_checked(u64::from(nv_rs_core::gpu::gr_golden::GR_CUR_CTX))
-                    .is_ok_and(|cur| !is_pri_fault_word(cur) && (cur & 0x8000_0000) == 0)
+                let unload_ok = if self.golden_scratch_inst != 0 {
+                    nv_rs_core::gpu::gr_golden::fecs_unload_ctx(self, self.golden_scratch_inst)
+                        == NvStatus::OK
+                        && nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK
+                } else {
+                    true
+                };
+                if unload_ok
+                    && self
+                        .pci_read32_checked(u64::from(nv_rs_core::gpu::gr_golden::GR_CUR_CTX))
+                        .is_ok_and(|cur| !is_pri_fault_word(cur) && (cur & 0x8000_0000) == 0)
                 {
                     self.golden_scratch_unretired = false;
+                    self.golden_scratch_inst = 0;
                 }
             }
         }
@@ -15309,7 +15321,12 @@ impl Engine for LiveEngine {
                 |p| Ok(pa + p * 0x1000),
             );
             if st != status::OK {
-                let _ = self.restore_gr0_sched(was_disabled);
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                }
                 return st;
             }
         }
@@ -16249,6 +16266,8 @@ impl LiveEnginePool {
             engine.bar1_ext_bytes = 0;
             engine.pascal_userd_bar1 = None;
             engine.pt_quiescence_unconfirmed = false;
+            engine.golden_scratch_unretired = false;
+            engine.golden_scratch_inst = 0;
             engine.uvm_lifetime = 0;
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
@@ -17340,7 +17359,7 @@ impl LiveEnginePool {
         &mut self,
         gpu_id: u32,
         batch: &mut FatalFaultBatch,
-        irq_quiesced: bool,
+        _irq_quiesced: bool,
     ) -> (bool, bool) {
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             let mut sched_restore_ok = true;
@@ -17369,7 +17388,7 @@ impl LiveEnginePool {
             let non_irq_poll_allowed = if poll_clean {
                 eng.non_irq_retry_budget = 4;
                 false
-            } else if !irq_quiesced && eng.non_irq_retry_budget > 0 {
+            } else if eng.non_irq_retry_budget > 0 {
                 eng.non_irq_retry_budget -= 1;
                 true
             } else {

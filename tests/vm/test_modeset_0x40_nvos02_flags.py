@@ -153,9 +153,6 @@ static inline void list_del(struct list_head *e) {
 static inline void list_del_init(struct list_head *e) {
     list_del(e); INIT_LIST_HEAD(e);
 }
-static inline void list_move_tail(struct list_head *e, struct list_head *h) {
-    list_del(e); list_add_tail(e, h);
-}
 static inline void list_splice_init(struct list_head *list, struct list_head *head) {
     if (!list_empty(list)) {
         struct list_head *first = list->next;

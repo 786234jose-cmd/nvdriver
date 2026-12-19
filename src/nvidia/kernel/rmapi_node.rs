@@ -5820,17 +5820,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             eng_runtime_gen,
             &mut follow_up_faults,
         );
-        let mut need_retry_poll = !ctxsw_ok;
         if irq_quiesced {
             let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
             if rearm_err != 0 {
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
-                need_retry_poll = true;
-            }
-            if need_retry_poll {
                 crate::rmapi_engine::request_irq_rearm_retry_poll(gpu_id);
+            } else if !ctxsw_ok && non_irq_poll_allowed {
+                crate::rmapi_engine::request_non_irq_retry_poll(gpu_id);
             }
-        } else if need_retry_poll && non_irq_poll_allowed {
+        } else if !ctxsw_ok && non_irq_poll_allowed {
             crate::rmapi_engine::request_non_irq_retry_poll(gpu_id);
         }
     }

@@ -10410,6 +10410,8 @@ static void kms_semsurf_cancel_auto_updates(struct nv_rs_kms_semsurf *ss,
 					    u64 index)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
+	struct nv_rs_kms_semsurf_waiter *failed[16];
+	int n_failed = 0, i;
 	LIST_HEAD(cancelled);
 	unsigned long flags;
 	bool rm_backed;
@@ -10438,10 +10440,8 @@ static void kms_semsurf_cancel_auto_updates(struct nv_rs_kms_semsurf *ss,
 					w_notify_handle = (u64)(uintptr_t)&w->kcb;
 					break;
 				}
-				w->armed = false;
-				list_move_tail(&w->link, &cancelled);
-				if (ss->waiter_count)
-					ss->waiter_count--;
+				kms_semsurf_unlink_local(ss, w);
+				list_add_tail(&w->link, &cancelled);
 			}
 		}
 		spin_unlock_irqrestore(&ss->lock, flags);
@@ -10480,6 +10480,13 @@ static void kms_semsurf_cancel_auto_updates(struct nv_rs_kms_semsurf *ss,
 				if (drop_rm_ref)
 					kms_semsurf_waiter_put(matched);
 			} else if (st != NV_ERR_OBJECT_NOT_FOUND) {
+				/* Keep canceling set during this sweep so we continue
+				 * canceling other waiters on this index, then reset it
+				 * after the sweep so a later retry can still cancel it. */
+				if (n_failed < (int)(sizeof(failed) / sizeof(failed[0]))) {
+					failed[n_failed++] = matched;
+					continue;
+				}
 				spin_lock_irqsave(&ss->lock, flags);
 				matched->canceling = false;
 				spin_unlock_irqrestore(&ss->lock, flags);
@@ -10488,6 +10495,15 @@ static void kms_semsurf_cancel_auto_updates(struct nv_rs_kms_semsurf *ss,
 			}
 		}
 		kms_semsurf_waiter_put(matched); /* Drop temporary cancel ref. */
+	}
+
+	if (n_failed > 0) {
+		spin_lock_irqsave(&ss->lock, flags);
+		for (i = 0; i < n_failed; i++)
+			failed[i]->canceling = false;
+		spin_unlock_irqrestore(&ss->lock, flags);
+		for (i = 0; i < n_failed; i++)
+			kms_semsurf_waiter_put(failed[i]);
 	}
 
 	list_for_each_entry_safe(w, tmp, &cancelled, link) {

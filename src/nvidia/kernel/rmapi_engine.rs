@@ -15134,9 +15134,10 @@ impl Engine for LiveEngine {
             {
                 return status::INVALID_STATE;
             }
-        } else {
-            self.pramin_zero(address, u64::from(bytes));
-            self.flush_bus();
+        } else if self.pramin_zero_checked(address, u64::from(bytes)).is_err()
+            || self.flush_bus_checked().is_err()
+        {
+            return status::INVALID_STATE;
         }
         status::OK
     }
@@ -30248,5 +30249,29 @@ mod tests {
 
         unsafe { nv_rs_uvm_iface_memory_free(vas, gpu_va) };
         assert_eq!(mock.with(|m| m.read64(sentinel_addr)), sentinel_val);
+    }
+
+    #[test]
+    fn userd_clear_non_internal_returns_invalid_state_on_pramin_write_error() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        eng.active = true;
+        let userd_addr = 0x0010_0000u64;
+        mock.with(|m| m.fail_write_phys = Some(userd_addr));
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_bus_flush_after = Some(m.bus_flushes);
+        });
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
+        mock.with(|m| m.fail_bus_flush_after = None);
+        assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
 }

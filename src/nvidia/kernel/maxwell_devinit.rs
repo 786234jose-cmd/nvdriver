@@ -80,7 +80,8 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
         return Ok(());
     };
     mark(pci, ST_ENTER, (mode << 24) | (posted_reg & 0x00ff_ffff));
-    if posted_reg == u32::MAX {
+    // All ones or a PRI error word also has POSTED_BIT set.
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(posted_reg) {
         fail(pci, 1, dv::Error::Io(NvStatus(0xffff)));
         return Ok(());
     }

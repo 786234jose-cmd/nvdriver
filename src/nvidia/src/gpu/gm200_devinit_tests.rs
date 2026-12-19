@@ -407,6 +407,54 @@ fn maxwell_devinit_attempt_guards_pri_faults_like_run() {
     );
 }
 
+#[test]
+fn devinit_rejects_pri_fault_words_on_scrub_and_done_polls() {
+    struct FaultReg {
+        inner: Mock,
+        reg: u32,
+        word: u32,
+    }
+    impl RegisterIo for FaultReg {
+        fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+            if o == self.reg {
+                Ok(self.word)
+            } else {
+                self.inner.read32(o)
+            }
+        }
+        fn write32(&mut self, o: u32, v: u32) -> Result<(), NvStatus> {
+            self.inner.write32(o, v)
+        }
+    }
+    let b = synthetic_rom();
+    let rom = Rom::new(&b).unwrap();
+    let p = plan(&rom).unwrap();
+    // 0xffff_ffff and 0xbadf_3000 both have bit 13 (0x2000) set; 0xbad0_0000 has bits 2:1 (0x6) clear.
+    // A lost card (all ones) ends the wait at once. A fault word may be transient after a reset, so it
+    // is polled until the deadline, but never counts as done.
+    for (reg, word, expected) in [
+        (0x10_a040, u32::MAX, Error::Io(NvStatus(0xffff))),
+        (0x10_a10c, u32::MAX, Error::Io(NvStatus(0xffff))),
+        (0x10_a040, 0xbadf_3000, Error::DevinitTimeout),
+        (0x10_a10c, 0xbad0_0000, Error::ScrubTimeout),
+    ] {
+        let mut io = FaultReg {
+            inner: Mock::default(),
+            reg,
+            word,
+        };
+        assert_eq!(
+            post(&rom, &p, &mut io, &mut |_| {}, true),
+            Err(expected),
+            "reg={reg:#x} word={word:#x}"
+        );
+        assert!(
+            !io.inner.writes.contains(&(0x10_a100, 2)) || reg == 0x10_a040,
+            "faulted scrub must not launch devinit"
+        );
+    }
+}
+
 /// Real-ROM check (skipped unless `NV_RS_GM200_ROM` points at a PROM dump).
 #[test]
 fn real_rom_plan_if_available() {

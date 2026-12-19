@@ -17,6 +17,8 @@ struct Pmu {
     slept_ns: u64,
     vars: Vec<u32>,
     timer: u32,
+    gate_held: bool,
+    gate_ops: Vec<u32>,
 }
 
 impl Pmu {
@@ -39,7 +41,11 @@ impl Pmu {
                     }
                 }
                 op::END => return Some(o[0]),
-                op::GATE => {}
+                op::GATE => {
+                    // `0x0fdb4` loads `imm0 & 0xff`; `0x10173` holds on nonzero, releases on zero.
+                    self.gate_ops.push(o[0]);
+                    self.gate_held = (o[0] & 0xff) != 0;
+                }
                 op::WRITE => {
                     for pair in o.chunks(2) {
                         self.regs.insert(pair[0], pair[1]);
@@ -252,6 +258,32 @@ fn the_interpreter_model_runs_a_pll_style_sequence() {
     assert_eq!(pmu.status, 1);
     assert_eq!(pmu.vars[0], 1234);
     assert_eq!(pmu.slept_ns, 2000);
+    assert_eq!(pmu.gate_ops, [1, 0]);
+    assert!(!pmu.gate_held);
+}
+
+#[test]
+fn gate_encodes_hold_as_1_and_release_as_0() {
+    // GM200 PMU LS image (`docs/m40-gate-polarity-a.md`, `0x0fdb4` -> `0x10173`) and
+    // 580.196.07 `_nv056282rm` / `_nv056280rm`: `imm0 & 0xff != 0` holds, `0` releases.
+    let mut buf = [0u32; 16];
+    let mut s = Builder::new(&mut buf, 0);
+    s.gate(false).unwrap();
+    s.gate(true).unwrap();
+    s.end().unwrap();
+    assert_eq!(
+        s.finish().unwrap(),
+        [
+            header(op::GATE, 3),
+            1,
+            0,
+            header(op::GATE, 3),
+            0,
+            0,
+            header(op::END, 2),
+            0,
+        ]
+    );
 }
 
 fn command() -> std::boxed::Box<[u8; rpc::SIZE]> {

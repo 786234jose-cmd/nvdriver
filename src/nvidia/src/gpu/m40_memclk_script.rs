@@ -110,6 +110,10 @@ pub fn encode<'a>(
                 if held != release {
                     return Err(Error::Unbalanced);
                 }
+                // `pmu_seq_script::Builder::gate(false)` emits `GATE(1, 0)` (hold) and
+                // `gate(true)` emits `GATE(0, 0)` (release), matching GM200 PMU LS `0x10173`
+                // (`docs/m40-gate-polarity-a.md`). The firmware does not auto-release on `END`,
+                // `POLL` timeout, or fault halts, so unbalanced lists are rejected here.
                 script.gate(release)?;
                 held = !release;
             }

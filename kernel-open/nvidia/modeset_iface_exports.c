@@ -12,9 +12,11 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/vmalloc.h>
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
 
@@ -54,6 +56,7 @@ extern u32 nv_rs_modeset_dispatch_irq(u32 kind, u32 gpu_id, u32 head_or_dpy,
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
                                     struct nv_rs_modeset_vram_alloc *out);
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
+extern void nv_rs_rmapi_os_release_kms_pages(u64 token);
 extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
                                         u64 *out_bar1_phys);
 extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
@@ -61,6 +64,10 @@ extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
 extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
+extern int nv_rs_modeset_dup_user_semsurf(u32 dst_client, u32 dst_parent,
+                                          u32 dst_handle, u32 src_client,
+                                          u32 src_object, u8 *out_is_64bit,
+                                          u64 *out_slot_count);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
                                                  struct page ***out_pages,
                                                  u32 *out_page_count,
@@ -80,6 +87,9 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client,
                                          u32 h_channel, u32 h_ctxdma);
 extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client,
                                             u32 h_class, u32 h_instance);
+extern int nv_rs_modeset_evo_service_sv(u32 gpu_id, u32 head, u32 sor,
+                                        u32 dpy_id, u32 pclk_khz, u32 enable);
+extern u32 nv_rs_modeset_evo_rg_dpca(u32 gpu_id, u32 head);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
                                      const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
                                      const void *mode, void *out_plan);
@@ -516,10 +526,58 @@ static void nv_rs_retained_slot_drop(u32 gpu_id)
  * fail exactly when nothing else is left to name it with. */
 struct nv_rs_retained_dma {
 	struct nv_rs_modeset_dma_buf buf;
+	bool is_mem_backing;
+	bool unquiesced_evo_client;
+	u64 vram_token;
+	u64 sysmem_pin_token;
+	struct sg_table *sgt;
+	struct device *dma_dev;
+	struct page **pages;
+	u32 page_count;
 	u32 gpu_id;
 	u32 h_client;
 	struct list_head link;
 };
+
+static void nv_rs_retained_dma_release(struct nv_rs_retained_dma *r)
+{
+	u32 i;
+
+	if (!r)
+		return;
+	if (!r->is_mem_backing) {
+		nv_rs_modeset_dma_free(&r->buf);
+		return;
+	}
+	if (r->vram_token) {
+		nv_rs_modeset_vram_free(r->gpu_id, r->vram_token);
+		r->vram_token = 0;
+	}
+	if (r->sgt) {
+		if (r->dma_dev)
+			dma_unmap_sgtable(r->dma_dev, r->sgt, DMA_TO_DEVICE, 0);
+		sg_free_table(r->sgt);
+		kfree(r->sgt);
+		r->sgt = NULL;
+	}
+	if (r->dma_dev) {
+		put_device(r->dma_dev);
+		r->dma_dev = NULL;
+	}
+	if (r->pages) {
+		for (i = 0; i < r->page_count; i++) {
+			if (r->pages[i])
+				put_page(r->pages[i]);
+		}
+		kvfree(r->pages);
+		r->pages = NULL;
+		r->page_count = 0;
+	}
+	if (r->sysmem_pin_token) {
+		nv_rs_rmapi_os_release_kms_pages(r->sysmem_pin_token);
+		r->sysmem_pin_token = 0;
+	}
+}
 
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out)
@@ -629,6 +687,15 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
  * is really gone, and nvidia_rs exit releases whatever is left after the GPU itself is gone.  A parked
  * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
+struct nv_rs_retained_dma *nv_rs_modeset_mem_park_alloc(void);
+void nv_rs_modeset_mem_park_free(struct nv_rs_retained_dma *r);
+void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
+				   u32 gpu_id, u32 h_client,
+				   u64 vram_token, u64 sysmem_pin_token,
+				   struct sg_table *sgt, struct device *dma_dev,
+				   struct page **pages, u32 page_count,
+				   bool unquiesced_evo_client);
+bool nv_rs_modeset_has_unconfirmed_evo_client(u32 gpu_id);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
@@ -664,6 +731,68 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 	pr_warn("nvidia_rs: buffer parked for client 0x%x\n", h_client);
 }
 
+struct nv_rs_retained_dma *nv_rs_modeset_mem_park_alloc(void)
+{
+	return kzalloc(sizeof(struct nv_rs_retained_dma), GFP_KERNEL);
+}
+
+void nv_rs_modeset_mem_park_free(struct nv_rs_retained_dma *r)
+{
+	kfree(r);
+}
+
+void nv_rs_modeset_mem_park_commit(struct nv_rs_retained_dma *r,
+				   u32 gpu_id, u32 h_client,
+				   u64 vram_token, u64 sysmem_pin_token,
+				   struct sg_table *sgt, struct device *dma_dev,
+				   struct page **pages, u32 page_count,
+				   bool unquiesced_evo_client)
+{
+	if (!vram_token && !sysmem_pin_token && !sgt && !dma_dev && !pages &&
+	    !unquiesced_evo_client) {
+		kfree(r);
+		return;
+	}
+	if (!r) {
+		pr_err("nvidia_rs: missing reserved retention descriptor for client 0x%x memory backing, keeping it alive\n",
+		       h_client);
+		return;
+	}
+	memset(r, 0, sizeof(*r));
+	r->is_mem_backing = true;
+	r->unquiesced_evo_client = unquiesced_evo_client;
+	r->vram_token = vram_token;
+	r->sysmem_pin_token = sysmem_pin_token;
+	r->sgt = sgt;
+	r->dma_dev = dma_dev;
+	r->pages = pages;
+	r->page_count = page_count;
+	r->gpu_id = gpu_id;
+	r->h_client = h_client;
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_add_tail(&r->link, &nv_rs_retained_dma_list);
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	pr_warn("nvidia_rs: retained %s parked for client 0x%x\n",
+		unquiesced_evo_client ? "EVO client gate/backing" : "memory backing",
+		h_client);
+}
+
+bool nv_rs_modeset_has_unconfirmed_evo_client(u32 gpu_id)
+{
+	struct nv_rs_retained_dma *r;
+	bool found = false;
+
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_for_each_entry(r, &nv_rs_retained_dma_list, link) {
+		if (r->gpu_id == gpu_id && r->unquiesced_evo_client) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	return found;
+}
+
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
 	LIST_HEAD(todo);
@@ -695,7 +824,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			list_del(&r->link);
 			pr_info("nvidia_rs: released the parked buffer of client 0x%x, its GPU was confirmed stopped\n",
 				r->h_client);
-			nv_rs_modeset_dma_free(&r->buf);
+			nv_rs_retained_dma_release(r);
 			kfree(r);
 			released++;
 		}
@@ -740,7 +869,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 				continue;
 			}
 			pr_info("nvidia_rs: released the parked buffer of client 0x%x\n", h_client);
-			nv_rs_modeset_dma_free(&r->buf);
+			nv_rs_retained_dma_release(r);
 			kfree(r);
 			released++;
 		}
@@ -773,7 +902,7 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
-		nv_rs_modeset_dma_free(&r->buf);
+		nv_rs_retained_dma_release(r);
 		kfree(r);
 		released++;
 	}
@@ -807,7 +936,7 @@ void nv_rs_modeset_dma_drain(void)
 		}
 		pr_warn("nvidia_rs: releasing the parked buffer of client 0x%x, the GPU is gone\n",
 			r->h_client);
-		nv_rs_modeset_dma_free(&r->buf);
+		nv_rs_retained_dma_release(r);
 		kfree(r);
 		drained++;
 	}
@@ -819,6 +948,10 @@ void nv_rs_modeset_dma_drain(void)
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
+EXPORT_SYMBOL(nv_rs_modeset_mem_park_alloc);
+EXPORT_SYMBOL(nv_rs_modeset_mem_park_free);
+EXPORT_SYMBOL(nv_rs_modeset_mem_park_commit);
+EXPORT_SYMBOL(nv_rs_modeset_has_unconfirmed_evo_client);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 
@@ -840,6 +973,7 @@ EXPORT_SYMBOL(nv_rs_modeset_vram_bar1_info);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
+EXPORT_SYMBOL(nv_rs_modeset_dup_user_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
@@ -848,6 +982,8 @@ EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_alloc_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_bind_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_detach_pushbuf);
+EXPORT_SYMBOL(nv_rs_modeset_evo_service_sv);
+EXPORT_SYMBOL(nv_rs_modeset_evo_rg_dpca);
 EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
 EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);

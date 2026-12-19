@@ -652,7 +652,7 @@ fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) 
     let retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
         iface.retire_engine_channels(|lifetime| engines.uvm_lifetime_retired(lifetime));
         iface.reclaim_sysmem(|backing, va, bytes, active_pde3, can_retry| {
-            let outcome = if engines.uvm_lifetime_retired(backing.lifetime) {
+            let outcome = if backing.lifetime == 0 || engines.uvm_lifetime_retired(backing.lifetime) {
                 UvmSysmemReclaim::Released
             } else if retry_unmap
                 && let Some(engine) = engines.uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
@@ -763,7 +763,11 @@ fn retry_gsp_root_recovery_batch() {
 fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: bool) {
     if worker {
         let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
-            engines.retry_abandoned_uvm_page_directories()
+            let mut pending = engines.retry_abandoned_uvm_page_directories();
+            pending |= !engines.drain_pending_v1_vas_frees(|gpu, lifetime, va_space, pdb| {
+                iface.detach_freed_sysmem_root(va_space, gpu, lifetime, pdb);
+            });
+            pending
         });
         schedule_retirement_retry(needs_retry);
     }
@@ -1510,10 +1514,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
+            if gpu_id != 0 && !crate::rmapi_node::uvm_hw_vas_supported(gpu_id) {
+                return NvStatus::NOT_SUPPORTED.0;
+            }
+        }
         match iface.address_space_create(device, va_base, va_size, enable_ats) {
             Ok((handle, info)) => {
                 if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
                     if gpu_id != 0 {
+                        #[cfg(not(nv_rs_edu_guest))]
+                        crate::rmapi_node::with_uvm_backing(|engines, _| {
+                            let _ = engines.drain_pending_v1_vas_frees(
+                                |gpu, lifetime, freed_vas, pdb| {
+                                    iface.detach_freed_sysmem_root(freed_vas, gpu, lifetime, pdb);
+                                },
+                            );
+                        });
                         if let Some((pde3, pde0, lifetime)) = crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
                             iface.set_vas_hw_pdb(handle, pde3, pde0, lifetime);
                         }
@@ -1626,15 +1643,52 @@ fn free_retired_access_bits_bufs(ab_bufs: &[MaybeUninit<(u32, u64, u32)>]) {
 }
 #[inline(never)]
 fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64) -> NvStatus {
+    use crate::rmapi_engine::UvmVasFreeOutcome;
+
+    let default_vas = iface.vas_hw_roots(va_space).map(|(gpu_id, default, _)| {
+        (gpu_id, iface.vas_hw_lifetime(va_space), default.phys)
+    });
     let st = match iface.vas_hw_recovery(va_space) {
         Some((gpu_id, old_pde3)) if gpu_id != 0 => unsafe {
             crate::rmapi_node::uvm_hw_retire_abandoned_pd_migrations(gpu_id, va_space, old_pde3)
         },
         _ => NvStatus::OK,
     };
-    schedule_retirement_retry(st != NvStatus::OK);
-    let destroy_st = iface.address_space_destroy(va_space);
-    if st != NvStatus::OK { st } else { destroy_st }
+    let vas_outcome = match default_vas {
+        Some((gpu_id, lifetime, default_pdb)) if gpu_id != 0 && default_pdb != 0 => unsafe {
+            crate::rmapi_node::uvm_hw_free_vas(gpu_id, lifetime, va_space, default_pdb)
+        },
+        _ => UvmVasFreeOutcome::NotApplicable,
+    };
+    match vas_outcome {
+        UvmVasFreeOutcome::Freed => {
+            if let Some((gpu_id, lifetime, default_pdb)) = default_vas
+                && gpu_id != 0
+                && default_pdb != 0
+            {
+                iface.detach_freed_sysmem_root(va_space, gpu_id, lifetime, default_pdb);
+            }
+            schedule_retirement_retry(st != NvStatus::OK);
+            let destroy_st = iface.address_space_destroy(va_space);
+            if st != NvStatus::OK { st } else { destroy_st }
+        }
+        UvmVasFreeOutcome::NotApplicable => {
+            schedule_retirement_retry(st != NvStatus::OK);
+            let destroy_st = iface.address_space_destroy(va_space);
+            if st != NvStatus::OK { st } else { destroy_st }
+        }
+        UvmVasFreeOutcome::Deferred => {
+            schedule_retirement_retry(true);
+            let destroy_st = iface.address_space_destroy(va_space);
+            if st != NvStatus::OK { st } else { destroy_st }
+        }
+        UvmVasFreeOutcome::EnqueueFailed => {
+            // Keep the retiring VAS slot in `iface` so ownership of `default_pdb` is never
+            // lost when `pending_v1_vas_frees` cannot grow; a later pass will retry.
+            schedule_retirement_retry(true);
+            if st != NvStatus::OK { st } else { status::NO_MEMORY }
+        }
+    }
 }
 
 fn finish_retiring_tsgs_and_address_spaces(iface: &mut UvmInterfaceRegistry) -> bool {
@@ -1642,6 +1696,9 @@ fn finish_retiring_tsgs_and_address_spaces(iface: &mut UvmInterfaceRegistry) -> 
     let mut finished = false;
     while let Some(va_space) = iface.next_address_space_ready_to_destroy() {
         let _ = finish_address_space_destroy(iface, va_space);
+        if iface.has_address_space(va_space) {
+            break;
+        }
         finished = true;
     }
     #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
@@ -1712,7 +1769,7 @@ unsafe fn set_duplicated_page_directory(
         );
         let st = if gsp {
             let (st, recovery) = GspRootRecovery::after_set(update, previous, || {
-                rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys)
+                rmapi_node::flush_gpu_tlb_for_root_checked(gpu_id, root)
             });
             if let Some(recovery) = recovery {
                 PageDirectoryBacking::defer_gsp_recovery(rm_space_id, root, recovery);
@@ -1722,7 +1779,7 @@ unsafe fn set_duplicated_page_directory(
         } else {
             let st = update.status();
             if st == NvStatus::OK && gpu_id != 0 {
-                if let Err(st) = rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys) {
+                if let Err(st) = rmapi_node::flush_gpu_tlb_for_root_checked(gpu_id, root) {
                     let _ = update_rm_directory(client, handle, previous);
                     return Err(st);
                 }
@@ -2681,14 +2738,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 #[cfg(not(nv_rs_edu_guest))]
                 let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
                     Ok(v) => Some(v),
-                    Err(st)
-                        if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>
-                    {
+                    Err(st) => {
                         let _ = iface.release_channel(h);
                         *retained_out = 0;
                         return st.0;
                     }
-                    Err(_) => None,
                 };
                 #[cfg(not(nv_rs_edu_guest))]
                 {

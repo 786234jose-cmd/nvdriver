@@ -220,7 +220,7 @@ impl PgraphExceptionSummary {
     ///   SM0/SM1 `HWW_GLOBAL_ESR` bits (`MULTIPLE_WARP_ERRORS | ERROR_IN_TRAP`);
     /// - `None` for benign/correctable exceptions (e.g. corrected SM/GPC/FECS ECC SBEs).
     pub const fn fatal_xid_code(self) -> Option<u32> {
-        if self.exception == u32::MAX {
+        if crate::gpu::bar0_poll::is_pri_fault_word(self.exception) {
             return None;
         }
         if self.sm_ecc_uncorrected != 0 {
@@ -238,7 +238,9 @@ impl PgraphExceptionSummary {
     /// Decodes the 4 KiB-aligned faulting channel instance-block address from
     /// `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`bit 31 = VALID`, `bits 27:0 = inst_ptr >> 12`).
     pub const fn faulting_inst_ptr(self) -> Option<u64> {
-        if self.current_ctx == u32::MAX || (self.current_ctx & 0x8000_0000) == 0 {
+        if crate::gpu::bar0_poll::is_pri_fault_word(self.current_ctx)
+            || (self.current_ctx & 0x8000_0000) == 0
+        {
             return None;
         }
         let ptr = self.current_ctx & 0x0fff_ffff;
@@ -308,8 +310,8 @@ pub fn clear_pgraph_exceptions_capturing(
 }
 
 /// Reads a required context/identity snapshot register. In `strict_capture` mode, an I/O
-/// error or PCIe bus-error all-ones word (`0xffff_ffff`) aborts with `CaptureFailed` before
-/// any destructive ESR clears run.
+/// error or PRI fault / bus-error word (`0xffff_ffff`, `0xbad0_xxxx`, `0xbadf_xxxx`) aborts
+/// with `CaptureFailed` before any destructive ESR clears run.
 fn read_required_snapshot_reg(
     io: &mut impl RegisterIo,
     reg: u32,
@@ -317,12 +319,16 @@ fn read_required_snapshot_reg(
 ) -> Result<u32, PgraphClearPhaseError> {
     if !strict_capture {
         let v = io.read32(reg).unwrap_or(0);
-        return Ok(if v == u32::MAX { 0 } else { v });
+        return Ok(if crate::gpu::bar0_poll::is_pri_fault_word(v) {
+            0
+        } else {
+            v
+        });
     }
     let v = io
         .read32(reg)
         .map_err(PgraphClearPhaseError::CaptureFailed)?;
-    if v == u32::MAX {
+    if crate::gpu::bar0_poll::is_pri_fault_word(v) {
         return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
     }
     Ok(v)
@@ -357,21 +363,22 @@ fn clear_pgraph_exceptions_impl(
         io.read32(PGRAPH_EXCEPTION)
             .map_err(PgraphClearPhaseError::CaptureFailed)?
     };
-    if strict_capture && ex == u32::MAX {
-        out.exception = u32::MAX;
+    let ex_fault = crate::gpu::bar0_poll::is_pri_fault_word(ex);
+    if strict_capture && ex_fault {
+        out.exception = ex;
         return if reject_all_ones_summary {
             Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
         } else {
             Ok(())
         };
     }
-    out.exception = if ex == u32::MAX { 0 } else { ex };
-    if ex != 0 && ex != u32::MAX {
+    out.exception = if ex_fault { 0 } else { ex };
+    if ex != 0 && !ex_fault {
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
-    let eff = if force_all { u32::MAX } else { ex };
+    let eff = if force_all { u32::MAX } else { out.exception };
 
-    if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
+    if !ex_fault && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
         if gpc_mask != 0 {
             let mut rem = gpc_mask & 0x3f;
@@ -2764,5 +2771,24 @@ mod tests {
         assert_eq!(out.pgraph_sm_global_esr, 0x1c05);
         // `base + 0x734 = 0x0004` is `MULTIPLE_WARP_ERRORS`, which now triggers Xid 13 RC.
         assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+    }
+
+    #[test]
+    fn fatal_xid_code_rejects_pri_fault_words() {
+        for word in [u32::MAX, 0xbadf_0001, 0xbad0_0100] {
+            let summary = PgraphExceptionSummary {
+                exception: word,
+                ..PgraphExceptionSummary::default()
+            };
+            assert_eq!(summary.fatal_xid_code(), None, "word={word:#x}");
+        }
+        let valid = PgraphExceptionSummary {
+            exception: 0x0000_0100,
+            ..PgraphExceptionSummary::default()
+        };
+        assert_eq!(
+            valid.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
     }
 }

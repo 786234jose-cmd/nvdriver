@@ -2208,28 +2208,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback_va_table(self);
             return status::INVALID_ARGUMENT;
         };
-        if map_len_aligned != 0
-            && self
-                .gpus
-                .facts_mut(gpu)
-                .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm())
-        {
-            let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
-            if virt_range.is_none() && va_aligned <= 0x1_1fff_ffff && va_end_incl >= 0x1_0000_0000 {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
-            let externally_owned = va_space_handle != 0
-                && self
-                    .classes
-                    .space(client, va_space_handle)
-                    .is_some_and(|s| s.externally_owned);
-            if !externally_owned
-                && va_aligned <= 0x0000_00ff_ffff_ffff
-                && va_end_incl >= 0x0000_00f0_0000_0000
-            {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
+        if map_len_aligned != 0 {
+            let (is_gsp_rm, is_maxwell) = self.gpus.facts_mut(gpu).map_or((false, false), |f| {
+                (
+                    f.is_gsp_rm() || f.uses_gsp_rm(),
+                    matches!(f.arch()[0], 0x110 | 0x120),
+                )
+            });
+            let reserve_kernel_ctx_va = is_gsp_rm || (is_maxwell && engine.present(gpu));
+            if is_gsp_rm || reserve_kernel_ctx_va {
+                let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
+                if is_gsp_rm
+                    && virt_range.is_none()
+                    && va_aligned <= 0x1_1fff_ffff
+                    && va_end_incl >= 0x1_0000_0000
+                {
+                    rollback_va_table(self);
+                    return status::INVALID_ARGUMENT;
+                }
+                let externally_owned = va_space_handle != 0
+                    && self
+                        .classes
+                        .space(client, va_space_handle)
+                        .is_some_and(|s| s.externally_owned);
+                if reserve_kernel_ctx_va
+                    && !externally_owned
+                    && va_aligned <= 0x0000_00ff_ffff_ffff
+                    && va_end_incl >= 0x0000_00f0_0000_0000
+                {
+                    rollback_va_table(self);
+                    return status::INVALID_ARGUMENT;
+                }
             }
         }
         let turing_plus = self
@@ -5513,16 +5522,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let wait_val = rd64(params, 8);
                 let new_val = rd64(params, 16);
                 let notify_handle = rd64(params, 24);
+                // Kernel-only pre-reservation sentinel (`index == u64::MAX`, `wait_val == 0`,
+                // `new_val == 0`): reserve a `semsurf_waiters` slab slot up front at deferred-wait
+                // submission time so later registration reuses it without slab allocation.
+                if caller.is_kernel() && index == u64::MAX && wait_val == 0 && new_val == 0 {
+                    return self.classes.reserve_semsurf_waiter(
+                        &rec,
+                        request.client,
+                        request.object,
+                        notify_handle,
+                    );
+                }
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
                 if new_val != 0 && new_val <= wait_val {
                     return status::INVALID_ARGUMENT;
                 }
+                let try_raise_only = caller.is_kernel() && notify_handle == u64::MAX;
                 let mut callback_fn = 0u64;
                 let mut callback_arg = 0u64;
                 let mut os_record = 0u64;
-                if notify_handle != 0 {
+                if notify_handle != 0 && !try_raise_only {
                     if caller.is_kernel() {
                         let Some((f, a)) = os.read_kernel_callback_ex(notify_handle) else {
                             return status::INVALID_ARGUMENT;
@@ -5553,19 +5574,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 if cur >= wait_val {
                     if new_val != 0 && new_val > cur {
-                        if let Err(st) = self.classes.write_semsurf_value(&rec, index, new_val, os)
-                        {
-                            return st;
+                        match self.classes.raise_semsurf_value(&rec, index, new_val, os) {
+                            Ok(_) => {}
+                            Err(status::NOT_SUPPORTED) if !try_raise_only => {
+                                if let Err(st) =
+                                    self.classes.write_semsurf_value(&rec, index, new_val, os)
+                                {
+                                    return st;
+                                }
+                            }
+                            Err(st) => return st,
                         }
                     }
                     // Match 580.178.04 `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x26c4ca..0x26c4d9`):
                     // only return NV_ERR_ALREADY_SIGNALLED (0x7b) when a notification was requested;
-                    // auto-value-update-only calls (`notify_handle == 0`) return NV_OK (0).
-                    return if notify_handle == 0 {
+                    // auto-value-update-only / try-raise-only calls return NV_OK (0).
+                    if caller.is_kernel() && notify_handle != 0 && !try_raise_only {
+                        self.classes.release_reserved_semsurf_waiter(
+                            request.client,
+                            rec.id,
+                            notify_handle,
+                        );
+                    }
+                    return if notify_handle == 0 || try_raise_only {
                         status::OK
                     } else {
                         NvStatus(0x7b) // NV_ERR_ALREADY_SIGNALLED
                     };
+                }
+                if try_raise_only {
+                    return status::INSUFFICIENT_RESOURCES;
                 }
                 let waiter = crate::rmapi::gpu::SemSurfWaiter {
                     semsurf_id: rec.id,
@@ -5581,6 +5619,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os_record,
                     order: 0,
                     threshold_pending: false,
+                    reserved: false,
                 };
                 self.classes.register_semsurf_waiter(&rec, waiter, os)
             }
@@ -5609,6 +5648,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let index = rd64(params, 0);
                 let wait_val = rd64(params, 8);
                 let notify_handle = rd64(params, 16);
+                // Kernel-only pre-reservation release sentinel (`index == u64::MAX`, `wait_val == 0`).
+                if caller.is_kernel() && index == u64::MAX && wait_val == 0 {
+                    self.classes.release_reserved_semsurf_waiter(
+                        request.client,
+                        rec.id,
+                        notify_handle,
+                    );
+                    return status::OK;
+                }
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
@@ -5824,6 +5872,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// video memory object so `0x3d05` (`EXPORT_OBJECT_TO_FD`) / `0x3d06` (`IMPORT_OBJECT_FROM_FD`)
     /// can share it with Wayland/GBM clients without double-freeing the external VRAM pool.
     #[allow(clippy::too_many_arguments)]
+    /// Returns `true` when `(client, handle)` is already owned by the generic RM memory table
+    /// as a video memory object on `gpu_id` backing `[offset, offset + bytes)`.
+    pub fn has_video_memory_handle(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        offset: u64,
+        bytes: u64,
+    ) -> bool {
+        self.classes.memory.find(client, handle).is_some_and(|m| {
+            m.gpu == gpu_id
+                && matches!(
+                    m.backing,
+                    Backing::Video {
+                        offset: cur_off,
+                        bytes: cur_bytes,
+                        ..
+                    } if cur_off == offset && cur_bytes >= bytes
+                )
+        })
+    }
+
     pub fn register_external_video_memory(
         &mut self,
         client: u32,

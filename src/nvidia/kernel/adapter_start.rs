@@ -1840,6 +1840,7 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
+const NOTE_LEGACY_ACR_UNLOAD_ROLLBACK: u32 = 0x4c47_00a3;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -1852,41 +1853,32 @@ struct LegacyAcrScratch {
 /// Loads and runs the REA-verified Maxwell/Pascal ACR HS Falcon binary from the packed
 /// `gm20x.fw` / `gp100.fw` / `gp10x.fw` container onto `falcon_base` (`0x10a000` PMU or
 /// `0x087000` SEC2), returning `MAILBOX0` after Falcon halt.
+///
+/// When `wpr` is `Some((wpr_start, wpr_size))`, patches `FLCN_ACR_DESC` at `os_data_off + 0x200`
+/// and enables physical FBIF DMA on PMU (`0x10ae00..0x10ae24`) before kicking ACR HS.
+struct PreparedLegacyAcrHs {
+    img_len: usize,
+    os_code_off: usize,
+    os_code_sz: usize,
+    os_data_off: usize,
+    os_data_sz: usize,
+    app_code_off: usize,
+    app_code_sz: usize,
+}
+
 #[inline(never)]
-fn run_legacy_acr_hs_falcon(
+fn prepare_legacy_acr_hs_image(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
-    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
-    falcon_base: u32,
-) -> Result<u32, i32> {
+    acr_bundle: u32,
+    sig_bundle: u32,
+    require_sig: bool,
+    scratch: &mut LegacyAcrScratch,
+) -> Result<PreparedLegacyAcrHs, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
-
-    unsafe extern "C" {
-        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
-    }
-
-    let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
-        return Ok(0);
-    };
 
     let img_rec = pack.tagged(acr_bundle, 0x23).ok_or(-2)?;
     let hdr_rec = pack.tagged(acr_bundle, 0x18).ok_or(-2)?;
-    let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<LegacyAcrScratch>()) };
-    if ptr.is_null() {
-        return Err(-12);
-    }
-    struct ScratchGuard(*mut core::ffi::c_void);
-    impl Drop for ScratchGuard {
-        fn drop(&mut self) {
-            unsafe extern "C" {
-                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
-            }
-            let _ = unsafe { nv_rs_clock_store_free(self.0) };
-        }
-    }
-    let _free = ScratchGuard(ptr);
-    let scratch = unsafe { &mut *ptr.cast::<LegacyAcrScratch>() };
-
     let limits = Limits {
         max_output: LEGACY_ACR_MAX_IMAGE,
         max_blocks: 1024,
@@ -1914,7 +1906,7 @@ fn run_legacy_acr_hs_falcon(
     )
     .map_err(|_| -22)?
     .bytes();
-    if hdr_len < 36 {
+    if img_len == 0 || hdr_len < 36 {
         return Err(-22);
     }
 
@@ -1928,36 +1920,256 @@ fn run_legacy_acr_hs_falcon(
     let app_code_off = rd32(&scratch.meta, 20) as usize;
     let app_code_sz = rd32(&scratch.meta, 24) as usize;
 
+    if (os_code_off & 3) != 0
+        || (os_code_sz & 3) != 0
+        || (app_code_off & 3) != 0
+        || (app_code_sz & 3) != 0
+        || (os_data_off & 3) != 0
+        || (os_data_sz & 3) != 0
+        || os_code_off.checked_add(os_code_sz).is_none_or(|e| e > img_len)
+        || app_code_off
+            .checked_add(app_code_sz)
+            .is_none_or(|e| e > img_len)
+        || os_data_off.checked_add(os_data_sz).is_none_or(|e| e > img_len)
+    {
+        return Err(-22);
+    }
+
     // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
-    if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
-        if loc_rec.stored.len() >= 4 {
-            let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
-            let is_debug = (scp_ctl & (1 << 20)) != 0;
-            let sig_rec = if is_debug {
-                pack.tagged(sig_bundle, 0x39)
-                    .or_else(|| pack.tagged(sig_bundle, 0x3d))
-            } else {
-                pack.tagged(sig_bundle, 0x3d)
-                    .or_else(|| pack.tagged(sig_bundle, 0x39))
-            };
-            if let Some(sig) = sig_rec {
-                if sig.stored.len() >= 16 && patch_loc + 16 <= img_len {
-                    for i in 0..16 {
-                        scratch.image[patch_loc + i] = sig.stored[i];
-                    }
-                }
+    // `NV_PPWR_PMU_SCP_CTL_STAT` is `0x10ac08` (`firmware_signature::read_debug_fuse`), NOT `base + 0x1008`.
+    // Propagate transport errors and reject PRI fault words before selecting prod vs debug mode.
+    let loc_rec = pack.tagged(sig_bundle, 0x3b);
+    let scp_ctl = guard.read(0x10_ac08)?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(scp_ctl) {
+        return Err(-5);
+    }
+    let is_debug = (scp_ctl >> 20) & 1 != 0;
+    let sig_rec = if is_debug {
+        pack.tagged(sig_bundle, 0x39)
+            .or_else(|| pack.tagged(sig_bundle, 0x3d))
+    } else {
+        pack.tagged(sig_bundle, 0x3d)
+            .or_else(|| pack.tagged(sig_bundle, 0x39))
+    };
+    match (loc_rec, sig_rec) {
+        (Some(loc_rec), Some(sig)) => {
+            if loc_rec.stored.len() < 4 || sig.stored.len() < 16 {
+                return Err(-22);
             }
+            let patch_loc = rd32(loc_rec.stored, 0) as usize;
+            let patch_end = patch_loc.checked_add(16).ok_or(-22)?;
+            if patch_end > img_len {
+                return Err(-22);
+            }
+            let in_section = |off: usize, sz: usize| -> bool {
+                off.checked_add(sz)
+                    .is_some_and(|end| patch_loc >= off && patch_end <= end)
+            };
+            if !in_section(os_code_off, os_code_sz)
+                && !in_section(app_code_off, app_code_sz)
+                && !in_section(os_data_off, os_data_sz)
+            {
+                return Err(-22);
+            }
+            for i in 0..16 {
+                scratch.image[patch_loc + i] = core::hint::black_box(sig.stored[i]);
+            }
+        }
+        _ if require_sig => return Err(-2),
+        _ => {}
+    }
+
+    Ok(PreparedLegacyAcrHs {
+        img_len,
+        os_code_off,
+        os_code_sz,
+        os_data_off,
+        os_data_sz,
+        app_code_off,
+        app_code_sz,
+    })
+}
+
+struct LegacyAcrScratchGuard(*mut LegacyAcrScratch);
+
+impl LegacyAcrScratchGuard {
+    fn as_mut(&mut self) -> Option<&mut LegacyAcrScratch> {
+        if self.0.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *self.0 })
+        }
+    }
+}
+
+impl Drop for LegacyAcrScratchGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.0.cast()) };
+        }
+    }
+}
+
+#[inline(never)]
+fn preflight_legacy_acr_hs_pack(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    acr_bundle: u32,
+    sig_bundle: u32,
+    scratch: &mut LegacyAcrScratch,
+) -> Result<(), i32> {
+    let _ = prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, true, scratch)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn preflight_gm200_acr_pack(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    scratch: &mut LegacyAcrScratch,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    let (u_bundle, u_sig) = ChipId::Gm200.acr_unload_bundles().ok_or(-22)?;
+    preflight_legacy_acr_hs_pack(guard, pack, u_bundle, u_sig, scratch)?;
+    let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
+    let load_prep =
+        prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, true, scratch)?;
+    let load_desc = load_prep.os_data_off.checked_add(0x200).ok_or(-22)?;
+    if load_desc.checked_add(0x78).ok_or(-22)? > load_prep.img_len
+        || 0x200 + 0x78 > load_prep.os_data_sz
+    {
+        return Err(-22);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_legacy_acr_hs_falcon(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    acr_bundle: u32,
+    sig_bundle: u32,
+    falcon_base: u32,
+    pmu_pri_reset: bool,
+    wpr: Option<(u64, u32, u64)>,
+    mut started_out: Option<&mut bool>,
+    reserved_scratch: Option<&mut LegacyAcrScratch>,
+) -> Result<u32, i32> {
+    let _owned_scratch: LegacyAcrScratchGuard;
+    let scratch = if let Some(s) = reserved_scratch {
+        _owned_scratch = LegacyAcrScratchGuard(core::ptr::null_mut());
+        s
+    } else {
+        unsafe extern "C" {
+            fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+        }
+        let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<LegacyAcrScratch>()) }
+            .cast::<LegacyAcrScratch>();
+        if ptr.is_null() {
+            return Err(-12);
+        }
+        _owned_scratch = LegacyAcrScratchGuard(ptr);
+        unsafe { &mut *ptr }
+    };
+
+    let PreparedLegacyAcrHs {
+        img_len,
+        os_code_off,
+        os_code_sz,
+        os_data_off,
+        os_data_sz,
+        app_code_off,
+        app_code_sz,
+    } = prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, false, scratch)?;
+    let rd32 = |buf: &[u8], off: usize| -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+
+    // Patch FLCN_ACR_DESC at `os_data_off + 0x200` when configuring WPR1 on Maxwell2/Pascal.
+    if let Some((wpr_start, wpr_size, wpr_shadow)) = wpr {
+        let desc = os_data_off.checked_add(0x200).ok_or(-22)?;
+        if desc.checked_add(0x78).ok_or(-22)? > img_len || 0x200 + 0x78 > os_data_sz {
+            return Err(-22);
+        }
+        let mut wr_u32 = |off: usize, val: u32| {
+            let bytes = val.to_le_bytes();
+            for i in 0..4 {
+                scratch.image[desc + off + i] = core::hint::black_box(bytes[i]);
+            }
+        };
+        let wpr_end = wpr_start.wrapping_add(u64::from(wpr_size));
+        wr_u32(0x10, 1); // wpr_region_id = 1
+        wr_u32(0x14, 0); // wpr_offset = 0
+        wr_u32(0x1c, 2); // regions.no_regions = 2
+        wr_u32(0x20, (wpr_start >> 8) as u32);
+        wr_u32(0x24, (wpr_end >> 8) as u32);
+        wr_u32(0x28, 1); // region_id = 1
+        wr_u32(0x2c, 0x0c); // read_mask (LSF)
+        wr_u32(0x30, 0x0c); // write_mask (LSF)
+        wr_u32(0x34, 0x02); // client_mask (region 1)
+        wr_u32(0x38, (wpr_shadow >> 8) as u32); // shadow_mem_start_address
+        wr_u32(0x58, 0);
+        wr_u32(0x60, 0);
+        wr_u32(0x64, 0);
+    }
+
+    // Reset PMU Falcon cleanly before loading HS image (`NV_PMC_ENABLE` bit 13 on Maxwell/GP100,
+    // plus `0x10a3c0` ONLY on GP102..GP108 when `pmu_pri_reset` is set) and enable physical FBIF.
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    if falcon_base == 0x10_a000 {
+        let pmc = guard.read(0x200)?;
+        if is_pri_fault_word(pmc) {
+            return Err(-5);
+        }
+        guard.write(0x200, pmc & !(1 << 13))?;
+        let _ = guard.read(0x200)?;
+        unsafe { nv_rs_os_busy_us(10) };
+        guard.write(0x200, pmc | (1 << 13))?;
+        let _ = guard.read(0x200)?;
+        unsafe { nv_rs_os_busy_us(10) };
+        if pmu_pri_reset {
+            let _ = guard.write(0x10_a3c0, 1);
+            let _ = guard.read(0x10_a3c0);
+            unsafe { nv_rs_os_busy_us(10) };
+            let _ = guard.write(0x10_a3c0, 0);
+            let _ = guard.read(0x10_a3c0);
+            unsafe { nv_rs_os_busy_us(10) };
         }
     }
 
-    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
+    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1), rejecting PRI faults.
+    let mut scrub_idle = false;
     for _ in 0..10_000 {
         let dma = guard.read(falcon_base + 0x10c)?;
+        if is_pri_fault_word(dma) {
+            return Err(-5);
+        }
         if (dma & 0x6) == 0 {
+            scrub_idle = true;
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
+    }
+    if !scrub_idle {
+        return Err(-110);
+    }
+
+    if falcon_base == 0x10_a000 {
+        // Clear pending IRQs and allow physical FB DMA without a bound context.
+        guard.write(0x10_a014, u32::MAX)?;
+        guard.write(0x10_a10c, 0)?;
+        let fbif_ctl = guard.read(0x10_ae24)?;
+        if is_pri_fault_word(fbif_ctl) {
+            return Err(-5);
+        }
+        guard.write(0x10_ae24, fbif_ctl | 0x80)?;
+        for i in 0..8u32 {
+            guard.write(0x10_ae00 + i * 4, 0x4)?; // PHYSICAL + LOCAL_FB
+        }
     }
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
@@ -1973,7 +2185,7 @@ fn run_legacy_acr_hs_falcon(
             )?;
             let mut off = 0usize;
             while off < len {
-                if (dst_off + off) % 256 == 0 {
+                if off == 0 || (dst_off + off) % 256 == 0 {
                     guard.write(falcon_base + 0x188, ((dst_off + off) >> 8) as u32)?;
                 }
                 let w = rd32(&scratch.image, src_off + off);
@@ -1999,17 +2211,1626 @@ fn run_legacy_acr_hs_falcon(
     }
 
     // Kick Falcon HS execution at BOOTVEC=0 and wait for CPUCTL.HALTED (bit 4).
-    guard.write(falcon_base + 0x040, 0)?;
+    guard.write(falcon_base + 0x040, 0xdead_beef)?;
     guard.write(falcon_base + 0x104, 0)?;
-    guard.write(falcon_base + 0x100, 0x2)?;
+    let cpuctl_pre = guard.read(falcon_base + 0x100)?;
+    if is_pri_fault_word(cpuctl_pre) {
+        return Err(-5);
+    }
+    if let Some(started) = started_out.as_deref_mut() {
+        *started = true;
+    }
+    if (cpuctl_pre & 0x40) != 0 {
+        guard.write(falcon_base + 0x130, 0x2)?;
+    } else {
+        guard.write(falcon_base + 0x100, 0x2)?;
+    }
+    let mut halted = false;
     for _ in 0..200_000 {
         let cpuctl = guard.read(falcon_base + 0x100)?;
+        if is_pri_fault_word(cpuctl) {
+            return Err(-5);
+        }
         if (cpuctl & 0x10) != 0 {
+            halted = true;
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    guard.read(falcon_base + 0x040)
+    if !halted {
+        return Err(-110);
+    }
+    let mb0 = guard.read(falcon_base + 0x040)?;
+    if is_pri_fault_word(mb0) {
+        return Err(-5);
+    }
+    Ok(mb0)
+}
+
+const GM200_NETLIST_DESC: u32 = 0x0114_82b8;
+const GM200_FECS_SIG_DESC: u32 = 0x0114_8ac8;
+const GM200_FECS_BL_IMG_DESC: u32 = 0x0114_92f0;
+const GM200_FECS_BL_META_DESC: u32 = 0x0114_93f8;
+const GM200_GPCCS_SIG_DESC: u32 = 0x0114_9c80;
+const GM200_GPCCS_BL_IMG_DESC: u32 = 0x0114_a478;
+const GM200_GPCCS_BL_META_DESC: u32 = 0x0114_a568;
+const GM200_PMU_SIG_DESC: u32 = 0x0114_b0d8;
+const GM200_PMU_LS_BUNDLE: u32 = 0x0114_3790;
+const GM200_PMU_OS_VERSION: u32 = 0x0249_8436;
+const GM200_WPR1_BYTES: u32 = 0x8_0000; // 512 KiB (PMU LS + FECS LS + GPCCS LS)
+
+fn gm200_pmu_args_offset(dmem_bytes: u32) -> Result<u32, i32> {
+    if !(0x30..=0x1_0000).contains(&dmem_bytes) {
+        return Err(-5);
+    }
+    Ok(dmem_bytes - 0x30)
+}
+
+struct Gm200GrScratch {
+    ws: nv_rs_core::gpu::firmware_unpack::Workspace,
+    netlist: [u8; 0x1_8000],
+    netlist_len: usize,
+    fecs_sig: [u8; 256],
+    fecs_sig_len: usize,
+    fecs_bl: [u8; 512],
+    fecs_bl_len: usize,
+    fecs_meta: [u8; 32],
+    fecs_meta_len: usize,
+    gpccs_sig: [u8; 256],
+    gpccs_sig_len: usize,
+    gpccs_bl: [u8; 512],
+    gpccs_bl_len: usize,
+    gpccs_meta: [u8; 32],
+    gpccs_meta_len: usize,
+    pmu_sig: [u8; 256],
+    pmu_sig_len: usize,
+    pmu_loader: [u8; 1024],
+    pmu_loader_len: usize,
+    wpr_blob: [u8; 0x4_8000],
+    gpc_tpc_counts: [u8; 32],
+    gpc_count: u8,
+    tpc_count: u8,
+    zcull_ctx_size: u64,
+    pm_ctx_size: u64,
+    preempt_ctx_size: u64,
+}
+
+struct Gm200GrScratchGuard(*mut Gm200GrScratch);
+impl Drop for Gm200GrScratchGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.0.cast()) };
+        }
+    }
+}
+
+#[inline(never)]
+fn gm200_pramin_select_checked(guard: &mut LockedGpuRegisters, win: u32) -> Result<(), i32> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    guard.write(0x1700, win)?;
+    let rb = guard.read(0x1700)?;
+    if is_pri_fault_word(rb) || rb != win {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_pramin_write_bytes(
+    guard: &mut LockedGpuRegisters,
+    vram_phys: u64,
+    data: &[u8],
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let saved = guard.read(0x1700)?;
+    if is_pri_fault_word(saved) {
+        return Err(-5);
+    }
+    let mut cur_win = u32::MAX;
+    let mut off = 0usize;
+    let mut res = Ok(());
+    while off < data.len() {
+        let addr = vram_phys + off as u64;
+        let win = (addr >> 16) as u32;
+        if win != cur_win {
+            if let Err(e) = gm200_pramin_select_checked(guard, win) {
+                res = Err(e);
+                break;
+            }
+            cur_win = win;
+        }
+        let b0 = data[off];
+        let b1 = if off + 1 < data.len() { data[off + 1] } else { 0 };
+        let b2 = if off + 2 < data.len() { data[off + 2] } else { 0 };
+        let b3 = if off + 3 < data.len() { data[off + 3] } else { 0 };
+        let w = u32::from_le_bytes([b0, b1, b2, b3]);
+        if let Err(e) = guard.write(0x70_0000 + ((addr & 0xffff) as u32), w) {
+            res = Err(e);
+            break;
+        }
+        off += 4;
+    }
+    let restore_res = gm200_pramin_select_checked(guard, saved);
+    res?;
+    restore_res?;
+    guard.write(0x7_0000, 1)?;
+    let mut flushed = false;
+    for _ in 0..10_000 {
+        let v = guard.read(0x7_0000)?;
+        if is_pri_fault_word(v) {
+            return Err(-5);
+        }
+        if (v & 1) == 0 {
+            flushed = true;
+            break;
+        }
+    }
+    if !flushed {
+        return Err(-110);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_pramin_zero_bytes(
+    guard: &mut LockedGpuRegisters,
+    vram_phys: u64,
+    len: usize,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let saved = guard.read(0x1700)?;
+    if is_pri_fault_word(saved) {
+        return Err(-5);
+    }
+    let mut cur_win = u32::MAX;
+    let mut off = 0usize;
+    let mut res = Ok(());
+    while off < len {
+        let addr = vram_phys + off as u64;
+        let win = (addr >> 16) as u32;
+        if win != cur_win {
+            if let Err(e) = gm200_pramin_select_checked(guard, win) {
+                res = Err(e);
+                break;
+            }
+            cur_win = win;
+        }
+        if let Err(e) = guard.write(0x70_0000 + ((addr & 0xffff) as u32), 0) {
+            res = Err(e);
+            break;
+        }
+        off += 4;
+    }
+    let restore_res = gm200_pramin_select_checked(guard, saved);
+    res?;
+    restore_res?;
+    guard.write(0x7_0000, 1)?;
+    let mut flushed = false;
+    for _ in 0..10_000 {
+        let v = guard.read(0x7_0000)?;
+        if is_pri_fault_word(v) {
+            return Err(-5);
+        }
+        if (v & 1) == 0 {
+            flushed = true;
+            break;
+        }
+    }
+    if !flushed {
+        return Err(-110);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_pramin_read_bytes(
+    guard: &mut LockedGpuRegisters,
+    vram_phys: u64,
+    out: &mut [u8],
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let saved = guard.read(0x1700)?;
+    if is_pri_fault_word(saved) {
+        return Err(-5);
+    }
+    let mut cur_win = u32::MAX;
+    let mut off = 0usize;
+    let mut res = Ok(());
+    while off < out.len() {
+        let addr = vram_phys + off as u64;
+        let win = (addr >> 16) as u32;
+        if win != cur_win {
+            if let Err(e) = gm200_pramin_select_checked(guard, win) {
+                res = Err(e);
+                break;
+            }
+            cur_win = win;
+        }
+        let w = match guard.read(0x70_0000 + ((addr & 0xffff) as u32)) {
+            Ok(v) => v.to_le_bytes(),
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        };
+        for i in 0..4 {
+            if off + i < out.len() {
+                out[off + i] = core::hint::black_box(w[i]);
+            }
+        }
+        off += 4;
+    }
+    let restore_res = gm200_pramin_select_checked(guard, saved);
+    res?;
+    restore_res?;
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_pmu_write_dmem(
+    guard: &mut LockedGpuRegisters,
+    offset: u32,
+    bytes: &[u8],
+) -> Result<(), i32> {
+    // On Maxwell2 (GM200), `0x10a268` (DMEM_BOUNDARY) does not exist and reads 0;
+    // setting bit 28 (`PROTECTED`) from Level-0 CPU rejects the write.
+    let raw_bnd = guard.read(0x10_a268).unwrap_or(0);
+    let boundary = if raw_bnd != 0 && (raw_bnd >> 20) != 0xbad {
+        raw_bnd << 8
+    } else {
+        u32::MAX
+    };
+    let protected = offset.wrapping_add(bytes.len() as u32) > boundary;
+    let mode = if protected { 1u32 << 28 } else { 0 };
+    guard.write(0x10_a1c0, (offset & 0xffff) | (1 << 24) | mode)?;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let b0 = bytes[off];
+        let b1 = if off + 1 < bytes.len() { bytes[off + 1] } else { 0 };
+        let b2 = if off + 2 < bytes.len() { bytes[off + 2] } else { 0 };
+        let b3 = if off + 3 < bytes.len() { bytes[off + 3] } else { 0 };
+        guard.write(0x10_a1c4, u32::from_le_bytes([b0, b1, b2, b3]))?;
+        if protected {
+            let _ = guard.read(0x10_a1c0)?;
+        }
+        off += 4;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_pmu_read_dmem(
+    guard: &mut LockedGpuRegisters,
+    offset: u32,
+    out: &mut [u8],
+) -> Result<(), i32> {
+    let raw_bnd = guard.read(0x10_a268).unwrap_or(0);
+    let boundary = if raw_bnd != 0 && (raw_bnd >> 20) != 0xbad {
+        raw_bnd << 8
+    } else {
+        u32::MAX
+    };
+    let protected = offset >= boundary;
+    let mode = if protected { 1u32 << 28 } else { 0 };
+    guard.write(0x10_a1c0, (offset & 0xffff) | (1 << 25) | mode)?;
+    let mut off = 0usize;
+    while off < out.len() {
+        let w = guard.read(0x10_a1c4)?.to_le_bytes();
+        for i in 0..4 {
+            if off + i < out.len() {
+                out[off + i] = core::hint::black_box(w[i]);
+            }
+        }
+        if protected {
+            let _ = guard.read(0x10_a1c0)?;
+        }
+        off += 4;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_pmu_dmem_rpc(
+    guard: &mut LockedGpuRegisters,
+    cmdq_off: u32,
+    cmdq_end: u32,
+    msgq_off: u32,
+    msgq_end: u32,
+    dmem_ptr: u32,
+    seq: u8,
+    req: &[u8; 24],
+) -> Result<u32, i32> {
+    use nv_rs_core::gpu::pmu_fbq;
+    const CMDQ0_HEAD: u32 = 0x10_a4a0;
+
+    let mut req_buf = [0u8; 24];
+    for i in 0..24 {
+        req_buf[i] = core::hint::black_box(req[i]);
+    }
+    req_buf[4] = pmu_fbq::STATUS_PRESET;
+    gm200_pmu_write_dmem(guard, dmem_ptr, &req_buf)?;
+
+    // `_nv052441rm` 12-byte DMEM RPC queue frame:
+    // [unit_id, size=0x0c, ctrl_flags=0x01, seq, cmd_type=0, flags=req[0], 0, 0, dmem_ptr(le32)]
+    let ptr_le = dmem_ptr.to_le_bytes();
+    let frame: [u8; 12] = [
+        req_buf[1], 0x0c, 0x01, seq, 0x00, req_buf[0], 0x00, 0x00, ptr_le[0], ptr_le[1], ptr_le[2],
+        ptr_le[3],
+    ];
+    let mut head = guard.read(CMDQ0_HEAD)?;
+    if head < cmdq_off || head >= cmdq_end || (head & 3) != 0 {
+        return Err(-5);
+    }
+    if head + 12 + 4 > cmdq_end {
+        let rewind: [u8; 4] = [0, 4, 0, 0];
+        gm200_pmu_write_dmem(guard, head, &rewind)?;
+        head = cmdq_off;
+    }
+    gm200_pmu_write_dmem(guard, head, &frame)?;
+    guard.write(CMDQ0_HEAD, head + 12)?;
+
+    for _ in 0..200_000 {
+        let mhead = guard.read(pmu_fbq::MSGQ_HEAD)?;
+        let mut mtail = guard.read(pmu_fbq::MSGQ_TAIL)?;
+        if mhead != mtail {
+            if mhead < msgq_off
+                || mhead >= msgq_end
+                || mtail < msgq_off
+                || mtail >= msgq_end
+                || (mhead & 3) != 0
+                || (mtail & 3) != 0
+                || mtail.checked_add(4).is_none_or(|e| e > msgq_end)
+            {
+                return Err(-5);
+            }
+            let mut mhdr = [0u8; 4];
+            gm200_pmu_read_dmem(guard, mtail, &mut mhdr)?;
+            if mhdr[0] == 0 {
+                if mtail == msgq_off || mhead == msgq_off {
+                    return Err(-5);
+                }
+                mtail = msgq_off;
+                if mtail.checked_add(4).is_none_or(|e| e > msgq_end) {
+                    return Err(-5);
+                }
+                gm200_pmu_read_dmem(guard, mtail, &mut mhdr)?;
+            }
+            let raw_len = u32::from(mhdr[1]);
+            if !(4..=64).contains(&raw_len) {
+                return Err(-5);
+            }
+            let adv = (raw_len + 3) & !3;
+            let frame_end = mtail.checked_add(adv).ok_or(-5)?;
+            if frame_end > msgq_end || (mhead > mtail && frame_end > mhead) {
+                return Err(-5);
+            }
+            let mlen = raw_len as usize;
+            let mut msg = [0u8; 64];
+            gm200_pmu_read_dmem(guard, mtail, &mut msg[..mlen])?;
+            let next_tail = if frame_end < msgq_end {
+                frame_end
+            } else {
+                msgq_off
+            };
+            guard.write(pmu_fbq::MSGQ_TAIL, next_tail)?;
+            let _ = guard.write(0x10_a004, 0x40);
+            let is_rpc_reply = mlen >= 22 && msg[5] == 0x0f && msg[6] == 0x04 && msg[20] == seq;
+            let is_unit_rpc_reply =
+                mlen >= 8 && msg[0] == req_buf[1] && msg[3] == seq && msg[4] == 0x00;
+            if is_rpc_reply || is_unit_rpc_reply {
+                let mut reply = [0u8; 24];
+                gm200_pmu_read_dmem(guard, dmem_ptr, &mut reply)?;
+                let st_word = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(st_word) {
+                    return Err(-5);
+                }
+                // `RM_PMU_RPC_HEADER`: byte 4 carries `STATUS_PRESET` (`0x1b`) / execution
+                // marker while byte 5 carries `flcnStatus` (`0` = `FLCN_OK`), matching
+                // `pmu_fbq.rs:765` and `gm200_pmu_fbq_rpc`.
+                return Ok(u32::from(reply[5]));
+            }
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    Err(-110)
+}
+
+#[inline(never)]
+fn gm200_pmu_fbq_rpc(
+    guard: &mut LockedGpuRegisters,
+    surface_phys: u64,
+    heap_off: u16,
+    seq: u8,
+    req: &[u8; 24],
+) -> Result<u8, i32> {
+    use nv_rs_core::gpu::pmu_fbq;
+    let mut req_buf = [0u8; 24];
+    for i in 0..24 {
+        req_buf[i] = core::hint::black_box(req[i]);
+    }
+    req_buf[4] = pmu_fbq::STATUS_PRESET;
+    let idx = guard.read(pmu_fbq::LPQ_HEAD)?;
+    if idx >= pmu_fbq::ELEMENTS {
+        return Err(-5);
+    }
+    let (hdr, _) = pmu_fbq::command_header(idx, heap_off, seq, &req_buf).ok_or(-22)?;
+    let elem_phys = surface_phys + u64::from(pmu_fbq::LPQ_OFFSET + idx * pmu_fbq::COMMAND_ELEMENT);
+    gm200_pramin_zero_bytes(guard, elem_phys, 0x80)?;
+    gm200_pramin_write_bytes(guard, elem_phys, &hdr)?;
+    gm200_pramin_write_bytes(guard, elem_phys + u64::from(pmu_fbq::REQUEST_OFFSET), &req_buf)?;
+    guard.write(pmu_fbq::LPQ_HEAD, (idx + 1) % pmu_fbq::ELEMENTS)?;
+    for _ in 0..200_000 {
+        let head = guard.read(pmu_fbq::MSGQ_HEAD)?;
+        let tail = guard.read(pmu_fbq::MSGQ_TAIL)?;
+        if head >= pmu_fbq::ELEMENTS || tail >= pmu_fbq::ELEMENTS {
+            return Err(-5);
+        }
+        if head != tail {
+            let mut msg = [0u8; 64];
+            let msg_phys =
+                surface_phys + u64::from(pmu_fbq::MSGQ_OFFSET + tail * pmu_fbq::MESSAGE_ELEMENT);
+            gm200_pramin_read_bytes(guard, msg_phys, &mut msg)?;
+            let parsed = pmu_fbq::MessageElement::parse(&msg);
+            let taken = usize::from(parsed.bytes).max(4);
+            if u32::from(parsed.length) + 4 >= pmu_fbq::MESSAGE_ELEMENT
+                || parsed.unit == 0
+                || parsed.unit >= pmu_fbq::UNIT_LIMIT
+                || parsed.bytes > pmu_fbq::MESSAGE_BYTES_LIMIT
+                || (parsed.length == 0 && taken > 4)
+                || usize::from(parsed.length) + 4 > taken
+            {
+                return Err(-5);
+            }
+            guard.write(pmu_fbq::MSGQ_TAIL, (tail + 1) % pmu_fbq::ELEMENTS)?;
+            // `MessageElement::parse` reads class at +4..+8 and sequence at +0x14;
+            // require the declared frame span to cover those fields before accepting a reply.
+            let reply_fields_in_frame =
+                taken >= 0x16 && usize::from(parsed.length) + 4 >= 0x16;
+            if reply_fields_in_frame && parsed.is_reply && parsed.sequence == seq {
+                let mut reply = [0u8; 24];
+                gm200_pramin_read_bytes(
+                    guard,
+                    elem_phys + u64::from(pmu_fbq::REQUEST_OFFSET),
+                    &mut reply,
+                )?;
+                let st_word = u32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(st_word) {
+                    return Err(-5);
+                }
+                return Ok(reply[5]);
+            }
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    Err(-110)
+}
+
+#[inline(never)]
+fn gm200_boot_pmu_ls_and_bootstrap_gr(
+    guard: &mut LockedGpuRegisters,
+    wpr_start: u64,
+    pmu_bl_imem_off: u32,
+    expected_args_off: u32,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::{
+        evo_v0205::{
+            mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem, v1_pte_vidmem,
+        },
+        pmu_fbq, pmu_ls_start,
+    };
+
+    const PMU_SURFACE_VA: u64 = 0x0400_0000;
+    // `_nv052176rm` (Maxwell/GP100/GP102): super-surface size = 0x7_9500 (backed by 512 KiB).
+    const PMU_SURFACE_BYTES: u32 = 0x7_9500;
+
+    // Layout inside the 1 MiB scratch window `[wpr_start - 2 MiB .. wpr_start - 1 MiB)`:
+    // - `pmu_inst`    (4 KiB):   wpr_start - 0x20_0000
+    // - `pmu_pdb`     (4 KiB):   wpr_start - 0x1f_f000
+    // - `pmu_pt`      (8 KiB):   wpr_start - 0x1f_8000 (big-page PT for VA [0..128 MiB))
+    // - `pmu_surface` (512 KiB): wpr_start - 0x18_0000 (512 KiB aligned, mapped at VA 0x0400_0000)
+    let pmu_inst = wpr_start.saturating_sub(0x20_0000);
+    let pmu_pdb = pmu_inst + 0x1000;
+    let pmu_pt = pmu_inst + 0x8000;
+    let pmu_surface = wpr_start.saturating_sub(0x18_0000);
+
+    gm200_pramin_zero_bytes(guard, pmu_inst, 0x1000)?;
+    gm200_pramin_zero_bytes(guard, pmu_pdb, 0x1000)?;
+    gm200_pramin_zero_bytes(guard, pmu_pt, 0x2000)?;
+    gm200_pramin_zero_bytes(guard, pmu_surface, 0x8_0000)?;
+    let surf_le = pmu_surface.to_le_bytes();
+    gm200_pramin_write_bytes(guard, pmu_surface + pmu_ls_start::SURFACE_ADDRESS_OFFSET, &surf_le)?;
+
+    // Build Maxwell MMU v1 page table (128 KiB big pages) mapping VA 0x0400_0000..0x0408_0000 -> pmu_surface.
+    let mut pte_bytes = [0u8; 32];
+    for p in 0..4usize {
+        let pte = v1_pte_vidmem(pmu_surface + (p as u64) * 0x2_0000, true);
+        pte_bytes[p * 8..p * 8 + 4].copy_from_slice(&pte[0].to_le_bytes());
+        pte_bytes[p * 8 + 4..p * 8 + 8].copy_from_slice(&pte[1].to_le_bytes());
+    }
+    // Big-page index 0x0400_0000 / 0x2_0000 = 512 -> offset 512 * 8 = 0x1000 inside pmu_pt.
+    gm200_pramin_write_bytes(guard, pmu_pt + 0x1000, &pte_bytes)?;
+    let pde0 = v1_pde_big_vidmem(pmu_pt);
+    let mut pde_bytes = [0u8; 8];
+    pde_bytes[0..4].copy_from_slice(&pde0[0].to_le_bytes());
+    pde_bytes[4..8].copy_from_slice(&pde0[1].to_le_bytes());
+    gm200_pramin_write_bytes(guard, pmu_pdb, &pde_bytes)?;
+    let inst_words = v1_inst_block_words(pmu_pdb, 0x0800_0000);
+    let mut inst_bytes = [0u8; 16];
+    for i in 0..4 {
+        inst_bytes[i * 4..i * 4 + 4].copy_from_slice(&inst_words[i].to_le_bytes());
+    }
+    gm200_pramin_write_bytes(guard, pmu_inst + 0x200, &inst_bytes)?;
+
+    // Flush MMU TLB for PMU PDB before binding; require valid BAR0 words with trigger clear
+    // and `PRI_FIFO_EMPTY`.
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    guard.write(0x10_0cb8, mmu_invalidate_pdb_vidmem(pmu_pdb))?;
+    guard.write(0x10_0cbc, 0x8000_0001)?;
+    let mut inv_done = false;
+    for _ in 0..10_000 {
+        let trig = guard.read(0x10_0cbc)?;
+        let ctrl = guard.read(0x10_0c80)?;
+        if is_pri_fault_word(trig) || is_pri_fault_word(ctrl) {
+            return Err(-5);
+        }
+        if (trig & 0x8000_0000) == 0 && (ctrl & 0x8000) != 0 {
+            inv_done = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    if !inv_done {
+        return Err(-110);
+    }
+
+    // Bind PMU instance block (`0x10a480`) and configure FBIF apertures (`[4, 0, 4, 5, 6]`).
+    let itfen = guard.read(pmu_ls_start::ITFEN)?;
+    if is_pri_fault_word(itfen) {
+        return Err(-5);
+    }
+    guard.write(pmu_ls_start::ITFEN, itfen | 1)?;
+    let dbg1 = guard.read(pmu_ls_start::DEBUG1)?;
+    if is_pri_fault_word(dbg1) {
+        return Err(-5);
+    }
+    guard.write(pmu_ls_start::DEBUG1, dbg1 | 0x1_0000)?;
+    guard.write(pmu_ls_start::INSTANCE, pmu_ls_start::instance_word(pmu_inst))?;
+    let mut bound = false;
+    for _ in 0..50_000 {
+        let bind_done = guard.read(pmu_ls_start::BIND_DONE)?;
+        if is_pri_fault_word(bind_done) {
+            return Err(-5);
+        }
+        if (bind_done & 1) != 0 {
+            bound = true;
+            break;
+        }
+        let st = guard.read(pmu_ls_start::BIND_STATE)?;
+        if is_pri_fault_word(st) {
+            return Err(-5);
+        }
+        match (st >> 12) & 7 {
+            2 => {
+                guard.write(pmu_ls_start::CTXACK, 1)?;
+            }
+            5 => {
+                guard.write(pmu_ls_start::CTXACK, 2)?;
+            }
+            _ => {}
+        }
+        if (st & 2) != 0 {
+            bound = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    if !bound {
+        return Err(-110);
+    }
+    guard.write(pmu_ls_start::IRQSCLR, pmu_ls_start::IRQ_CONTEXT_SWITCH)?;
+    let fbif_ctl = guard.read(0x10_ae24)?;
+    if is_pri_fault_word(fbif_ctl) {
+        return Err(-5);
+    }
+    guard.write(0x10_ae24, fbif_ctl | 0x80)?;
+    for (idx, val) in [4u32, 0, 4, 5, 6].into_iter().enumerate() {
+        guard.write(pmu_ls_start::TRANSFER_INDEX + (idx as u32) * 4, val)?;
+    }
+
+    // Write 48-byte PMU LS arguments at top of DMEM (`dmem_bytes - 0x30`) and start PMU LS.
+    // `_nv051947rm`: flag bit 2 (`0x4`) MUST match `OBJFUSE+150` (`(0x21c04 & 1) == 0`,
+    // i.e. display hardware present); GM200 PMU LS halts if they disagree.
+    let pmu_hwcfg = guard.read(pmu_ls_start::HWCFG)?;
+    if is_pri_fault_word(pmu_hwcfg) {
+        return Err(-5);
+    }
+    let dmem_bytes = pmu_ls_start::dmem_bytes(pmu_hwcfg);
+    let args_off = gm200_pmu_args_offset(dmem_bytes)?;
+    if args_off != expected_args_off {
+        return Err(-5);
+    }
+    let disp_fuse = guard.read(0x2_1c04)?;
+    if is_pri_fault_word(disp_fuse) {
+        return Err(-5);
+    }
+    let disp_present = (disp_fuse & 1) == 0;
+    let args = pmu_ls_start::Arguments {
+        cpu_frequency_hz: 200_000_000,
+        surface_address: PMU_SURFACE_VA,
+        surface_params: (pmu_ls_start::DMA_INDEX_VIRTUAL << 29) | PMU_SURFACE_BYTES,
+        flags: if disp_present { 4 } else { 0 },
+        word_cb0: 0,
+    }
+    .to_bytes();
+    gm200_pmu_write_dmem(guard, args_off, &args)?;
+    guard.write(pmu_fbq::MSGQ_HEAD, 0)?;
+    guard.write(pmu_fbq::MSGQ_TAIL, 0)?;
+    guard.write(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL)?;
+    guard.write(pmu_ls_start::IRQDEST, pmu_ls_start::IRQDEST_VALUE)?;
+    guard.write(pmu_ls_start::IRQMSET, pmu_ls_start::IRQMSET_VALUE)?;
+    guard.write(pmu_ls_start::BOOTVEC, pmu_bl_imem_off)?;
+    let ctl = guard.read(pmu_ls_start::CPUCTL)?;
+    if is_pri_fault_word(ctl) {
+        return Err(-5);
+    }
+    guard.write(pmu_ls_start::CPUCTL, ctl | 2)?;
+    // `NV_PPWR_FALCON_CPUCTL_ALIAS` (`0x10a130`) is write-only (`-W-4R`) on Maxwell Falcon v5;
+    // reading it can return a PRI fault word (`0xbadf*`). Write `STARTCPU` (`2`) directly.
+    guard.write(pmu_ls_start::CPUCTL_ALIAS, 2)?;
+    guard.write(pmu_ls_start::OS, GM200_PMU_OS_VERSION)?;
+
+    // Wait for PMU INIT message on MSGQ (`0x10a4c8 != 0x10a4cc`).
+    // Ignore the transient mid-init window where DMEM mode has programmed one pointer
+    // (>= 0x100) while the other is still 0.
+    let mut got_init = false;
+    let mut head = 0u32;
+    let mut tail = 0u32;
+    for _ in 0..200_000 {
+        head = guard.read(pmu_fbq::MSGQ_HEAD)?;
+        tail = guard.read(pmu_fbq::MSGQ_TAIL)?;
+        let fbq_ready = head < pmu_fbq::ELEMENTS && tail < pmu_fbq::ELEMENTS && head != tail;
+        let dmem_ready = head >= 0x100 && tail >= 0x100 && head != tail;
+        if fbq_ready || dmem_ready {
+            got_init = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    if !got_init {
+        return Err(-110);
+    }
+
+    if head < pmu_fbq::ELEMENTS && tail < pmu_fbq::ELEMENTS {
+        // FBQ transport (R580 PMU super-surface): parse InitMessage and send ACR region + FECS + GPCCS.
+        let mut init_bytes = [0u8; pmu_fbq::INIT_MESSAGE_BYTES];
+        gm200_pramin_read_bytes(
+            guard,
+            pmu_surface + u64::from(pmu_fbq::MSGQ_OFFSET + tail * pmu_fbq::MESSAGE_ELEMENT),
+            &mut init_bytes,
+        )?;
+        let init = pmu_fbq::InitMessage::parse(&init_bytes).ok_or(-5)?;
+        guard.write(pmu_fbq::MSGQ_TAIL, (tail + 1) % pmu_fbq::ELEMENTS)?;
+        if init.status != 0 {
+            return Err(-5);
+        }
+        use nv_rs_core::gpu::pmu_command_memory::{Allocation, CommandMemory};
+        // `CommandMemory` tracks up to 128 x 32-byte blocks (4096 bytes); GM200 R580 PMU
+        // advertises a larger DMEM heap, so bound the window we hand to `CommandMemory::new`
+        // by both physical PMU DMEM (`dmem_bytes`) and the 4 KiB allocator cap while only
+        // allocating a single 44-byte RPC buffer.
+        let mem_off = u32::from(init.memory_offset);
+        if mem_off >= dmem_bytes {
+            return Err(-5);
+        }
+        let heap_window = u32::from(init.memory_bytes)
+            .min(dmem_bytes - mem_off)
+            .min(4096);
+        let mut cmd_mem = CommandMemory::new(mem_off, heap_window).map_err(|_| -5)?;
+        let heap_bytes = ((24usize + 0x17) & !3) as u16;
+        let heap_off = match cmd_mem.allocate(heap_bytes) {
+            Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| -5)?,
+            _ => return Err(-5),
+        };
+        if u32::from(heap_off)
+            .checked_add(u32::from(heap_bytes))
+            .is_none_or(|end| end > dmem_bytes)
+        {
+            return Err(-5);
+        }
+        if gm200_pmu_fbq_rpc(
+            guard,
+            pmu_surface,
+            heap_off,
+            1,
+            &pmu_fbq::region_request(1, 0),
+        )? != 0
+        {
+            return Err(-5);
+        }
+        if gm200_pmu_fbq_rpc(
+            guard,
+            pmu_surface,
+            heap_off,
+            2,
+            &pmu_fbq::bootstrap_request(pmu_fbq::FALCON_FECS, true),
+        )? != 0
+        {
+            return Err(-5);
+        }
+        if gm200_pmu_fbq_rpc(
+            guard,
+            pmu_surface,
+            heap_off,
+            3,
+            &pmu_fbq::bootstrap_request(pmu_fbq::FALCON_GPCCS, true),
+        )? != 0
+        {
+            return Err(-5);
+        }
+        return Ok(());
+    }
+
+    // DMEM queue transport (GM200 `0x114f668`): validate DMEM cursor, `pmu_init::decode`
+    // framing, status, and DMEM queue/pool bounds BEFORE reading payload or advancing MSGQ_TAIL.
+    let dmem_limit = dmem_bytes.min(0x1_0000);
+    if tail < 0x100
+        || (tail & 3) != 0
+        || head < 0x100
+        || (head & 3) != 0
+        || head > dmem_limit
+        || tail.checked_add(4).is_none_or(|e| e > dmem_limit)
+    {
+        return Err(-5);
+    }
+    let mut hdr = [0u8; 64];
+    gm200_pmu_read_dmem(guard, tail, &mut hdr[..4])?;
+    let init_len = u32::from(hdr[1]);
+    if hdr[0] != pmu_fbq::UNIT_INIT || !(0x27..=64).contains(&init_len) {
+        return Err(-5);
+    }
+    let adv = (init_len + 3) & !3;
+    let init_end = tail.checked_add(adv).ok_or(-5)?;
+    if init_end > dmem_limit || (head > tail && init_end > head) {
+        return Err(-5);
+    }
+    gm200_pmu_read_dmem(guard, tail, &mut hdr[..init_len as usize])?;
+    if hdr[6] != 0 || hdr[0x26] != 0 {
+        return Err(-5);
+    }
+    // `pmu_init::decode` layout (payload starts at `hdr[4..]`):
+    // +0x10 (hdr[0x14]): q0_size, +0x12 (hdr[0x16]): q1_size, +0x14 (hdr[0x18]): msgq_size,
+    // +0x18 (hdr[0x1c]): q_base,  +0x1c (hdr[0x20]): dmem_pool_off, +0x1e (hdr[0x22]): pool_bytes.
+    let q0_size = u32::from(u16::from_le_bytes([hdr[0x14], hdr[0x15]]));
+    let q1_size = u32::from(u16::from_le_bytes([hdr[0x16], hdr[0x17]]));
+    let msgq_size = u32::from(u16::from_le_bytes([hdr[0x18], hdr[0x19]]));
+    let q_base = u32::from(u16::from_le_bytes([hdr[0x1c], hdr[0x1d]]));
+    let pool_off = u32::from(u16::from_le_bytes([hdr[0x20], hdr[0x21]]));
+    let pool_bytes = u32::from(u16::from_le_bytes([hdr[0x22], hdr[0x23]]));
+    if q0_size < 32
+        || msgq_size < 32
+        || (q_base & 3) != 0
+        || (q0_size & 3) != 0
+        || (q1_size & 3) != 0
+        || (msgq_size & 3) != 0
+        || pool_bytes < 24
+        || (pool_off & 3) != 0
+    {
+        return Err(-5);
+    }
+    let cmdq_off = q_base;
+    let cmdq_end = cmdq_off.checked_add(q0_size).ok_or(-5)?;
+    let msgq_off = cmdq_end.checked_add(q1_size).ok_or(-5)?;
+    let msgq_end = msgq_off.checked_add(msgq_size).ok_or(-5)?;
+    if msgq_end > dmem_limit || tail < msgq_off || init_end > msgq_end || head < msgq_off || head >= msgq_end {
+        return Err(-5);
+    }
+    let pool_end = pool_off.checked_add(pool_bytes).ok_or(-5)?;
+    if pool_end > dmem_limit || (pool_off < msgq_end && pool_end > cmdq_off) {
+        return Err(-5);
+    }
+    let next_tail = if init_end < msgq_end {
+        init_end
+    } else {
+        msgq_off
+    };
+    guard.write(pmu_fbq::MSGQ_TAIL, next_tail)?;
+    let _ = guard.write(0x10_a004, 0x40);
+
+    if gm200_pmu_dmem_rpc(
+        guard,
+        cmdq_off,
+        cmdq_end,
+        msgq_off,
+        msgq_end,
+        pool_off,
+        1,
+        &pmu_fbq::region_request(1, 0),
+    )? != 0
+    {
+        return Err(-5);
+    }
+    if gm200_pmu_dmem_rpc(
+        guard,
+        cmdq_off,
+        cmdq_end,
+        msgq_off,
+        msgq_end,
+        pool_off,
+        2,
+        &pmu_fbq::bootstrap_request(pmu_fbq::FALCON_FECS, true),
+    )? != 0
+    {
+        return Err(-5);
+    }
+    if gm200_pmu_dmem_rpc(
+        guard,
+        cmdq_off,
+        cmdq_end,
+        msgq_off,
+        msgq_end,
+        pool_off,
+        3,
+        &pmu_fbq::bootstrap_request(pmu_fbq::FALCON_GPCCS, true),
+    )? != 0
+    {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_unpack_direct(
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    desc: u32,
+    ws: &mut nv_rs_core::gpu::firmware_unpack::Workspace,
+    out: &mut [u8],
+) -> Result<usize, i32> {
+    use nv_rs_core::gpu::firmware_unpack::{self, Limits};
+    let rec = pack.descriptor(desc).ok_or(-2)?;
+    let decoded = firmware_unpack::unpack(
+        rec.header,
+        rec.stored,
+        out,
+        ws,
+        Limits {
+            max_output: out.len(),
+            max_blocks: 2048,
+            max_symbols: 2_000_000,
+        },
+    )
+    .map_err(|_| -22)?;
+    Ok(decoded.bytes())
+}
+
+#[inline(never)]
+fn gm200_unpack_tagged(
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    bundle: u32,
+    tag: u32,
+    ws: &mut nv_rs_core::gpu::firmware_unpack::Workspace,
+    out: &mut [u8],
+) -> Result<usize, i32> {
+    use nv_rs_core::gpu::firmware_unpack::{self, Limits};
+    let rec = pack.tagged(bundle, tag).ok_or(-2)?;
+    let decoded = firmware_unpack::unpack(
+        rec.header,
+        rec.stored,
+        out,
+        ws,
+        Limits {
+            max_output: out.len(),
+            max_blocks: 4096,
+            max_symbols: 8_000_000,
+        },
+    )
+    .map_err(|_| -22)?;
+    Ok(decoded.bytes())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcrUnloadOutcome {
+    Unlocked,
+    RemainsLockedDesktop,
+}
+
+/// Runs GM200 ACR HS unload on PMU (`0x10a000`), verifying mailbox status and WPR1 unlock.
+/// On desktop GM200 silicon (`BAR0[0x12e0]` bit 1 == 0), `0x1140bb8` halts cleanly with
+/// `mb0 == 0x1f` (precondition refused) without unlocking WPR1 (`RemainsLockedDesktop`);
+/// subsequent HS Level-3 `ACR_LOAD` (`0x11432b8`) re-authenticates WPR1 cleanly with `mb0 == 0`.
+/// Reads GM200 WPR1 `ADDR_LO`/`ADDR_HI` via `0x100cd4` selectors `2`/`3`, rejecting
+/// PRI-fault words (`0xffff_ffff`, `0xbad*`) and selector mismatches before classifying
+/// whether WPR1 is locked (`lo <= hi && lo != 0`).
+#[inline(never)]
+fn gm200_read_wpr1_locked(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    guard.write(0x10_0cd4, 2)?;
+    let lo_raw = guard.read(0x10_0cd4)?;
+    guard.write(0x10_0cd4, 3)?;
+    let hi_raw = guard.read(0x10_0cd4)?;
+    if is_pri_fault_word(lo_raw)
+        || is_pri_fault_word(hi_raw)
+        || (lo_raw & 0xf) != 2
+        || (hi_raw & 0xf) != 3
+    {
+        return Err(-5);
+    }
+    let wpr_lo = lo_raw >> 4;
+    let wpr_hi = hi_raw >> 4;
+    Ok(wpr_lo <= wpr_hi && wpr_lo != 0)
+}
+
+#[inline(never)]
+fn gm200_acr_unload_verified(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    reserved_scratch: Option<&mut LegacyAcrScratch>,
+) -> Result<AcrUnloadOutcome, i32> {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    let (u_bundle, u_sig) = ChipId::Gm200.acr_unload_bundles().ok_or(-22)?;
+    let mb0 = run_legacy_acr_hs_falcon(
+        guard,
+        pack,
+        u_bundle,
+        u_sig,
+        0x10_a000,
+        false,
+        None,
+        None,
+        reserved_scratch,
+    )?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_00a2, mb0) };
+    if mb0 == 0x1f {
+        return Ok(AcrUnloadOutcome::RemainsLockedDesktop);
+    }
+    if mb0 != 0 {
+        return Err(-5);
+    }
+    if gm200_read_wpr1_locked(guard)? {
+        return Err(-5);
+    }
+    Ok(AcrUnloadOutcome::Unlocked)
+}
+
+/// Top-of-VRAM bytes reserved for GM200 EVO instmem + WPR1 + WPR1 shadow + PMU LS surfaces
+/// (`phys_top - 8 MiB .. phys_top`).
+const GM200_FIRMWARE_VRAM_RESERVE: u64 = 0x0080_0000;
+
+/// Composes GM200 WPR1 (`PMU` + `FECS` + `GPCCS` LS images), writes it to VRAM via PRAMIN,
+/// replays `sw_nonctx`, runs PMU ACR HS to lock WPR1 and bootstrap PMU LS, starts PMU LS and
+/// issues `UNIT_ACR` region + FECS/GPCCS bootstrap commands, starts FECS & GPCCS in LS mode,
+/// queries `FECS_METHOD_DISCOVER_IMAGE_SIZE`, and populates `scratch` for golden init.
+/// Sets `*wpr1_locked = true` as soon as ACR HS locks WPR1 so callers always unlock WPR1 on error.
+#[inline(never)]
+fn gm200_boot_acr_and_fecs(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    phys_vram_bytes: u64,
+    scratch: &mut Gm200GrScratch,
+    acr_scratch: &mut LegacyAcrScratch,
+    wpr1_locked: &mut bool,
+    acr_falcon_halted: &mut bool,
+) -> Result<u64, i32> {
+    use nv_rs_core::gpu::{
+        gr_images::{Architecture, Images},
+        gr_netlist::{Limits as NetLimits, Netlist},
+        legacy_hal::{chip::ChipId, pre_gsp_boot},
+        lsf_entry::{self, BootstrapOwner, Entry, Loader, Policy},
+        lsf_image::{Assets, Kind, Plan, Signature},
+        pmu_ls_start,
+    };
+
+    // 1. Unpack GM200 netlist + PMU/FECS/GPCCS bootloaders & LSF signatures from gm20x.fw.
+    scratch.netlist_len =
+        gm200_unpack_direct(pack, GM200_NETLIST_DESC, &mut scratch.ws, &mut scratch.netlist)?;
+    scratch.fecs_sig_len =
+        gm200_unpack_direct(pack, GM200_FECS_SIG_DESC, &mut scratch.ws, &mut scratch.fecs_sig)?;
+    scratch.fecs_bl_len =
+        gm200_unpack_direct(pack, GM200_FECS_BL_IMG_DESC, &mut scratch.ws, &mut scratch.fecs_bl)?;
+    scratch.fecs_meta_len = gm200_unpack_direct(
+        pack,
+        GM200_FECS_BL_META_DESC,
+        &mut scratch.ws,
+        &mut scratch.fecs_meta,
+    )?;
+    scratch.gpccs_sig_len = gm200_unpack_direct(
+        pack,
+        GM200_GPCCS_SIG_DESC,
+        &mut scratch.ws,
+        &mut scratch.gpccs_sig,
+    )?;
+    scratch.gpccs_bl_len = gm200_unpack_direct(
+        pack,
+        GM200_GPCCS_BL_IMG_DESC,
+        &mut scratch.ws,
+        &mut scratch.gpccs_bl,
+    )?;
+    scratch.gpccs_meta_len = gm200_unpack_direct(
+        pack,
+        GM200_GPCCS_BL_META_DESC,
+        &mut scratch.ws,
+        &mut scratch.gpccs_meta,
+    )?;
+    scratch.pmu_sig_len =
+        gm200_unpack_direct(pack, GM200_PMU_SIG_DESC, &mut scratch.ws, &mut scratch.pmu_sig)?;
+    scratch.pmu_loader_len = gm200_unpack_tagged(
+        pack,
+        GM200_PMU_LS_BUNDLE,
+        0x12,
+        &mut scratch.ws,
+        &mut scratch.pmu_loader,
+    )?;
+    let pmu_img_rec = pack.tagged(GM200_PMU_LS_BUNDLE, 0x23).ok_or(-2)?;
+    let pmu_img_bytes = pmu_img_rec.header.decoded_size;
+    let pmu_loader = Loader::parse(&scratch.pmu_loader[..scratch.pmu_loader_len]).map_err(|_| -22)?;
+    let pmu_sig = Signature::parse(&scratch.pmu_sig[..scratch.pmu_sig_len]).map_err(|_| -22)?;
+    if pmu_sig.falcon_id() != 0 {
+        return Err(-22);
+    }
+    let pmu_bl_imem_off = pmu_loader.bootloader_imem_offset;
+
+    let netlist = Netlist::parse(
+        &scratch.netlist[..scratch.netlist_len],
+        NetLimits {
+            max_bytes: scratch.netlist_len,
+            max_regions: 64,
+        },
+    )
+    .map_err(|_| -22)?;
+    // Validate required golden-context replay regions (4: 8B sw_bundle_init, 5: 12B sw_ctx_load,
+    // 7: 8B sw_method_init) and optional region 6 (8B sw_nonctx) BEFORE any MMU/PMC write or WPR1 lock.
+    let r4 = netlist.get(4).ok_or(-22)?;
+    let r5 = netlist.get(5).ok_or(-22)?;
+    let r7 = netlist.get(7).ok_or(-22)?;
+    if r4.bytes.is_empty()
+        || r5.bytes.is_empty()
+        || r7.bytes.is_empty()
+        || (r4.bytes.len() & 7) != 0
+        || (r5.bytes.len() % 12) != 0
+        || (r7.bytes.len() & 7) != 0
+    {
+        return Err(-22);
+    }
+    if let Some(nonctx) = netlist.get(6) {
+        if (nonctx.bytes.len() & 7) != 0 {
+            return Err(-22);
+        }
+    }
+    let images = Images::from_selected(&netlist, 3, Architecture::Falcon).map_err(|_| -22)?;
+
+    let fecs_plan = Plan::selected_gv100(
+        &images,
+        Kind::Fecs,
+        Assets {
+            bootloader: &scratch.fecs_bl[..scratch.fecs_bl_len],
+            metadata: &scratch.fecs_meta[..scratch.fecs_meta_len],
+            signature: &scratch.fecs_sig[..scratch.fecs_sig_len],
+        },
+        1,
+        false,
+    )
+    .map_err(|_| -22)?;
+    let gpccs_plan = Plan::selected_gv100(
+        &images,
+        Kind::Gpccs,
+        Assets {
+            bootloader: &scratch.gpccs_bl[..scratch.gpccs_bl_len],
+            metadata: &scratch.gpccs_meta[..scratch.gpccs_meta_len],
+            signature: &scratch.gpccs_sig[..scratch.gpccs_sig_len],
+        },
+        1,
+        false,
+    )
+    .map_err(|_| -22)?;
+
+    let policy = Policy {
+        bootstrap_owner: BootstrapOwner::None, // 0 = PMU
+        falcon_3a2: false,
+        owner_513: false,
+    };
+    // Validate PMU LS Loader ranges stay within both `app_size` and the decoded PMU image,
+    // and ensure derived LSB header sizes (`Entry::write_headers`) cannot overflow or underflow.
+    {
+        let img = u64::from(pmu_img_bytes);
+        let app_size = u64::from(pmu_loader.app_size);
+        let aligned = ((pmu_loader.app_start | pmu_loader.code_offset | pmu_loader.data_offset)
+            & 255)
+            == 0;
+        let bl_aligned = pmu_loader
+            .bootloader_size
+            .checked_add(255)
+            .map(|v| u64::from(v & !255));
+        let data_off_aligned = pmu_loader
+            .data_offset
+            .checked_add(255)
+            .map(|v| u64::from(v & !255));
+        let app_size_aligned = pmu_loader
+            .app_size
+            .checked_add(255)
+            .map(|v| u64::from(v & !255));
+        let img_aligned = img.checked_add(255).map(|v| v & !255);
+        let lsb_ok = match (bl_aligned, data_off_aligned, app_size_aligned, img_aligned) {
+            (Some(bl), Some(code_span), Some(app_aligned), Some(img_al)) => {
+                u64::from(pmu_loader.bootloader_size) <= img
+                    && bl <= img_al
+                    && app_aligned
+                        .checked_sub(code_span)
+                        .and_then(|lsb_data| bl.checked_add(code_span)?.checked_add(lsb_data))
+                        .is_some_and(|total| total <= img_al)
+            }
+            _ => false,
+        };
+        let app_ok = u64::from(pmu_loader.app_start)
+            .checked_add(app_size)
+            .is_some_and(|end| end <= img);
+        let code_in_app = u64::from(pmu_loader.code_offset)
+            .checked_add(u64::from(pmu_loader.code_size))
+            .is_some_and(|end| end <= app_size);
+        let data_in_app = u64::from(pmu_loader.data_offset)
+            .checked_add(u64::from(pmu_loader.data_size))
+            .is_some_and(|end| end <= app_size);
+        let code_ok = u64::from(pmu_loader.app_start)
+            .checked_add(u64::from(pmu_loader.code_offset))
+            .and_then(|start| start.checked_add(u64::from(pmu_loader.code_size)))
+            .is_some_and(|end| end <= img);
+        let data_ok = u64::from(pmu_loader.app_start)
+            .checked_add(u64::from(pmu_loader.data_offset))
+            .and_then(|start| start.checked_add(u64::from(pmu_loader.data_size)))
+            .is_some_and(|end| end <= img);
+        if !aligned || !lsb_ok || !app_ok || !code_in_app || !data_in_app || !code_ok || !data_ok {
+            return Err(-22);
+        }
+    }
+    let mut pmu_entry = Entry::from_loader(pmu_sig, pmu_loader, pmu_img_bytes, policy);
+    let mut fecs_entry = Entry::from_plan(&fecs_plan, policy);
+    let mut gpccs_entry = Entry::from_plan(&gpccs_plan, policy);
+    let cursor = lsf_entry::initial_cursor(3, 0).map_err(|_| -22)?;
+    let pmu_pl = pmu_entry.place(cursor).map_err(|_| -22)?;
+    let fecs_pl = fecs_entry.place(pmu_pl.next_offset).map_err(|_| -22)?;
+    let gpccs_pl = gpccs_entry.place(fecs_pl.next_offset).map_err(|_| -22)?;
+    let total_blob = (gpccs_pl.next_offset.checked_add(0xfff).ok_or(-22)? & !0xfff) as usize;
+    if total_blob > scratch.wpr_blob.len() || total_blob > GM200_WPR1_BYTES as usize {
+        return Err(-12);
+    }
+
+    for b in scratch.wpr_blob[..total_blob].iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+
+    let phys_top = phys_vram_bytes & !0x000f_ffff;
+    if phys_top < 0x0400_0000 {
+        return Err(-12);
+    }
+    let wpr_start = phys_top - 0x0040_0000;
+    let pmu_hwcfg = guard.read(pmu_ls_start::HWCFG)?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pmu_hwcfg) {
+        return Err(-5);
+    }
+    let pmu_args_off = gm200_pmu_args_offset(pmu_ls_start::dmem_bytes(pmu_hwcfg))?;
+    // Write WPR headers (PMU slot 0, FECS slot 1, GPCCS slot 2, terminator slot 3) and LSB headers
+    // directly in `scratch.wpr_blob` (avoiding stack zero-init `memset`).
+    {
+        let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pmu_pl.lsb_offset as usize);
+        pmu_entry
+            .write_headers(&mut hdr_area[0..24], &mut rest[0..240], true)
+            .map_err(|_| -22)?;
+        let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(fecs_pl.lsb_offset as usize);
+        fecs_entry
+            .write_headers(&mut hdr_area[24..48], &mut rest[0..240], true)
+            .map_err(|_| -22)?;
+        let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(gpccs_pl.lsb_offset as usize);
+        gpccs_entry
+            .write_headers(&mut hdr_area[48..72], &mut rest[0..240], true)
+            .map_err(|_| -22)?;
+        // Terminator at slot 3 (+72): falcon_id = 0xffff_ffff.
+        for i in 0..4 {
+            scratch.wpr_blob[72 + i] = core::hint::black_box(0xff);
+        }
+    }
+    // Unpack PMU LS image directly into WPR blob and write its 84-byte boot descriptor.
+    let pmu_decoded = gm200_unpack_tagged(
+        pack,
+        GM200_PMU_LS_BUNDLE,
+        0x23,
+        &mut scratch.ws,
+        &mut scratch.wpr_blob
+            [pmu_pl.image_offset as usize..pmu_pl.image_offset as usize + pmu_img_bytes as usize],
+    )?;
+    if pmu_decoded != pmu_img_bytes as usize {
+        return Err(-22);
+    }
+    pmu_entry
+        .write_boot_descriptor(
+            wpr_start,
+            0,
+            Some(pmu_args_off),
+            &mut scratch.wpr_blob
+                [pmu_pl.bootloader_data_offset as usize..pmu_pl.bootloader_data_offset as usize + 84],
+        )
+        .map_err(|_| -22)?;
+    // Assemble FECS & GPCCS images and write 84-byte boot descriptors.
+    fecs_plan
+        .assemble(
+            &mut scratch.wpr_blob[fecs_pl.image_offset as usize
+                ..fecs_pl.image_offset as usize + fecs_entry.image_bytes() as usize],
+        )
+        .map_err(|_| -22)?;
+    fecs_entry
+        .write_boot_descriptor(
+            wpr_start,
+            0,
+            None,
+            &mut scratch.wpr_blob[fecs_pl.bootloader_data_offset as usize
+                ..fecs_pl.bootloader_data_offset as usize + 84],
+        )
+        .map_err(|_| -22)?;
+    gpccs_plan
+        .assemble(
+            &mut scratch.wpr_blob[gpccs_pl.image_offset as usize
+                ..gpccs_pl.image_offset as usize + gpccs_entry.image_bytes() as usize],
+        )
+        .map_err(|_| -22)?;
+    gpccs_entry
+        .write_boot_descriptor(
+            wpr_start,
+            0,
+            None,
+            &mut scratch.wpr_blob[gpccs_pl.bootloader_data_offset as usize
+                ..gpccs_pl.bootloader_data_offset as usize + 84],
+        )
+        .map_err(|_| -22)?;
+
+    // Establish before any MMU/PMC write, engine reset, or WPR1 shadow upload that the loaded
+    // pack carries valid, unpackable GM200 ACR unload and load images (including the load
+    // image's 0x278-byte FLCN_ACR_DESC window at `os_data_off + 0x200`).
+    preflight_gm200_acr_pack(guard, pack, acr_scratch)?;
+
+    // 2. Enable per-VAS big-page-size bit (`0x100c80[11]`), ensure PFIFO/PGRAPH/PMU/CE enabled
+    //    (keeping PDISP bit 30 untouched!), and reset PGRAPH cleanly.
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let mmu_ctrl = guard.read(0x10_0c80)?;
+    if is_pri_fault_word(mmu_ctrl) {
+        return Err(-5);
+    }
+    if (mmu_ctrl & 0x800) == 0 {
+        guard.write(0x10_0c80, mmu_ctrl | 0x800)?;
+        let _ = guard.read(0x10_0c80)?;
+    }
+    let pmc = guard.read(0x200)?;
+    if is_pri_fault_word(pmc) {
+        return Err(-5);
+    }
+    let want_pmc = pmc | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 13) | (1 << 21);
+    if want_pmc != pmc {
+        guard.write(0x200, want_pmc)?;
+        let _ = guard.read(0x200)?;
+        unsafe { nv_rs_os_busy_us(20) };
+    }
+
+    // If WPR1 is already locked from a prior unclean session, unlock and verify it first via ACR unload.
+    // Mark `*wpr1_locked = true` on either a locked region or unreadable WPR1 bounds so a stale-lock
+    // recovery error or unreadable state never falls through to generic runtime activation.
+    let stale_wpr1_locked = match gm200_read_wpr1_locked(guard) {
+        Ok(locked) => locked,
+        Err(err) => {
+            *wpr1_locked = true;
+            return Err(err);
+        }
+    };
+    if stale_wpr1_locked {
+        *wpr1_locked = true;
+        *acr_falcon_halted = false;
+        let outcome = gm200_acr_unload_verified(pci, guard, pack, Some(acr_scratch))?;
+        *acr_falcon_halted = true;
+        match outcome {
+            AcrUnloadOutcome::Unlocked => {
+                *wpr1_locked = false;
+            }
+            AcrUnloadOutcome::RemainsLockedDesktop => {}
+        }
+    }
+
+    // Pulse PFIFO + PGRAPH + CE0..2 reset (`NV_PMC_ENABLE` bits 6, 7, 8, 12, 21 — leaving
+    // PMU bit 13 and PDISP bit 30 untouched) + clear pending GR/PFIFO interrupts so any
+    // wedged PFIFO/PBDMA/FECS state from a prior session is cleanly reset.
+    let reset_mask = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 21);
+    guard.write(0x200, want_pmc & !reset_mask)?;
+    let _ = guard.read(0x200)?;
+    unsafe { nv_rs_os_busy_us(100) };
+    guard.write(0x200, want_pmc)?;
+    let _ = guard.read(0x200)?;
+    unsafe { nv_rs_os_busy_us(100) };
+    guard.write(0x7_0000, 1)?;
+    let mut flushed = false;
+    for _ in 0..10_000 {
+        let fl = guard.read(0x7_0000)?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fl) {
+            return Err(-5);
+        }
+        if (fl & 1) == 0 {
+            flushed = true;
+            break;
+        }
+    }
+    if !flushed {
+        return Err(-110);
+    }
+    let _ = guard.write(0x40_0100, 0xffff_ffff);
+    let _ = guard.write(0x2100, 0xffff_ffff);
+
+    // 3. Write composed WPR1 image into shadow VRAM (`wpr_shadow = wpr_start - 1 MiB`) so ACR HS
+    //    locks WPR1, copies shadow -> primary WPR1, verifies LSF signatures, and bootstraps PMU LS.
+    let wpr_shadow = wpr_start.saturating_sub(0x10_0000);
+    gm200_pramin_write_bytes(guard, wpr_shadow, &scratch.wpr_blob[..total_blob])?;
+
+    // 4. Release FECS/GPCCS ctxsw reset (`0x409614`) BEFORE replaying `sw_nonctx` and syncing
+    //    GPC MMU / FB / LTC config so PRI writes into SYS/GPC/BE units are not dropped while
+    //    `SYS/GPC/BE_CONTEXT_RESET` is still asserted after `NV_PMC_ENABLE` reset.
+    guard.write(0x40_9614, 0x70)?;
+    let _ = guard.read(0x40_9614)?;
+    unsafe { nv_rs_os_busy_us(10) };
+    guard.write(0x40_9614, 0x770)?;
+    let _ = guard.read(0x40_9614)?;
+    unsafe { nv_rs_os_busy_us(10) };
+    let read_checked = |g: &mut LockedGpuRegisters, reg: u32| -> Result<u32, i32> {
+        let v = g.read(reg)?;
+        if is_pri_fault_word(v) {
+            return Err(-5);
+        }
+        Ok(v)
+    };
+    let mmu_now = read_checked(guard, 0x10_0c80)?;
+    guard.write(0x41_8880, 0xf300_187f & mmu_now)?;
+    guard.write(0x41_8890, 0)?;
+    guard.write(0x41_8894, 0)?;
+    if let Some(nonctx) = netlist.get(6) {
+        let mut off = 0usize;
+        while off + 8 <= nonctx.bytes.len() {
+            let reg = u32::from_le_bytes([
+                nonctx.bytes[off],
+                nonctx.bytes[off + 1],
+                nonctx.bytes[off + 2],
+                nonctx.bytes[off + 3],
+            ]);
+            let val = u32::from_le_bytes([
+                nonctx.bytes[off + 4],
+                nonctx.bytes[off + 5],
+                nonctx.bytes[off + 6],
+                nonctx.bytes[off + 7],
+            ]);
+            guard.write(reg, val)?;
+            off += 8;
+        }
+    }
+    let fb_cfg0 = read_checked(guard, 0x10_0800)?;
+    guard.write(0x41_88ac, fb_cfg0)?;
+    // `_nv033559rm` (`OBJGR+0xe88` in `grStateLoad`): program 64 KiB big-page size (`bits 18:17 = 1`)
+    // in `NV_PGRAPH_PRI_GPCS_MMU_CTRL` (`0x4188b0`) to match Maxwell v1 PDB `BIG_PAGE_SIZE_64KB`.
+    let gpc_mmu_bs = read_checked(guard, 0x41_88b0)?;
+    guard.write(0x41_88b0, (gpc_mmu_bs & 0xfff9_ffff) | 0x0002_0000)?;
+    let fb_cfg1 = read_checked(guard, 0x10_0804)?;
+    guard.write(0x41_833c, fb_cfg1)?;
+    let raw_ltc = read_checked(guard, 0x12_006c)?;
+    let ltc_cnt = (raw_ltc & 0xf).min(8);
+    if ltc_cnt != 0 {
+        let w0 = read_checked(guard, 0x40_8850)?;
+        guard.write(0x40_8850, (w0 & !0xf) | ltc_cnt)?;
+        let w1 = read_checked(guard, 0x40_8958)?;
+        guard.write(0x40_8958, (w1 & !0xf) | ltc_cnt)?;
+    }
+    guard.write(0x40_0500, 0x0001_0001)?;
+    guard.write(0x40_0100, 0xffff_ffff)?;
+    guard.write(0x40_013c, 0x0039_01f3)?;
+
+    // 5. Run GM200 ACR HS on PMU (`0x10a000`): authenticates WPR1, locks WPR1, bootstraps PMU LS.
+    //    Pass `wpr1_locked` as `started_out` and clear `*acr_falcon_halted` until the runner
+    //    confirms Falcon halt so a halt timeout never skips unload based on an unlocked snapshot.
+    let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
+    *acr_falcon_halted = false;
+    let mb0 = run_legacy_acr_hs_falcon(
+        guard,
+        pack,
+        acr_bundle,
+        sig_bundle,
+        0x10_a000,
+        false,
+        Some((wpr_start, GM200_WPR1_BYTES, wpr_shadow)),
+        Some(wpr1_locked),
+        Some(acr_scratch),
+    )?;
+    *acr_falcon_halted = true;
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+    if mb0 != 0 {
+        return Err(-5);
+    }
+    *wpr1_locked = true;
+
+    // 5b. Start PMU LS (bootstrapped into LS mode by ACR_LOAD) and send UNIT_ACR
+    //     region + FECS/GPCCS bootstrap requests so PMU loads FECS & GPCCS in LS mode.
+    gm200_boot_pmu_ls_and_bootstrap_gr(guard, wpr_start, pmu_bl_imem_off, pmu_args_off)?;
+
+    // 6. Start LS-bootstrapped FECS & GPCCS (`falcon_ls_start::fecs_start` / `gpccs_start` +
+    //    `gr_fecs_start`: clear mailbox 0 via 0x409840, program 0x409a20 = 0x80000002,
+    //    enable IRQs, start CPU via CPUCTL_ALIAS +0x130, wait for mailbox 0 == 1).
+    let ctxsw_ctl = read_checked(guard, 0x40_9044)?;
+    guard.write(0x40_9044, ctxsw_ctl & !(1 << 31))?;
+    guard.write(0x40_9840, u32::MAX)?;
+    guard.write(0x40_9800, 0)?;
+    guard.write(0x40_9804, 1)?;
+    guard.write(0x40_9818, 0)?;
+    guard.write(0x40_910c, 0)?;
+    guard.write(0x40_9a20, 0x8000_0002)?;
+    guard.write(0x40_9010, 0xffd2)?;
+    guard.write(0x40_901c, 0xfff2)?;
+    guard.write(0x41_a10c, 0)?;
+    guard.write(0x41_a010, 0xffd2)?;
+    guard.write(0x41_a01c, 0xfff2)?;
+    guard.write(0x40_9130, 0x2)?;
+    guard.write(0x41_a130, 0x2)?;
+    // Enable FECS (`CTXEN | MTHDEN`) and GPCCS (`CTXEN`) falcon interfaces after start.
+    let fecs_itf = read_checked(guard, 0x40_9048)?;
+    guard.write(0x40_9048, fecs_itf | 3)?;
+    let gpccs_itf = read_checked(guard, 0x41_a048)?;
+    guard.write(0x41_a048, gpccs_itf | 1)?;
+    let mut fecs_ready = false;
+    for _ in 0..50_000 {
+        let m = guard.read(0x40_9800)?;
+        if is_pri_fault_word(m) {
+            return Err(-5);
+        }
+        if m == 1 || m == 0x55 {
+            fecs_ready = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    if !fecs_ready {
+        return Err(-110);
+    }
+    if fecs_ready {
+        // `_nv033527rm` + `_nv032220rm` + `_nv032224rm`: FECS watchdog timeout (`0x409500 = data`,
+        // `0x409504 = method 0x21`, no wait), Maxwell host interrupt enable (`0x409c24 = 0xe0000`),
+        // and PGRAPH FE/MEMFMT/MME/SKED/DS/PD/SCC HWW ESR enables.
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x40_9500, 0x3fff_ffff)?;
+        guard.write(0x40_9504, 0x21)?;
+        guard.write(0x40_9c24, 0x000e_0000)?;
+        guard.write(0x40_4000, 0xc000_0000)?;
+        guard.write(0x40_4600, 0xc000_0000)?;
+        guard.write(0x40_4490, 0xc000_0000)?;
+        guard.write(0x40_7020, 0x4000_0000)?;
+        guard.write(0x40_8030, 0xc000_0000)?;
+        guard.write(0x40_6018, 0xc000_0000)?;
+        guard.write(0x40_5840, 0xc000_0000)?;
+        guard.write(0x40_5844, 0x00ff_ffff)?;
+        // `_nv032233rm` (+0xf58), `_nv032236rm` (+0xf60), `_nv032215rm` (+0xf50),
+        // and `_nv033426rm` (+0x10b0, GM200-only `0x400054 = 0x2c350f63`).
+        guard.write(0x40_5848, 0xc000_0000)?;
+        let w = read_checked(guard, 0x40_584c)?;
+        guard.write(0x40_584c, w | 3)?;
+        guard.write(0x40_0054, 0x2c35_0f63)?;
+        // `_nv033298rm`: PGRAPH exception clear/enables + `_nv027658rm` (`0x2a04`) +
+        // `_nv027667rm` (`0x4012c + p*0x2000 = 0x000f_4240`, 1_000_000).
+        for reg in [
+            0x40_0108, 0x40_0138, 0x40_0118, 0x40_0130, 0x40_011c, 0x40_0134,
+        ] {
+            guard.write(reg, 0xffff_ffff)?;
+        }
+        let bar1_lo = read_checked(guard, 0x8_8014)?;
+        let bar1_hi = read_checked(guard, 0x8_8018)?;
+        guard.write(0x12d0, (bar1_lo >> 26) | ((bar1_hi & 0xff) << 6))?;
+        guard.write(0x2a0c, 0x803f_ffff)?;
+        let w = read_checked(guard, 0x2a04)?;
+        guard.write(0x2a04, w | 0x3fff_ffff)?;
+        for p in 0u32..3 {
+            guard.write(0x4_012c + p * 0x2000, 0x000f_4240)?;
+        }
+    }
+
+    // 7. Probe GM200 GPC/TPC/PPC floorsweep for golden context initialization,
+    //    rejecting PRI-fault readbacks before issuing per-GPC/TPC/PPC register writes.
+    let raw_gpcs = guard.read(0x40_9604)?;
+    if is_pri_fault_word(raw_gpcs) {
+        return Err(-5);
+    }
+    let num_gpcs = (raw_gpcs & 0x1f).min(6) as usize;
+    let mut total_tpcs = 0u8;
+    let mut gpc_ppcs = [0u32; 6];
+    for g in 0..num_gpcs {
+        // `_nv033435rm`: `NV_PGRAPH_PRI_GPCn_GPCCS_FS_GPC` (`0x502608 + g * 0x8000`)
+        // carries `NUM_AVAILABLE_TPCS` in `[4:0]` and `NUM_AVAILABLE_PPCS` in `[20:16]`.
+        let raw_fs = guard.read(0x50_2608 + (g as u32) * 0x8000)?;
+        if is_pri_fault_word(raw_fs) {
+            return Err(-5);
+        }
+        let tpc = (raw_fs & 0x1f).min(4) as u8;
+        scratch.gpc_tpc_counts[g] = tpc;
+        gpc_ppcs[g] = ((raw_fs >> 16) & 0x1f).min(4);
+        total_tpcs = total_tpcs.saturating_add(tpc);
+    }
+    scratch.gpc_count = num_gpcs as u8;
+    scratch.tpc_count = total_tpcs;
+    if fecs_ready {
+        // `_nv033298rm` (`grStateLoad`): per-PPC, per-GPC, per-TPC, and per-LTC HWW/exception
+        // enables (`_nv032397rm`, `_nv032403rm`, `_nv033549rm`, `_nv033185rm`).
+        for g in 0..num_gpcs {
+            let gpc_base = 0x50_0000u32 + (g as u32) * 0x8000;
+            let ppc_cnt = gpc_ppcs[g];
+            for p in 0..ppc_cnt {
+                let _ = guard.write(gpc_base + 0x3000 + p * 0x200 + 0x38, 0xc000_0000);
+            }
+            let tpcs = u32::from(scratch.gpc_tpc_counts[g]);
+            if tpcs != 0 {
+                let _ = guard.write(gpc_base + 0x420, 0xc000_0000);
+                let _ = guard.write(gpc_base + 0x900, 0xc000_0000);
+                let _ = guard.write(gpc_base + 0x824, 0xc000_0000);
+            }
+            let _ = guard.write(gpc_base + 0x1028, 0xc000_0000);
+            for t in 0..tpcs {
+                let tpc_base = gpc_base + 0x4000 + t * 0x800;
+                let _ = guard.write(tpc_base + 0x508, 0xffff_ffff);
+                let _ = guard.write(tpc_base + 0x50c, 0xffff_ffff);
+                let _ = guard.write(gpc_base + 0x84, 0xc000_0000);
+                let _ = guard.write(tpc_base + 0x430, 0x403f_0000);
+                for half in 0u32..2 {
+                    let _ = guard.write(tpc_base + 0x610, 1);
+                    let _ = guard.write(tpc_base + 0x72c + (half << 7), 4);
+                }
+            }
+            let _ = guard.write(gpc_base + 0x2c90, 0xffff_ffff);
+            let _ = guard.write(gpc_base + 0x2c94, 0xffff_ffff);
+        }
+        for l in 0..ltc_cnt {
+            let base = 0x41_0144u32 + l * 0x800;
+            let _ = guard.write(base, 0x4000_0000);
+            let _ = guard.write(base - 0xd4, 0x4000_0000);
+            let _ = guard.write(base + 0xc0, 0xffff_ffff);
+            let _ = guard.write(base + 0xc4, 0xffff_ffff);
+        }
+        // `_nv033717rm`: GM200 GPC MMU bit 25:24 enable.
+        let v = read_checked(guard, 0x41_88a4)?;
+        guard.write(0x41_88a4, v | 0x0300_0000)?;
+    }
+
+    // 8. Query real GR context buffer sizes via FECS methods:
+    //    `0x10` (MAIN), `0x16` (ZCULL), `0x25` (PM), `0x1a` (PREEMPT)
+    //    (`0x409500` = data, `0x409504` = method push, polling mailbox 0 != 0).
+    let query_fecs_size = |guard: &mut LockedGpuRegisters, method: u32| -> Result<u64, i32> {
+        guard.write(0x40_9840, u32::MAX)?;
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x40_9500, 0)?;
+        guard.write(0x40_9504, method)?;
+        for _ in 0..50_000 {
+            let v = guard.read(0x40_9800)?;
+            if v != 0 {
+                if v >= 0x1000 && (v & 3) == 0 && !is_pri_fault_word(v) {
+                    return Ok(u64::from(v));
+                }
+                return Err(-5);
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        Err(-110)
+    };
+    let main_size = query_fecs_size(guard, pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE)?;
+    scratch.zcull_ctx_size = query_fecs_size(guard, 0x16)?;
+    // Optional PM/PREEMPT queries: stop after an unconfirmed timeout so a late reply to `0x25`
+    // cannot be misread as the reply to `0x1a`.
+    match query_fecs_size(guard, 0x25) {
+        Ok(pm_sz) => {
+            scratch.pm_ctx_size = pm_sz;
+            scratch.preempt_ctx_size = query_fecs_size(guard, 0x1a).unwrap_or(0);
+        }
+        Err(_) => {
+            scratch.pm_ctx_size = 0;
+            scratch.preempt_ctx_size = 0;
+        }
+    }
+    Ok(main_size)
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -2674,6 +4495,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    let mut gm200_scratch = Gm200GrScratchGuard(core::ptr::null_mut());
+    let mut gm200_acr_scratch = LegacyAcrScratchGuard(core::ptr::null_mut());
+    let mut gm200_fecs_ready = false;
+    let mut gm200_wpr1_locked = false;
+    let mut runtime_vram_bytes = vram_bytes;
+
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
@@ -2696,6 +4523,101 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )
             .map_err(status_errno)?;
         }
+
+        // GM200 full cold-boot path: ACR WPR1 + FECS/GPCCS LS boot + sw_nonctx + size discovery.
+        // Place WPR1/PMU at the top of verified physical VRAM and reserve that 8 MiB ceiling above
+        // `runtime_vram_bytes` so `vram_limit_mb` cannot cause runtime runlists to overlap live PMU.
+        // Firmware prerequisites (`gm20x.fw` + probed VRAM >= 64 MiB) are mandatory for GM200
+        // runtime activation so a missing/corrupt pack never publishes a golden-less runtime.
+        if runtime && profile.id == ChipId::Gm200 {
+            let phys_vram = probed_vram_bytes.ok_or(-19)?;
+            let loaded = legacy_fw.as_ref().map_err(|_| -2)?;
+            let pack = loaded.pack().map_err(|_| -22)?;
+            let phys_top = phys_vram & !0x000f_ffff;
+            if phys_top < 0x0400_0000 {
+                return Err(-22);
+            }
+            unsafe extern "C" {
+                fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+            }
+            let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<Gm200GrScratch>()) }
+                .cast::<Gm200GrScratch>();
+            if ptr.is_null() {
+                return Err(-12);
+            }
+            gm200_scratch = Gm200GrScratchGuard(ptr);
+            let acr_ptr =
+                unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<LegacyAcrScratch>()) }
+                    .cast::<LegacyAcrScratch>();
+            if acr_ptr.is_null() {
+                return Err(-12);
+            }
+            gm200_acr_scratch = LegacyAcrScratchGuard(acr_ptr);
+            let scratch = unsafe { &mut *ptr };
+            let acr_scratch = unsafe { &mut *acr_ptr };
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0x10_a000) };
+            let mut gm200_acr_halted = true;
+            match gm200_boot_acr_and_fecs(
+                pci,
+                &mut guard,
+                &pack,
+                phys_vram,
+                scratch,
+                acr_scratch,
+                &mut gm200_wpr1_locked,
+                &mut gm200_acr_halted,
+            ) {
+                Ok(sz) => {
+                    gm200_fecs_ready = true;
+                    runtime_vram_bytes =
+                        vram_bytes.min(phys_top.saturating_sub(GM200_FIRMWARE_VRAM_RESERVE));
+                    unsafe {
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, sz as u32);
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
+                    }
+                    return Ok(sz);
+                }
+                Err(err) => {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_00a1, err as u32) };
+                    if gm200_wpr1_locked {
+                        if gm200_acr_halted && gm200_read_wpr1_locked(&mut guard) == Ok(false) {
+                            gm200_wpr1_locked = false;
+                        } else {
+                            match gm200_acr_unload_verified(
+                                pci,
+                                &mut guard,
+                                &pack,
+                                Some(acr_scratch),
+                            ) {
+                                Ok(AcrUnloadOutcome::Unlocked) => {
+                                    gm200_wpr1_locked = false;
+                                }
+                                Ok(AcrUnloadOutcome::RemainsLockedDesktop) => {
+                                    unsafe {
+                                        nv_rs_bringup_note(
+                                            pci,
+                                            NOTE_LEGACY_ACR_UNLOAD_ROLLBACK,
+                                            0x1f,
+                                        );
+                                    }
+                                }
+                                Err(uerr) => {
+                                    unsafe {
+                                        nv_rs_bringup_note(
+                                            pci,
+                                            NOTE_LEGACY_ACR_UNLOAD_ROLLBACK,
+                                            uerr as u32,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
@@ -2706,13 +4628,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
-                            &mut guard,
-                            &pack,
-                            profile.id,
-                            plan.falcon_base,
-                        ) {
-                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                        if let Some((acr_bundle, sig_bundle)) = profile.id.acr_firmware_bundles() {
+                            if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                                &mut guard,
+                                &pack,
+                                acr_bundle,
+                                sig_bundle,
+                                plan.falcon_base,
+                                profile.pmu_pri_reset,
+                                None,
+                                None,
+                                None,
+                            ) {
+                                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                            }
                         }
                     }
                 }
@@ -2741,12 +4670,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        // Poll `MAILBOX(0)` until non-zero (bounded 1 ms) before concluding FECS returned
+        // no size; pass 0 when absent so `activate_legacy` uses its internal `0x18_0000`
+        // allocation fallback without marking bit 0 of `gr_ctx_measured_mask`.
         let fecs_ops =
             pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-        let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+        let mut fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+        if fecs_size == 0 {
+            for _ in 0..1000u32 {
+                unsafe { nv_rs_os_busy_us(1) };
+                fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops[3..4])?;
+                if fecs_size != 0 {
+                    break;
+                }
+            }
+        }
         let main_ctx_size = if fecs_size >= 0x1000
-            && fecs_size != u32::MAX
-            && (fecs_size & 0xffff_0000) != 0xbadf_0000
+            && (fecs_size & 3) == 0
+            && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fecs_size)
         {
             // Existing pre-GSP bring-up pushes FECS method 0x04 (`halt_pipeline`, not
             // `FECS_METHOD_WFI_GOLDEN_SAVE` 0x09) with data 0 when FECS returned a valid size.
@@ -2757,7 +4698,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
             u64::from(fecs_size)
         } else {
-            0x18_0000
+            0
         };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
@@ -2797,13 +4738,79 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(
+            let gm200_golden = if gm200_fecs_ready && !gm200_scratch.0.is_null() {
+                let s = &*gm200_scratch.0;
+                nv_rs_core::gpu::gr_netlist::Netlist::parse(
+                    &s.netlist[..s.netlist_len],
+                    nv_rs_core::gpu::gr_netlist::Limits {
+                        max_bytes: s.netlist_len,
+                        max_regions: 64,
+                    },
+                )
+                .ok()
+                .map(|nl| nv_rs_core::gpu::gr_golden::GoldenRegions {
+                    sw_bundle_init: nl.get(4).map_or(&[][..], |r| r.bytes),
+                    sw_ctx_load: nl.get(5).map_or(&[][..], |r| r.bytes),
+                    sw_method_init: nl.get(7).map_or(&[][..], |r| r.bytes),
+                    sw_veid_bundle_init: &[],
+                    gpc_tpc_counts: s.gpc_tpc_counts,
+                    gpc_count: s.gpc_count,
+                    tpc_count: s.tpc_count,
+                })
+            } else {
+                None
+            };
+            let gm200_extra_ctx = if gm200_fecs_ready && !gm200_scratch.0.is_null() {
+                let s = &*gm200_scratch.0;
+                [s.zcull_ctx_size, s.pm_ctx_size, s.preempt_ctx_size]
+            } else {
+                [0; 3]
+            };
+            let activate_res = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
-                vram_bytes,
+                gm200_extra_ctx,
+                runtime_vram_bytes,
+                probed,
                 userd_eligible,
-            )?;
+                gm200_golden.as_ref(),
+            );
+            drop(gm200_scratch);
+            if let Err(act_err) = activate_res {
+                if gm200_wpr1_locked {
+                    if !crate::rmapi_node::is_engine_retired(pci) {
+                        // Do not reset PMU via ACR unload while engine retirement is unconfirmed.
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, (-16i32) as u32);
+                    } else {
+                        let unload_res = match &legacy_fw {
+                            Ok(loaded) => match (loaded.pack(), lease.lock_register_io()) {
+                                (Ok(pack), Ok(mut g)) => gm200_acr_unload_verified(
+                                    pci,
+                                    &mut g,
+                                    &pack,
+                                    gm200_acr_scratch.as_mut(),
+                                ),
+                                (Err(_), _) => Err(-22),
+                                (_, Err(e)) => Err(e),
+                            },
+                            Err(_) => Err(-2),
+                        };
+                        match unload_res {
+                            Ok(AcrUnloadOutcome::Unlocked) => {
+                                nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, 0);
+                            }
+                            Ok(AcrUnloadOutcome::RemainsLockedDesktop) => {
+                                nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, 0x1f);
+                            }
+                            Err(e) => {
+                                nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, e as u32);
+                            }
+                        }
+                    }
+                }
+                return Err(act_err);
+            }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -2905,7 +4912,40 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
-            return restore_err.or(park_err).map_or(retired, Err);
+            // Unlock GM200 WPR1 on teardown via ACR unload ONLY once runtime engine retirement is
+            // confirmed; resetting PMU while runlists/channels remain unretired is unsafe.
+            let mut unload_err: Option<i32> = None;
+            if gm200_wpr1_locked {
+                if let Err(ret_err) = retired {
+                    nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, ret_err as u32);
+                } else {
+                    let res = match &legacy_fw {
+                        Ok(loaded) => match (loaded.pack(), lease.lock_register_io()) {
+                            (Ok(pack), Ok(mut g)) => gm200_acr_unload_verified(
+                                pci,
+                                &mut g,
+                                &pack,
+                                gm200_acr_scratch.as_mut(),
+                            ),
+                            (Err(_), _) => Err(-22),
+                            (_, Err(e)) => Err(e),
+                        },
+                        Err(_) => Err(-2),
+                    };
+                    match res {
+                        Ok(AcrUnloadOutcome::Unlocked) => {}
+                        Ok(AcrUnloadOutcome::RemainsLockedDesktop) => {
+                            // Desktop GM200 (`BAR0[0x12e0]` bit 1 == 0): `0x1140bb8` halts with
+                            // `mb0 == 0x1f` without unlocking WPR1; subsequent HS Level-3 `ACR_LOAD`
+                            // re-authenticates WPR1 cleanly.
+                        }
+                        Err(e) => {
+                            unload_err = Some(e);
+                        }
+                    }
+                }
+            }
+            return restore_err.or(park_err).or(unload_err).map_or(retired, Err);
         }
     }
 

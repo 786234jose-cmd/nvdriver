@@ -6350,10 +6350,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
 
     // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
-    struct RecordVramMap(Vec<(u64, u64, u64, u8)>);
+    struct RecordVramMap(Vec<(u64, u64, u64, u8)>, bool);
     impl crate::rmapi::channel::Engine for RecordVramMap {
         fn present(&self, _: u32) -> bool {
-            false
+            self.1
         }
         fn kernel_ids(&mut self, _: u32) -> crate::rmapi::channel::KernelIds {
             crate::rmapi::channel::KernelIds {
@@ -6558,7 +6558,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     map_dma[0x0c..0x10].copy_from_slice(&ctx_h.to_le_bytes()); // hMemory (ContextDma @ +0x1000)
     map_dma[0x10..0x18].copy_from_slice(&0x2000u64.to_le_bytes()); // mem_offset = 0x2000
     map_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // length = 0x1000
-    let mut eng = RecordVramMap(Vec::new());
+    let mut eng = RecordVramMap(Vec::new(), false);
     let mut writes = UserWrites::default();
     let map_call = Call {
         caller: c,
@@ -6713,6 +6713,61 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         eng.0,
         std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x0f)]
     );
+
+    // 10. On a live Maxwell engine (GM200), NV_ESC_RM_MAP_MEMORY_DMA must reject fixed VA
+    //     mappings inside the kernel context-buffer window [0xf0_0000_0000, 0xff_ffff_ffff]
+    //     while allowing mappings outside that window.
+    if let Some(f) = node.gpus.facts_mut(gpu_id) {
+        *f = GpuFacts::new(0x1200_00a1, 0x17c8_10de, 0x17c8_10de, 0xa1);
+    }
+    if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+        if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+            *pte_kind = 0xfe;
+        }
+    }
+    let dyn_virt_h = 0x5000_0099u32;
+    let mut dyn_virt_p = [0u8; 32];
+    dyn_virt_p[0x00..0x08].copy_from_slice(&0x0000_00ff_ffff_ffffu64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, dyn_virt_h, 0x0070, &dyn_virt_p),
+        status::OK.0
+    );
+    eng.1 = true;
+    eng.0.clear();
+    let mut gm200_kctx_map = [0u8; 64];
+    gm200_kctx_map[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    gm200_kctx_map[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    gm200_kctx_map[0x08..0x0c].copy_from_slice(&dyn_virt_h.to_le_bytes());
+    gm200_kctx_map[0x0c..0x10].copy_from_slice(&mem_h.to_le_bytes());
+    gm200_kctx_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    gm200_kctx_map[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+    gm200_kctx_map[0x30..0x38].copy_from_slice(&0x0000_00f0_0000_6000u64.to_le_bytes());
+    let rc_kctx = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut gm200_kctx_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        (rc_kctx, word(&gm200_kctx_map, 0x38)),
+        (0, status::INVALID_ARGUMENT.0)
+    );
+    assert!(eng.0.is_empty());
+
+    gm200_kctx_map[0x30..0x38].copy_from_slice(&0x0000_0010_0000_0000u64.to_le_bytes());
+    let rc_ok = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut gm200_kctx_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_ok, word(&gm200_kctx_map, 0x38)), (0, status::OK.0));
 }
 
 #[test]

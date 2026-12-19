@@ -20,6 +20,9 @@ struct module;
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
+/* Sentinel passed via `*reserved` to `semsurf_auto_update_reserved()` requesting
+ * a ready-only update without allocating or registering a waiter slot. */
+#define NV_RS_KMS_SEMSURF_READY_ONLY ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
@@ -105,6 +108,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u8  is_virtual;       /* Nonzero for headless/VM virtual fallback connectors */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -217,13 +221,14 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	u64 disable_seq;      /* Per-head DRM disable sequence matching indirect detach */
 };
 
 struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, u32 status);
 
 bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
 int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
@@ -250,6 +255,10 @@ struct nv_rs_kms_ops {
 	int (*query_connectors)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_connector_info *out_conns,
 				u32 max_conns, u32 *out_count);
+	int (*query_connectors_poll)(struct nv_rs_kms_device *dev,
+				     struct nv_rs_kms_connector_info *out_conns,
+				     u32 max_conns, u32 *out_count);
+	int (*retry_evo_resume)(struct nv_rs_kms_device *dev);
 	int (*get_edid)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			u8 *buf, u32 buf_len, u32 *out_len);
 
@@ -296,8 +305,20 @@ struct nv_rs_kms_ops {
 						    u64 size);
 	void (*semsurf_destroy)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_semsurf *ss);
+	u64 (*semsurf_slot_count)(struct nv_rs_kms_semsurf *ss);
 	u64 (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index);
 	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
+	int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *ss,
+				   u64 index, u64 wait_value, u64 new_value);
+	struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
+	struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(
+		struct nv_rs_kms_semsurf *ss);
+	void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *w);
+	int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *ss,
+					    u64 index, u64 wait_value, u64 new_value,
+					    struct nv_rs_kms_semsurf_waiter **reserved);
+	void (*semsurf_cancel_auto_updates)(struct nv_rs_kms_semsurf *ss,
+					    u64 index);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
 				       nv_rs_kms_semsurf_cb_t cb, void *ctx,
@@ -313,12 +334,14 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	u32 (*take_indirect_detached_heads)(struct nv_rs_kms_device *dev,
+					    u64 *out_seqs, u32 max_heads);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      2U
+#define NV_RS_KMS_ABI_VERSION      3U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

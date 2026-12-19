@@ -2511,9 +2511,14 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    let evo_drained = crate::modeset_ffi::retry_retained_evo_pci_lease(gpu_id);
+    #[cfg(any(test, nv_rs_edu_guest))]
+    let evo_drained = true;
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
-    retry_dma_leases(gpu_id)
+    let dma_drained = retry_dma_leases(gpu_id);
+    evo_drained && dma_drained
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();

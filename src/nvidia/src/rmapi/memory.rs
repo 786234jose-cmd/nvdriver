@@ -246,17 +246,31 @@ pub enum Space {
 /// `memmgrDeterminePageSize` for an RM API client on a GV100 (2 MiB pages supported, big
 /// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
 pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
+    page_size_for_arch(space, size, format, attr, attr2, true)
+}
+
+/// Architecture-aware `memmgrDeterminePageSize`: pre-Pascal MMU v1 GPUs (Kepler / Maxwell)
+/// do not support 2 MiB huge pages (`supports_huge_2m = false`), so default-page-size
+/// framebuffer/virtual allocations stay at the 64 KiB big page rather than promoting to 2 MiB.
+pub fn page_size_for_arch(
+    space: Space,
+    size: u64,
+    format: u32,
+    attr: &mut u32,
+    attr2: &mut u32,
+    supports_huge_2m: bool,
+) -> u64 {
     let _ = format;
     let page = match *attr >> 23 & 3 {
         1 => PAGE_4K,
         2 => PAGE_64K,
         3 => match *attr2 >> 20 & 3 {
-            0 | 1 => PAGE_2M,
+            0 | 1 if supports_huge_2m => PAGE_2M,
             _ => return 0,
         },
         _ => match space {
             Space::System => PAGE_4K,
-            _ if size >= PAGE_2M => PAGE_2M,
+            _ if supports_huge_2m && size >= PAGE_2M => PAGE_2M,
             _ => PAGE_64K,
         },
     };
@@ -315,7 +329,7 @@ fn requested_alignment(params: &Params) -> u64 {
 /// Exact `580.196.07` `_nv043847rm` -> `_nv043846rm` (`memmgrChooseKindZ_GM200`/`GM107`,
 /// shared by Maxwell, Pascal, and Volta): selects the uncompressed depth/stencil PTE kind
 /// from `NVOS32_ATTR_{DEPTH,AA_SAMPLES,Z_TYPE,ZS_PACKING}`, returning `None` when invalid.
-fn choose_legacy_z_kind(attr: u32) -> Option<u32> {
+fn choose_legacy_z_kind(attr: u32, supports_s8: bool) -> Option<u32> {
     const AA_ZF32_X24S8: [u32; 4] = [0xa8, 0xa7, 0xa9, 0xaa]; // .rodata+0x4c4fd10
     const AA_Z24S8_PACK6: [u32; 4] = [0x8c, 0x8b, 0x8d, 0x8e]; // .rodata+0x4c4fd20
     const AA_S8Z24_PACK4: [u32; 4] = [0x27, 0x26, 0x28, 0x29]; // .rodata+0x4c4fd30
@@ -323,7 +337,7 @@ fn choose_legacy_z_kind(attr: u32) -> Option<u32> {
     let depth = attr & 0x7;
     let zspacking = (attr >> 19) & 0x7;
     if zspacking == 0 && depth == 1 {
-        return Some(0x2a); // NV_MMU_PTE_KIND_S8
+        return supports_s8.then_some(0x2a); // NV_MMU_PTE_KIND_S8 (GM200+)
     }
     let aa = (attr >> 4) & 0xf;
     let aa_idx = aa.checked_sub(7).filter(|&i| i <= 3).map(|i| i as usize);
@@ -347,15 +361,67 @@ fn choose_legacy_z_kind(attr: u32) -> Option<u32> {
     (kind != 0).then_some(kind)
 }
 
+/// Architecture tier for PTE kind and page-size selection
+/// (`memmgrChooseKindZ_{GM107,GM200,TU102}` and `memmgrDeterminePageSize`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PteArch {
+    /// Pre-GM200 (Kepler / GM107): pre-Turing Z/S kinds without `NV_MMU_PTE_KIND_S8` (`0x2a`),
+    /// and MMU v1 without 2 MiB huge pages.
+    PreGm200,
+    /// GM200 (Maxwell 2): pre-Turing Z/S kinds including `NV_MMU_PTE_KIND_S8` (`0x2a`),
+    /// and MMU v1 without 2 MiB huge pages.
+    Gm200,
+    /// Pascal / Volta: pre-Turing Z/S kinds including `NV_MMU_PTE_KIND_S8` (`0x2a`),
+    /// and MMU v2 with 2 MiB huge pages.
+    PascalToVolta,
+    /// Turing and newer: unified Turing Z/S and generic-memory PTE kinds, with 2 MiB huge pages.
+    TuringPlus,
+}
+
+impl PteArch {
+    pub const fn from_arch(arch: u32, is_gv100: bool) -> Self {
+        if !is_gv100 && arch >= 0x160 {
+            Self::TuringPlus
+        } else if is_gv100 || arch >= 0x130 || arch == 0 {
+            Self::PascalToVolta
+        } else if arch >= 0x120 {
+            Self::Gm200
+        } else {
+            Self::PreGm200
+        }
+    }
+
+    pub const fn from_turing_plus(turing_plus: bool) -> Self {
+        if turing_plus {
+            Self::TuringPlus
+        } else {
+            Self::PascalToVolta
+        }
+    }
+
+    pub const fn turing_plus(self) -> bool {
+        matches!(self, Self::TuringPlus)
+    }
+
+    pub const fn supports_s8_kind(self) -> bool {
+        matches!(self, Self::Gm200 | Self::PascalToVolta)
+    }
+
+    pub const fn supports_huge_2m(self) -> bool {
+        matches!(self, Self::PascalToVolta | Self::TuringPlus)
+    }
+}
+
 /// The attribute work of `memmgrAllocResources` and `memmgrAllocHal_GM107` for a request
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
 fn resources_for_arch(
     params: &mut Params,
     space: Space,
-    turing_plus: bool,
+    arch: PteArch,
     backing_is_system: bool,
 ) -> Result<(u64, u64), NvStatus> {
+    let turing_plus = arch.turing_plus();
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
     // (`NVOS32_ATTR_DEPTH` in 1..=6, rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
     // On Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16) select a Turing Z/S PTE
@@ -372,12 +438,13 @@ fn resources_for_arch(
         Space::Framebuffer if matches!(params.location(), 1 | 3) => params.set_location(0),
         _ => {}
     }
-    let page = page_size(
+    let page = page_size_for_arch(
         space,
         params.size,
         params.format,
         &mut params.attr,
         &mut params.attr2,
+        arch.supports_huge_2m(),
     );
     if page == 0 {
         return Err(status::INVALID_STATE);
@@ -472,7 +539,8 @@ fn resources_for_arch(
             }
         }
     } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
-        choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
+        choose_legacy_z_kind(params.attr, arch.supports_s8_kind())
+            .ok_or(status::INVALID_ARGUMENT)?
     } else if turing_plus && space != Space::System && !backing_is_system {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
@@ -1337,7 +1405,14 @@ pub fn video(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request::<DefaultAlloc>(&mut params, region, None, Some(used), None, false);
+    let result = video_request::<DefaultAlloc>(
+        &mut params,
+        region,
+        None,
+        Some(used),
+        None,
+        PteArch::PascalToVolta,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1368,7 +1443,7 @@ pub fn video_sorted_for_arch(
         Some(sorted_used),
         None,
         None,
-        turing_plus,
+        PteArch::from_turing_plus(turing_plus),
     );
     if result.is_ok() {
         params.write(block);
@@ -1382,7 +1457,7 @@ fn video_request<A: RmAlloc>(
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
-    turing_plus: bool,
+    arch: PteArch,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1409,12 +1484,13 @@ fn video_request<A: RmAlloc>(
     // first; NONCONTIGUOUS(1) goes directly to discontiguous allocation.
     let req_physicality = params.physicality();
     let (mut attr, mut attr2) = (params.attr, params.attr2);
-    let page = page_size(
+    let page = page_size_for_arch(
         Space::Framebuffer,
         params.size,
         params.format,
         &mut attr,
         &mut attr2,
+        arch.supports_huge_2m(),
     );
     if page == 0 {
         return Err(status::INVALID_STATE);
@@ -1624,7 +1700,7 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, false)?;
+        let (page, _) = resources_for_arch(params, Space::Framebuffer, arch, false)?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -1755,6 +1831,10 @@ pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
 }
 
 pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, NvStatus> {
+    system_for_pte_arch(block, PteArch::from_turing_plus(turing_plus))
+}
+
+pub fn system_for_pte_arch(block: &mut [u8], arch: PteArch) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1768,7 +1848,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     } else {
         Space::System
     };
-    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true)?;
+    let (page, _) = resources_for_arch(&mut params, space, arch, true)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -1826,7 +1906,14 @@ pub fn virtual_memory(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, None, Some(used), None, false);
+    let result = virtual_request(
+        &mut params,
+        heap,
+        None,
+        Some(used),
+        None,
+        PteArch::PascalToVolta,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1850,6 +1937,22 @@ pub fn virtual_memory_sorted_for_arch(
     server_reserved: Option<Extent>,
     turing_plus: bool,
 ) -> Result<Option<Extent>, NvStatus> {
+    virtual_memory_sorted_for_pte_arch(
+        block,
+        heap,
+        sorted_used,
+        server_reserved,
+        PteArch::from_turing_plus(turing_plus),
+    )
+}
+
+pub fn virtual_memory_sorted_for_pte_arch(
+    block: &mut [u8],
+    heap: &Heap,
+    sorted_used: &[Extent],
+    server_reserved: Option<Extent>,
+    arch: PteArch,
+) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
     let result = virtual_request(
         &mut params,
@@ -1857,7 +1960,7 @@ pub fn virtual_memory_sorted_for_arch(
         Some(sorted_used),
         None,
         server_reserved,
-        turing_plus,
+        arch,
     );
     if result.is_ok() {
         params.write(block);
@@ -1891,7 +1994,7 @@ fn virtual_request(
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     server_reserved: Option<Extent>,
-    turing_plus: bool,
+    arch: PteArch,
 ) -> Result<Option<Extent>, NvStatus> {
     validate(params)?;
     if params.flags & FLAG_VIRTUAL == 0 {
@@ -1899,7 +2002,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false)?;
+    let (page, align) = resources_for_arch(params, Space::Virtual, arch, false)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -2507,6 +2610,118 @@ pub trait OsMemory {
         _expected: u32,
         _desired: u32,
     ) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Reads a 32-bit semaphore-surface `(sem32, maxSubmitted)` pair using a stabilized
+    /// `maxSubmitted -> sem32 -> maxSubmitted` sample. Kernel providers additionally serialize
+    /// this with RM and KMS semaphore writers via the shared `nv_rs_semsurf_io_lock`.
+    #[allow(clippy::too_many_arguments)]
+    fn semsurf_read_32(
+        &mut self,
+        sem_gpu: u32,
+        sem_pages: OsToken,
+        sem_off: u64,
+        max_gpu: u32,
+        max_pages: OsToken,
+        max_off: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut sem32 = 0u64;
+        let mut max_sub = 0u64;
+        let mut stable = false;
+        for _ in 0..16 {
+            let m1 = self.kernel_read_u64_status(max_gpu, max_pages, max_off)?;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            sem32 = u64::from(self.kernel_read_u32_status(sem_gpu, sem_pages, sem_off)?);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            let m2 = self.kernel_read_u64_status(max_gpu, max_pages, max_off)?;
+            max_sub = m2;
+            if m1 == m2 {
+                stable = true;
+                break;
+            }
+        }
+        if !stable {
+            return Err(status::BUSY_RETRY);
+        }
+        if (max_sub & 0xffff_ffff) < sem32 && max_sub >= 0x1_0000_0000 {
+            max_sub -= 0x1_0000_0000;
+        }
+        Ok((max_sub & 0xffff_ffff_0000_0000) | sem32)
+    }
+    /// Atomically updates a 32-bit semaphore-surface `(sem32, maxSubmitted)` pair.
+    /// Kernel providers validate both backing allocations before modifying either word and hold
+    /// the shared RM+KMS `nv_rs_semsurf_io_lock` across both writes so `BUSY_RETRY` never leaves
+    /// a half-updated pair and KMS accesses cannot interleave between payload and epoch updates.
+    #[allow(clippy::too_many_arguments)]
+    fn semsurf_write_32(
+        &mut self,
+        sem_gpu: u32,
+        sem_pages: OsToken,
+        sem_off: u64,
+        max_gpu: u32,
+        max_pages: OsToken,
+        max_off: u64,
+        val: u64,
+    ) -> NvStatus {
+        let max_sub = match self.kernel_read_u64_status(max_gpu, max_pages, max_off) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        let updated_max = val > max_sub;
+        if updated_max && (val - max_sub) >= 0x1_0000_0000 {
+            let prev_sem32 = match self.kernel_read_u32_status(sem_gpu, sem_pages, sem_off) {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            let st = self.kernel_write(sem_gpu, sem_pages, sem_off, &(val as u32).to_le_bytes());
+            if st != status::OK {
+                return st;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            let st = self.kernel_write(max_gpu, max_pages, max_off, &val.to_le_bytes());
+            if st != status::OK {
+                let rb = self.kernel_write(sem_gpu, sem_pages, sem_off, &prev_sem32.to_le_bytes());
+                return if rb == status::OK {
+                    st
+                } else {
+                    status::INVALID_STATE
+                };
+            }
+            return status::OK;
+        }
+        if updated_max {
+            let st = self.kernel_write(max_gpu, max_pages, max_off, &val.to_le_bytes());
+            if st != status::OK {
+                return st;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        }
+        let st = self.kernel_write(sem_gpu, sem_pages, sem_off, &(val as u32).to_le_bytes());
+        if st != status::OK {
+            if updated_max {
+                let rb = self.kernel_write(max_gpu, max_pages, max_off, &max_sub.to_le_bytes());
+                if rb != status::OK {
+                    return status::INVALID_STATE;
+                }
+            }
+            return st;
+        }
+        status::OK
+    }
+    /// Atomically raises a 32-bit semaphore-surface `(sem32, maxSubmitted)` pair to `target`
+    /// iff its current stabilized value is `< target`. Returns `Ok(true)` if raised, `Ok(false)`
+    /// if already `>= target`, or `Err(NOT_SUPPORTED)` when atomic raise is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    fn semsurf_raise_32(
+        &mut self,
+        _sem_gpu: u32,
+        _sem_pages: OsToken,
+        _sem_off: u64,
+        _max_gpu: u32,
+        _max_pages: OsToken,
+        _max_off: u64,
+        _target: u64,
+    ) -> Result<bool, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Reads a kernel-space `NVOS10_EVENT_KERNEL_CALLBACK_EX` (`{ func, arg }`) pair
@@ -4000,6 +4215,15 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_for_pte_arch(gpu, block, region, PteArch::from_turing_plus(turing_plus))
+    }
+    pub fn video_alloc_for_pte_arch(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        arch: PteArch,
+    ) -> Result<Video, NvStatus> {
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
@@ -4013,7 +4237,7 @@ impl<A: RmAlloc> Table<A> {
                 Some(&self.scrub_block.as_slice()[..self.scrub_block_len]),
                 None,
                 Some(&mut self.scatter_segments),
-                turing_plus,
+                arch,
             )
         } else {
             video_request(
@@ -4022,7 +4246,7 @@ impl<A: RmAlloc> Table<A> {
                 Some(&self.video_cache.as_slice()[..self.video_cache_len]),
                 None,
                 Some(&mut self.scatter_segments),
-                turing_plus,
+                arch,
             )
         };
         if result.is_ok() {
@@ -4044,9 +4268,26 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_for_pte_arch_with_engine(
+            engine,
+            gpu,
+            block,
+            region,
+            PteArch::from_turing_plus(turing_plus),
+        )
+    }
+    #[inline(never)]
+    pub fn video_alloc_for_pte_arch_with_engine(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        arch: PteArch,
+    ) -> Result<Video, NvStatus> {
         engine.retry_bar1_pending_unmaps(gpu);
         self.load_bar1_pins(engine, gpu)?;
-        self.video_alloc_for_arch(gpu, block, region, turing_plus)
+        self.video_alloc_for_pte_arch(gpu, block, region, arch)
     }
 
     /// Replaces the loaded BAR1 pins with `gpu`'s current ones. Fails closed when the
@@ -4498,32 +4739,50 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
     ) -> Result<ScrubGrant, NvStatus> {
+        self.alloc_video_scrubbed_for_pte_arch(
+            gpu,
+            block,
+            region,
+            PteArch::from_turing_plus(turing_plus),
+            fence,
+        )
+    }
+
+    #[inline(never)]
+    pub fn alloc_video_scrubbed_for_pte_arch(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        arch: PteArch,
+        fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
+    ) -> Result<ScrubGrant, NvStatus> {
         self.scrub_hide = None;
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         // Before the heap zero is queued, a free frame may hold another load's data.
         if !self.scrub_armed(gpu) || !self.heap_zeroed(gpu) {
-            let video = self.video_alloc_for_arch(gpu, block, region, turing_plus)?;
+            let video = self.video_alloc_for_pte_arch(gpu, block, region, arch)?;
             return Ok(ScrubGrant::Fallback(video));
         }
         let Some(done) = fence(None) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        let first_err = match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+        let first_err = match self.video_alloc_for_pte_arch(gpu, block, region, arch) {
             Ok(video) => return Ok(ScrubGrant::Clean(video)),
             Err(st) if self.no_fit_yet(gpu, st) => st,
             Err(st) => return Err(st),
         };
-        let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus)? else {
+        let Some(seq) = self.earliest_unblock(gpu, block, region, arch)? else {
             return Err(first_err);
         };
         let Some(done) = fence(Some(seq)) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+        match self.video_alloc_for_pte_arch(gpu, block, region, arch) {
             Ok(video) => Ok(ScrubGrant::Clean(video)),
             Err(st) => Err(st),
         }
@@ -4632,7 +4891,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &[u8],
         region: &VideoRegion,
-        turing_plus: bool,
+        arch: PteArch,
     ) -> Result<Option<u32>, NvStatus> {
         let mut after: Option<u32> = None;
         let mut spins = self.scrub_spans.len().saturating_add(1);
@@ -4642,7 +4901,7 @@ impl<A: RmAlloc> Table<A> {
                 return Ok(None);
             };
             self.scrub_hide = Some(seq);
-            let fits = self.probe_fits(gpu, block, region, turing_plus);
+            let fits = self.probe_fits(gpu, block, region, arch);
             self.scrub_hide = None;
             if fits? {
                 return Ok(Some(seq));
@@ -4677,13 +4936,13 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         block: &[u8],
         region: &VideoRegion,
-        turing_plus: bool,
+        arch: PteArch,
     ) -> Result<bool, NvStatus> {
         let mut scratch = [0u8; PARAMS];
         let n = block.len().min(PARAMS);
         // le::idx::copy stores through black_box. A plain loop of 128 bytes became memcpy.
         crate::le::idx::copy(&mut scratch[..n], &block[..n]);
-        match self.video_alloc_for_arch(gpu, &mut scratch, region, turing_plus) {
+        match self.video_alloc_for_pte_arch(gpu, &mut scratch, region, arch) {
             Ok(video) => {
                 self.free_scatter_id(video.scatter_id);
                 Ok(true)
@@ -5889,6 +6148,30 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         hw_space: Option<(u32, u64, u64)>,
         same_space: impl Fn(u32, u32, u32, u32) -> bool,
+        push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved_matching_for_pte_arch_with_pending(
+            block,
+            heap,
+            reserved,
+            extra_reserved,
+            PteArch::from_turing_plus(turing_plus),
+            hw_space,
+            same_space,
+            push_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn virtual_alloc_reserved_matching_for_pte_arch_with_pending(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        arch: PteArch,
+        hw_space: Option<(u32, u64, u64)>,
+        same_space: impl Fn(u32, u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
@@ -5947,12 +6230,12 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_arch(
+        virtual_memory_sorted_for_pte_arch(
             block,
             heap,
             &self.scratch.as_slice()[..merged_len],
             reserved,
-            turing_plus,
+            arch,
         )
     }
 
@@ -5968,6 +6251,35 @@ impl<A: RmAlloc> Table<A> {
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
         turing_plus: bool,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved_indexed_for_pte_arch(
+            block,
+            heap,
+            reserved,
+            extra_reserved,
+            PteArch::from_turing_plus(turing_plus),
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            push_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn virtual_alloc_reserved_indexed_for_pte_arch(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        arch: PteArch,
         gpu: u32,
         explicit_new: bool,
         space_pdb: u64,
@@ -6003,12 +6315,12 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_arch(
+        virtual_memory_sorted_for_pte_arch(
             block,
             heap,
             &self.scratch.as_slice()[..merged_len],
             reserved,
-            turing_plus,
+            arch,
         )
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
@@ -7432,7 +7744,12 @@ pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
         1 => PAGE_4K,
         2 => PAGE_64K,
         3 => PAGE_2M,
-        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false) {
+        _ => match resources_for_arch(
+            &mut params,
+            Space::Virtual,
+            PteArch::from_turing_plus(turing_plus),
+            false,
+        ) {
             Ok((PAGE_2M, _)) => PAGE_2M,
             _ => PAGE_64K,
         },
@@ -7523,8 +7840,6 @@ pub fn resolve_mapping_pte_kind(
             0xca => 0x0f,
             k => k,
         }
-    } else if is_sysmem {
-        0x00
     } else {
         backing_kind
     };
@@ -7670,6 +7985,173 @@ mod tests {
         }
         // what resources_for_arch hands a Turing+ depth surface (S8Z24) must not reach a GB20x PTE
         assert_eq!(gmk_only_kind(0x03), 0x06);
+    }
+
+    #[test]
+    fn pre_turing_depth_stencil_pte_kinds_match_gm200_memmgr() {
+        // `_nv043841rm` (`memmgrChooseKindZ_GM200`) + `_nv043840rm` (`memmgrChooseKindZ_GM107`):
+        // (depth, zformat, zspacking, expected_pte_kind).
+        let cases = [
+            (1u32, 0u32, 0u32, 0x2au32), // S8 (8-bit stencil)
+            (4, 0, 1, 0x11),             // S8Z24
+            (4, 0, 0, 0x46),             // Z24S8
+            (4, 0, 3, 0x46),             // Z24S8 (packing 3)
+            (2, 0, 7, 0x01),             // Z16
+            (4, 1, 2, 0x7b),             // ZF32
+            (5, 1, 5, 0xc3),             // ZF32_X24S8
+        ];
+        for (depth, zformat, zspacking, expected) in cases {
+            let mut p = Params {
+                owner: 1,
+                kind: 1, // NVOS32_TYPE_DEPTH
+                flags: 0,
+                attr: depth
+                    | 0x2_0000 // BLOCK_LINEAR
+                    | (zformat << 18)
+                    | (zspacking << 19)
+                    | (2 << 23) // PAGE_SIZE_BIG
+                    | (2 << 27), // PHYSICALITY_CONTIGUOUS
+                format: 0,
+                attr2: 0,
+                compression: 0,
+                zcull: 0,
+                range_lo: 0,
+                range_hi: 0,
+                size: 0x1_0000,
+                alignment: 0,
+                offset: 0,
+                limit: 0,
+                address: 0,
+                space: 0,
+                internal: 0,
+            };
+            let res = resources_for_arch(&mut p, Space::Framebuffer, PteArch::Gm200, false);
+            assert!(
+                res.is_ok(),
+                "depth={depth} zf={zformat} zs={zspacking}: {res:?}"
+            );
+            assert_eq!(
+                p.format, expected,
+                "depth={depth} zf={zformat} zs={zspacking}"
+            );
+        }
+        // GM107 (`PreGm200`) does not define `NV_MMU_PTE_KIND_S8` (`0x2a`); it rejects
+        // `depth == 1 && zspacking == 0` while still accepting GM107 Z/S kinds like `Z24S8`.
+        let mut s8_gm107 = Params {
+            owner: 1,
+            kind: 1,
+            flags: 0,
+            attr: 1 | 0x2_0000 | (2 << 23) | (2 << 27),
+            format: 0,
+            attr2: 0,
+            compression: 0,
+            zcull: 0,
+            range_lo: 0,
+            range_hi: 0,
+            size: 0x1_0000,
+            alignment: 0,
+            offset: 0,
+            limit: 0,
+            address: 0,
+            space: 0,
+            internal: 0,
+        };
+        assert_eq!(
+            resources_for_arch(&mut s8_gm107, Space::Framebuffer, PteArch::PreGm200, false),
+            Err(status::INVALID_ARGUMENT)
+        );
+        let mut z24s8_gm107 = Params {
+            attr: 4 | 0x2_0000 | (2 << 23) | (2 << 27),
+            ..s8_gm107
+        };
+        assert!(resources_for_arch(
+            &mut z24s8_gm107,
+            Space::Framebuffer,
+            PteArch::PreGm200,
+            false
+        )
+        .is_ok());
+        assert_eq!(z24s8_gm107.format, 0x46);
+    }
+
+    #[test]
+    fn maxwell_default_vram_page_size_does_not_promote_to_2m() {
+        // Maxwell (MMU v1, arch 0x110/0x120) has no 2 MiB huge pages: a large
+        // default-page-size framebuffer allocation (e.g. CUDA's 0x0528_0000-byte context
+        // slab with 128 KiB alignment) must stay at 64 KiB big pages without rounding size
+        // up to 2 MiB (which would overflow the caller's reserved VA window).
+        let base_params = Params {
+            owner: 1,
+            kind: 0,
+            flags: FLAG_ALIGNMENT_HINT,
+            attr: 0, // PAGE_SIZE_DEFAULT, LOCATION_VIDMEM
+            format: 0,
+            attr2: 0,
+            compression: 0,
+            zcull: 0,
+            range_lo: 0,
+            range_hi: 0,
+            size: 0x0528_0000,
+            alignment: 0x2_0000,
+            offset: 0,
+            limit: 0,
+            address: 0,
+            space: 0,
+            internal: 0,
+        };
+        for arch_id in [0x110u32, 0x120] {
+            let pte_arch = PteArch::from_arch(arch_id, false);
+            assert!(!pte_arch.supports_huge_2m(), "arch {arch_id:#x}");
+            let mut p = base_params;
+            let (page, align) =
+                resources_for_arch(&mut p, Space::Framebuffer, pte_arch, false).unwrap();
+            assert_eq!(page, PAGE_64K, "arch {arch_id:#x}");
+            assert_eq!(align, 0x2_0000, "arch {arch_id:#x}");
+            assert_eq!(p.size, 0x0528_0000, "arch {arch_id:#x}");
+            assert_eq!((p.attr >> 23) & 3, 2, "arch {arch_id:#x}");
+
+            // Explicit PAGE_SIZE_HUGE (3) is unsupported on MMU v1.
+            let mut huge = Params {
+                attr: 3 << 23,
+                ..base_params
+            };
+            assert_eq!(
+                resources_for_arch(&mut huge, Space::Framebuffer, pte_arch, false),
+                Err(status::INVALID_STATE),
+                "arch {arch_id:#x}"
+            );
+        }
+        // Pascal / Volta (MMU v2) still promote default-page-size >= 2 MiB VRAM allocs to 2 MiB.
+        for (arch_id, is_gv100) in [(0x130u32, false), (0x140, true)] {
+            let pte_arch = PteArch::from_arch(arch_id, is_gv100);
+            assert!(pte_arch.supports_huge_2m(), "arch {arch_id:#x}");
+            let mut p = base_params;
+            let (page, align) =
+                resources_for_arch(&mut p, Space::Framebuffer, pte_arch, false).unwrap();
+            assert_eq!(page, PAGE_2M, "arch {arch_id:#x}");
+            assert_eq!(align, PAGE_2M, "arch {arch_id:#x}");
+            assert_eq!(p.size, 0x0540_0000, "arch {arch_id:#x}");
+            assert_eq!((p.attr >> 23) & 3, 3, "arch {arch_id:#x}");
+        }
+    }
+
+    #[test]
+    fn pre_turing_sysmem_preserves_backing_pte_kind() {
+        // Pre-Turing (Maxwell/Pascal/Volta) sysmem mappings must preserve non-zero backing kinds
+        // (e.g. 0xfe GENERIC_16BX2 for block-linear sysmem surfaces) rather than forcing pitch 0.
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0, 0, true, 0xfe, 0),
+            Ok(0xfe)
+        );
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0, 0, true, 0x00, 0),
+            Ok(0x00)
+        );
+        // Virtual kind override (`PAGE_KIND_VIRTUAL = 0x08`) also passes through on pre-Turing.
+        assert_eq!(
+            resolve_mapping_pte_kind(false, 0x08, 0, true, 0x00, 0xfe),
+            Ok(0xfe)
+        );
     }
 
     fn none(_: usize) -> Option<Extent> {
@@ -9003,7 +9485,8 @@ mod tests {
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
-        let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
+        let _ = resources_for_arch(&mut virt_params, Space::Virtual, PteArch::TuringPlus, false)
+            .unwrap();
         assert_eq!((virt_params.attr >> 12) & 3, 2);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);
@@ -9979,46 +10462,48 @@ mod tests {
 
     #[test]
     fn legacy_z_kind_matches_580_nv043847_nv043846() {
-        // S8 (zspacking=0, depth=1 -> 0x2a)
-        assert_eq!(choose_legacy_z_kind(0x0002_0001), Some(0x2a));
+        // S8 (zspacking=0, depth=1 -> 0x2a on GM200+, None on pre-GM200)
+        assert_eq!(choose_legacy_z_kind(0x0002_0001, true), Some(0x2a));
+        assert_eq!(choose_legacy_z_kind(0x0002_0001, false), None);
         // Z24S8 (zspacking=0 or 3 -> 0x46)
-        assert_eq!(choose_legacy_z_kind(0x0002_0004), Some(0x46));
-        assert_eq!(choose_legacy_z_kind(0x001a_0004), Some(0x46));
+        assert_eq!(choose_legacy_z_kind(0x0002_0004, true), Some(0x46));
+        assert_eq!(choose_legacy_z_kind(0x001a_0004, true), Some(0x46));
         // S8Z24 (zspacking=1 or EGL/GLES depth attr=0x0022_2004 zspacking=4 -> 0x11)
-        assert_eq!(choose_legacy_z_kind(0x000a_0004), Some(0x11));
-        assert_eq!(choose_legacy_z_kind(0x0022_2004), Some(0x11));
-        assert_eq!(choose_legacy_z_kind(0x0022_0074), Some(0x27));
+        assert_eq!(choose_legacy_z_kind(0x000a_0004, true), Some(0x11));
+        assert_eq!(choose_legacy_z_kind(0x0022_2004, true), Some(0x11));
+        assert_eq!(choose_legacy_z_kind(0x0022_0074, true), Some(0x27));
         // Z16 (zspacking=7 -> 0x01)
-        assert_eq!(choose_legacy_z_kind(0x003a_0002), Some(0x01));
+        assert_eq!(choose_legacy_z_kind(0x003a_0002, true), Some(0x01));
         // Float ZF32 (0x7b) and ZF32_X24S8 (0xc3 + AA=8 -> 0xa7)
-        assert_eq!(choose_legacy_z_kind(0x0016_0004), Some(0x7b));
-        assert_eq!(choose_legacy_z_kind(0x002e_0004), Some(0xc3));
-        assert_eq!(choose_legacy_z_kind(0x002e_0084), Some(0xa7));
+        assert_eq!(choose_legacy_z_kind(0x0016_0004, true), Some(0x7b));
+        assert_eq!(choose_legacy_z_kind(0x002e_0004, true), Some(0xc3));
+        assert_eq!(choose_legacy_z_kind(0x002e_0084, true), Some(0xa7));
         // Invalid zspacking -> None
-        assert_eq!(choose_legacy_z_kind(0x0012_0004), None);
+        assert_eq!(choose_legacy_z_kind(0x0012_0004, true), None);
 
         // End-to-end resources_for_arch on pre-Turing: BLOCK_LINEAR DEPTH resolves to S8Z24 (0x11),
         // PITCH DEPTH stays PITCH (0), BLOCK_LINEAR color stays GENERIC_16BX2 (0xfe), and invalid
         // zspacking returns INVALID_ARGUMENT.
+        let legacy = PteArch::from_turing_plus(false);
         let mut depth_bl = Params::read(&[0u8; 0x90]);
         depth_bl.size = 0x0040_0000;
         depth_bl.kind = 1;
         depth_bl.attr = 0x0022_2004;
-        assert!(resources_for_arch(&mut depth_bl, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(&mut depth_bl, Space::Framebuffer, legacy, false).is_ok());
         assert_eq!(depth_bl.format, 0x11);
 
         let mut depth_pitch = Params::read(&[0u8; 0x90]);
         depth_pitch.size = 0x0040_0000;
         depth_pitch.kind = 1;
         depth_pitch.attr = 0x0020_2004;
-        assert!(resources_for_arch(&mut depth_pitch, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(&mut depth_pitch, Space::Framebuffer, legacy, false).is_ok());
         assert_eq!(depth_pitch.format, 0);
 
         let mut color_bl = Params::read(&[0u8; 0x90]);
         color_bl.size = 0x0040_0000;
         color_bl.kind = 0;
         color_bl.attr = 0x0002_0004;
-        assert!(resources_for_arch(&mut color_bl, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(&mut color_bl, Space::Framebuffer, legacy, false).is_ok());
         assert_eq!(color_bl.format, 0xfe);
 
         let mut depth_bad = Params::read(&[0u8; 0x90]);
@@ -10026,7 +10511,7 @@ mod tests {
         depth_bad.kind = 1;
         depth_bad.attr = 0x0012_0004;
         assert_eq!(
-            resources_for_arch(&mut depth_bad, Space::Framebuffer, false, false),
+            resources_for_arch(&mut depth_bad, Space::Framebuffer, legacy, false),
             Err(status::INVALID_ARGUMENT)
         );
     }

@@ -239,6 +239,7 @@ fn restore_hbm_pfifo_sched(
     crate::rmapi_node::set_hbm_sched_guard_mask(gpu_id, 0);
     let owned = crate::rmapi_node::hbm_sched_pause_mask(gpu_id);
     if owned == 0 {
+        unsafe { crate::rmapi_node::on_hbm_sched_released(gpu_id) };
         return;
     }
     // Caller holds `nv_rs_rmapi_lock`: exclude any bits now also owned by RMAPI/CE
@@ -277,6 +278,7 @@ fn restore_hbm_pfifo_sched(
     if remaining != 0 {
         unsafe { nv_rs_bringup_note(pci_token, NOTE_HBM_PFIFO_RESTORE_FAIL, remaining) };
     }
+    unsafe { crate::rmapi_node::on_hbm_sched_released(gpu_id) };
 }
 /// PMU Load: status, state word, and argument words +0 and +0x28.
 const NOTE_LOAD_STATUS: u32 = 0x504d_0020;
@@ -2739,15 +2741,15 @@ fn runtime_gr_reset_and_reload(
     // Clear PFIFO TRIGGER_MMU_FAULT (0x2a30) before running FECS golden init.
     let _ = RegisterIo::write32(reset_io.registers, 0x2a30, 0);
     if fecs_ok {
+        let pci = reset_io.registers.pci_token();
         let mut golden_io = RegsGoldenIo(reset_io.registers);
-        if let Some((scratch_inst, global_cbs)) = crate::rmapi_engine::golden_reset_params() {
+        if let Some((scratch_inst, global_cbs)) = crate::rmapi_engine::golden_reset_params(pci) {
             let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                 &mut golden_io,
                 scratch_inst,
                 &loaded.golden,
                 &global_cbs,
             );
-            let pci = reset_io.registers.pci_token();
             Notes(pci).note(0x474f_0011, out.status.0);
             Notes(pci).note(0x474f_0012, out.step);
         }

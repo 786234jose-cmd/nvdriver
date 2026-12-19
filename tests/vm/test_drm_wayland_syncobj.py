@@ -52,7 +52,7 @@ class TestDrmSemsurfRefcount(unittest.TestCase):
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
-                extract_function(source, "static int nv_rs_semsurf_signal_retry("),
+                extract_function(source, "static int nv_rs_semsurf_auto_update_retry("),
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
@@ -70,8 +70,22 @@ class TestDrmSemsurfRefcount(unittest.TestCase):
 
 typedef uint64_t u64;
 typedef int atomic_t;
+static inline int atomic_inc_return(atomic_t *p) { return ++(*p); }
+static inline void atomic_dec(atomic_t *p) { --(*p); }
 typedef int spinlock_t;
 typedef struct { int refs; } refcount_t;
+#define NV_RS_DRM_MAX_FILE_PENDING_SEMSURF_WAITS 256
+struct nv_rs_drm_file_priv {
+    refcount_t refs;
+    u64 unique_id;
+    atomic_t pending_semsurf_waits;
+};
+static inline void nv_rs_drm_file_priv_get(struct nv_rs_drm_file_priv *fp) {
+    if (fp) fp->refs.refs++;
+}
+static inline void nv_rs_drm_file_priv_put(struct nv_rs_drm_file_priv *fp) {
+    if (fp && --fp->refs.refs == 0) free(fp);
+}
 struct mutex { int dummy; };
 struct completion { bool done; };
 
@@ -132,16 +146,18 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
          &pos->member != (head); \
          pos = n, n = list_entry(n->member.next, typeof(*n), member))
 
-struct dma_fence { int refs; };
+struct dma_fence { int refs; int error; };
 struct dma_fence_cb { int dummy; };
 struct work_struct { int dummy; };
 struct workqueue_struct { int dummy; };
 struct nv_rs_kms_semsurf { int id; };
+struct nv_rs_kms_semsurf_waiter { int dummy; };
 struct drm_gem_object { int refs; };
 
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     struct nv_rs_kms_semsurf *semsurf;
+    u64 fence_sem_index;
     spinlock_t fence_signal_lock;
     struct list_head fence_signal_list;
     struct mutex fence_signal_mutex;
@@ -150,6 +166,7 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
+    bool fence_ctx_gpu_backed;
 };
 
 struct nv_rs_semsurf_wait_cb {
@@ -166,6 +183,9 @@ struct nv_rs_semsurf_wait_cb {
     u64 index;
     u64 pre_wait_value;
     u64 post_wait_value;
+    struct nv_rs_kms_semsurf_waiter *reserved_waiter;
+    struct nv_rs_drm_file_priv *owner_fp;
+    int fence_err;
     bool fired;
     bool drop_only;
     unsigned int retry_us;
@@ -243,7 +263,66 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
     return 0;
 }
 
+static int mock_waiter_allocs = 0;
+static int mock_auto_update_calls = 0;
+static int mock_auto_update_rc = 0;
+static u64 last_auto_pre = 0, last_auto_post = 0;
 
+static struct nv_rs_kms_semsurf_waiter *mock_alloc_auto_waiter(void) {
+    struct nv_rs_kms_semsurf_waiter *w = calloc(1, sizeof(*w));
+    assert(w);
+    mock_waiter_allocs++;
+    return w;
+}
+static void mock_free_auto_waiter(struct nv_rs_kms_semsurf_waiter *w) {
+    if (w) {
+        assert(mock_waiter_allocs > 0);
+        mock_waiter_allocs--;
+        free(w);
+    }
+}
+static int mock_auto_update_reserved(struct nv_rs_kms_semsurf *ss, u64 idx,
+                                     u64 pre, u64 post,
+                                     struct nv_rs_kms_semsurf_waiter **res) {
+    (void)ss; (void)idx;
+    assert(!in_atomic_ctx);
+    mock_auto_update_calls++;
+    last_auto_pre = pre;
+    last_auto_post = post;
+    if (mock_auto_update_rc != 0)
+        return mock_auto_update_rc;
+    if (res && *res) {
+        mock_free_auto_waiter(*res);
+        *res = NULL;
+    }
+    return 0;
+}
+
+#define NV_RS_KMS_SEMSURF_READY_ONLY ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
+static struct {
+    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
+                                        struct nv_rs_kms_semsurf_waiter **);
+    void (*semsurf_cancel_auto_updates)(struct nv_rs_kms_semsurf *, u64);
+} nv_kms = { 0 };
+
+static int failed_fence_calls;
+static u64 last_failed_fence_post;
+static int last_failed_fence_err;
+static void nv_rs_fail_active_fences_for_value(struct nv_rs_gem_object *ctx_gem,
+                                               u64 ctx_gen,
+                                               u64 post_wait_value,
+                                               int err) {
+    (void)ctx_gem;
+    (void)ctx_gen;
+    failed_fence_calls++;
+    last_failed_fence_post = post_wait_value;
+    last_failed_fence_err = err;
+}
 """
         cases = r"""
 static struct nv_rs_semsurf_wait_cb *alloc_wcb(struct nv_rs_gem_object *gem,
@@ -322,7 +401,7 @@ int main(void) {
     assert(queued_wq_work == &wcb->signal_work);
     /* Inline -ENOENT path drains pending first, then signals val=1. */
     nv_rs_semsurf_drain_pending(&gem);
-    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 1) == 0);
+    assert(nv_rs_semsurf_auto_update_retry(&gem, &ss, 3, 0, 1, NULL) == 0);
     assert(signaled_log_n == 2 && signaled_log[0] == 5 && signaled_log[1] == 1);
     /* Deferred worker runs later on empty list and drops its worker ref cleanly. */
     nv_rs_semsurf_wait_cb_work(queued_wq_work);
@@ -361,7 +440,7 @@ int main(void) {
     gem.fence_ctx_closing = true;
     mock_signal_calls = 0;
     mock_eagain_budget = 20;
-    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 77) == -EAGAIN);
+    assert(nv_rs_semsurf_auto_update_retry(&gem, &ss, 3, 76, 77, NULL) == -EAGAIN);
     assert(mock_signal_calls == 1);
     mock_eagain_budget = 0;
 
@@ -413,6 +492,69 @@ int main(void) {
     nv_rs_semsurf_wait_cb_work(queued_wq_work);
     assert(mock_signal_calls == 0);
     assert(gem.base.refs == 1 && mod_refs == 0 && fence.refs == 0 && live_allocs == 0);
+
+    /* 10. GPU-backed auto-update path: forwards pre/post values, consumes reserved waiter
+     *     on success, releases reserved waiter on failure/cancellation, and skips auto-update
+     *     when producer fence terminated with an error. */
+    gem.fence_ctx_gen = 0;
+    gem.fence_ctx_gpu_backed = true;
+    nv_kms.semsurf_alloc_auto_update_waiter = mock_alloc_auto_waiter;
+    nv_kms.semsurf_free_auto_update_waiter = mock_free_auto_waiter;
+    nv_kms.semsurf_auto_update_reserved = mock_auto_update_reserved;
+
+    mock_auto_update_calls = 0;
+    mock_auto_update_rc = 0;
+    queued_wq_work = NULL;
+    wcb = alloc_wcb(&gem, &ss, &fence, 601);
+    wcb->pre_wait_value = 600;
+    wcb->reserved_waiter = mock_alloc_auto_waiter();
+    assert(mock_waiter_allocs == 1);
+    in_atomic_ctx = true;
+    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
+    in_atomic_ctx = false;
+    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(mock_auto_update_calls == 1 && last_auto_pre == 600 && last_auto_post == 601);
+    assert(mock_waiter_allocs == 0 && live_allocs == 0);
+
+    /* Failure path: reserved waiter released cleanly and error recorded. */
+    gem.fence_signal_err = 0;
+    mock_auto_update_calls = 0;
+    mock_auto_update_rc = -EIO;
+    queued_wq_work = NULL;
+    wcb = alloc_wcb(&gem, &ss, &fence, 603);
+    wcb->pre_wait_value = 602;
+    wcb->reserved_waiter = mock_alloc_auto_waiter();
+    in_atomic_ctx = true;
+    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
+    in_atomic_ctx = false;
+    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(mock_auto_update_calls == 1 && gem.fence_signal_err == -EIO);
+    assert(mock_waiter_allocs == 0 && live_allocs == 0);
+
+    /* Producer error path: fence->error < 0 skips auto-update, notifies matching outbound
+     * fences for post_wait_value without latching ctx_gem->fence_signal_err, and releases
+     * the reserved waiter. */
+    gem.fence_signal_err = 0;
+    failed_fence_calls = 0;
+    last_failed_fence_post = 0;
+    last_failed_fence_err = 0;
+    mock_auto_update_calls = 0;
+    mock_auto_update_rc = 0;
+    fence.error = -ECANCELED;
+    queued_wq_work = NULL;
+    wcb = alloc_wcb(&gem, &ss, &fence, 605);
+    wcb->pre_wait_value = 604;
+    wcb->reserved_waiter = mock_alloc_auto_waiter();
+    in_atomic_ctx = true;
+    nv_rs_semsurf_wait_cb_fn(&fence, &wcb->cb);
+    in_atomic_ctx = false;
+    assert(wcb->drop_only && wcb->fence_err == -ECANCELED);
+    nv_rs_semsurf_wait_cb_work(queued_wq_work);
+    assert(mock_auto_update_calls == 0 && gem.fence_signal_err == 0);
+    assert(failed_fence_calls == 1 && last_failed_fence_post == 605 &&
+           last_failed_fence_err == -ECANCELED);
+    assert(mock_waiter_allocs == 0 && live_allocs == 0);
+    fence.error = 0;
     return 0;
 }
 """
@@ -439,6 +581,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_fence_release("),
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
+                extract_function(source, "static void nv_rs_fail_active_fences_for_value("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
                 extract_function(source, "static bool nv_rs_prime_fence_read_sem("),
                 extract_function(source, "static void nv_rs_prime_poll_work("),
@@ -449,10 +592,11 @@ int main(void) {
                 extract_function(source, "static bool nv_rs_cancel_pending_waits("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
-                extract_function(source, "static int nv_rs_semsurf_signal_retry("),
+                extract_function(source, "static int nv_rs_semsurf_auto_update_retry("),
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
+                extract_function(source, "static int nv_rs_semsurf_complete_signaled_sync("),
                 extract_function(source, "static int nv_rs_ioctl_semsurf_fence_wait("),
             ]
         )
@@ -471,6 +615,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t  s32;
 typedef int atomic_t;
+static inline int atomic_inc_return(atomic_t *p) { return ++(*p); }
+static inline void atomic_dec(atomic_t *p) { --(*p); }
 typedef long long atomic64_t;
 typedef int spinlock_t;
 typedef struct { int refs; } refcount_t;
@@ -589,7 +735,19 @@ struct delayed_work {
 struct workqueue_struct { int dummy; };
 
 struct drm_device { void *dev_private; };
-struct drm_file { int unused; };
+struct drm_file { void *driver_priv; };
+#define NV_RS_DRM_MAX_FILE_PENDING_SEMSURF_WAITS 256
+struct nv_rs_drm_file_priv {
+    refcount_t refs;
+    u64 unique_id;
+    atomic_t pending_semsurf_waits;
+};
+static inline void nv_rs_drm_file_priv_get(struct nv_rs_drm_file_priv *fp) {
+    if (fp) refcount_inc(&fp->refs);
+}
+static inline void nv_rs_drm_file_priv_put(struct nv_rs_drm_file_priv *fp) {
+    if (fp && refcount_dec_and_test(&fp->refs)) free(fp);
+}
 struct nv_rs_kms_memory {
     void *kmap_addr;
     size_t size;
@@ -621,6 +779,7 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
+    bool fence_ctx_gpu_backed;
 };
 struct nv_rs_semsurf_fence {
     struct dma_fence base;
@@ -632,6 +791,7 @@ struct nv_rs_semsurf_fence {
     struct delayed_work timeout_work;
     struct work_struct release_work;
     u64 ctx_gen;
+    u64 wait_value;
     u32 prime_thresh;
     unsigned long prime_deadline;
     bool done;
@@ -651,6 +811,9 @@ struct nv_rs_semsurf_wait_cb {
     u64 index;
     u64 pre_wait_value;
     u64 post_wait_value;
+    struct nv_rs_kms_semsurf_waiter *reserved_waiter;
+    struct nv_rs_drm_file_priv *owner_fp;
+    int fence_err;
     bool fired;
     bool drop_only;
     unsigned int retry_us;
@@ -829,6 +992,15 @@ static struct dma_fence *sync_file_get_fence(int fd) {
     dma_fence_get(g_sync_fd_fence);
     return g_sync_fd_fence;
 }
+static bool dma_fence_is_signaled(struct dma_fence *f) {
+    return f && f->signaled;
+}
+static int dma_fence_get_status(struct dma_fence *f) {
+    if (!f) return 0;
+    if (f->error < 0) return f->error;
+    return f->signaled ? 1 : 0;
+}
+
 static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
                                   dma_fence_func_t func) {
     if (g_add_cb_mode == 3) return -EINVAL;
@@ -858,7 +1030,7 @@ static bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *
 }
 
 static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u64 wv,
-                                        void (*cb)(void *), void *ctx,
+                                        void (*cb)(void *, u32), void *ctx,
                                         struct nv_rs_kms_semsurf_waiter **out_w) {
     (void)ss; (void)idx; (void)wv;
     *out_w = NULL;
@@ -866,7 +1038,7 @@ static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u
     if (g_reg_waiter_mode == 2) return -EAGAIN;
     if (g_reg_waiter_mode == 3) {
         /* Waiter fires synchronously BEFORE create arms timeout_work! */
-        cb(ctx);
+        cb(ctx, 0U);
         return 0;
     }
     g_waiter_live = true;
@@ -889,12 +1061,21 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
     g_signal_calls++;
     return g_signal_rc;
 }
+#define NV_RS_KMS_SEMSURF_READY_ONLY ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
-                                   void (*)(void *), void *,
+                                   void (*)(void *, u32), void *,
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
+                                        struct nv_rs_kms_semsurf_waiter **);
+    void (*semsurf_cancel_auto_updates)(struct nv_rs_kms_semsurf *, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
@@ -1246,6 +1427,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_fence_release("),
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
+                extract_function(source, "static void nv_rs_fail_active_fences_for_value("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
@@ -1253,10 +1435,11 @@ int main(void) {
                 extract_function(source, "static bool nv_rs_cancel_pending_waits("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wait_list("),
                 extract_function(source, "static void nv_rs_semsurf_drop_queued("),
-                extract_function(source, "static int nv_rs_semsurf_signal_retry("),
+                extract_function(source, "static int nv_rs_semsurf_auto_update_retry("),
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
+                extract_function(source, "static int nv_rs_semsurf_complete_signaled_sync("),
                 extract_function(source, "static int nv_rs_ioctl_semsurf_fence_wait("),
             ]
         )
@@ -1317,6 +1500,8 @@ static inline void mutex_lock(struct mutex *mx) {
 #define mutex_unlock(mx) pthread_mutex_unlock(&(mx)->m)
 #define atomic_read(p) atomic_load(p)
 #define atomic_set(p, v) atomic_store((p), (v))
+#define atomic_inc_return(p) (atomic_fetch_add((p), 1) + 1)
+#define atomic_dec(p) ((void)atomic_fetch_sub((p), 1))
 #define atomic_xchg(p, nv) atomic_exchange((p), (nv))
 static inline int atomic_cmpxchg(atomic_t *p, int old, int nv) {
     int exp = old;
@@ -1426,7 +1611,19 @@ struct delayed_work {
 };
 struct workqueue_struct { int dummy; };
 struct drm_device { void *dev_private; };
-struct drm_file { int unused; };
+struct drm_file { void *driver_priv; };
+#define NV_RS_DRM_MAX_FILE_PENDING_SEMSURF_WAITS 256
+struct nv_rs_drm_file_priv {
+    refcount_t refs;
+    u64 unique_id;
+    atomic_t pending_semsurf_waits;
+};
+static inline void nv_rs_drm_file_priv_get(struct nv_rs_drm_file_priv *fp) {
+    if (fp) refcount_inc(&fp->refs);
+}
+static inline void nv_rs_drm_file_priv_put(struct nv_rs_drm_file_priv *fp) {
+    if (fp && refcount_dec_and_test(&fp->refs)) free(fp);
+}
 struct nv_rs_kms_semsurf { int id; };
 struct nv_rs_kms_semsurf_waiter { int id; };
 struct drm_gem_object {
@@ -1448,6 +1645,7 @@ struct nv_rs_gem_object {
     unsigned int fence_ctx_open_handles;
     u64 fence_ctx_gen;
     bool fence_ctx_closing;
+    bool fence_ctx_gpu_backed;
 };
 struct nv_rs_semsurf_fence {
     struct dma_fence base;
@@ -1459,6 +1657,7 @@ struct nv_rs_semsurf_fence {
     struct delayed_work timeout_work;
     struct work_struct release_work;
     u64 ctx_gen;
+    u64 wait_value;
     u32 prime_thresh;
     unsigned long prime_deadline;
     bool done;
@@ -1478,6 +1677,9 @@ struct nv_rs_semsurf_wait_cb {
     u64 index;
     u64 pre_wait_value;
     u64 post_wait_value;
+    struct nv_rs_kms_semsurf_waiter *reserved_waiter;
+    struct nv_rs_drm_file_priv *owner_fp;
+    int fence_err;
     bool fired;
     bool drop_only;
     unsigned int retry_us;
@@ -1697,6 +1899,15 @@ static struct dma_fence *sync_file_get_fence(int fd) {
     dma_fence_get(g_sync_fd_fence);
     return g_sync_fd_fence;
 }
+static bool dma_fence_is_signaled(struct dma_fence *f) {
+    return f && f->signaled;
+}
+static int dma_fence_get_status(struct dma_fence *f) {
+    if (!f) return 0;
+    if (f->error < 0) return f->error;
+    return f->signaled ? 1 : 0;
+}
+
 static int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
                                   dma_fence_func_t func) {
     pthread_mutex_lock(&g_fence_lock);
@@ -1731,7 +1942,7 @@ static bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *
     return removed;
 }
 static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u64 wv,
-                                        void (*cb)(void *), void *ctx,
+                                        void (*cb)(void *, u32), void *ctx,
                                         struct nv_rs_kms_semsurf_waiter **out_w) {
     (void)ss; (void)idx; (void)wv; (void)cb; (void)ctx;
     pthread_mutex_lock(&g_waiter_lock);
@@ -1756,12 +1967,21 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
     atomic_fetch_add(&g_signal_calls, 1);
     return 0;
 }
+#define NV_RS_KMS_SEMSURF_READY_ONLY ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
-                                   void (*)(void *), void *,
+                                   void (*)(void *, u32), void *,
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
+    struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
+    int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
+                                        struct nv_rs_kms_semsurf_waiter **);
+    void (*semsurf_cancel_auto_updates)(struct nv_rs_kms_semsurf *, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
@@ -2124,13 +2344,16 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
-                extract_function(source, "static void kms_init_mem_entry_sync("),
+                extract_function(source, "static bool kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
+                extract_function(source, "static bool kms_free_memory_entry_try("),
                 extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static void kms_retry_pending_free_mem_budget("),
+                extract_function(source, "static void kms_retry_pending_free_mem("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
                 extract_function(source, "static int kms_prepare_scanout("),
@@ -2176,17 +2399,49 @@ typedef uint64_t u64;
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 
 struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD_INIT(name) { &(name), &(name) }
+#define LIST_HEAD(name) struct list_head name = LIST_HEAD_INIT(name)
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static inline int list_empty(const struct list_head *h) { return h->next == h; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
 }
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
+static inline void list_del_init(struct list_head *e) {
+    list_del(e); INIT_LIST_HEAD(e);
+}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next, *last = list->prev, *at = head->next;
+        first->prev = head; head->next = first;
+        last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }
+}
+static inline void list_splice_tail(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
+        first->prev = at; at->next = first;
+        last->next = head; head->prev = last;
+    }
+}
+static inline void list_splice_tail_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        list_splice_tail(list, head);
+        INIT_LIST_HEAD(list);
+    }
+}
 #define list_for_each_entry(pos, head, member) \
     for (pos = container_of((head)->next, __typeof__(*pos), member); \
          &pos->member != (head); \
          pos = container_of(pos->member.next, __typeof__(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member), \
+         n = container_of(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
 struct page { int dummy; };
 typedef struct { int64_t v; } atomic64_t;
@@ -2236,7 +2491,7 @@ static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
 
-struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; u32 generic_page_kind; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -2261,10 +2516,14 @@ struct nv_rs_kms_mem_entry {
     u64 export_token;
     u32 fb_slot;
     u8 scanout_vram_valid;
+    u32 pte_kind;
     u32 unconfirmed_ctxdma_handle;
+    void *park_desc;
     bool exported;
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
+    bool evo_rebind_on_resume;
+    u64 evo_rebind_attempt_gen;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
@@ -2272,15 +2531,41 @@ struct nv_rs_kms_device {
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    struct list_head pending_free_mem_list;
     struct list_head retained_mem_list;
     int retained_mem_lock;
+    u64 detach_clear_gen;
     u64 bar1_revoke_epoch;
+    bool evo_needs_rebuild;
+    bool evo_suspended;
+    u64 evo_rebind_gen;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
 };
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
+static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
+static inline int kms_evo_rebind_entry_locked(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem_entry *e) { (void)dev; (void)e; return 0; }
+static inline int kms_evo_rebuild_device(struct nv_rs_kms_device *dev) { (void)dev; return -5; }
+static inline bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
+static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev);
+static u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,
+                                          u32 h_memory, u32 h_class,
+                                          u64 phys_addr, u64 size,
+                                          u32 pte_kind, u32 flags) {
+    (void)gpu_id; (void)h_client; (void)h_device; (void)h_memory; (void)h_class;
+    (void)phys_addr; (void)size; (void)pte_kind; (void)flags;
+    return 0;
+}
 
 static int live_mem_handles = 0;
 static int live_ctx_handles = 0;
+static u8 live_mem_slot[65536];
+static u8 live_ctx_slot[65536];
+static u32 freed_targets[64];
+static int freed_targets_n = 0;
+static u32 last_free_rc = 0U;
+static int rm_free_drop_on_fail = 0;
 static int alloc_ctx_calls = 0;
 static int bind_calls = 0;
 static int fail_import_ctrl = 0;
@@ -2290,10 +2575,24 @@ static int fail_alloc_ctx = 0;
 static int fail_bind_at = 0;
 static u64 query_vram_size = 65536ULL;
 
+static int freed_targets_contains(u32 h) {
+    int i;
+    for (i = 0; i < freed_targets_n; i++) {
+        if (freed_targets[i] == h) return 1;
+    }
+    return 0;
+}
+
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size) {
-    (void)h_client; (void)h_object; (void)params; (void)size;
+    (void)h_client; (void)h_object;
     if (cmd == 0x00003d06U) {
-        if (fail_import_ctrl) return 1;
+        u32 h_mem = 0U, slot;
+        if (fail_import_ctrl || !params || size < 20U) return 1;
+        memcpy(&h_mem, (const u8 *)params + 0x10, 4);
+        slot = h_mem & 0xffffU;
+        if ((h_mem & 0xffff0000U) != NV_KMS_H_FB_MEM_BASE || live_mem_slot[slot])
+            return 1;
+        live_mem_slot[slot] = 1U;
         live_mem_handles++;
         return 0;
     }
@@ -2324,10 +2623,14 @@ static void nv_rs_rmapi_os_release_kms_pages(u64 token) { (void)token; }
 static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client, u32 h_device,
                                           u32 h_subdevice, u32 h_ctxdma, u32 h_memory,
                                           u32 flags, u64 offset, u64 limit) {
+    u32 slot = h_ctxdma & 0xffffU;
     (void)gpu_id; (void)h_client; (void)h_device; (void)h_subdevice;
-    (void)h_ctxdma; (void)h_memory; (void)flags; (void)offset; (void)limit;
+    (void)h_memory; (void)flags; (void)offset; (void)limit;
     alloc_ctx_calls++;
     if (fail_alloc_ctx) return 1;
+    if ((h_ctxdma & 0xffff0000U) != NV_KMS_H_FB_CTX_BASE || live_ctx_slot[slot])
+        return 1;
+    live_ctx_slot[slot] = 1U;
     live_ctx_handles++;
     return 0;
 }
@@ -2339,12 +2642,46 @@ static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 }
 static u32 rm_free_status_rc = 0U;
 static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old) {
+    u32 slot = h_old & 0xffffU;
+    u32 base = h_old & 0xffff0000U;
     (void)h_root; (void)h_parent;
-    if (rm_free_status_rc == 0U || rm_free_status_rc == 0x57U) {
-        if ((h_old & 0xffff0000U) == NV_KMS_H_FB_CTX_BASE) live_ctx_handles--;
-        else if ((h_old & 0xffff0000U) == NV_KMS_H_FB_MEM_BASE) live_mem_handles--;
+    if (rm_free_status_rc != 0U) {
+        if (rm_free_drop_on_fail) {
+            if (base == NV_KMS_H_FB_CTX_BASE && live_ctx_slot[slot]) {
+                live_ctx_slot[slot] = 0U;
+                live_ctx_handles--;
+            } else if (base == NV_KMS_H_FB_MEM_BASE && live_mem_slot[slot]) {
+                live_mem_slot[slot] = 0U;
+                live_mem_handles--;
+            }
+        }
+        last_free_rc = rm_free_status_rc;
+        return rm_free_status_rc;
     }
-    return rm_free_status_rc;
+    if (freed_targets_n < 64)
+        freed_targets[freed_targets_n++] = h_old;
+    if (base == NV_KMS_H_FB_CTX_BASE) {
+        if (live_ctx_slot[slot]) {
+            live_ctx_slot[slot] = 0U;
+            live_ctx_handles--;
+            last_free_rc = 0U;
+            return 0U;
+        }
+        last_free_rc = 0x57U;
+        return 0x57U;
+    }
+    if (base == NV_KMS_H_FB_MEM_BASE) {
+        if (live_mem_slot[slot]) {
+            live_mem_slot[slot] = 0U;
+            live_mem_handles--;
+            last_free_rc = 0U;
+            return 0U;
+        }
+        last_free_rc = 0x57U;
+        return 0x57U;
+    }
+    last_free_rc = 0U;
+    return 0U;
 }
 /* This fixture imports VRAM only; DMA teardown must remain unreachable. */
 static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
@@ -2353,6 +2690,8 @@ static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
 static void sg_free_table(void *sgt) { (void)sgt; assert(false); }
 static void put_device(void *dev) { (void)dev; assert(false); }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+static void *nv_rs_modeset_mem_park_alloc(void) { return calloc(1, 16); }
+static void nv_rs_modeset_mem_park_free(void *desc) { free(desc); }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;
@@ -2373,6 +2712,7 @@ int run_tests(void) {
     dev.win_ready[1] = true;
     dev.caps.window_channel_class = 0xc67eU;
     INIT_LIST_HEAD(&dev.mem_list);
+    INIT_LIST_HEAD(&dev.pending_free_mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
 
     /* (a) Import 320 VRAM buffers -> 0 ContextDMA allocations, 0 channel binds */
@@ -2495,7 +2835,9 @@ int run_tests(void) {
         return 26;
 
     /* (d) Failed RM free (0xffff) MUST keep the IDA slot reserved so the next import
-     * never reuses a potentially live RM handle, while 0x57 (NOT_FOUND) releases it. */
+     * never reuses a potentially live RM handle, while once RM recovers, the next free
+     * drains pending_free_mem_list by exact RM handle ID and makes both slots reusable.
+     * Also verify the separate 0x57 (NOT_FOUND) path when RM already removed the handle. */
     {
         struct nv_rs_kms_memory *m1 = kms_import_memory_fd(&dev, 801, 65536ULL, 1);
         struct nv_rs_kms_memory *m2, *m3;
@@ -2503,68 +2845,126 @@ int run_tests(void) {
         if (!m1) return 29;
         slot1 = container_of(m1, struct nv_rs_kms_mem_entry, mem)->fb_slot;
         rm_free_status_rc = 0xffffU;
+        rm_free_drop_on_fail = 0;
         kms_free_memory(&dev, m1);
-        rm_free_status_rc = 0U;
-        if (live_ida_slots != 1) return 30;
+        if (live_ida_slots != 1 || live_mem_handles != 1 || !live_mem_slot[slot1]) return 30;
         m2 = kms_import_memory_fd(&dev, 802, 65536ULL, 1);
         if (!m2) return 31;
         slot2 = container_of(m2, struct nv_rs_kms_mem_entry, mem)->fb_slot;
-        if (slot2 == slot1 || live_ida_slots != 2) return 32;
-        rm_free_status_rc = 0x57U;
-        kms_free_memory(&dev, m2);
+        if (slot2 == slot1 || live_ida_slots != 2 || !live_mem_slot[slot2]) return 32;
+        /* While RM still refuses free, m1 stays queued and slot1 stays pinned. */
+        kms_retry_pending_free_mem(&dev);
+        if (live_ida_slots != 2 || live_mem_handles != 2 ||
+            !live_mem_slot[slot1] || !live_mem_slot[slot2])
+            return 320;
+        /* Once RM recovers, freeing m2 drains m1's exact handle and releases both slots. */
         rm_free_status_rc = 0U;
-        if (live_ida_slots != 1) return 33;
+        freed_targets_n = 0;
+        kms_free_memory(&dev, m2);
+        if (live_ida_slots != 0 || live_mem_handles != 0 ||
+            live_mem_slot[slot1] || live_mem_slot[slot2] ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot1) ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot2) ||
+            !list_empty(&dev.pending_free_mem_list))
+            return 33;
+        /* Separate 0x57 case: RM actually deleted m3's handle while returning 0xffff;
+         * retry receives 0x57 (NOT_FOUND) for m3's exact handle and releases slot3. */
         m3 = kms_import_memory_fd(&dev, 803, 65536ULL, 1);
         if (!m3) return 34;
         slot3 = container_of(m3, struct nv_rs_kms_mem_entry, mem)->fb_slot;
-        if (slot3 != slot2) return 35;
+        if (slot3 != slot1 || !live_mem_slot[slot3]) return 35;
+        rm_free_status_rc = 0xffffU;
+        rm_free_drop_on_fail = 1;
         kms_free_memory(&dev, m3);
+        rm_free_drop_on_fail = 0;
+        if (live_ida_slots != 1 || live_mem_slot[slot3]) return 351;
+        rm_free_status_rc = 0U;
+        freed_targets_n = 0;
+        last_free_rc = 0U;
+        kms_retry_pending_free_mem(&dev);
+        if (live_ida_slots != 0 || live_mem_handles != 0 ||
+            last_free_rc != 0x57U ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot3) ||
+            !list_empty(&dev.pending_free_mem_list))
+            return 350;
     }
 
     /* (e) Unconfirmed ctxdma cleanup after bind failure:
      * 1) While ctx cleanup remains unconfirmed, retry fails and teardown keeps slot pinned.
-     * 2) Once ctx cleanup is confirmed on retry, retry succeeds and final free releases slot.
-     * 3) Without retry, teardown confirms ctx cleanup and releases slot when RM recovers. */
+     * 2) Once RM has already removed m5's ctx handle (0x57), retry succeeds and freeing m5
+     *    drains pending m4's exact handles and releases both slots.
+     * 3) Without retry, teardown confirms ctx cleanup and releases m6's exact handles. */
     {
         int baseline_slots = live_ida_slots;
         struct nv_rs_kms_memory *m4 = kms_import_memory_fd(&dev, 804, 65536ULL, 1);
         struct nv_rs_kms_memory *m5 = kms_import_memory_fd(&dev, 805, 65536ULL, 1);
         struct nv_rs_kms_memory *m6 = kms_import_memory_fd(&dev, 806, 65536ULL, 1);
         struct nv_rs_kms_mem_entry *e4, *e5, *e6;
+        u32 slot4, slot5, slot6;
         if (!m4 || !m5 || !m6) return 36;
         e4 = container_of(m4, struct nv_rs_kms_mem_entry, mem);
         e5 = container_of(m5, struct nv_rs_kms_mem_entry, mem);
         e6 = container_of(m6, struct nv_rs_kms_mem_entry, mem);
+        slot4 = e4->fb_slot;
+        slot5 = e5->fb_slot;
+        slot6 = e6->fb_slot;
 
         /* Sub-case 1: bind fails + free unconfirmed -> teardown still unconfirmed -> slot stays pinned */
-        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU; rm_free_drop_on_fail = 0;
         if (kms_prepare_scanout(&dev, m4) != -ENOMEM) return 37;
         fail_bind_at = 0;
-        if (e4->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e4->fb_slot)) return 38;
+        if (e4->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + slot4) ||
+            !live_ctx_slot[slot4])
+            return 38;
         if (kms_prepare_scanout(&dev, m4) != -ENOMEM) return 39;
         kms_free_memory(&dev, m4);
         rm_free_status_rc = 0U;
-        if (live_ida_slots != baseline_slots + 3) return 40; /* m4 pinned + m5 + m6 */
+        if (live_ida_slots != baseline_slots + 3 ||
+            !live_ctx_slot[slot4] || !live_mem_slot[slot4])
+            return 40; /* m4 pinned + m5 + m6 */
 
-        /* Sub-case 2: bind fails + free unconfirmed -> RM recovers -> retry succeeds -> final free releases slot */
-        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        /* Sub-case 2: bind fails + free returns 0xffff while RM already deleted ctx5 ->
+         * retry gets 0x57 on ctx5, rebinds ctx5 -> final free drains m4 & frees m5 */
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU; rm_free_drop_on_fail = 1;
         if (kms_prepare_scanout(&dev, m5) != -ENOMEM) return 41;
-        fail_bind_at = 0; rm_free_status_rc = 0x57U;
+        fail_bind_at = 0; rm_free_status_rc = 0U; rm_free_drop_on_fail = 0;
+        if (live_ctx_slot[slot5]) return 410;
+        freed_targets_n = 0;
+        last_free_rc = 0U;
         if (kms_prepare_scanout(&dev, m5) != 0) return 42;
-        if (e5->unconfirmed_ctxdma_handle != 0U ||
-            m5->rm_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e5->fb_slot))
+        if (last_free_rc != 0x57U ||
+            !freed_targets_contains(NV_KMS_H_FB_CTX_BASE + slot5) ||
+            e5->unconfirmed_ctxdma_handle != 0U ||
+            m5->rm_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + slot5) ||
+            !live_ctx_slot[slot5])
             return 43;
-        rm_free_status_rc = 0U;
+        freed_targets_n = 0;
         kms_free_memory(&dev, m5);
-        if (live_ida_slots != baseline_slots + 2) return 44; /* m4 pinned + m6 only */
+        if (live_ida_slots != baseline_slots + 1 ||
+            live_ctx_slot[slot4] || live_mem_slot[slot4] ||
+            live_ctx_slot[slot5] || live_mem_slot[slot5] ||
+            !live_mem_slot[slot6] ||
+            !freed_targets_contains(NV_KMS_H_FB_CTX_BASE + slot4) ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot4) ||
+            !freed_targets_contains(NV_KMS_H_FB_CTX_BASE + slot5) ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot5) ||
+            !list_empty(&dev.pending_free_mem_list))
+            return 44; /* m4 drained + m5 freed -> m6 only */
 
         /* Sub-case 3: bind fails + free unconfirmed -> no retry -> RM recovers before teardown -> slot released */
-        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU; rm_free_drop_on_fail = 0;
         if (kms_prepare_scanout(&dev, m6) != -ENOMEM) return 45;
-        if (e6->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e6->fb_slot)) return 46;
+        if (e6->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + slot6) ||
+            !live_ctx_slot[slot6])
+            return 46;
         fail_bind_at = 0; rm_free_status_rc = 0U;
+        freed_targets_n = 0;
         kms_free_memory(&dev, m6);
-        if (live_ida_slots != baseline_slots + 1) return 47; /* only m4 pinned */
+        if (live_ida_slots != baseline_slots || live_mem_handles != 0 || live_ctx_handles != 0 ||
+            live_ctx_slot[slot6] || live_mem_slot[slot6] ||
+            !freed_targets_contains(NV_KMS_H_FB_CTX_BASE + slot6) ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot6))
+            return 47;
     }
 
     ida_destroy(&dev.fb_slot_ida);

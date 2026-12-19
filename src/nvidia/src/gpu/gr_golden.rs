@@ -918,24 +918,16 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) ->
         io.write32(0x41_8980 + (wi as u32) * 4, word);
     }
     let share = (1u32 << 23).div_ceil(n) & 0xff_ffff;
-    let mut fs_1d0 = 0u32;
     for (gpc, &cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
         let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
         let cnt = u32::from(cnt_u8);
         io.write32(gpc_base + 0x914, ((row_offset & 0xf) << 8) | (cnt & 0xf));
         io.write32(gpc_base + 0x910, (n & 0x1ff) | ((cnt & 0xf) << 16));
         io.write32(gpc_base + 0x918, share);
-        let c50 = io.read32(gpc_base + 0xc50);
-        if is_pri_error(c50) {
-            if cnt > 0 {
-                return TIMEOUT;
-            }
-        } else {
-            fs_1d0 |= (c50 & 0xf) << ((4 * gpc) & 31);
-        }
+        // Stock GM200 slot +0xfd8 is `_nv033398rm` (no-op); `gpc_base + 0xc50` -> `0x41_81d0`
+        // (`_nv033397rm`) is GP102+ only and PRI-faults on GM200.
     }
     io.write32(0x41_bfd4, share);
-    io.write32(0x41_81d0, fs_1d0);
     NvStatus::OK
 }
 
@@ -4312,6 +4304,35 @@ mod tests {
             .enumerate()
             .fold(0u32, |acc, (i, &g)| acc | (u32::from(g & 7) << (i * 5)));
         assert!(gr_asym.writes.contains(&(0x41_8b08, expected_word0)));
+
+        // Stock GM200 slot +0xfd8 (`_nv033398rm`) is a no-op: must not read gpc+0xc50
+        // (PRI-faults on GM200) or write 0x41_81d0 (GP102+ only).
+        struct C50FaultIo(FakeGr);
+        impl Io for C50FaultIo {
+            fn read32(&mut self, offset: u32) -> u32 {
+                assert_ne!(
+                    offset & 0xfff,
+                    0xc50,
+                    "GM200 must not read GP102+ register gpc+0xc50 ({offset:#x})"
+                );
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                assert_ne!(
+                    offset, 0x41_81d0,
+                    "GM200 must not write GP102+ register 0x41_81d0"
+                );
+                self.0.write32(offset, value);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.0.delay_us(us);
+            }
+        }
+        let mut c50_fault = C50FaultIo(FakeGr::new());
+        assert_eq!(
+            program_tile_map_gm200(&mut c50_fault, &regions_asym),
+            NvStatus::OK
+        );
 
         // PRI fault on PPC(0,0)+0x18 propagates TIMEOUT instead of silently skipping enable.
         struct Ppc0FaultIo(FakeGr);

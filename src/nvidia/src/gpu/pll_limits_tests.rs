@@ -418,3 +418,138 @@ fn tesla_m40_limits_reach_stock_p0_memory_clock() {
     assert_eq!(run(810_000, 0, true).0, Err(NvStatus(0xd)));
     assert_eq!(run(405_000, 4, true).0, Err(NvStatus(0xd)));
 }
+
+/// Cross-checks `mclk_pll::search_two_stage` at 3004 MHz (`nvidia-smi` / `mclk.py` unit, matching
+/// VBIOS `memclk[3]` 1300..4100 MHz at `m40_vbios.bin @0x7116`) and checks the recorded nouveau
+/// PLL coefficients from `mclk_down.log:5` (405 MHz) and `mclk_run.log:76,213` (3004 MHz) via
+/// `mclk_pll::config_khz`.
+///
+/// Unproven: whether stock 580 calls `_nv019852rm` with `1_502_000` (P2=2) or `3_004_000` (P2=1)
+/// on the M40 (see `docs/m40-vbios-crosscheck.md`).
+#[test]
+fn tesla_m40_limits_at_3004_mhz_and_recorded_pll_outputs() {
+    use crate::gpu::mclk_pll::{cfg, config_khz, search_two_stage, ClockInputs, CFG_BYTES};
+    use crate::le::idx::{put_u32, u32 as get};
+
+    let mut l = PllLimits::with_defaults();
+    // M40 VBIOS PLL info table @0x4d19 (entry ids 4 and 0xc, records @0x4e0e and @0x4e1e).
+    for (domain, values) in [
+        (
+            1u32,
+            [
+                (0u32, 2_000_000u32),
+                (2, 4_000_000),
+                (4, 150_000),
+                (6, 250_000),
+                (8, 1),
+                (10, 0xff),
+                (0xc, 8),
+                (0xe, 0xff),
+                (0x10, 1),
+                (0x11, 0x3f),
+                (0x12, 200_000),
+                (0x13, 250_000),
+            ],
+        ),
+        (
+            0xe,
+            [
+                (0, 600_000),
+                (2, 1_200_000),
+                (4, 25_000),
+                (6, 75_000),
+                (8, 1),
+                (10, 0xff),
+                (0xc, 8),
+                (0xe, 0xff),
+                (0x10, 1),
+                (0x11, 0x3f),
+                (0x12, 27_000),
+                (0x13, 27_000),
+            ],
+        ),
+    ] {
+        for (index, value) in values {
+            l.set(domain, index, value);
+        }
+    }
+
+    let source = |id: u32| 27_000 + 1000 * id;
+    let limit = |domain: u32, index: u32| l.get(domain, index);
+    let run = |target: u32, flags: u32, clk_7d5: bool| {
+        let clk = ClockInputs {
+            source_khz: &source,
+            limit: &limit,
+            sdm_extension: &|_| false,
+            mem_type: 8,
+            clk_7d5,
+        };
+        let mut outer = [0u8; CFG_BYTES];
+        let mut first = [0u8; CFG_BYTES];
+        put_u32(&mut outer, cfg::DOMAIN, 1);
+        put_u32(&mut outer, cfg::TARGET, target);
+        put_u32(&mut outer, cfg::FLAGS, flags);
+        put_u32(&mut outer, cfg::LINK, 1);
+        put_u32(&mut first, cfg::DOMAIN, 0xe);
+        let result = search_two_stage(&clk, &mut outer, &mut first);
+        let coeffs =
+            |c: &[u8; CFG_BYTES]| [cfg::M, cfg::N, cfg::P, cfg::PRE, cfg::SDM].map(|o| get(c, o));
+        (result, coeffs(&outer), outer[cfg::SDM_ON], coeffs(&first))
+    };
+
+    // Above MPLL vco_min (2 GHz), clk_7d5 does not halve the target: P2 stays 1 and stock puts
+    // SDM on MPLL (contrast mclk.py's nouveau pll_calc_hiclk, which puts SDM on REFPLL).
+    for clk_7d5 in [false, true] {
+        assert_eq!(
+            run(3_004_000, 0, clk_7d5),
+            (Ok(3_008_560), [1, 20, 1, 1, 0], 0, [1, 39, 7, 1, 0])
+        );
+        assert_eq!(
+            run(3_004_000, 4, clk_7d5),
+            (Ok(3_004_006), [1, 19, 1, 1, 0xf08], 1, [1, 39, 7, 1, 0])
+        );
+    }
+    // 405 MHz is below REFPLL vco_max (1.2 GHz): two-stage search refuses it for all flags.
+    for flags in [0, 4] {
+        for clk_7d5 in [false, true] {
+            assert_eq!(run(405_000, flags, clk_7d5).0, Err(NvStatus(0x0d)));
+        }
+    }
+
+    // Verify the recorded nouveau PLL outputs from mclk_down.log:5 and mclk_run.log:76,213.
+    let clk = ClockInputs {
+        source_khz: &source,
+        limit: &limit,
+        sdm_extension: &|_| false,
+        mem_type: 8,
+        clk_7d5: true,
+    };
+    let mut ref_405 = [0u8; CFG_BYTES];
+    put_u32(&mut ref_405, cfg::DOMAIN, 0xe);
+    put_u32(&mut ref_405, cfg::M, 1);
+    put_u32(&mut ref_405, cfg::N, 29);
+    put_u32(&mut ref_405, cfg::P, 2);
+    ref_405[cfg::SDM_ON] = 1;
+    put_u32(&mut ref_405, cfg::SDM, 0x1000); // 0x132030=0x10000003, 0x132034=0x0b341000
+    assert_eq!(config_khz(&clk, &mut ref_405, None), Ok(405_000));
+
+    let mut ref_3004 = [0u8; CFG_BYTES];
+    put_u32(&mut ref_3004, cfg::DOMAIN, 0xe);
+    put_u32(&mut ref_3004, cfg::M, 1);
+    put_u32(&mut ref_3004, cfg::N, 41);
+    put_u32(&mut ref_3004, cfg::P, 6);
+    ref_3004[cfg::SDM_ON] = 1;
+    put_u32(&mut ref_3004, cfg::SDM, 0x071c); // 0x132030=0x071c0003, 0x132034=0x0b34071c
+    assert_eq!(config_khz(&clk, &mut ref_3004, None), Ok(187_749));
+
+    let mut mpll_3004 = [0u8; CFG_BYTES];
+    put_u32(&mut mpll_3004, cfg::DOMAIN, 1);
+    put_u32(&mut mpll_3004, cfg::M, 1);
+    put_u32(&mut mpll_3004, cfg::N, 16);
+    put_u32(&mut mpll_3004, cfg::P, 1);
+    put_u32(&mut mpll_3004, cfg::LINK, 1);
+    assert_eq!(
+        config_khz(&clk, &mut mpll_3004, Some(&mut ref_3004)),
+        Ok(3_003_984)
+    );
+}

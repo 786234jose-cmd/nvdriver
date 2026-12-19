@@ -133,4 +133,4 @@ pub fn encode<'a>(
 
 #[cfg(test)]
 #[path = "m40_memclk_script_tests.rs"]
-mod tests;
+pub(crate) mod tests;

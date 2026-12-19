@@ -195,6 +195,7 @@ pub mod pmu_post_init;
 pub mod pmu_queue;
 pub mod pmu_reply;
 pub mod pmu_reset;
+pub mod pmu_script_run;
 pub mod pmu_seq_script;
 pub mod pmu_sequence;
 pub mod pmu_surface_size;

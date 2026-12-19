@@ -9,7 +9,7 @@ use Step::{Delay, Hold, Mask, Release, Wait, Write};
 /// The first step to 3004 MHz that was run from the CPU on a Tesla M40 24 GB on 2026-12-06, as
 /// recorded, with the seven masked writes that went before it. The last six waits are the link
 /// training that timed out there.
-const RECORDED: [Step; 102] = [
+pub(crate) const RECORDED: [Step; 102] = [
     Mask(0x10f468, 0x1ff1ff, 0x1005),
     Mask(0x10f420, 0x1, 0x0),
     Mask(0x10f430, 0x1, 0x0),

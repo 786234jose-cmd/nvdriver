@@ -89,6 +89,122 @@ impl Receiver {
     }
 }
 
+/// Re-reads an INIT message a previous open of the same RTOS boot already
+/// consumed, so a later open can talk to the running PMU again. The RTOS writes
+/// INIT at the start of the message queue, and INIT names that start: the
+/// 4-byte slots below the current tail, at most `window` bytes, newest first,
+/// are checked for an INIT frame that ends at or before the tail and whose
+/// decoded message queue starts at the frame and holds the tail. Reads only:
+/// the tail is not written. Not in 580 (its RM never loses the INIT state while
+/// the PMU runs); declared for module reloads over a running RTOS.
+pub fn locate_consumed(
+    io: &mut (impl DmemInitIo + ?Sized),
+    dmem_bytes: u32,
+    window: u32,
+    scratch: &mut [u8; MAX_FRAME],
+) -> Result<Init, Error> {
+    let tail = io.read_tail().map_err(Error::Read)?;
+    if !tail.is_multiple_of(4) || tail > dmem_bytes {
+        return Err(Error::InvalidDmem);
+    }
+    let lowest = tail.saturating_sub(window);
+    let mut at = tail;
+    while at >= lowest + 4 {
+        at -= 4;
+        if io.read_dmem(at, &mut scratch[..HEADER]).is_err() {
+            continue;
+        }
+        let length = usize::from(scratch[1]);
+        if scratch[0] != INIT_UNIT || length < HEADER + INIT_PAYLOAD {
+            continue;
+        }
+        if at + length as u32 > tail {
+            continue;
+        }
+        if io
+            .read_dmem(at + HEADER as u32, &mut scratch[HEADER..length])
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(init) = decode(&scratch[HEADER..length], dmem_bytes) else {
+            continue;
+        };
+        let messages = init.queues[2];
+        if messages.offset == at && tail < messages.offset + messages.bytes {
+            return Ok(init);
+        }
+    }
+    // The message queue wrapped (M40 2026-12-05: tail 0x97fc -> 0x9748 in a
+    // 0x9700..0x9800 queue) and overwrote the frame at its start: look for
+    // another copy of the INIT message anywhere in DMEM (the RTOS builds it
+    // outside the queue), one whose message queue holds the tail.
+    let mut at = 0;
+    while at + (HEADER + INIT_PAYLOAD) as u32 <= dmem_bytes {
+        let found = frame_at(io, at, dmem_bytes, scratch);
+        at += 4;
+        let Some(init) = found else {
+            continue;
+        };
+        let messages = init.queues[2];
+        if messages.offset <= tail && tail < messages.offset + messages.bytes {
+            return Ok(init);
+        }
+    }
+    Err(Error::InvalidFrame)
+}
+
+/// Queue and command-pool layout an RTOS image announces in its INIT message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout {
+    /// DMEM offset of the first queue; the three queues follow each other.
+    pub base: u16,
+    /// Bytes of the high command, low command and message queues.
+    pub queue_bytes: [u16; 3],
+    pub pool_offset: u16,
+    pub pool_bytes: u16,
+}
+
+/// An `Init` for a known RTOS layout, for when the INIT message is gone
+/// (consumed by an earlier open, then overwritten when the message queue
+/// wrapped). Decoded from a synthesized payload so the same checks apply;
+/// `falcon_value` 0 and no timer config (only the post-init route reads them).
+/// The caller checks the live queue pointers against the layout. Not in 580.
+pub fn rebuild(layout: Layout, dmem_bytes: u32) -> Result<Init, Error> {
+    let mut payload = [0u8; INIT_PAYLOAD];
+    for (offset, value) in [
+        (0x10, layout.queue_bytes[0]),
+        (0x12, layout.queue_bytes[1]),
+        (0x14, layout.queue_bytes[2]),
+        (0x18, layout.base),
+        (0x1c, layout.pool_offset),
+        (0x1e, layout.pool_bytes),
+    ] {
+        payload[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut init = decode(&payload, dmem_bytes)?;
+    init.timer_config = None;
+    Ok(init)
+}
+
+/// The INIT frame at `at`, if one is there and decodes.
+fn frame_at(
+    io: &mut (impl DmemInitIo + ?Sized),
+    at: u32,
+    dmem_bytes: u32,
+    scratch: &mut [u8; MAX_FRAME],
+) -> Option<Init> {
+    io.read_dmem(at, &mut scratch[..HEADER]).ok()?;
+    let length = usize::from(scratch[1]);
+    if scratch[0] != INIT_UNIT || length < HEADER + INIT_PAYLOAD || at + length as u32 > dmem_bytes
+    {
+        return None;
+    }
+    io.read_dmem(at + HEADER as u32, &mut scratch[HEADER..length])
+        .ok()?;
+    decode(&scratch[HEADER..length], dmem_bytes).ok()
+}
+
 fn decode(payload: &[u8], dmem_bytes: u32) -> Result<Init, Error> {
     if payload[2] != 0 {
         return Err(Error::InvalidFrame);

@@ -1,9 +1,30 @@
-//! GV100 legacy direct-DMEM command queue publication.
+//! Legacy direct-DMEM command queue publication (GV100; GM200 with its own register pair).
+//!
+//! The queue position registers come from the PMU function at +3b8: `_nv052162rm` on GV100
+//! (heads 0x10a800, tails 0x10a820) and `_nv052160rm` on GM200/GM204/GM206 (heads 0x10a4a0,
+//! tails 0x10a4b0); both use four queues with the message queue at 0x10a4c8/0x10a4cc. GM200
+//! always takes this route: its PMU class body (`_nv052500rm`, PMU+330) leaves PMU+58c clear,
+//! which sends the message function `_nv052433rm` down the DMEM branch.
 use super::{pmu_dmem::write_dmem, pmu_init::Queue, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
-const HEAD: u32 = 0x10a800;
-const TAIL: u32 = 0x10a820;
+/// Head and tail registers of physical command queue 0; queue `n` adds `4 * n`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueueRegisters {
+    pub head: u32,
+    pub tail: u32,
+}
+
+/// `_nv052162rm` (GV100).
+pub const GV100_QUEUES: QueueRegisters = QueueRegisters {
+    head: 0x10a800,
+    tail: 0x10a820,
+};
+/// `_nv052160rm` (HAL chips 0x1a..0x1c).
+pub const GM200_QUEUES: QueueRegisters = QueueRegisters {
+    head: 0x10a4a0,
+    tail: 0x10a4b0,
+};
 const REWIND: [u8; 4] = [0, 4, 0, 0];
 const ALIGN: u32 = REWIND.len() as u32;
 const INVALID_STATE: NvStatus = NvStatus(0x40);
@@ -20,12 +41,25 @@ pub enum Error {
 
 /// Fresh only after a Falcon reset. An ambiguous head update quarantines the
 /// command ring until its current boot epoch is retired.
-#[derive(Default)]
 pub struct Publisher {
     uncertain: Option<NvStatus>,
+    registers: QueueRegisters,
+}
+
+impl Default for Publisher {
+    fn default() -> Self {
+        Self::new(GV100_QUEUES)
+    }
 }
 
 impl Publisher {
+    pub const fn new(registers: QueueRegisters) -> Self {
+        Self {
+            uncertain: None,
+            registers,
+        }
+    }
+
     pub fn uncertain_head(&self) -> Option<NvStatus> {
         self.uncertain
     }
@@ -59,8 +93,8 @@ impl Publisher {
             return Err(Error::Unpublished(INVALID_ARGUMENT));
         }
 
-        let head_reg = HEAD + physical * 4;
-        let tail_reg = TAIL + physical * 4;
+        let head_reg = self.registers.head + physical * 4;
+        let tail_reg = self.registers.tail + physical * 4;
         let head = registers.read32(head_reg).map_err(Error::Unpublished)?;
         let tail = registers.read32(tail_reg).map_err(Error::Unpublished)?;
         let valid_cursor =

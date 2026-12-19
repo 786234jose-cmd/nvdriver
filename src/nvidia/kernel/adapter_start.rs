@@ -4911,84 +4911,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             #[cfg(not(nv_rs_edu_guest))]
             let (gm200_clock_attempted, gm200_mclk_may_bypass) = if profile.id == ChipId::Gm200 {
-                unsafe extern "C" {
-                    fn nv_rs_gm200_core_clock() -> u32;
-                    fn nv_rs_gm200_gpc_khz() -> u32;
-                }
-                let raw_mode = unsafe { nv_rs_gm200_core_clock() };
-                let req_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
-                let clock_mode = nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::from_param(
-                    raw_mode,
-                    req_gpc_khz,
-                )
-                .unwrap_or(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::Off);
-                let mut attempted = false;
-                let mut mclk_may_bypass = clock_mode.touches_mclk();
-                if let Ok(mut g) = lease.lock_register_io() {
-                    // Always retry a previously retained snapshot if one exists for this verified
-                    // identity, even when `gm200_core_clock=0`. When off and nothing is retained,
-                    // `try_load_retained_gm200_clocks` performs zero BAR0 reads or writes.
-                    let mut ready_for_boost =
-                        clock_mode != nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::Off;
-                    match g.try_load_retained_gm200_clocks() {
-                        Err(()) => {
-                            attempted = true;
-                            ready_for_boost = false;
-                        }
-                        Ok(Some(mut pending)) => {
-                            attempted = true;
-                            mclk_may_bypass |= pending.mclk_restore_needed;
-                            if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
-                                &mut g,
-                                &mut pending,
-                                |us| {
-                                    nv_rs_os_busy_us(us);
-                                },
-                            )
-                            .is_ok()
-                            {
-                                g.clear_retained_gm200_clocks();
-                            } else {
-                                g.retain_gm200_clocks(pending);
-                                ready_for_boost = false;
-                            }
-                        }
-                        Ok(None) => {}
-                    }
-                    if ready_for_boost && g.reserve_gm200_clock_recovery() {
-                        attempted = true;
-                        let vbios_limits = if matches!(
-                            clock_mode,
-                            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }
-                        ) {
-                            nv_rs_core::gpu::gm200_clock_boost::read_prom_gpc_vbios_limits(|addr| {
-                                g.read(addr as u32).unwrap_or(u32::MAX)
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some(saved) =
-                            nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode(
-                                &mut g,
-                                pci_device,
-                                clock_mode,
-                                vbios_limits.as_ref(),
-                                |us| {
-                                    nv_rs_os_busy_us(us);
-                                },
-                            )
-                        {
-                            if saved.needs_restore() {
-                                g.retain_gm200_clocks(saved);
-                            } else {
-                                g.clear_retained_gm200_clocks();
-                            }
-                        } else {
-                            g.clear_retained_gm200_clocks();
-                        }
-                    }
-                }
-                (attempted, mclk_may_bypass)
+                gm200_clock_boot_or_retry(lease, pci_device)
             } else {
                 (false, false)
             };
@@ -5084,39 +5007,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let mut restore_err: Option<i32> = None;
             #[cfg(not(nv_rs_edu_guest))]
             if profile.id == ChipId::Gm200 && gm200_clock_attempted {
-                match lease.lock_register_io() {
-                    Ok(mut g) => {
-                        if let Some(mut saved) = g.retained_gm200_clocks() {
-                            if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
-                                &mut g,
-                                &mut saved,
-                                |us| {
-                                    nv_rs_os_busy_us(us);
-                                },
-                            )
-                            .is_ok()
-                            {
-                                g.clear_retained_gm200_clocks();
-                            } else {
-                                g.retain_gm200_clocks(saved);
-                                restore_err = Some(-5);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        restore_err = Some(err);
-                    }
-                }
-                // Refresh stored clock telemetry after releasing the register guard so passive
-                // readers see the restored (or fallback-routed) clock rather than the pre-restore
-                // boosted sample.
-                crate::rmapi_node::update_live_telemetry(
-                    pci,
-                    sample_gm200_mclk_override(lease),
-                    None,
-                    None,
-                    None,
-                );
+                gm200_clock_teardown_restore(pci, lease, gm200_mclk_may_bypass, &mut restore_err);
             }
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
@@ -5229,6 +5120,150 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(())
     } else {
         Err(-95)
+    }
+}
+
+/// Out-of-line GM200 clock startup / pending-recovery retry helper so
+/// `boot_maxwell_pascal_pre_gsp_inner` stays well under the 1024 B kernel frame cap.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_clock_boot_or_retry(lease: &GpuLease, pci_device: u16) -> (bool, bool) {
+    unsafe extern "C" {
+        fn nv_rs_gm200_core_clock() -> u32;
+        fn nv_rs_gm200_gpc_khz() -> u32;
+    }
+    let raw_mode = unsafe { nv_rs_gm200_core_clock() };
+    let req_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
+    let clock_mode = nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::from_param(
+        raw_mode,
+        req_gpc_khz,
+    )
+    .unwrap_or(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::Off);
+    let mut attempted = false;
+    let mut mclk_may_bypass = clock_mode.touches_mclk();
+    if let Ok(mut g) = unsafe { lease.lock_register_io() } {
+        // Always retry a previously retained snapshot if one exists for this verified
+        // identity, even when `gm200_core_clock=0`. When off and nothing is retained,
+        // `try_load_retained_gm200_clocks` performs zero BAR0 reads or writes.
+        let mut ready_for_boost =
+            clock_mode != nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::Off;
+        match g.try_load_retained_gm200_clocks() {
+            Err(()) => {
+                attempted = true;
+                ready_for_boost = false;
+            }
+            Ok(Some(mut pending)) => {
+                attempted = true;
+                mclk_may_bypass |= pending.mclk_restore_needed;
+                if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                    &mut g,
+                    &mut pending,
+                    |us| unsafe {
+                        nv_rs_os_busy_us(us);
+                    },
+                )
+                .is_ok()
+                {
+                    g.clear_retained_gm200_clocks();
+                } else {
+                    let _ = g.retain_gm200_clocks(pending);
+                    ready_for_boost = false;
+                }
+            }
+            Ok(None) => {}
+        }
+        if ready_for_boost && g.reserve_gm200_clock_recovery() {
+            attempted = true;
+            let vbios_limits = if matches!(
+                clock_mode,
+                nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }
+            ) {
+                nv_rs_core::gpu::gm200_clock_boost::read_prom_gpc_vbios_limits(|addr| {
+                    g.read(addr as u32).unwrap_or(u32::MAX)
+                })
+            } else {
+                None
+            };
+            if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode(
+                &mut g,
+                pci_device,
+                clock_mode,
+                vbios_limits.as_ref(),
+                |us| unsafe {
+                    nv_rs_os_busy_us(us);
+                },
+            ) {
+                if saved.needs_restore() {
+                    if !g.retain_gm200_clocks(saved) {
+                        let mut retry = saved;
+                        if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                            &mut g,
+                            &mut retry,
+                            |us| unsafe {
+                                nv_rs_os_busy_us(us);
+                            },
+                        )
+                        .is_ok()
+                        {
+                            g.clear_retained_gm200_clocks();
+                        }
+                    }
+                } else {
+                    g.clear_retained_gm200_clocks();
+                }
+            } else {
+                g.clear_retained_gm200_clocks();
+            }
+        }
+    }
+    (attempted, mclk_may_bypass)
+}
+
+/// Out-of-line GM200 clock teardown restore and telemetry refresh helper so
+/// `boot_maxwell_pascal_pre_gsp_inner` stays well under the 1024 B kernel frame cap.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_clock_teardown_restore(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    gm200_mclk_may_bypass: bool,
+    restore_err: &mut Option<i32>,
+) {
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => {
+            if let Some(mut saved) = g.retained_gm200_clocks() {
+                if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                    &mut g,
+                    &mut saved,
+                    |us| unsafe {
+                        nv_rs_os_busy_us(us);
+                    },
+                )
+                .is_ok()
+                {
+                    g.clear_retained_gm200_clocks();
+                } else {
+                    let _ = g.retain_gm200_clocks(saved);
+                    *restore_err = Some(-5);
+                }
+            }
+        }
+        Err(err) => {
+            *restore_err = Some(err);
+        }
+    }
+    let mclk_override = if gm200_mclk_may_bypass {
+        unsafe { lease.lock_register_io() }
+            .ok()
+            .and_then(|mut g| {
+                nv_rs_core::gpu::gm200_clock_boost::verified_onesrc_mclk_khz(&mut g)
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    unsafe {
+        crate::rmapi_node::update_live_telemetry(pci, mclk_override, None, None, None);
     }
 }
 

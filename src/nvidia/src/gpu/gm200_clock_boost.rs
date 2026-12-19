@@ -291,7 +291,7 @@ fn check_coeff_against_record(
     n: u8,
     pl: u8,
     rec: &PllInfoRecord,
-) -> Result<(u32, u32, u32), GpcPlanError> {
+) -> Result<(u32, u32, u32, u64), GpcPlanError> {
     if m == 0 || n == 0 || pl == 0 {
         return Err(GpcPlanError::InvalidCoeff);
     }
@@ -304,27 +304,36 @@ fn check_coeff_against_record(
     if pl < rec.min_pl || pl > rec.max_pl {
         return Err(GpcPlanError::PlOutOfRange { pl });
     }
+    let ref_u64 = u64::from(ref_khz);
+    let m_u64 = u64::from(m);
     let u_khz = ref_khz / u32::from(m);
-    let min_u_khz = u32::from(rec.min_u_mhz).saturating_mul(1000);
-    let max_u_khz = u32::from(rec.max_u_mhz).saturating_mul(1000);
-    if u_khz < min_u_khz || u_khz > max_u_khz {
+    let min_u_khz = u64::from(rec.min_u_mhz).saturating_mul(1000);
+    let max_u_khz = u64::from(rec.max_u_mhz).saturating_mul(1000);
+    // Exact cross-multiplication rejects fractional undershoot/overshoot of u bounds.
+    if ref_u64 < min_u_khz.saturating_mul(m_u64) || ref_u64 > max_u_khz.saturating_mul(m_u64) {
         return Err(GpcPlanError::UOutOfRange { u_khz });
     }
-    let vco_u64 = (u64::from(ref_khz)
+    let ref_n = ref_u64
         .checked_mul(u64::from(n))
-        .ok_or(GpcPlanError::InvalidCoeff)?)
-        / u64::from(m);
+        .ok_or(GpcPlanError::InvalidCoeff)?;
+    let vco_u64 = ref_n / m_u64;
     let vco_khz = u32::try_from(vco_u64).map_err(|_| GpcPlanError::InvalidCoeff)?;
-    let min_vco_khz = u32::from(rec.min_vco_mhz).saturating_mul(1000);
-    let max_vco_khz = u32::from(rec.max_vco_mhz).saturating_mul(1000);
-    if vco_khz < min_vco_khz || vco_khz > max_vco_khz {
+    let min_vco_khz = u64::from(rec.min_vco_mhz).saturating_mul(1000);
+    let max_vco_khz = u64::from(rec.max_vco_mhz).saturating_mul(1000);
+    // Exact cross-multiplication rejects fractional undershoot/overshoot of VCO bounds.
+    if ref_n < min_vco_khz.saturating_mul(m_u64) || ref_n > max_vco_khz.saturating_mul(m_u64) {
         return Err(GpcPlanError::VcoOutOfRange { vco_khz });
     }
     let out_1x_khz = vco_khz / u32::from(pl) / 2;
     if out_1x_khz == 0 {
         return Err(GpcPlanError::InvalidCoeff);
     }
-    Ok((u_khz, vco_khz, out_1x_khz))
+    Ok((u_khz, vco_khz, out_1x_khz, ref_n))
+}
+
+fn exceeds_1x_khz(ref_n: u64, m: u8, pl: u8, limit_khz: u32) -> bool {
+    let denom = u64::from(m).saturating_mul(u64::from(pl)).saturating_mul(2);
+    u128::from(ref_n) > u128::from(limit_khz) * u128::from(denom)
 }
 
 /// Validates an arbitrary `GPCPLL` coefficient `(PL << 16) | (N << 8) | M` against the
@@ -363,8 +372,8 @@ pub fn validate_gpc_pll_coeff(
     let pl = ((coeff >> 16) & 0x3f) as u8;
 
     let first_err = match check_coeff_against_record(ref_khz, m, n, pl, &limits.rec0) {
-        Ok((_u, _vco, out_1x_khz)) => {
-            if out_1x_khz > cap_khz {
+        Ok((_u, _vco, out_1x_khz, ref_n)) => {
+            if exceeds_1x_khz(ref_n, m, pl, cap_khz) {
                 return Err(GpcPlanError::ExceedsVbiosMax {
                     out_1x_khz,
                     max_khz: cap_khz,
@@ -375,8 +384,10 @@ pub fn validate_gpc_pll_coeff(
         Err(e) => e,
     };
     if let Some(rec1) = &limits.rec1 {
-        if let Ok((_u, _vco, out_1x_khz)) = check_coeff_against_record(ref_khz, m, n, pl, rec1) {
-            if out_1x_khz > cap_khz {
+        if let Ok((_u, _vco, out_1x_khz, ref_n)) =
+            check_coeff_against_record(ref_khz, m, n, pl, rec1)
+        {
+            if exceeds_1x_khz(ref_n, m, pl, cap_khz) {
                 return Err(GpcPlanError::ExceedsVbiosMax {
                     out_1x_khz,
                     max_khz: cap_khz,
@@ -435,12 +446,14 @@ pub fn plan_gpc_pll_coeff(
         for pl in min_pl..=max_pl {
             for m in min_m..=max_m {
                 for n in min_n..=max_n {
-                    let Ok((u_khz, vco_khz, out_1x_khz)) =
+                    let Ok((u_khz, vco_khz, out_1x_khz, ref_n)) =
                         check_coeff_against_record(ref_khz, m, n, pl, rec)
                     else {
                         continue;
                     };
-                    if out_1x_khz > target_khz || out_1x_khz > cap_khz {
+                    if exceeds_1x_khz(ref_n, m, pl, target_khz)
+                        || exceeds_1x_khz(ref_n, m, pl, cap_khz)
+                    {
                         continue;
                     }
                     let coeff = (u32::from(pl) << 16) | (u32::from(n) << 8) | u32::from(m);
@@ -653,6 +666,9 @@ pub struct SavedGm200Clocks {
     pub ltc_boosted: bool,
     pub onesrc_restore_needed: bool,
     pub gpc_pll_active: bool,
+    /// True once `PLL_SYNC` may be set on `GPC_PLL` and clearing `PLL_SYNC` (while keeping
+    /// `PLL_ENABLE` asserted and before restoring `orig_gpc_coeff`) has not yet been confirmed.
+    pub gpc_sync_clear_needed: bool,
     pub gpc_src_restore_needed: bool,
     pub gpc_restore_needed: bool,
     pub mclk_boosted: bool,
@@ -1074,6 +1090,34 @@ fn restore_boot_refmpll_checked(
     (alt_ok, false)
 }
 
+fn disable_gpc_pll_wait_inactive(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> bool {
+    if !wr(io, GPC_PLL, PLL_IDLE) {
+        return false;
+    }
+    for _ in 0..PLL_LOCK_TIMEOUT_US {
+        if rd(io, GPC_PLL).is_some_and(|v| (v & PLL_ACTIVE_MASK) == 0) {
+            return true;
+        }
+        delay_us(1);
+    }
+    false
+}
+
+fn restore_gpc_inactive_regs(
+    io: &mut impl RegisterIo,
+    orig_gpc_pll: u32,
+    orig_gpc_coeff: u32,
+    orig_gpc_dvfs1: u32,
+) -> bool {
+    // Restoring `orig_gpc_coeff` (which may be M40's unsafe preset `0x0001_4201`) is safe
+    // only after `PLL_ACTIVE_MASK == 0` is confirmed and GPC is back on OneSrc.
+    wr_verify(io, GPC_COEFF, orig_gpc_coeff)
+        && wr_verify(io, GPC_DVFS1, orig_gpc_dvfs1)
+        && wr(io, GPC_PLL, orig_gpc_pll)
+        && rd(io, GPC_PLL)
+            .is_some_and(|v| (v & PLL_ACTIVE_MASK) == (orig_gpc_pll & PLL_ACTIVE_MASK))
+}
+
 fn disable_and_restore_gpc_pll(
     io: &mut impl RegisterIo,
     orig_gpc_pll: u32,
@@ -1081,27 +1125,8 @@ fn disable_and_restore_gpc_pll(
     orig_gpc_dvfs1: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> bool {
-    if !wr(io, GPC_PLL, PLL_IDLE) {
-        return false;
-    }
-    let mut inactive = false;
-    for _ in 0..PLL_LOCK_TIMEOUT_US {
-        if rd(io, GPC_PLL).is_some_and(|v| (v & PLL_ACTIVE_MASK) == 0) {
-            inactive = true;
-            break;
-        }
-        delay_us(1);
-    }
-    if !inactive {
-        return false;
-    }
-    // Restoring `orig_gpc_coeff` (which may be M40's unsafe preset `0x0001_4201`) is safe
-    // only after `PLL_ACTIVE_MASK == 0` is confirmed above and GPC is back on OneSrc.
-    wr_verify(io, GPC_COEFF, orig_gpc_coeff)
-        && wr_verify(io, GPC_DVFS1, orig_gpc_dvfs1)
-        && wr(io, GPC_PLL, orig_gpc_pll)
-        && rd(io, GPC_PLL)
-            .is_some_and(|v| (v & PLL_ACTIVE_MASK) == (orig_gpc_pll & PLL_ACTIVE_MASK))
+    disable_gpc_pll_wait_inactive(io, delay_us)
+        && restore_gpc_inactive_regs(io, orig_gpc_pll, orig_gpc_coeff, orig_gpc_dvfs1)
 }
 
 /// Safe, mode-gated GM200 clock transition with preflight VBIOS limit enforcement.
@@ -1214,6 +1239,7 @@ pub fn boost_gm200_clocks_mode(
     let ltc_boosted = ltc_src == 3 && orig_ltc_div == ONESRC_DIV_405;
     let onesrc_restore_needed = true;
     let mut gpc_pll_active = false;
+    let mut gpc_sync_clear_needed = false;
     let mut gpc_src_restore_needed = false;
     let mut gpc_restore_needed = false;
     let mut mclk_boosted = false;
@@ -1266,6 +1292,7 @@ pub fn boost_gm200_clocks_mode(
             ltc_boosted,
             onesrc_restore_needed,
             gpc_pll_active,
+            gpc_sync_clear_needed,
             gpc_src_restore_needed,
             gpc_restore_needed,
             mclk_boosted,
@@ -1356,6 +1383,7 @@ pub fn boost_gm200_clocks_mode(
                     && wr_verify(io, GPC_ALT_SRC, orig_gpc_alt_src | SOURCE_PLL_BIT)
                 {
                     gpc_pll_active = true;
+                    gpc_sync_clear_needed = true;
                     gpc_restore_needed = true;
                 }
             }
@@ -1369,19 +1397,21 @@ pub fn boost_gm200_clocks_mode(
                     // Never assert PLL_ENABLE during rollback when pre-enable checks failed
                     // (otherwise an unvalidated preset such as M40's 0x0001_4201 would be enabled).
                     let sync_cleared = !sync_touched || wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE);
-                    if !sync_cleared
-                        || !disable_and_restore_gpc_pll(
-                            io,
-                            orig_gpc_pll,
-                            orig_gpc_coeff,
-                            orig_gpc_dvfs1,
-                            &mut delay_us,
-                        )
-                    {
+                    if !sync_cleared {
+                        gpc_sync_clear_needed = true;
+                        gpc_restore_needed = true;
+                    } else if !disable_and_restore_gpc_pll(
+                        io,
+                        orig_gpc_pll,
+                        orig_gpc_coeff,
+                        orig_gpc_dvfs1,
+                        &mut delay_us,
+                    ) {
                         gpc_restore_needed = true;
                     }
                 } else {
                     gpc_src_restore_needed = true;
+                    gpc_sync_clear_needed = sync_touched;
                     gpc_restore_needed = true;
                 }
             }
@@ -1451,6 +1481,7 @@ pub fn boost_gm200_clocks_mode(
         ltc_boosted,
         onesrc_restore_needed,
         gpc_pll_active,
+        gpc_sync_clear_needed,
         gpc_src_restore_needed,
         gpc_restore_needed,
         mclk_boosted,
@@ -1545,21 +1576,36 @@ pub fn restore_gm200_clocks(
     if saved.gpc_restore_needed {
         let mut gpc_ok = true;
         if saved.gpc_pll_active || saved.gpc_src_restore_needed {
-            gpc_ok = return_gpc_to_onesrc(io, saved.orig_gpc_alt_src, saved.orig_sel_vco)
-                && wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE);
+            if return_gpc_to_onesrc(io, saved.orig_gpc_alt_src, saved.orig_sel_vco) {
+                saved.gpc_src_restore_needed = false;
+            } else {
+                gpc_ok = false;
+            }
+        }
+        if gpc_ok && (saved.gpc_sync_clear_needed || saved.gpc_pll_active) {
+            if wr(io, GPC_PLL, PLL_IDLE | PLL_ENABLE) {
+                saved.gpc_sync_clear_needed = false;
+            } else {
+                gpc_ok = false;
+            }
         }
         if gpc_ok {
-            gpc_ok = disable_and_restore_gpc_pll(
-                io,
-                saved.orig_gpc_pll,
-                saved.orig_gpc_coeff,
-                saved.orig_gpc_dvfs1,
-                &mut delay_us,
-            );
+            if disable_gpc_pll_wait_inactive(io, &mut delay_us) {
+                // Clear `gpc_pll_active` as soon as OneSrc return and PLL_ACTIVE_MASK==0 are
+                // confirmed so a retry after a later GPC_DVFS1/GPC_PLL write failure never
+                // re-asserts PLL_ENABLE while `GPC_COEFF` may already hold preset 0x0001_4201.
+                saved.gpc_pll_active = false;
+                gpc_ok = restore_gpc_inactive_regs(
+                    io,
+                    saved.orig_gpc_pll,
+                    saved.orig_gpc_coeff,
+                    saved.orig_gpc_dvfs1,
+                );
+            } else {
+                gpc_ok = false;
+            }
         }
         if gpc_ok {
-            saved.gpc_pll_active = false;
-            saved.gpc_src_restore_needed = false;
             saved.gpc_restore_needed = false;
         } else {
             first_err.get_or_insert(Gm200RestoreError::GpcRestoreIncomplete);

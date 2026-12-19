@@ -62,6 +62,7 @@ struct MockGm200Regs {
     gpc_lock_pri_fault: bool,
     ignore_gpc_coeff_write: bool,
     ignore_gpc_dvfs1_write: bool,
+    fail_gpc_sync_clear_once: bool,
     ignore_gpc_alt_src_revert: bool,
     ignore_xbar_div_write: bool,
     ignore_xbar_div_810_write: bool,
@@ -127,6 +128,7 @@ impl MockGm200Regs {
             gpc_lock_pri_fault: false,
             ignore_gpc_coeff_write: false,
             ignore_gpc_dvfs1_write: false,
+            fail_gpc_sync_clear_once: false,
             ignore_gpc_alt_src_revert: false,
             ignore_xbar_div_write: false,
             ignore_xbar_div_810_write: false,
@@ -187,6 +189,14 @@ impl RegisterIo for MockGm200Regs {
         }
         if offset == GPC_DVFS1 && self.ignore_gpc_dvfs1_write {
             return Ok(());
+        }
+        if offset == GPC_PLL
+            && self.fail_gpc_sync_clear_once
+            && value == (PLL_IDLE | PLL_ENABLE)
+            && (self.get(GPC_PLL).unwrap_or(0) & PLL_SYNC) != 0
+        {
+            self.fail_gpc_sync_clear_once = false;
+            return Err(NvStatus(0x22));
         }
         if offset == GPC_ALT_SRC && self.ignore_gpc_alt_src_revert && value == 3 {
             return Ok(());
@@ -939,4 +949,152 @@ fn rollback_and_teardown_confirm_handoffs_and_programming() {
         restore_gm200_clocks(&mut io_ldiv, &mut saved_ldiv, |_| {}),
         Err(Gm200RestoreError::MclkRestoreIncomplete)
     );
+}
+
+#[test]
+fn retry_after_dvfs1_restore_failure_never_reenables_gpcpll_with_preset_coeff() {
+    let limits = m40_vbios_limits();
+    let mut io = MockGm200Regs::m40_cold_boot();
+    let boot_snap = io.regs;
+    let mut saved = boost_gm200_clocks_mode(
+        &mut io,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .expect("M40 mode 2 must boost");
+    assert!(saved.gpc_pll_active);
+
+    // Fail GPC_DVFS1 restore write AFTER GPC_COEFF was already restored to preset 0x0001_4201.
+    io.ignore_gpc_dvfs1_write = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io, &mut saved, |_| {}),
+        Err(Gm200RestoreError::GpcRestoreIncomplete)
+    );
+    assert_eq!(io.get(GPC_COEFF), Some(0x0001_4201));
+    assert!(saved.gpc_restore_needed);
+    assert!(
+        !saved.gpc_pll_active,
+        "gpc_pll_active must clear once OneSrc return and PLL_ACTIVE_MASK==0 are confirmed"
+    );
+    assert!(!saved.gpc_src_restore_needed);
+
+    // Retry restore with preset 0x0001_4201 already latched: must NEVER write PLL_ENABLE!
+    io.ignore_gpc_dvfs1_write = false;
+    io.writes.clear();
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+    assert!(
+        io.writes
+            .iter()
+            .all(|&(r, v)| !(r == GPC_PLL && (v & PLL_ENABLE) != 0)),
+        "retry must not assert PLL_ENABLE while GPC_COEFF holds preset 0x0001_4201"
+    );
+    assert_eq!(io.regs, boot_snap);
+}
+
+#[test]
+fn check_coeff_rejects_fractional_overshoot_above_bounds() {
+    let limits = m40_vbios_limits();
+    // 405_001 kHz * 40 / 8 / 2 = 1_012_502.5 kHz -> floors to 1_012_502 kHz, but exact value
+    // exceeds a cap of 1_012_502 kHz by 0.5 kHz and must be rejected.
+    let mut tight = limits;
+    tight.ref_max_mhz = 406;
+    tight.vpstate_boost_khz = Some(1_012_502);
+    assert_eq!(
+        validate_gpc_pll_coeff(405_001, 0x0001_2808, &tight),
+        Err(GpcPlanError::ExceedsVbiosMax {
+            out_1x_khz: 1_012_502,
+            max_khz: 1_012_502,
+        })
+    );
+
+    // 405_001 kHz * 40 / 8 = 2_025_005 kHz exact; try max_vco with fractional overshoot:
+    // 400_001 * 56 / 8 = 2_800_007 > 2_800_000, and 400_001 * 1 / 8 -> check u overshoot:
+    // 400_001 / 8 = 50_000.125 -> floor 50_000, max_u = 50 MHz -> exact 400_001 > 50_000 * 8.
+    let mut tight_u = limits;
+    tight_u.ref_min_mhz = 400;
+    tight_u.ref_max_mhz = 401;
+    tight_u.rec0.max_u_mhz = 50;
+    assert_eq!(
+        validate_gpc_pll_coeff(400_001, 0x0001_2808, &tight_u),
+        Err(GpcPlanError::UOutOfRange { u_khz: 50_000 })
+    );
+
+    // 1_066_667 kHz * 15 / 8 = 2_000_000.625 kHz -> floor 2_000_000, exceeds max_vco = 2000 MHz.
+    let mut tight_vco = limits;
+    tight_vco.ref_min_mhz = 1000;
+    tight_vco.ref_max_mhz = 1100;
+    tight_vco.rec0.max_u_mhz = 200;
+    tight_vco.rec0.max_vco_mhz = 2000;
+    assert_eq!(
+        validate_gpc_pll_coeff(1_066_667, 0x0001_0f08, &tight_vco),
+        Err(GpcPlanError::VcoOutOfRange { vco_khz: 2_000_000 })
+    );
+}
+
+#[test]
+fn rollback_preserves_sync_clear_flag_when_clearing_pll_sync_fails() {
+    let limits = m40_vbios_limits();
+    let mut io = MockGm200Regs::m40_cold_boot();
+    let boot_snap = io.regs;
+    // Let GPC_PLL enable+lock+SYNC succeed, fail SEL_VCO revert (no: fail GPC_ALT_SRC write so
+    // pre_mux_ok succeeded, gpc_mux_touched=true, src_safe=true, then fail PLL_SYNC clear once).
+    io.fail_gpc_sync_clear_once = true;
+    io.ignore_gpc_alt_src_revert = false;
+    // Inject failure on GPC_ALT_SRC write with SOURCE_PLL_BIT so boost enters rollback with
+    // sync_touched=true, pre_mux_ok=true, gpc_pll_active=false, src_safe=true.
+    struct FailAltSrcOnce(MockGm200Regs, bool);
+    impl RegisterIo for FailAltSrcOnce {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.0.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == GPC_ALT_SRC && (value & SOURCE_PLL_BIT) != 0 && !self.1 {
+                self.1 = true;
+                return Err(NvStatus(0x22));
+            }
+            self.0.write32(offset, value)
+        }
+    }
+    let mut wrap = FailAltSrcOnce(io, false);
+    let mut saved = boost_gm200_clocks_mode(
+        &mut wrap,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .expect("snapshot retained on failed SYNC clear");
+    assert!(!saved.gpc_pll_active);
+    assert!(!saved.gpc_src_restore_needed);
+    assert!(
+        saved.gpc_sync_clear_needed,
+        "gpc_sync_clear_needed must remain true when clearing PLL_SYNC failed"
+    );
+    assert!(saved.gpc_restore_needed);
+    assert_ne!(wrap.0.get(GPC_PLL).unwrap() & PLL_SYNC, 0);
+
+    // Retry must clear PLL_SYNC (PLL_IDLE | PLL_ENABLE) BEFORE writing PLL_IDLE!
+    wrap.0.writes.clear();
+    assert_eq!(restore_gm200_clocks(&mut wrap, &mut saved, |_| {}), Ok(()));
+    assert!(!saved.gpc_sync_clear_needed);
+    let sync_clear_idx = wrap
+        .0
+        .writes
+        .iter()
+        .position(|&(r, v)| r == GPC_PLL && v == (PLL_IDLE | PLL_ENABLE))
+        .expect("retry must write PLL_IDLE | PLL_ENABLE to clear PLL_SYNC first");
+    let disable_idx = wrap
+        .0
+        .writes
+        .iter()
+        .position(|&(r, v)| r == GPC_PLL && v == PLL_IDLE)
+        .expect("retry must disable PLL after clearing PLL_SYNC");
+    assert!(sync_clear_idx < disable_idx);
+    assert_eq!(wrap.0.regs, boot_snap);
 }

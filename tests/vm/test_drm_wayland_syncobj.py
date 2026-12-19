@@ -298,6 +298,7 @@ static int mock_auto_update_reserved(struct nv_rs_kms_semsurf *ss, u64 idx,
     return 0;
 }
 
+#define NV_RS_KMS_SEMSURF_READY_ONLY ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
 static struct {
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
     int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
@@ -1060,6 +1061,7 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
     g_signal_calls++;
     return g_signal_rc;
 }
+#define NV_RS_KMS_SEMSURF_READY_ONLY ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
                                    void (*)(void *, u32), void *,
@@ -1965,6 +1967,7 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
     atomic_fetch_add(&g_signal_calls, 1);
     return 0;
 }
+#define NV_RS_KMS_SEMSURF_READY_ONLY ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
                                    void (*)(void *, u32), void *,

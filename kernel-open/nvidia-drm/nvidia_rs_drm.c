@@ -3046,11 +3046,22 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 			}
 			if (!admitted) {
 				ret = -ENOSPC;
-				if (dma_fence_is_signaled(in_fence) &&
-				    dma_fence_get_status(in_fence) < 0)
-					ret = nv_rs_semsurf_complete_signaled_sync(
-						ctx_gem, ctx_gen, in_fence,
-						p->pre_wait_value, p->post_wait_value, NULL);
+				if (dma_fence_is_signaled(in_fence)) {
+					if (dma_fence_get_status(in_fence) < 0) {
+						ret = nv_rs_semsurf_complete_signaled_sync(
+							ctx_gem, ctx_gen, in_fence,
+							p->pre_wait_value, p->post_wait_value,
+							NULL);
+					} else if (nv_kms.semsurf_auto_update_reserved) {
+						struct nv_rs_kms_semsurf_waiter *ready_only =
+							NV_RS_KMS_SEMSURF_READY_ONLY;
+
+						ret = nv_rs_semsurf_complete_signaled_sync(
+							ctx_gem, ctx_gen, in_fence,
+							p->pre_wait_value, p->post_wait_value,
+							&ready_only);
+					}
+				}
 				kfree(wcb);
 				module_put(THIS_MODULE);
 				dma_fence_put(in_fence);
@@ -3068,11 +3079,22 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 				wcb->owner_fp = NULL;
 			}
 			ret = PTR_ERR(res);
-			if (dma_fence_is_signaled(in_fence) &&
-			    dma_fence_get_status(in_fence) < 0)
-				ret = nv_rs_semsurf_complete_signaled_sync(
-					ctx_gem, ctx_gen, in_fence,
-					p->pre_wait_value, p->post_wait_value, NULL);
+			if (dma_fence_is_signaled(in_fence)) {
+				if (dma_fence_get_status(in_fence) < 0) {
+					ret = nv_rs_semsurf_complete_signaled_sync(
+						ctx_gem, ctx_gen, in_fence,
+						p->pre_wait_value, p->post_wait_value, NULL);
+				} else if (ret == -ENOSPC &&
+					   nv_kms.semsurf_auto_update_reserved) {
+					struct nv_rs_kms_semsurf_waiter *ready_only =
+						NV_RS_KMS_SEMSURF_READY_ONLY;
+
+					ret = nv_rs_semsurf_complete_signaled_sync(
+						ctx_gem, ctx_gen, in_fence,
+						p->pre_wait_value, p->post_wait_value,
+						&ready_only);
+				}
+			}
 			kfree(wcb);
 			module_put(THIS_MODULE);
 			dma_fence_put(in_fence);

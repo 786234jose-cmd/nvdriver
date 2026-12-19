@@ -20,6 +20,9 @@ struct module;
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
+/* Sentinel passed via `*reserved` to `semsurf_auto_update_reserved()` requesting
+ * a ready-only update without allocating or registering a waiter slot. */
+#define NV_RS_KMS_SEMSURF_READY_ONLY ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {

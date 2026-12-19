@@ -98,6 +98,7 @@ typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, u32 status);
 #define KMS_SEMSURF_MAX_WAITERS          256U
 #define KMS_SEMSURF_MAX_SW_ADVANCES      32768U
 #define KMS_SEMSURF_FIRE_PASS_BUDGET     16U
+#define NV_RS_KMS_SEMSURF_READY_ONLY     ((struct nv_rs_kms_semsurf_waiter *)(unsigned long)1UL)
 
 #define rmb() do { } while (0)
 #define wmb() do { } while (0)

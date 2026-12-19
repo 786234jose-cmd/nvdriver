@@ -139,6 +139,7 @@ unsafe extern "C" {
     );
 }
 
+static GOLDEN_SCRATCH_LOCK: AtomicBool = AtomicBool::new(false);
 static GOLDEN_SCRATCH_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 static GOLDEN_SCRATCH_INST: [AtomicU64; MAX_LIVE_GPUS] =
@@ -351,34 +352,49 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
     batch.release_unused_reservations();
 }
 
+fn lock_golden_scratch() {
+    while GOLDEN_SCRATCH_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_golden_scratch() {
+    GOLDEN_SCRATCH_LOCK.store(false, Ordering::Release);
+}
+
 fn register_golden_scratch(pci: *mut c_void, inst: u64) {
     if pci.is_null() {
         return;
     }
+    lock_golden_scratch();
     if inst == 0 {
         for i in 0..MAX_LIVE_GPUS {
-            if GOLDEN_SCRATCH_PCI[i].load(Ordering::Acquire) == pci {
-                GOLDEN_SCRATCH_INST[i].store(0, Ordering::Release);
-                GOLDEN_SCRATCH_PCI[i].store(core::ptr::null_mut(), Ordering::Release);
+            if GOLDEN_SCRATCH_PCI[i].load(Ordering::Relaxed) == pci {
+                GOLDEN_SCRATCH_INST[i].store(0, Ordering::Relaxed);
+                GOLDEN_SCRATCH_PCI[i].store(core::ptr::null_mut(), Ordering::Relaxed);
             }
         }
+        unlock_golden_scratch();
         return;
     }
     for i in 0..MAX_LIVE_GPUS {
-        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Acquire) == pci {
-            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Release);
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Relaxed) == pci {
+            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Relaxed);
+            unlock_golden_scratch();
             return;
         }
     }
     for i in 0..MAX_LIVE_GPUS {
-        if GOLDEN_SCRATCH_PCI[i]
-            .compare_exchange(core::ptr::null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Release);
-            return;
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Relaxed).is_null() {
+            GOLDEN_SCRATCH_PCI[i].store(pci, Ordering::Relaxed);
+            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Relaxed);
+            break;
         }
     }
+    unlock_golden_scratch();
 }
 
 /// Returns the scratch instance block VRAM physical address and global CB layout
@@ -389,13 +405,15 @@ pub(crate) fn golden_reset_params(
     if pci.is_null() {
         return None;
     }
+    lock_golden_scratch();
     let mut inst = 0u64;
     for i in 0..MAX_LIVE_GPUS {
-        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Acquire) == pci {
-            inst = GOLDEN_SCRATCH_INST[i].load(Ordering::Acquire);
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Relaxed) == pci {
+            inst = GOLDEN_SCRATCH_INST[i].load(Ordering::Relaxed);
             break;
         }
     }
+    unlock_golden_scratch();
     if inst == 0 {
         return None;
     }
@@ -11855,6 +11873,7 @@ impl LiveEngine {
             && pt_clean
             && gv100_bar1_clean
             && bar2_method_bufs_clean
+            && irq_clean
             && pbdma_clean
             && bar1_clean
             && !self.golden_scratch_unretired

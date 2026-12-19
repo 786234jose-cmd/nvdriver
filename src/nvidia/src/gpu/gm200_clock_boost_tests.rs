@@ -173,6 +173,9 @@ impl RegisterIo for MockGm200Regs {
         {
             return Ok(0xbad0_0100);
         }
+        if (0x0030_0000..0x0030_0200).contains(&offset) {
+            return Ok(synthetic_m40_vf_prom_word(offset - 0x0030_0000));
+        }
         Ok(self.get(offset).unwrap_or(0))
     }
 
@@ -1097,4 +1100,234 @@ fn rollback_preserves_sync_clear_flag_when_clearing_pll_sync_fails() {
         .expect("retry must disable PLL after clearing PLL_SYNC");
     assert!(sync_clear_idx < disable_idx);
     assert_eq!(wrap.0.regs, boot_snap);
+}
+
+fn synthetic_m40_vf_prom_word(addr: u32) -> u32 {
+    let mut rom = [0u8; 0x200];
+    // BIT header at 0x20: 0xff 0xb8 "BIT\0", ver=0x01, hsz=12, tsz=6, tcnt=1, csum
+    rom[0x20..0x26].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+    rom[0x26] = 0; // bcd_version low
+    rom[0x27] = 1; // bcd_version high
+    rom[0x28] = 12;
+    rom[0x29] = 6;
+    rom[0x2a] = 1;
+    let mut sum = 0u8;
+    for &b in &rom[0x20..0x2b] {
+        sum = sum.wrapping_add(b);
+    }
+    rom[0x2b] = 0u8.wrapping_sub(sum);
+    // BIT 'P' v2 token at 0x2c: id=0x50, ver=2, size=0x40, ptr=0x40
+    rom[0x2c] = 0x50;
+    rom[0x2d] = 2;
+    rom[0x2e..0x30].copy_from_slice(&0x40u16.to_le_bytes());
+    rom[0x30..0x32].copy_from_slice(&0x40u16.to_le_bytes());
+    // 'P' v2 table at 0x40: VDT ptr (+0x20) = 0x100, VF ptr (+0x34) = 0x90
+    rom[0x60..0x64].copy_from_slice(&0x100u32.to_le_bytes());
+    rom[0x74..0x78].copy_from_slice(&0x90u32.to_le_bytes());
+    // VF v0x10 at 0x90: hsz=6, esz=4, ecnt=2, ssz=5, scnt=2
+    rom[0x90..0x96].copy_from_slice(&[0x10, 6, 4, 2, 5, 2]);
+    // entry[1] at 0x9a: first_sub=0, last_sub=1
+    rom[0x9c] = 0;
+    rom[0x9d] = 1;
+    // sub[0] at 0x9e: 1012.5 MHz (2025 * 500 kHz) -> vdt_idx 0
+    rom[0x9e..0xa0].copy_from_slice(&2025u16.to_le_bytes());
+    rom[0xa2] = 0;
+    // sub[1] at 0xa3: 1500 MHz (3000 * 500 kHz) -> vdt_idx 1
+    rom[0xa3..0xa5].copy_from_slice(&3000u16.to_le_bytes());
+    rom[0xa7] = 1;
+    // VDT v0x20 at 0x100: hsz=9, esz=0x22, ecnt=2
+    rom[0x100..0x104].copy_from_slice(&[0x20, 9, 0x22, 2]);
+    // vdt[0] at 0x109: next=0xff, min_uv=968_750
+    rom[0x10a] = 0xff;
+    rom[0x10b..0x10f].copy_from_slice(&968_750u32.to_le_bytes());
+    // vdt[1] at 0x12b: next=0xff, min_uv=968_750
+    rom[0x12c] = 0xff;
+    rom[0x12d..0x131].copy_from_slice(&968_750u32.to_le_bytes());
+    let idx = addr as usize;
+    if idx + 4 > rom.len() {
+        return 0;
+    }
+    u32::from_le_bytes([rom[idx], rom[idx + 1], rom[idx + 2], rom[idx + 3]])
+}
+
+#[test]
+fn m40_run8_preserves_alt_div_byte1_sys_alt_src_bit30_and_vf_floor() {
+    let mut io = MockGm200Regs::idle_p8();
+    io.set(SYS_ALT_SRC, 0x4000_0003);
+    io.set(GPC_ALT_DIV, 0x8710_0203);
+    io.set(LTC_ALT_DIV, 0x8710_0202);
+    io.set(XBAR_ALT_DIV, 0x8710_0202);
+    io.set(SYS_ALT_DIV, 0x8710_0002);
+    let boot_snap = io.regs;
+
+    let mut saved = boost_gm200_clocks_mode(
+        &mut io,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::OneSrcOnly,
+        None,
+        |_| {},
+    )
+    .expect("run8 cold-boot ALT_DIV/SYS_ALT_SRC must pass preflight");
+
+    assert!(saved.ltc_boosted);
+    assert!(io.writes.contains(&(GPC_ALT_DIV, 0x8710_0202)));
+    assert!(io.writes.contains(&(GPC_ALT_DIV, 0x8710_0201)));
+    assert_eq!(io.get(GPC_ALT_DIV), Some(0x8710_0200));
+    assert_eq!(io.get(LTC_ALT_DIV), Some(0x8710_0201));
+    assert_eq!(io.get(XBAR_ALT_DIV), Some(0x8710_0201));
+    assert_eq!(io.get(SYS_ALT_DIV), Some(0x8710_0001));
+    assert_eq!(io.get(SYS_ALT_SRC), Some(0x4000_0003));
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+    assert_eq!(io.regs, boot_snap);
+
+    let mut bad_sys = MockGm200Regs::m40_cold_boot();
+    bad_sys.set(SYS_ALT_SRC, 0x4000_0103);
+    assert_eq!(
+        boost_gm200_clocks_mode(
+            &mut bad_sys,
+            PCI_DEVICE_TESLA_M40,
+            Gm200ClockMode::OneSrcOnly,
+            None,
+            |_| {},
+        ),
+        None
+    );
+    assert!(bad_sys.writes.is_empty());
+
+    let cold_boot_uv = 974_751u32;
+    assert!(live_volt_meets_vf_min(cold_boot_uv, 968_750));
+    assert!(!live_volt_meets_vf_min(cold_boot_uv, 981_250));
+    assert!(!live_volt_meets_vf_min(cold_boot_uv, 1_012_500));
+
+    // Distinct VfMinLookup states: Absent vs MinVoltUv vs MalformedOrFault.
+    assert_eq!(
+        read_prom_gpc_vf_min_volt_uv_checked(|_| 0, 1_012_500),
+        VfMinLookup::Absent
+    );
+    assert_eq!(
+        read_prom_gpc_vf_min_volt_uv_checked(|_| 0xbadf_5040, 1_012_500),
+        VfMinLookup::MalformedOrFault
+    );
+    assert_eq!(
+        read_prom_gpc_vf_min_volt_uv_checked(
+            |a| synthetic_m40_vf_prom_word((a as u32).saturating_sub(0x0030_0000)),
+            1_012_500
+        ),
+        VfMinLookup::MinVoltUv(968_750)
+    );
+    assert_eq!(
+        read_prom_gpc_vf_min_volt_uv_checked(
+            |a| synthetic_m40_vf_prom_word((a as u32).saturating_sub(0x0030_0000)),
+            2_000_000
+        ),
+        VfMinLookup::MalformedOrFault
+    );
+}
+
+#[test]
+fn m40_gpc_ref_src_bit28_10000003_is_accepted_in_mode2() {
+    let mut io = MockGm200Regs::m40_cold_boot();
+    io.set(GPC_REF_SRC, 0x1000_0003);
+    let limits = m40_vbios_limits();
+    let mut saved = boost_gm200_clocks_mode(
+        &mut io,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .expect("live M40 GPC_REF_SRC=0x1000_0003 must pass mode 2");
+    assert!(saved.gpc_pll_active);
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+}
+
+#[test]
+fn m40_hub_plls_enable_restore_and_fail_closed() {
+    struct MockHubRegs {
+        regs: std::collections::BTreeMap<u32, u32>,
+        fail_ltc_lock: bool,
+        writes: usize,
+    }
+    impl MockHubRegs {
+        fn new(vid: u32) -> Self {
+            let mut regs = std::collections::BTreeMap::new();
+            regs.insert(0x02_0344, vid);
+            regs.insert(SPPLL0_CFG, SPPLL0_LOCKED_VAL);
+            regs.insert(SPPLL0_COEFF, SPPLL0_1620_COEFF);
+            regs.insert(SEL_VCO, 0x1);
+            regs.insert(XBAR_ALT_SRC, 0x3);
+            regs.insert(XBAR_REF_SRC, 0x3);
+            regs.insert(XBAR_REF_DIV, HUB_REF_DIV_810);
+            regs.insert(XBAR_PLL, 0x0001_0000);
+            regs.insert(XBAR_COEFF, 0x0001_3701);
+            regs.insert(XBAR_CFG2, 0);
+            regs.insert(LTC_ALT_SRC, 0x3);
+            regs.insert(LTC_REF_SRC, 0x3);
+            regs.insert(LTC_REF_DIV, HUB_REF_DIV_810);
+            regs.insert(LTC_PLL, 0x0001_0000);
+            regs.insert(LTC_COEFF, 0x0001_3701);
+            regs.insert(LTC_CFG2, 0);
+            regs.insert(SYS_ALT_SRC, 0x3);
+            regs.insert(SYS_ALT_DIV, 0x8710_0001);
+            regs.insert(SYS_REF_SRC, 0x3);
+            regs.insert(SYS_REF_DIV, HUB_REF_DIV_810);
+            regs.insert(SYS_PLL, 0x0001_0000);
+            regs.insert(SYS_COEFF, 0x0001_4a01);
+            regs.insert(SYS_CFG2, 0);
+            Self {
+                regs,
+                fail_ltc_lock: false,
+                writes: 0,
+            }
+        }
+    }
+    impl RegisterIo for MockHubRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(*self.regs.get(&offset).unwrap_or(&0))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes += 1;
+            let mut v = value;
+            if matches!(offset, XBAR_PLL | LTC_PLL | SYS_PLL) && (value & PLL_ENABLE) != 0 {
+                if !(offset == LTC_PLL && self.fail_ltc_lock) {
+                    v |= PLL_LOCKED;
+                }
+            }
+            self.regs.insert(offset, v);
+            Ok(())
+        }
+    }
+
+    // 1. Refuse below stock P0 VID0 (`0x50`) with zero writes.
+    let mut low_vid = MockHubRegs::new(0x3c);
+    assert_eq!(
+        enable_m40_hub_plls(&mut low_vid, PCI_DEVICE_TESLA_M40, |_| {}, &mut |_, _| {}),
+        Err(0x8003)
+    );
+    assert_eq!(low_vid.writes, 0);
+
+    // 2. Happy path: SEL_VCO=7, SYS_ALT_SRC=0x4000_0103, exact coeffs, clean restore.
+    let mut io = MockHubRegs::new(0x50);
+    let snap = io.regs.clone();
+    let mut saved = enable_m40_hub_plls(&mut io, PCI_DEVICE_TESLA_M40, |_| {}, &mut |_, _| {})
+        .expect("hub PLLs must enable at VID0=0x50");
+    assert_eq!(io.regs.get(&SEL_VCO), Some(&0x7));
+    assert_eq!(io.regs.get(&XBAR_COEFF), Some(&M40_P0_XBAR_COEFF));
+    assert_eq!(io.regs.get(&LTC_COEFF), Some(&M40_P0_LTC_COEFF));
+    assert_eq!(io.regs.get(&SYS_COEFF), Some(&M40_P0_SYS_COEFF));
+    assert_eq!(io.regs.get(&SYS_ALT_SRC), Some(&0x4000_0103));
+    assert!(restore_m40_hub_plls(&mut io, &mut saved, &mut |_| {}));
+    assert_eq!(io.regs, snap);
+
+    // 3. Mid-sequence LTC lock timeout rolls back XBARPLL cleanly to boot snapshot.
+    let mut fail = MockHubRegs::new(0x50);
+    fail.fail_ltc_lock = true;
+    let fail_snap = fail.regs.clone();
+    assert_eq!(
+        enable_m40_hub_plls(&mut fail, PCI_DEVICE_TESLA_M40, |_| {}, &mut |_, _| {}),
+        Err(0x8041)
+    );
+    assert_eq!(fail.regs, fail_snap);
 }

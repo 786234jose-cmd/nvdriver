@@ -1,0 +1,783 @@
+//! Tesla M40 (`10de:17fd`, GM200) PMU sequencer memory-clock step tables (`405 <-> 3004 / 3505 MHz`).
+//!
+//! Built from the live read-only stock `580.196.07` BAR0 snapshots captured on this M40
+//! (`m40-recordings/m40-stock-snapshot-{405,3004,3505}.json`) and the step order from
+//! `m40_memclk_script_tests::RECORDED_UP` / `RECORDED`.
+//!
+//! Key live-snapshot facts verified on Tesla M40 (`2026-12-19`):
+//! - `3004` and `3505 MHz` differ in ONLY three registers: `REFMPLL_COEFF` (`0x132024`),
+//!   `REFMPLL_SSD0` (`0x132030`), and `REFMPLL_SSD1` (`0x132034`). Zero timing, MR, pad, or
+//!   `DRAMPLL` changes occur between `3004` and `3505 MHz`.
+//! - `DRAMPLL_COEFF` (`0x132004`) is `0x0001_1301` (`PL=1, N=19, M=1`, no bit 28) in all three
+//!   states (`405`, `3004`, `3505 MHz`).
+//! - `FBPA_MR7` (`0x10f348`) is `0x0070_0000` (bit 8 = 0) at both `3004` and `3505 MHz`.
+//! - `FBPA_FBIO_800` (`0x10f800`) is `0x0000_0000` at both `3004` and `3505 MHz`.
+//! - `FBPA_FBIO_978` (`0x10f978`) is `0x88fe_1e0f` at both `3004` and `3505 MHz`.
+//! - `FBPA_FBIO_610`/`614` are `0x6005_5e77` and `FBHUB_CFG_778` (`0x100778`) is `0x8000_0655`
+//!   at both `3004` and `3505 MHz` (vs `0x5005_5e77` and `0x8000_0555` at `405 MHz`).
+//! - Every `P0_EXTRA` register (`0x10f288/2c4/2c8/2e0/2ec`, `0x10f67c/6a8/6ac/6b0/6b4`,
+//!   `0x10f6c0..=0x10f6fc`) matches `RECORDED_UP` verbatim.
+//!
+//! Safety limits:
+//! - Only `0` (off), `3004` (stock P0), and `3505` (owner-approved `+1000` ceiling) are accepted.
+//! - Balanced `Hold` (`GATE(1,0)`) .. `Release` (`GATE(0,0)`), six unicast `0x11{0..5}974`
+//!   polls (`mask=0xf, 500 us`), zero `0x10_a000..=0x10_afff` writes, trailing `END`.
+
+use super::m40_memclk_script::{encode, Error, Step};
+
+/// Supported Tesla M40 memory-clock targets (ceiling strictly `3505 MHz`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum M40MemclkTarget {
+    Off,
+    Stock3004,
+    Oc3505,
+}
+
+impl M40MemclkTarget {
+    /// Parses the `gm200_memclk_mhz` module parameter. Any value outside `{0, 3004, 3505}` is
+    /// rejected (`None`) so callers fail closed without touching hardware.
+    pub const fn from_mhz(mhz: u32) -> Option<Self> {
+        match mhz {
+            0 => Some(Self::Off),
+            3004 => Some(Self::Stock3004),
+            3505 => Some(Self::Oc3505),
+            _ => None,
+        }
+    }
+
+    pub const fn mhz(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Stock3004 => 3004,
+            Self::Oc3505 => 3505,
+        }
+    }
+
+    const fn refmpll_triplet(self) -> (u32, u32, u32) {
+        // (REFMPLL_SSD0 0x132030, REFMPLL_SSD1 0x132034, REFMPLL_COEFF 0x132024)
+        // Verified live on Tesla M40 under NVIDIA 580.196.07 (2026-12-19).
+        match self {
+            Self::Off => (0x1000_0003, 0x0b34_1000, 0x0002_1d01),
+            // 27 MHz * (40 + (0x0ffe + 4096)/8192) / 7 * 19 = 3004.696 MHz
+            Self::Stock3004 => (0x0ffe_1007, 0x0abf_0ffe, 0x0007_2801),
+            // 27 MHz * (40 + (0x1000 + 4096)/8192) / 6 * 19 = 3505.500 MHz
+            Self::Oc3505 => (0x1000_1007, 0x0ac1_1000, 0x0006_2801),
+        }
+    }
+}
+
+/// Number of steps in [`build_up_steps`].
+pub const UP_STEP_COUNT: usize = 152;
+/// Number of steps in [`DOWN_STEPS`].
+pub const DOWN_STEP_COUNT: usize = 131;
+
+/// `405 -> 3004` or `405 -> 3505` MHz step list (matches live stock `580.196.07` values).
+pub const fn build_up_steps(target: M40MemclkTarget) -> [Step; UP_STEP_COUNT] {
+    use Step::{Delay, Hold, Mask, Release, Wait, Write};
+    let (ssd0, ssd1, coeff) = target.refmpll_triplet();
+    [
+        Mask(0x10_f468, 0x001f_f1ff, 0x0000_1005),
+        Mask(0x10_f420, 0x0000_0001, 0x0000_0000),
+        Mask(0x10_f430, 0x0000_0001, 0x0000_0000),
+        Mask(0x10_f400, 0x0000_001f, 0x0000_0007),
+        Mask(0x10_f410, 0x0000_0200, 0x0000_0200),
+        Mask(0x10_f440, 0x00ff_ff00, 0x0044_4f00),
+        Mask(0x10_f444, 0x0000_ff20, 0x0000_0000),
+        Hold,
+        Write(0x10_f330, 0x0010_0024),
+        Write(0x10_f200, 0x03cf_9000),
+        Write(0x10_f910, 0x080c_0000),
+        Write(0x10_f914, 0x080c_0000),
+        Write(0x10_f210, 0x0000_0000),
+        Delay(1000),
+        Write(0x10_f310, 0x0000_0001),
+        Delay(1000),
+        Write(0x10_f200, 0x83cf_9000),
+        Write(0x10_f314, 0x0000_0001),
+        Write(0x10_f200, 0x03cf_9000),
+        Write(0x10_f090, 0x0000_0061),
+        Write(0x10_f090, 0xc000_007f),
+        Delay(1000),
+        Write(0x10_f698, 0x0000_0000),
+        Write(0x10_f69c, 0x0000_0000),
+        Write(0x10_f824, 0x806f_ff84),
+        Write(0x10_f200, 0x1bcf_9000),
+        Write(0x10_f800, 0x0000_0000),
+        Write(0x13_73f0, 0x0000_0003),
+        Write(0x10_f830, 0x0067_9010),
+        Write(0x13_73f4, 0x0001_0011),
+        Write(0x13_73f4, 0x0001_0010),
+        Write(0x13_73f4, 0x0001_0000),
+        Write(0x13_2020, 0x2003_0000),
+        Write(0x13_7320, 0x0000_0000),
+        Write(0x13_2030, ssd0),
+        Write(0x13_2034, ssd1),
+        Write(0x13_2024, coeff),
+        Write(0x13_2028, 0xf008_0000),
+        Write(0x13_2020, 0x2003_0001),
+        Wait(0x13_7390, 0x0002_0000, 0x0002_0000, 64_000),
+        Write(0x13_2028, 0xf000_0000),
+        Write(0x13_73f4, 0x0000_0000),
+        Write(0x13_2000, 0x9801_0000),
+        Write(0x13_2004, 0x0001_1301),
+        Write(0x13_2000, 0x9801_0001),
+        Wait(0x13_7390, 0x0000_0002, 0x0000_0002, 64_000),
+        Write(0x13_73f4, 0x0000_1100),
+        Write(0x13_73f4, 0x0000_1110),
+        Write(0x13_73ec, 0x0003_0000),
+        Write(0x13_73f0, 0x0000_0002),
+        Write(0x13_73f4, 0x0000_1112),
+        Write(0x13_73f4, 0x0000_0012),
+        Write(0x10_f808, 0x7aa8_0050),
+        Write(0x10_f200, 0x1bcf_1000),
+        Write(0x10_f65c, 0x0000_0022),
+        Write(0x10_f6b8, 0x0101_0101),
+        Write(0x10_f6bc, 0x0101_0101),
+        Write(0x10_f60c, 0xfd00_20d0),
+        Write(0x10_f610, 0x6005_5e77),
+        Write(0x10_f614, 0x6005_5e77),
+        Write(0x10_0778, 0x8000_0655),
+        Write(0x10_f824, 0xf768_ff84),
+        Write(0x10_f830, 0x0067_a010),
+        Write(0x10_f248, 0x931e_44a2),
+        Write(0x10_f290, 0x175e_a744),
+        Write(0x10_f294, 0x2506_4295),
+        Write(0x10_f298, 0x8815_0800),
+        Write(0x10_f29c, 0x2200_35ee),
+        Write(0x10_f2a0, 0x4363_0032),
+        Write(0x10_f2a4, 0xa6b2_70e2),
+        Write(0x10_f2a8, 0x0200_860f),
+        Write(0x10_f2cc, 0x120f_3900),
+        Write(0x10_f288, 0x0000_1b25),
+        Write(0x10_f2c4, 0x5399_1a17),
+        Write(0x10_f2c8, 0x1f08_0602),
+        Write(0x10_f2e0, 0x0017_0d29),
+        Write(0x10_f2ec, 0x0000_172c),
+        Write(0x10_f67c, 0x7f7f_0000),
+        Write(0x10_f6a8, 0x0303_0303),
+        Write(0x10_f6ac, 0x0303_0303),
+        Write(0x10_f6b0, 0x0000_0000),
+        Write(0x10_f6b4, 0x0000_0000),
+        Write(0x10_f6c0, 0x6666_6666),
+        Write(0x10_f6c4, 0x0000_0666),
+        Write(0x10_f6c8, 0x6666_6666),
+        Write(0x10_f6cc, 0x0000_0666),
+        Write(0x10_f6d0, 0x6666_6666),
+        Write(0x10_f6d4, 0x0000_0666),
+        Write(0x10_f6d8, 0x6666_6666),
+        Write(0x10_f6dc, 0x0000_0666),
+        Write(0x10_f6e0, 0x6666_6666),
+        Write(0x10_f6e4, 0x0000_0666),
+        Write(0x10_f6e8, 0x6666_6666),
+        Write(0x10_f6ec, 0x0000_0666),
+        Write(0x10_f6f0, 0x6666_6666),
+        Write(0x10_f6f4, 0x0000_0666),
+        Write(0x10_f6f8, 0x6666_6666),
+        Write(0x10_f6fc, 0x0000_0666),
+        Write(0x10_f200, 0x1acf_1000),
+        Write(0x10_f870, 0x0000_0000),
+        Write(0x10_f250, 0x0000_00c3),
+        Write(0x10_f24c, 0x1305_0c65),
+        Write(0x10_fec4, 0x0018_0c06),
+        Write(0x10_f090, 0x4000_007e),
+        Delay(2000),
+        Write(0x10_f314, 0x0000_0001),
+        Write(0x10_f310, 0x0000_0001),
+        Write(0x10_f210, 0x8000_0000),
+        Write(0x10_f294, 0x2406_4295),
+        // H1 Trigger 1 (`_nv044270rm`): WCK / initial link training before MR update.
+        Write(0x10_f910, 0xa401_0000),
+        Write(0x10_f914, 0xa401_0000),
+        Wait(0x11_0974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_1974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_2974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_3974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_4974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_5974, 0x0000_000f, 0x0000_0000, 500_000),
+        Delay(1000),
+        Write(0x10_f294, 0x2506_4295),
+        Write(0x10_f338, 0x0030_0100),
+        Write(0x10_f300, 0x0000_0105),
+        Write(0x10_f354, 0x0080_0003),
+        Delay(1000),
+        Write(0x10_f340, 0x0050_0000),
+        Write(0x10_f344, 0x0060_0dd8),
+        Write(0x10_f348, 0x0070_0000),
+        Write(0x10_f200, 0x9acf_1000),
+        Write(0x10_f318, 0x0000_0001),
+        Write(0x10_f200, 0x1acf_1000),
+        Delay(1000),
+        // GM200 `_nv045829rm`: bit 6 (`0x40`) is a transient training-enable bit (HW clears it).
+        // `RAMCFG=7` Entry[3] has `ramcfg_11_08_20 == 0`, so bit 8 (`0x100`) is not set.
+        Write(0x10_f978, 0x88fe_1e4f),
+        // H1 Trigger 2 (`_nv044275rm`): QUSE + RD + WR training before mode-2 periodic enable.
+        Write(0x10_f910, 0xa40e_0000),
+        Write(0x10_f914, 0xa40e_0000),
+        Wait(0x11_0974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_1974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_2974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_3974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_4974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_5974, 0x0000_000f, 0x0000_0000, 500_000),
+        Delay(1000),
+        Write(0x10_f800, 0x0000_0000),
+        Write(0x10_f200, 0x3acf_1000),
+        Write(0x10_f910, 0x250c_0000),
+        Write(0x10_f914, 0x250c_0000),
+        Release,
+        Mask(0x10_f468, 0x001f_f1ff, 0x0005_0050),
+        Mask(0x10_f420, 0x0000_0001, 0x0000_0001),
+        Mask(0x10_f430, 0x0000_0001, 0x0000_0001),
+        Mask(0x10_f400, 0x0000_001f, 0x0000_000f),
+        Mask(0x10_f410, 0x0000_0200, 0x0000_0000),
+        Mask(0x10_f440, 0x00ff_ff00, 0x00f2_ff00),
+        Mask(0x10_f444, 0x0000_ff20, 0x0000_0020),
+    ]
+}
+
+/// `3004 / 3505 -> 405 MHz` restore step list (matches live stock `580.196.07` P8 snapshot).
+pub static DOWN_STEPS: [Step; DOWN_STEP_COUNT] = {
+    use Step::{Delay, Hold, Mask, Release, Wait, Write};
+    [
+        Mask(0x10_f468, 0x001f_f1ff, 0x0000_1005),
+        Mask(0x10_f420, 0x0000_0001, 0x0000_0000),
+        Mask(0x10_f430, 0x0000_0001, 0x0000_0000),
+        Mask(0x10_f400, 0x0000_001f, 0x0000_0007),
+        Mask(0x10_f410, 0x0000_0200, 0x0000_0200),
+        Mask(0x10_f440, 0x00ff_ff00, 0x0044_4f00),
+        Mask(0x10_f444, 0x0000_ff20, 0x0000_0000),
+        Hold,
+        Write(0x10_f910, 0x240c_0000),
+        Write(0x10_f914, 0x240c_0000),
+        Write(0x10_f210, 0x0000_0000),
+        Delay(1000),
+        Write(0x10_f310, 0x0000_0001),
+        Delay(1000),
+        Write(0x10_f200, 0x82cf_1000),
+        Write(0x10_f314, 0x0000_0001),
+        Write(0x10_f200, 0x02cf_1000),
+        Write(0x10_f090, 0x0000_0061),
+        Write(0x10_f090, 0xc000_007f),
+        Delay(1000),
+        Write(0x10_f698, 0x0000_0000),
+        Write(0x10_f69c, 0x0000_0000),
+        Write(0x10_f824, 0x0067_ffe4),
+        Write(0x10_f808, 0x7aa0_0050),
+        Write(0x10_f200, 0x02cf_9000),
+        Write(0x10_f830, 0x0067_2010),
+        Write(0x13_73f4, 0x0000_1112),
+        Write(0x13_73f4, 0x0000_1110),
+        Write(0x13_73f4, 0x0000_1100),
+        Write(0x13_2000, 0x9801_0000),
+        Write(0x13_2020, 0x2003_0000),
+        Write(0x13_7320, 0x0000_0000),
+        Write(0x13_2030, 0x1000_0003),
+        Write(0x13_2034, 0x0b34_1000),
+        Write(0x13_2024, 0x0002_1d01),
+        Write(0x13_2028, 0xf008_0000),
+        Write(0x13_2020, 0x2003_0001),
+        Wait(0x13_7390, 0x0002_0000, 0x0002_0000, 64_000),
+        Write(0x13_2028, 0xf000_0000),
+        Write(0x13_73f4, 0x0001_1100),
+        Write(0x13_73f4, 0x0001_1110),
+        Write(0x13_73f0, 0x0000_0001),
+        Write(0x13_73ec, 0x0001_0000),
+        Write(0x13_73f4, 0x0001_1111),
+        Write(0x13_73f4, 0x0000_1111),
+        Write(0x10_f830, 0x0027_2011),
+        Write(0x10_f65c, 0x0000_0000),
+        Write(0x10_f6b8, 0x0101_0101),
+        Write(0x10_f6bc, 0x0101_0101),
+        Write(0x10_f698, 0x0b0b_0b0b),
+        Write(0x10_f69c, 0x0b0b_0b0b),
+        Write(0x10_f694, 0x0b0c_0b0c),
+        Write(0x10_f60c, 0xfd00_2050),
+        Write(0x10_f610, 0x5005_5e77),
+        Write(0x10_f614, 0x5005_5e77),
+        Write(0x10_0778, 0x8000_0555),
+        Write(0x10_f824, 0x0060_ffe7),
+        Write(0x10_f830, 0x0027_1011),
+        Write(0x10_f248, 0x0414_44a6),
+        Write(0x10_f290, 0x040e_170a),
+        Write(0x10_f294, 0x2421_0289),
+        Write(0x10_f298, 0x8805_0411),
+        Write(0x10_f29c, 0x2200_18ac),
+        Write(0x10_f2a0, 0x4361_8032),
+        Write(0x10_f2a4, 0xa6b2_7092),
+        Write(0x10_f2a8, 0x0100_860f),
+        Write(0x10_f2cc, 0x0a03_3900),
+        Write(0x10_f288, 0x0000_0d16),
+        Write(0x10_f2c4, 0x0b84_0b04),
+        Write(0x10_f2c8, 0x1f08_0701),
+        Write(0x10_f2e0, 0x0004_0d1a),
+        Write(0x10_f2ec, 0x0000_0c00),
+        Write(0x10_f67c, 0x7f7f_0000),
+        Write(0x10_f6a8, 0x0c0c_0f0f),
+        Write(0x10_f6ac, 0x0a0c_0c0c),
+        Write(0x10_f6b0, 0x0707_0707),
+        Write(0x10_f6b4, 0x0707_0707),
+        Write(0x10_f6c0, 0x4444_4444),
+        Write(0x10_f6c4, 0x0000_0444),
+        Write(0x10_f6c8, 0x4444_4444),
+        Write(0x10_f6cc, 0x0000_0444),
+        Write(0x10_f6d0, 0x4444_4444),
+        Write(0x10_f6d4, 0x0000_0444),
+        Write(0x10_f6d8, 0x4444_4444),
+        Write(0x10_f6dc, 0x0000_0444),
+        Write(0x10_f6e0, 0x4444_4444),
+        Write(0x10_f6e4, 0x0000_0444),
+        Write(0x10_f6e8, 0x4444_4444),
+        Write(0x10_f6ec, 0x0000_0444),
+        Write(0x10_f6f0, 0x4444_4444),
+        Write(0x10_f6f4, 0x0000_0444),
+        Write(0x10_f6f8, 0x4444_4444),
+        Write(0x10_f6fc, 0x0000_0444),
+        Write(0x10_f200, 0x03cf_9000),
+        Write(0x10_f870, 0x3333_3333),
+        Write(0x10_f250, 0x0000_00a3),
+        Write(0x10_f24c, 0x0405_0c65),
+        Write(0x10_fec4, 0x0014_0a05),
+        Write(0x10_f090, 0x4000_007e),
+        Delay(2000),
+        Write(0x10_f314, 0x0000_0001),
+        Write(0x10_f310, 0x0000_0001),
+        Write(0x10_f210, 0x8000_0000),
+        Write(0x10_f338, 0x0030_0120),
+        Write(0x10_f300, 0x0000_0125),
+        Write(0x10_f354, 0x0080_0000),
+        Delay(1000),
+        Write(0x10_f330, 0x0010_0030),
+        Write(0x10_f348, 0x0070_0088),
+        Write(0x10_f344, 0x0060_0008),
+        Write(0x10_f200, 0x83cf_9000),
+        Write(0x10_f318, 0x0000_0001),
+        Write(0x10_f200, 0x03cf_9000),
+        Delay(1000),
+        Write(0x10_f978, 0x88fa_3e0f),
+        Write(0x10_f800, 0x0000_0004),
+        Write(0x10_f830, 0x0027_1011),
+        Write(0x10_f910, 0x880a_0000),
+        Write(0x10_f914, 0x880a_0000),
+        Wait(0x11_0974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_1974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_2974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_3974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_4974, 0x0000_000f, 0x0000_0000, 500_000),
+        Wait(0x11_5974, 0x0000_000f, 0x0000_0000, 500_000),
+        Delay(1000),
+        Write(0x10_f340, 0x0050_0004),
+        Delay(1000),
+        Write(0x10_f830, 0x0027_1011),
+        Release,
+        Write(0x10_f200, 0x03cf_9800),
+    ]
+};
+
+pub static UP_STEPS_3004: [Step; UP_STEP_COUNT] = build_up_steps(M40MemclkTarget::Stock3004);
+pub static UP_STEPS_3505: [Step; UP_STEP_COUNT] = build_up_steps(M40MemclkTarget::Oc3505);
+
+/// Encodes the `405 -> 3004/3505 MHz` PMU sequencer script into `out`.
+pub fn encode_up<'a>(
+    target: M40MemclkTarget,
+    read: &mut dyn FnMut(u32) -> Option<u32>,
+    out: &'a mut [u32],
+) -> Result<&'a [u32], Error> {
+    let steps = match target {
+        M40MemclkTarget::Off => return Err(Error::Unbalanced),
+        M40MemclkTarget::Stock3004 => &UP_STEPS_3004,
+        M40MemclkTarget::Oc3505 => &UP_STEPS_3505,
+    };
+    encode(steps, read, out)
+}
+
+/// Encodes the `3004/3505 -> 405 MHz` restore PMU sequencer script into `out`.
+pub fn encode_down<'a>(
+    read: &mut dyn FnMut(u32) -> Option<u32>,
+    out: &'a mut [u32],
+) -> Result<&'a [u32], Error> {
+    encode(&DOWN_STEPS, read, out)
+}
+
+/// Errors returned by [`init_train_patterns_from_prom`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainInitError {
+    MissingBitHeader,
+    MissingMToken,
+    BadTable,
+    RamcfgOutOfRange,
+    UnsupportedFormat(u8),
+    MissingPatternTypes(u32),
+    WriteFailed(u32),
+}
+
+#[derive(Clone, Copy)]
+struct M0209Desc {
+    bits: u8,
+    modulo: u8,
+    fmt: u8,
+    remap_idx: u8,
+    data_off: u32,
+}
+
+fn parse_m0209_desc(
+    rd32_prom: &mut impl FnMut(u64) -> u32,
+    m09: u32,
+    h09: u32,
+    l09: u32,
+    s09: u32,
+    c09: u32,
+    idx: u8,
+) -> Result<M0209Desc, TrainInitError> {
+    use crate::rmapi::nvml_ctrl::prom_u8;
+    if u32::from(idx) >= c09 || l09 < 4 || s09 == 0 {
+        return Err(TrainInitError::BadTable);
+    }
+    let e = m09
+        .checked_add(h09)
+        .and_then(|v| v.checked_add(u32::from(idx).checked_mul(l09 + s09)?))
+        .ok_or(TrainInitError::BadTable)?;
+    let data_off = e.checked_add(l09).ok_or(TrainInitError::BadTable)?;
+    if data_off.checked_add(s09).is_none_or(|end| end > 0x1_0000) {
+        return Err(TrainInitError::BadTable);
+    }
+    let bits = prom_u8(rd32_prom, e) & 0x3f;
+    let modulo = prom_u8(rd32_prom, e + 1);
+    let fmt = prom_u8(rd32_prom, e + 2) & 0x07;
+    let remap_idx = prom_u8(rd32_prom, e + 3);
+    if bits == 0 || bits > 32 || modulo == 0 {
+        return Err(TrainInitError::BadTable);
+    }
+    Ok(M0209Desc {
+        bits,
+        modulo,
+        fmt,
+        remap_idx,
+        data_off,
+    })
+}
+
+fn eval_m0209_raw(
+    rd32_prom: &mut impl FnMut(u64) -> u32,
+    desc: M0209Desc,
+    s09: u32,
+    k: u32,
+) -> Result<u32, TrainInitError> {
+    use crate::rmapi::nvml_ctrl::prom_u8;
+    let bit_pos = (k % u32::from(desc.modulo)) * u32::from(desc.bits);
+    let byte_off = bit_pos / 8;
+    let bit_shift = bit_pos % 8;
+    let need_bytes = (bit_shift + u32::from(desc.bits)).div_ceil(8);
+    if byte_off + need_bytes > s09 {
+        return Err(TrainInitError::BadTable);
+    }
+    let mut acc = 0u64;
+    for b in 0..need_bytes {
+        acc |= u64::from(prom_u8(rd32_prom, desc.data_off + byte_off + b)) << (b * 8);
+    }
+    let mask = if desc.bits == 32 {
+        u32::MAX
+    } else {
+        (1u32 << desc.bits) - 1
+    };
+    Ok(((acc >> bit_shift) as u32) & mask)
+}
+
+fn eval_m0209_value(
+    rd32_prom: &mut impl FnMut(u64) -> u32,
+    pair: (M0209Desc, Option<M0209Desc>),
+    s09: u32,
+    k: u32,
+) -> Result<u32, TrainInitError> {
+    let raw = eval_m0209_raw(rd32_prom, pair.0, s09, k)?;
+    match pair.1 {
+        Some(remap) => eval_m0209_raw(rd32_prom, remap, s09, raw),
+        None => Ok(raw),
+    }
+}
+
+/// Loads GM200 GDDR5 link-training pattern RAM (`0x10_f968/920/918/900 (+4)`) from
+/// the VBIOS `M0205` and `M0209` tables (`mclk.py:681-730`, 1,504 indirect writes).
+/// Zero heap allocation and zero hardcoded pattern blobs.
+pub fn init_train_patterns_from_prom(
+    ramcfg_strap: u32,
+    rd32_prom: &mut impl FnMut(u64) -> u32,
+    wr32_bar0: &mut impl FnMut(u32, u32) -> bool,
+) -> Result<u32, TrainInitError> {
+    use crate::rmapi::nvml_ctrl::{
+        prom_bit_header_checked, prom_bit_token_pointer, prom_u16, prom_u32, prom_u8,
+    };
+
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) =
+        prom_bit_header_checked(rd32_prom).ok_or(TrainInitError::MissingBitHeader)?;
+    let mut mtok = None;
+    for i in 0..tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        if prom_u8(rd32_prom, p) == b'M' {
+            mtok = Some(prom_bit_token_pointer(rd32_prom, p, tok_sz));
+            break;
+        }
+    }
+    let mtok = mtok.filter(|&v| v != 0 && v < 0x1_0000).ok_or(TrainInitError::MissingMToken)?;
+    let xlat = u32::from(prom_u16(rd32_prom, mtok + 1));
+    let ramcfg = if xlat != 0 && xlat + 16 <= 0x1_0000 {
+        u32::from(prom_u8(rd32_prom, xlat + (ramcfg_strap & 0x0f)))
+    } else {
+        ramcfg_strap & 0x0f
+    };
+    let m05 = prom_u32(rd32_prom, mtok + 5);
+    let m09 = prom_u32(rd32_prom, mtok + 9);
+    if m05 == 0 || m09 == 0 || m05 + 6 > 0x1_0000 || m09 + 5 > 0x1_0000 {
+        return Err(TrainInitError::BadTable);
+    }
+    let h05 = u32::from(prom_u8(rd32_prom, m05 + 1));
+    let l05 = u32::from(prom_u8(rd32_prom, m05 + 2));
+    let s05 = u32::from(prom_u8(rd32_prom, m05 + 3));
+    let n05 = u32::from(prom_u8(rd32_prom, m05 + 4));
+    let c05 = u32::from(prom_u8(rd32_prom, m05 + 5));
+    let h09 = u32::from(prom_u8(rd32_prom, m09 + 1));
+    let l09 = u32::from(prom_u8(rd32_prom, m09 + 2));
+    let s09 = u32::from(prom_u8(rd32_prom, m09 + 3));
+    let c09 = u32::from(prom_u8(rd32_prom, m09 + 4));
+    if h05 < 6 || h09 < 5 || s05 == 0 {
+        return Err(TrainInitError::BadTable);
+    }
+    if ramcfg >= n05 {
+        return Err(TrainInitError::RamcfgOutOfRange);
+    }
+    let stride05 = l05
+        .checked_add(n05.checked_mul(s05).ok_or(TrainInitError::BadTable)?)
+        .ok_or(TrainInitError::BadTable)?;
+
+    // Slots indexed by pattern type: 0, 1, 4, 6, 7, 8, 9.
+    const TYPES: [u8; 7] = [0, 1, 4, 6, 7, 8, 9];
+    let mut descs: [Option<(M0209Desc, Option<M0209Desc>)>; 7] = [None; 7];
+    let mut maskbits = 0u32;
+    for i in 0..c05.min(0x100) {
+        let e = m05
+            .checked_add(h05)
+            .and_then(|v| v.checked_add(i.checked_mul(stride05)?))
+            .ok_or(TrainInitError::BadTable)?;
+        if e + stride05 > 0x1_0000 {
+            return Err(TrainInitError::BadTable);
+        }
+        let typ = prom_u8(rd32_prom, e) & 0x0f;
+        let Some(slot) = TYPES.iter().position(|&t| t == typ) else {
+            continue;
+        };
+        let idx = prom_u8(rd32_prom, e + l05 + ramcfg * s05);
+        let d0 = parse_m0209_desc(rd32_prom, m09, h09, l09, s09, c09, idx)?;
+        let d1 = match d0.fmt {
+            1 => None,
+            2 => Some(parse_m0209_desc(
+                rd32_prom,
+                m09,
+                h09,
+                l09,
+                s09,
+                c09,
+                d0.remap_idx,
+            )?),
+            other => return Err(TrainInitError::UnsupportedFormat(other)),
+        };
+        descs[slot] = Some((d0, d1));
+        maskbits |= 1u32 << typ;
+    }
+    if (maskbits & 0x3d3) != 0x3d3 {
+        return Err(TrainInitError::MissingPatternTypes(maskbits));
+    }
+    let p0 = descs[0].ok_or(TrainInitError::MissingPatternTypes(maskbits))?;
+    let p1 = descs[1].ok_or(TrainInitError::MissingPatternTypes(maskbits))?;
+    let p4 = descs[2].ok_or(TrainInitError::MissingPatternTypes(maskbits))?;
+    let p6 = descs[3].ok_or(TrainInitError::MissingPatternTypes(maskbits))?;
+    let p7 = descs[4].ok_or(TrainInitError::MissingPatternTypes(maskbits))?;
+    let p8 = descs[5].ok_or(TrainInitError::MissingPatternTypes(maskbits))?;
+    let p9 = descs[6].ok_or(TrainInitError::MissingPatternTypes(maskbits))?;
+
+    let mut writes = 0u32;
+    for i in 0..0x30u32 {
+        let v0 = eval_m0209_value(rd32_prom, p0, s09, i)?;
+        let v1 = eval_m0209_value(rd32_prom, p1, s09, i)?;
+        let v6 = eval_m0209_value(rd32_prom, p6, s09, i)?;
+        let v7 = eval_m0209_value(rd32_prom, p7, s09, i)?;
+        let v8 = eval_m0209_value(rd32_prom, p8, s09, i)?;
+        let v9 = eval_m0209_value(rd32_prom, p9, s09, i)?;
+        for j in [0u32, 4] {
+            for (reg, val) in [
+                (0x10_f968 + j, i << 8),
+                (0x10_f920 + j, (v8 << 4) | v6),
+                (0x10_f918 + j, v0),
+                (0x10_f920 + j, 0x100 | (v9 << 4) | v7),
+                (0x10_f918 + j, v1),
+            ] {
+                if !wr32_bar0(reg, val) {
+                    return Err(TrainInitError::WriteFailed(reg));
+                }
+                writes += 1;
+            }
+        }
+    }
+    for j in [0u32, 4] {
+        for i in 0..0x100u32 {
+            let v4 = eval_m0209_value(rd32_prom, p4, s09, i)?;
+            for (reg, val) in [(0x10_f968 + j, i), (0x10_f900 + j, v4)] {
+                if !wr32_bar0(reg, val) {
+                    return Err(TrainInitError::WriteFailed(reg));
+                }
+                writes += 1;
+            }
+        }
+    }
+    Ok(writes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::gm107_clock::live_mclk_khz;
+    use crate::gpu::m40_memclk_script::MAX_WORDS;
+    use crate::gpu::pmu_script_run::validate_script;
+    use crate::gpu::pmu_seq_script::rpc;
+
+    fn simulated_mclk_mhz(target: M40MemclkTarget) -> u32 {
+        let (ssd0, _ssd1, coeff) = target.refmpll_triplet();
+        let (route, dram_cfg) = if target == M40MemclkTarget::Off {
+            (0x0000_1111, 0x9801_0000)
+        } else {
+            (0x0000_0012, 0x9803_0001)
+        };
+        live_mclk_khz(|reg| match reg {
+            0x10_1000 => Some(0x8040_009e), // 27 MHz XTAL
+            0x13_73f4 => Some(route),
+            0x13_7320 => Some(0),
+            0x13_2020 => Some(0x2003_0001),
+            0x13_2024 => Some(coeff),
+            0x13_202c => Some(0x0000_0300),
+            0x13_2030 => Some(ssd0),
+            0x13_2000 => Some(dram_cfg),
+            0x13_2004 => Some(0x0001_1301),
+            _ => None,
+        })
+        .unwrap()
+            / 1000
+    }
+
+    #[test]
+    fn up_and_down_scripts_validate_fit_inline_and_decode_exact_mhz() {
+        let mut words = [0u32; MAX_WORDS];
+        let mut cmd = [0u8; rpc::SIZE];
+        for target in [M40MemclkTarget::Stock3004, M40MemclkTarget::Oc3505] {
+            let script = encode_up(target, &mut |_| Some(0), &mut words).unwrap();
+            assert!(script.len() <= MAX_WORDS);
+            validate_script(script).unwrap();
+            rpc::encode_inline(script, 0, &mut cmd).unwrap();
+            assert_eq!(simulated_mclk_mhz(target), target.mhz());
+        }
+        let down = encode_down(&mut |_| Some(0), &mut words).unwrap();
+        assert!(down.len() <= MAX_WORDS);
+        validate_script(down).unwrap();
+        rpc::encode_inline(down, 0, &mut cmd).unwrap();
+        assert_eq!(simulated_mclk_mhz(M40MemclkTarget::Off), 405);
+        assert_eq!(M40MemclkTarget::from_mhz(3557), None);
+        assert_eq!(M40MemclkTarget::from_mhz(3600), None);
+        // Ensure zero bisected GM200-wedging 0x10_f830 bit-24 pulses in DOWN_STEPS.
+        for step in &DOWN_STEPS {
+            if let Step::Write(0x10_f830, v) = *step {
+                assert_eq!(v & 0x0100_0000, 0, "0x10f830 bit 24 must not be pulsed");
+            }
+        }
+        // Ensure DOWN_STEPS restores P0_EXTRA and 0x10_f800=4, and UP_STEPS preserves bit 12 in 0x1373f4.
+        assert!(DOWN_STEPS.contains(&Step::Write(0x10_f800, 0x0000_0004)));
+        assert!(DOWN_STEPS.contains(&Step::Write(0x10_f288, 0x0000_0d16)));
+        assert!(DOWN_STEPS.contains(&Step::Write(0x10_f6fc, 0x0000_0444)));
+        assert!(UP_STEPS_3004.contains(&Step::Write(0x13_73f4, 0x0001_0011)));
+        assert!(UP_STEPS_3004.contains(&Step::Write(0x13_73f4, 0x0000_0000)));
+        assert!(UP_STEPS_3004.contains(&Step::Write(0x10_f910, 0x080c_0000)));
+        assert!(UP_STEPS_3004.contains(&Step::Write(0x10_f910, 0xa401_0000)));
+        assert!(UP_STEPS_3004.contains(&Step::Write(0x10_f978, 0x88fe_1e4f)));
+        assert!(UP_STEPS_3004.contains(&Step::Write(0x10_f910, 0xa40e_0000)));
+        assert!(UP_STEPS_3505.contains(&Step::Write(0x13_73f4, 0x0001_0011)));
+        let up3004 = encode_up(M40MemclkTarget::Stock3004, &mut |_| Some(0), &mut words).unwrap();
+        assert_eq!(up3004.len(), 371);
+    }
+
+    #[test]
+    fn encode_preserves_unmasked_bits_balances_gate_and_rejects_read_fault() {
+        let mut words = [0u32; MAX_WORDS];
+        let sentinel = 0x5aa5_c33cu32;
+        for (label, steps) in [
+            ("up3004", &UP_STEPS_3004[..]),
+            ("up3505", &UP_STEPS_3505[..]),
+            ("down", &DOWN_STEPS[..]),
+        ] {
+            let mut gate_depth = 0i32;
+            let mut saw_mask = false;
+            for step in steps {
+                match *step {
+                    Step::Hold => gate_depth += 1,
+                    Step::Release => {
+                        gate_depth -= 1;
+                        assert!(gate_depth >= 0, "{label}: unmatched Release");
+                    }
+                    Step::Mask(_, _, _) => saw_mask = true,
+                    _ => {}
+                }
+            }
+            assert_eq!(gate_depth, 0, "{label}: unbalanced Hold/Release");
+            let encoded = encode(steps, &mut |_| Some(sentinel), &mut words).unwrap();
+            validate_script(encoded).unwrap();
+            if saw_mask {
+                let mut found_preserved = false;
+                for step in steps {
+                    if let Step::Mask(reg, clr, set) = *step {
+                        let expected = (sentinel & !clr) | set;
+                        // Verify exact RMW word appears in encoded stream right after reg offset.
+                        if encoded.windows(2).any(|w| w[0] == reg && w[1] == expected) {
+                            found_preserved = true;
+                        }
+                    }
+                }
+                assert!(found_preserved, "{label}: expected RMW preserved bits");
+                assert!(
+                    encode(steps, &mut |_| None, &mut words).is_err(),
+                    "{label}: None read during Mask must fail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn init_train_patterns_matches_m40_vbios_if_present() {
+        extern crate std;
+        let path = "/Users/jose/nvdriver-dev/inputs/m40_vbios.bin";
+        let Ok(rom) = std::fs::read(path) else {
+            return;
+        };
+        let mut writes = std::vec::Vec::new();
+        let count = init_train_patterns_from_prom(
+            7,
+            &mut |addr| {
+                let off = addr.saturating_sub(0x0030_0000) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+                } else {
+                    u32::MAX
+                }
+            },
+            &mut |reg, val| {
+                writes.push((reg, val));
+                true
+            },
+        )
+        .expect("M0205/M0209 must parse cleanly on M40 VBIOS");
+        assert_eq!(count, 1504);
+        assert_eq!(writes.len(), 1504);
+        assert_eq!(writes[0], (0x10_f968, 0x0));
+        assert_eq!(writes[1], (0x10_f920, 0x0));
+        assert_eq!(writes[2], (0x10_f918, 0x0));
+        assert_eq!(writes[10], (0x10_f968, 0x100));
+        assert_eq!(writes[11], (0x10_f920, 0xff));
+        assert_eq!(writes[12], (0x10_f918, 0xffff_ffff));
+        assert_eq!(writes[13], (0x10_f920, 0x1ff));
+        assert_eq!(writes[14], (0x10_f918, 0xffff_ffff));
+    }
+}

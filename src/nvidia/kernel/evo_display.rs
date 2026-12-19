@@ -1297,14 +1297,17 @@ pub(crate) unsafe fn configure_pre_gsp_display(
     bar1_size: u64,
 ) {
     unsafe {
-        if pci.is_null() || (opt_display_fuse & 1) != 0 {
+        let display_disabled = (opt_display_fuse & 1) != 0;
+        if pci.is_null() {
             return;
         }
         let arch = (boot0 >> 20) & 0x1ff;
         // Only activate pre-GSP EVO display on Maxwell1/Maxwell2 (`0x110..=0x12f`), where
         // GMMU V1 BAR1 and EVO v02_04/v02_05 Core channels are supported; never publish
         // physical EVO connectors on Pascal/Volta (`0x130..=0x14f`) without an active runtime.
-        if !(0x110..=0x12f).contains(&arch) {
+        // Headless GM200 (`0x120` with display fused off, e.g. Tesla M40) still runs
+        // `setup_maxwell_bar1()` only (no DCB/PDISP) so CUDA USERD BAR1 works.
+        if !(0x110..=0x12f).contains(&arch) || (display_disabled && arch != 0x120) {
             return;
         }
         let is_gm20x = (0x120..=0x12f).contains(&arch);
@@ -1392,12 +1395,22 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         slot.bar1_attempted = false;
         slot.bar1_identity_bytes = 0;
         publish_slot_bar1(slot);
-        let ok = read_prom_dcb_board_info_into(&mut slot.topo.board, |addr| {
+        if display_disabled {
+            setup_maxwell_bar1(
+                pci,
+                &mut slot.rt,
+                &mut slot.bar1_attempted,
+                &mut slot.bar1_identity_bytes,
+                &mut slot.bar1_big_page_shift,
+                vram_bytes,
+                bar1_size,
+                is_gm20x,
+            );
+        } else if read_prom_dcb_board_info_into(&mut slot.topo.board, |addr| {
             let mut val = 0u32;
             let _ = nv_rs_pci_read32(pci, addr, &mut val);
             val
-        });
-        if ok {
+        }) {
             slot.topo.finalize_init(gpu_id, family, u32::from(prof.max_heads));
             // Maxwell1/Maxwell2 (0x110..=0x12f) use GMMU V1 BAR1 + EVO v02_04/v02_05 PDISP.
             setup_maxwell_bar1(

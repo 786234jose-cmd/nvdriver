@@ -4271,7 +4271,7 @@ fn run_runtime_engines(
                                         let pl_gpc = tick_aux.power_cap_gov
                                             .tick(effective_pl_mw, new_gpc, hw_power_mw)
                                             .min(thermal_cap);
-                                        if hw_power_mw.is_some() {
+                                        if hw_power_mw.is_some_and(|mw| mw > 0) {
                                             tick_aux.power_cap_gov.clamp_closed_loop_cap(pl_gpc);
                                         }
                                         let live_gpc = p0_state.restore
@@ -4389,7 +4389,7 @@ fn run_runtime_engines(
                                                 }
                                                 let boost_target = if volt_up_ok { eff_pl_gpc } else { prev_gpc };
                                                 if (!volt_up_ok || eff_pl_gpc < pl_gpc)
-                                                    && hw_power_mw.is_some()
+                                                    && hw_power_mw.is_some_and(|mw| mw > 0)
                                                 {
                                                     tick_aux.power_cap_gov.clamp_closed_loop_cap(boost_target);
                                                 }
@@ -6249,10 +6249,9 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
     io.surface_at(gv100_pmu_tables::COPY_OUT.surface + 0x1c, 8)
         .and_then(|at| io.bar2_read_bytes(at, &mut rec))
         .ok()?;
-    Some((
-        u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
-        u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
-    ))
+    let mw = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+    let ma = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    (mw > 0).then_some((mw, ma))
 }
 
 /// One live board-power read (mW) for the monitor tick. None until this session's boot

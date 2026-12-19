@@ -14765,7 +14765,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if gpc_id >= fs.gpc_mask.count_ones() as usize {
                     return status::INVALID_ARGUMENT;
                 }
-                put(params, 4, 0x7);
+                let pes_mask = if matches!(gpu.arch()[0], 0x110 | 0x120) {
+                    0x3
+                } else {
+                    0x7
+                };
+                put(params, 4, pes_mask);
                 status::OK
             }
             // `_nv058344rm` (`0x2080300c`, 8 bytes): validates `link_id = params[0] < 6` on GV100.

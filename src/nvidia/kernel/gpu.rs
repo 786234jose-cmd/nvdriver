@@ -114,6 +114,9 @@ pub struct KernelGpu {
     // Retained GM200 pre-boost clock snapshot bound to this live GPU owner so worker
     // restarts can retry incomplete restores without risking cross-device replay.
     retained_gm200_clocks: Cell<Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks>>,
+    // Sticky per-device flag set once a PMU GATE-bearing script fails after submit without
+    // confirmed completion; blocks subsequent ACR unload / PMU reset across open() retries.
+    gm200_gate_uncertain: Cell<bool>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -1049,6 +1052,16 @@ impl LockedGpuRegisters {
             }
         }
     }
+    pub(crate) fn gm200_gate_uncertain(&self) -> bool {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).gm200_gate_uncertain.get() }
+    }
+    pub(crate) fn set_gm200_gate_uncertain(&mut self, uncertain: bool) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .gm200_gate_uncertain
+                .set(uncertain);
+        }
+    }
     pub(crate) fn retained_gv100_pmu_volt(&self) -> Option<PendingPmuVoltRestore> {
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
@@ -1291,6 +1304,7 @@ impl KernelGpu {
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_gv100_idle_pcie_gen: Cell::new(None),
                 retained_gm200_clocks: Cell::new(None),
+                gm200_gate_uncertain: Cell::new(false),
             })
         }
     }

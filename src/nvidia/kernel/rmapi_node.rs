@@ -418,6 +418,7 @@ unsafe extern "C" {
     );
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
+    fn nv_rs_hwmon_invalidate_power(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
@@ -540,6 +541,10 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
             gpu_util_pct,
             mem_util_pct,
         );
+        if power_mw.filter(|&mw| mw > 0).is_none() {
+            #[cfg(not(test))]
+            nv_rs_hwmon_invalidate_power(gpu_id);
+        }
         if sample.valid_mask != 0 {
             #[cfg(not(test))]
             nv_rs_hwmon_update_sample(gpu_id, &sample);
@@ -556,9 +561,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         if let Some(c) = temp_c {
             f.temp_celsius = c as i32;
         }
-        if let Some(mw) = power_mw {
-            f.live_power_mw = mw;
-        }
+        f.live_power_mw = power_mw.filter(|&mw| mw > 0).unwrap_or(0);
         if let Some(khz) = gpc_khz {
             f.live_gpc_khz = khz;
         }
@@ -3566,9 +3569,12 @@ pub(crate) unsafe fn update_live_telemetry(
             if invalidate_hwmon_mem_clk {
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
             }
+            if f.live_power_mw == 0 {
+                nv_rs_hwmon_invalidate_power(gpu_id);
+            }
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
                 Some(f.temp_celsius.max(0) as u32),
-                Some(f.live_power_mw),
+                (f.live_power_mw != 0).then_some(f.live_power_mw),
                 Some(f.live_gpc_khz),
                 f.reported_mclk_khz(),
                 Some(f.live_gpu_util_pct),
@@ -3719,8 +3725,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let legacy_reserve_mb = {
+            unsafe extern "C" {
+                fn nv_rs_legacy_internal_vram_mb() -> u32;
+            }
+            nv_rs_legacy_internal_vram_mb()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let legacy_reserve_mb = 512u32;
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+            nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(total_vram, legacy_reserve_mb);
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(
@@ -4050,7 +4065,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_bar1_size,
         );
         if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
-            && crate::evo_display::has_gpu(gpu_id)
+            && crate::evo_display::bar1_identity_window(gpu_id).is_some_and(|b| b != 0)
         {
             let userd_res = if let Some(engine) =
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)

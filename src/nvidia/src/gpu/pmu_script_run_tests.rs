@@ -656,3 +656,125 @@ fn session_and_error_refusal_are_compact() {
     assert_eq!(SessionError::CommandInFlight.errno(), -16);
     assert_eq!(SessionError::NotRunning.errno(), -5);
 }
+
+#[test]
+fn gate_smoke_route_calls_blind_delay_before_first_message_poll_and_rejects_expired() {
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    let events = std::rc::Rc::new(core::cell::RefCell::new(Vec::<&'static str>::new()));
+    struct OrderedPmu {
+        inner: HostPmu,
+        events: std::rc::Rc<core::cell::RefCell<Vec<&'static str>>>,
+    }
+    impl RegisterIo for OrderedPmu {
+        fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
+            if register == 0x10a4c8 {
+                self.events.borrow_mut().push("msg_head_rd");
+            } else if register == 0x10a4cc {
+                self.events.borrow_mut().push("msg_tail_rd");
+            }
+            self.inner.read32(register)
+        }
+        fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
+            if register == 0x10a4a4 {
+                self.events.borrow_mut().push("lpq_head_wr");
+            }
+            self.inner.write32(register, value)
+        }
+    }
+    let mut ordered_pmu = OrderedPmu {
+        inner: pmu,
+        events: std::rc::Rc::clone(&events),
+    };
+    let mut command = [0u8; rpc::SIZE];
+    let mut frame = [0u8; MAX_FRAME];
+    let mut blind_called = 0u32;
+    let mut meta = RouteMeta {
+        running: true,
+        dmem_bytes: DMEM_BYTES,
+    };
+    let mut route = Route {
+        init: &mut session.init,
+        sequences: &mut session.sequences,
+        publisher: &mut session.publisher,
+        replies: &mut session.replies,
+    };
+    let events_cb = std::rc::Rc::clone(&events);
+    let reply = run_gate_smoke_route(
+        meta,
+        &mut route,
+        &mut ordered_pmu,
+        &mut || {
+            blind_called += 1;
+            events_cb.borrow_mut().push("blind_delay");
+        },
+        &mut || false,
+        &mut command,
+        &mut frame,
+    )
+    .expect("GATE smoke route must pass on healthy PMU");
+    assert_eq!(blind_called, 1);
+    assert_eq!(reply.status, 0);
+    let log = events.borrow();
+    let lpq_pos = log
+        .iter()
+        .position(|&e| e == "lpq_head_wr")
+        .expect("must write LPQ_HEAD");
+    let blind_pos = log
+        .iter()
+        .position(|&e| e == "blind_delay")
+        .expect("must invoke before_first_poll");
+    let first_msg_after_lpq = log[lpq_pos + 1..]
+        .iter()
+        .position(|&e| e == "msg_head_rd" || e == "msg_tail_rd")
+        .map(|off| lpq_pos + 1 + off)
+        .expect("must poll MESSAGE_HEAD/TAIL after LPQ_HEAD");
+    assert!(
+        lpq_pos < blind_pos && blind_pos < first_msg_after_lpq,
+        "unexpected ordering: {log:?}"
+    );
+    drop(log);
+
+    // Stuck PMU (`Answer::Nothing`) returns `Expired` and blocks subsequent commands.
+    let mut stuck_pmu = HostPmu::new(Answer::Nothing);
+    let mut expired_calls = 0u32;
+    let err = run_gate_smoke_route(
+        meta,
+        &mut route,
+        &mut stuck_pmu,
+        &mut || {},
+        &mut || {
+            expired_calls += 1;
+            expired_calls >= 2
+        },
+        &mut command,
+        &mut frame,
+    );
+    assert!(matches!(err, Err(SessionError::Run(Error::Expired(_)))));
+    meta.running = true;
+    assert_eq!(
+        run_gate_smoke_route(
+            meta,
+            &mut route,
+            &mut stuck_pmu,
+            &mut || {},
+            &mut || true,
+            &mut command,
+            &mut frame,
+        ),
+        Err(SessionError::CommandInFlight)
+    );
+}
+
+#[test]
+fn gate_smoke_script_is_balanced_and_valid() {
+    let mut words = [0u32; GATE_SMOKE_SCRIPT_WORDS];
+    let script = build_gate_smoke_script(&mut words).unwrap();
+    validate_script(script).unwrap();
+    let cmds: std::vec::Vec<_> = commands(script).map(Result::unwrap).collect();
+    assert_eq!(cmds.len(), 4);
+    assert_eq!((cmds[0].opcode, cmds[0].operands), (op::GATE, &[1, 0][..]));
+    assert_eq!(cmds[1].opcode, op::DELAY);
+    assert_eq!((cmds[2].opcode, cmds[2].operands), (op::GATE, &[0, 0][..]));
+    assert_eq!(cmds[3].opcode, op::END);
+}

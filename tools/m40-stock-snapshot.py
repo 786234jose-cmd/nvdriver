@@ -434,7 +434,10 @@ def capture_from_reader(
 def acquire_m40_lock(lock_path: pathlib.Path = LOCK_PATH) -> Iterator[None]:
     """Acquire non-blocking exclusive flock on ``/tmp/m40.lock`` (refuses symlinks)."""
     try:
-        fd = os.open(str(lock_path), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        try:
+            fd = os.open(str(lock_path), os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            fd = os.open(str(lock_path), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     except OSError as exc:
         raise SnapshotAbort(f"cannot open lock file {lock_path}: {exc}") from exc
     try:

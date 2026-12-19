@@ -6812,9 +6812,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && facts
-                        .display_fuse
-                        .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+                    && (facts.gr_fs.is_none()
+                        || facts
+                            .display_fuse
+                            .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse)))
             })
     }
 

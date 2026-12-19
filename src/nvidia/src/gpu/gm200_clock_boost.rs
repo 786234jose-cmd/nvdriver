@@ -111,6 +111,21 @@ const ONESRC_DIV_540: u32 = 0x8710_0001;
 /// OneSrc LDIV value for `SPPLL0 / 1.0 = 1620 MHz 2x` (`810 MHz 1x`).
 /// Source: PR #1602, 2026-12-06 M40 recording (`0x1371d0 = 0x87100000`).
 const ONESRC_DIV_810: u32 = 0x8710_0000;
+/// `SPPLL0` OneSrc LDIV field (`bits [5:0]`, `maxwell_clock.rs:190,195`).
+const ONESRC_SPPLL0_DIV_MASK: u32 = 0x3f;
+/// `SPPLL1` OneSrc LDIV field (`bits [13:8]`, `maxwell_clock.rs:191,195`).
+const ONESRC_SPPLL1_DIV_MASK: u32 = 0x3f00;
+const ONESRC_DIV_CTRL_MASK: u32 = !(ONESRC_SPPLL0_DIV_MASK | ONESRC_SPPLL1_DIV_MASK);
+const ONESRC_DIV_CTRL_VAL: u32 = 0x8710_0000;
+
+const fn onesrc_div_matches(div: u32, expected_sppll0_div: u32) -> bool {
+    (div & ONESRC_DIV_CTRL_MASK) == ONESRC_DIV_CTRL_VAL
+        && (div & ONESRC_SPPLL0_DIV_MASK) == (expected_sppll0_div & ONESRC_SPPLL0_DIV_MASK)
+}
+
+const fn with_onesrc_sppll0_div(orig: u32, step: u32) -> u32 {
+    (orig & !ONESRC_SPPLL0_DIV_MASK) | (step & ONESRC_SPPLL0_DIV_MASK)
+}
 /// `GPC_REF_DIV` for `SPPLL0 / 4 = 405 MHz` (`steps = 6 + 2 = 8`, `1620 * 2 / 8 = 405`).
 /// Source: `maxwell_clock.rs` test, `gm107_p0_boost.rs`, PR #1602.
 const GPC_REF_DIV_405: u32 = 0x8710_0606;
@@ -648,6 +663,208 @@ pub fn read_prom_gpc_vbios_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Gp
     })
 }
 
+#[inline(always)]
+const fn sign_extend_vdt_limit_22(raw: u32) -> i32 {
+    let low = raw & 0x3f_ffff;
+    if (low & 0x20_0000) != 0 {
+        (low | 0xffc0_0000) as i32
+    } else {
+        low as i32
+    }
+}
+
+/// Outcome of inspecting the VBIOS `GPC2CLK` VF v0x10 + VDT v0x20 minimum-voltage floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfMinLookup {
+    /// No BIT header, `BIT 'P'` v2 token, or VF/VDT table pointers are present in PROM.
+    Absent,
+    /// Valid floor in microvolts for the first VF point at or above `target_1x_khz`.
+    MinVoltUv(u32),
+    /// PROM read hit a bus/PRI error, table magic/bounds failed, or target exceeded table.
+    MalformedOrFault,
+}
+
+/// Reads the VBIOS VDT v0x20 minimum voltage (uV) for the first `GPC2CLK` VF v0x10 point
+/// (`BIT 'P'` v2 `+0x34`, `entry[1]`) at or above `target_1x_khz`, distinguishing genuinely
+/// absent tables from malformed data or BAR0 PROM read faults.
+#[inline(never)]
+pub fn read_prom_gpc_vf_min_volt_uv_checked(
+    mut rd32: impl FnMut(u64) -> u32,
+    target_1x_khz: u32,
+) -> VfMinLookup {
+    const TOKEN_PERF: u8 = 0x50;
+    const VF_PTR_SLOT: u32 = 0x34;
+    const VDT_PTR_SLOT: u32 = 0x20;
+    const VDT_MAX_CHAIN: usize = 5;
+    const VDT_NO_LINK: u8 = 0xff;
+
+    let bus_fault = core::cell::Cell::new(false);
+    let mut checked_rd = |addr: u64| -> u32 {
+        let v = rd32(addr);
+        if is_bus_error(v) {
+            bus_fault.set(true);
+            0
+        } else {
+            v
+        }
+    };
+    let Some((bit_off, hdr_sz, tok_sz, tok_cnt)) = prom_bit_header_checked(&mut checked_rd) else {
+        return if bus_fault.get() {
+            VfMinLookup::MalformedOrFault
+        } else {
+            VfMinLookup::Absent
+        };
+    };
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut checked_rd);
+    if bus_fault.get() {
+        return VfMinLookup::MalformedOrFault;
+    }
+    let mut saw_perf = false;
+    let mut vf_raw = 0u32;
+    let mut vdt_raw = 0u32;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut checked_rd, p) != TOKEN_PERF || prom_u8(&mut checked_rd, p + 1) != 2 {
+            continue;
+        }
+        let size = u32::from(prom_u16(&mut checked_rd, p + 2));
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut checked_rd, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            return VfMinLookup::MalformedOrFault;
+        };
+        if size > PROM_BYTES - dptr || size < VF_PTR_SLOT + 4 {
+            return VfMinLookup::MalformedOrFault;
+        }
+        saw_perf = true;
+        vdt_raw = prom_u32(&mut checked_rd, dptr + VDT_PTR_SLOT);
+        vf_raw = prom_u32(&mut checked_rd, dptr + VF_PTR_SLOT);
+        break;
+    }
+    if bus_fault.get() {
+        return VfMinLookup::MalformedOrFault;
+    }
+    if !saw_perf || (vf_raw == 0 && vdt_raw == 0) {
+        return VfMinLookup::Absent;
+    }
+    let (Some(vf), Some(vdt)) = (
+        adjust_prom_ptr(vf_raw, image0_end, expansion_delta),
+        adjust_prom_ptr(vdt_raw, image0_end, expansion_delta),
+    ) else {
+        return VfMinLookup::MalformedOrFault;
+    };
+    if vf.checked_add(6).is_none_or(|e| e > PROM_BYTES) || prom_u8(&mut checked_rd, vf) != 0x10 {
+        return VfMinLookup::MalformedOrFault;
+    }
+    let vf_hdr = u32::from(prom_u8(&mut checked_rd, vf + 1));
+    let vf_esz = u32::from(prom_u8(&mut checked_rd, vf + 2));
+    let vf_ecnt = u32::from(prom_u8(&mut checked_rd, vf + 3));
+    let vf_ssz = u32::from(prom_u8(&mut checked_rd, vf + 4));
+    let vf_scnt = u32::from(prom_u8(&mut checked_rd, vf + 5));
+    if vf_ecnt < 2 || vf_esz < 4 || vf_ssz < 5 || vf_scnt == 0 || bus_fault.get() {
+        return VfMinLookup::MalformedOrFault;
+    }
+    let Some(ent1) = vf.checked_add(vf_hdr).and_then(|v| v.checked_add(vf_esz)) else {
+        return VfMinLookup::MalformedOrFault;
+    };
+    if ent1.checked_add(vf_esz).is_none_or(|e| e > PROM_BYTES) {
+        return VfMinLookup::MalformedOrFault;
+    }
+    let first_sub = u32::from(prom_u8(&mut checked_rd, ent1 + 2));
+    let last_sub = u32::from(prom_u8(&mut checked_rd, ent1 + 3));
+    if first_sub > last_sub || last_sub >= vf_scnt {
+        return VfMinLookup::MalformedOrFault;
+    }
+    let Some(sub_base) = vf
+        .checked_add(vf_hdr)
+        .and_then(|v| v.checked_add(vf_ecnt.checked_mul(vf_esz)?))
+    else {
+        return VfMinLookup::MalformedOrFault;
+    };
+    let mut vdt_idx: Option<u8> = None;
+    for s in first_sub..=last_sub {
+        let Some(off) = s
+            .checked_mul(vf_ssz)
+            .and_then(|d| sub_base.checked_add(d))
+        else {
+            return VfMinLookup::MalformedOrFault;
+        };
+        if off.checked_add(vf_ssz).is_none_or(|e| e > PROM_BYTES) {
+            return VfMinLookup::MalformedOrFault;
+        }
+        let freq_1x_khz = u32::from(prom_u16(&mut checked_rd, off)).saturating_mul(500);
+        if freq_1x_khz >= target_1x_khz {
+            vdt_idx = Some(prom_u8(&mut checked_rd, off + 4));
+            break;
+        }
+    }
+    let Some(mut cur) = vdt_idx else {
+        return VfMinLookup::MalformedOrFault;
+    };
+    if vdt.checked_add(4).is_none_or(|e| e > PROM_BYTES) || prom_u8(&mut checked_rd, vdt) != 0x20 {
+        return VfMinLookup::MalformedOrFault;
+    }
+    let vdt_hdr = u32::from(prom_u8(&mut checked_rd, vdt + 1));
+    let vdt_esz = u32::from(prom_u8(&mut checked_rd, vdt + 2));
+    let vdt_ecnt = prom_u8(&mut checked_rd, vdt + 3);
+    if vdt_hdr < 9 || vdt_esz < 0x22 || vdt_ecnt == 0 || bus_fault.get() {
+        return VfMinLookup::MalformedOrFault;
+    }
+    let mut total_min_uv = 0i64;
+    for _ in 0..VDT_MAX_CHAIN {
+        if cur == VDT_NO_LINK {
+            break;
+        }
+        if cur >= vdt_ecnt {
+            return VfMinLookup::MalformedOrFault;
+        }
+        let Some(eoff) = vdt
+            .checked_add(vdt_hdr)
+            .and_then(|v| v.checked_add(u32::from(cur).checked_mul(vdt_esz)?))
+        else {
+            return VfMinLookup::MalformedOrFault;
+        };
+        if eoff.checked_add(10).is_none_or(|e| e > PROM_BYTES) {
+            return VfMinLookup::MalformedOrFault;
+        }
+        let next = prom_u8(&mut checked_rd, eoff + 1);
+        let min_uv = sign_extend_vdt_limit_22(prom_u32(&mut checked_rd, eoff + 2));
+        let Some(sum) = total_min_uv.checked_add(i64::from(min_uv)) else {
+            return VfMinLookup::MalformedOrFault;
+        };
+        total_min_uv = sum;
+        cur = next;
+    }
+    if bus_fault.get() || cur != VDT_NO_LINK {
+        return VfMinLookup::MalformedOrFault;
+    }
+    match u32::try_from(total_min_uv).ok().filter(|&uv| uv > 0) {
+        Some(uv) => VfMinLookup::MinVoltUv(uv),
+        None => VfMinLookup::MalformedOrFault,
+    }
+}
+
+/// Reads the VBIOS VDT v0x20 minimum voltage (uV) for the first `GPC2CLK` VF v0x10 point
+/// (`BIT 'P'` v2 `+0x34`, `entry[1]`) at or above `target_1x_khz`, via BAR0 PROM reads only.
+#[inline(never)]
+pub fn read_prom_gpc_vf_min_volt_uv(
+    rd32: impl FnMut(u64) -> u32,
+    target_1x_khz: u32,
+) -> Option<u32> {
+    match read_prom_gpc_vf_min_volt_uv_checked(rd32, target_1x_khz) {
+        VfMinLookup::MinVoltUv(uv) => Some(uv),
+        VfMinLookup::Absent | VfMinLookup::MalformedOrFault => None,
+    }
+}
+
+pub const fn live_volt_meets_vf_min(live_uv: u32, vf_min_uv: u32) -> bool {
+    live_uv >= vf_min_uv
+}
+
 /// Failure reason when GM200 teardown restoration cannot confirm exact pre-boost state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gm200RestoreError {
@@ -754,7 +971,7 @@ fn read_live_gpc_ref_khz(io: &mut impl RegisterIo) -> Option<u32> {
     }
     let sp0_khz = u32::try_from(u64::from(crystal_khz).checked_mul(sp0_n)? / sp0_m).ok()?;
     let ref_src = rd(io, GPC_REF_SRC)?;
-    if ref_src != 3 {
+    if !matches!(ref_src, 3 | 0x1000_0003) {
         return None;
     }
     let ref_div = rd(io, GPC_REF_DIV)?;
@@ -791,41 +1008,49 @@ fn boot_refmpll_intact_and_locked(io: &mut impl RegisterIo, saved: &SavedGm200Cl
         && rd(io, FBPA_PLL_STATUS).is_some_and(|v| (v & FBPA_REFMPLL_LOCKED) != 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn set_and_verify_onesrc_step(
     io: &mut impl RegisterIo,
     gpc: bool,
     ltc: bool,
     xbar_sys: bool,
+    orig_gpc_div: u32,
+    orig_ltc_div: u32,
+    orig_xbar_div: u32,
+    orig_sys_div: u32,
     step: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> bool {
+    let gpc_val = with_onesrc_sppll0_div(orig_gpc_div, step);
+    let ltc_val = with_onesrc_sppll0_div(orig_ltc_div, step);
+    let xbar_val = with_onesrc_sppll0_div(orig_xbar_div, step);
+    let sys_val = with_onesrc_sppll0_div(orig_sys_div, step);
     let mut ok = true;
     if gpc {
-        ok &= wr(io, GPC_ALT_DIV, step);
+        ok &= wr(io, GPC_ALT_DIV, gpc_val);
     }
     if ltc {
-        ok &= wr(io, LTC_ALT_DIV, step);
+        ok &= wr(io, LTC_ALT_DIV, ltc_val);
     }
     if xbar_sys {
-        ok &= wr(io, XBAR_ALT_DIV, step);
-        ok &= wr(io, SYS_ALT_DIV, step);
+        ok &= wr(io, XBAR_ALT_DIV, xbar_val);
+        ok &= wr(io, SYS_ALT_DIV, sys_val);
     }
     if gpc {
-        ok &= rd(io, GPC_ALT_DIV) == Some(step);
+        ok &= rd(io, GPC_ALT_DIV) == Some(gpc_val);
     }
     if ltc {
-        ok &= rd(io, LTC_ALT_DIV) == Some(step);
+        ok &= rd(io, LTC_ALT_DIV) == Some(ltc_val);
     }
     if xbar_sys {
-        ok &= rd(io, XBAR_ALT_DIV) == Some(step);
-        ok &= rd(io, SYS_ALT_DIV) == Some(step);
+        ok &= rd(io, XBAR_ALT_DIV) == Some(xbar_val);
+        ok &= rd(io, SYS_ALT_DIV) == Some(sys_val);
     }
     delay_us(ONESRC_STEP_DELAY_US);
     ok
 }
 
-/// Steps any touched `OneSrc` domain back down in half-steps to its exact saved boot divider
-/// (`0x8710_0003` on M40 cold boot for GPC, `0x8710_0002` for LTC/XBAR/SYS and 980 Ti).
+/// Steps any touched `OneSrc` domain back down in half-steps to its exact saved boot divider.
 fn restore_onesrc_dividers(
     io: &mut impl RegisterIo,
     saved_ltc_boosted: bool,
@@ -843,18 +1068,22 @@ fn restore_onesrc_dividers(
     ];
     let mut ok = true;
     for step_val in [ONESRC_DIV_540, ONESRC_DIV_405, ONESRC_DIV_324] {
-        let step_low = step_val & 0x3f;
+        let step_low = step_val & ONESRC_SPPLL0_DIV_MASK;
         let mut need = [false; 4];
+        let mut target = [0u32; 4];
         let mut any = false;
         for (idx, &(reg, active, orig)) in regs.iter().enumerate() {
-            if !active || step_low > (orig & 0x3f) {
+            if !active || step_low > (orig & ONESRC_SPPLL0_DIV_MASK) {
                 continue;
             }
             match rd(io, reg) {
                 Some(cur) if cur == orig => {}
-                Some(cur) if (cur & !0x3f) == (orig & !0x3f) && (cur & 0x3f) >= step_low => {}
+                Some(cur)
+                    if (cur & !ONESRC_SPPLL0_DIV_MASK) == (orig & !ONESRC_SPPLL0_DIV_MASK)
+                        && (cur & ONESRC_SPPLL0_DIV_MASK) >= step_low => {}
                 _ => {
                     need[idx] = true;
+                    target[idx] = with_onesrc_sppll0_div(orig, step_low);
                     any = true;
                 }
             }
@@ -862,12 +1091,12 @@ fn restore_onesrc_dividers(
         if any {
             for (idx, &(reg, _, _)) in regs.iter().enumerate() {
                 if need[idx] {
-                    ok &= wr(io, reg, step_val);
+                    ok &= wr(io, reg, target[idx]);
                 }
             }
             for (idx, &(reg, _, _)) in regs.iter().enumerate() {
                 if need[idx] {
-                    ok &= rd(io, reg) == Some(step_val);
+                    ok &= rd(io, reg) == Some(target[idx]);
                 }
             }
             delay_us(ONESRC_STEP_DELAY_US);
@@ -1184,21 +1413,27 @@ pub fn boost_gm200_clocks_mode(
     let orig_refm_ssd0 = rd(io, REFMPLL_SSD0)?;
     let orig_refm_ssd1 = rd(io, REFMPLL_SSD1)?;
 
-    // Accept GPC starting at 324 MHz (M40 cold boot, 2026-12-06) or 405 MHz (980 Ti idle P8).
+    // Accept GPC starting at 324 MHz (M40 cold boot: 0x8710_0203) or 405 MHz (0x8710_0002 / 0x8710_0202).
     let gpc_start_ok = match mode {
-        Gm200ClockMode::LegacyFullWithMclk => orig_gpc_div == ONESRC_DIV_405,
-        _ => orig_gpc_div == ONESRC_DIV_324 || orig_gpc_div == ONESRC_DIV_405,
+        Gm200ClockMode::LegacyFullWithMclk => onesrc_div_matches(orig_gpc_div, ONESRC_DIV_405),
+        _ => {
+            onesrc_div_matches(orig_gpc_div, ONESRC_DIV_324)
+                || onesrc_div_matches(orig_gpc_div, ONESRC_DIV_405)
+        }
     };
 
+    // Tesla M40 (`10de:17fd`) reports `HUBK06_SOURCE_DIVIDER` (bit 30, `0x4000_0000`) set on
+    // `SYS_ALT_SRC` (`0x13717c = 0x4000_0003` at P8/cold boot; `run8` `4c4702d3`).
+    let sys_src_ok = matches!(sys_src, 3 | 0x4000_0003);
     if orig_sel_vco != 0
         || (sp0_cfg & SPPLL0_LOCKED_MASK) != SPPLL0_LOCKED_VAL
         || sp0_coeff != SPPLL0_1620_COEFF
         || orig_gpc_alt_src != 3
         || xbar_src != 3
-        || sys_src != 3
+        || !sys_src_ok
         || !gpc_start_ok
-        || orig_xbar_div != ONESRC_DIV_405
-        || orig_sys_div != ONESRC_DIV_405
+        || !onesrc_div_matches(orig_xbar_div, ONESRC_DIV_405)
+        || !onesrc_div_matches(orig_sys_div, ONESRC_DIV_405)
     {
         return None;
     }
@@ -1207,7 +1442,10 @@ pub fn boost_gm200_clocks_mode(
     // inactive GPCPLL state, and optional read-only PWM voltage sanity BEFORE any write.
     let gpc_plan = if let Gm200ClockMode::GpcPllNoMclk { requested_gpc_khz } = mode {
         let limits = vbios_limits?;
-        if (orig_gpc_pll & PLL_ACTIVE_MASK) != 0 || ref_src != 3 || ref_div != GPC_REF_DIV_405 {
+        if (orig_gpc_pll & PLL_ACTIVE_MASK) != 0
+            || !matches!(ref_src, 3 | 0x1000_0003)
+            || ref_div != GPC_REF_DIV_405
+        {
             return None;
         }
         let live_ref_khz = read_live_gpc_ref_khz(io)?;
@@ -1225,8 +1463,19 @@ pub fn boost_gm200_clocks_mode(
                     u32::MAX
                 }
             });
-            if volt_fault || live_uv.is_none() {
+            let Some(live_uv) = live_uv.filter(|_| !volt_fault) else {
                 return None;
+            };
+            match read_prom_gpc_vf_min_volt_uv_checked(
+                |addr| rd(io, addr as u32).unwrap_or(u32::MAX),
+                plan.out_1x_khz,
+            ) {
+                VfMinLookup::MinVoltUv(vf_min_uv) => {
+                    if !live_volt_meets_vf_min(live_uv, vf_min_uv) {
+                        return None;
+                    }
+                }
+                VfMinLookup::Absent | VfMinLookup::MalformedOrFault => return None,
             }
         }
         Some((limits, plan))
@@ -1236,7 +1485,7 @@ pub fn boost_gm200_clocks_mode(
 
     // 1. Step OneSrc bypass domains upward in half-steps, confirming every write/readback.
     //    Modes 1/2 stop LTC/XBAR/SYS at 540 MHz 1x (M40 VBIOS P0 = 1080 MHz 2x).
-    let ltc_boosted = ltc_src == 3 && orig_ltc_div == ONESRC_DIV_405;
+    let ltc_boosted = ltc_src == 3 && onesrc_div_matches(orig_ltc_div, ONESRC_DIV_405);
     let onesrc_restore_needed = true;
     let mut gpc_pll_active = false;
     let mut gpc_sync_clear_needed = false;
@@ -1249,8 +1498,19 @@ pub fn boost_gm200_clocks_mode(
 
     let step_ok = {
         let mut ok = true;
-        if orig_gpc_div == ONESRC_DIV_324 {
-            ok = set_and_verify_onesrc_step(io, true, false, false, ONESRC_DIV_405, &mut delay_us);
+        if (orig_gpc_div & ONESRC_SPPLL0_DIV_MASK) == (ONESRC_DIV_324 & ONESRC_SPPLL0_DIV_MASK) {
+            ok = set_and_verify_onesrc_step(
+                io,
+                true,
+                false,
+                false,
+                orig_gpc_div,
+                orig_ltc_div,
+                orig_xbar_div,
+                orig_sys_div,
+                ONESRC_DIV_405,
+                &mut delay_us,
+            );
         }
         if ok {
             ok = set_and_verify_onesrc_step(
@@ -1258,6 +1518,10 @@ pub fn boost_gm200_clocks_mode(
                 true,
                 ltc_boosted,
                 true,
+                orig_gpc_div,
+                orig_ltc_div,
+                orig_xbar_div,
+                orig_sys_div,
                 ONESRC_DIV_540,
                 &mut delay_us,
             );
@@ -1269,6 +1533,10 @@ pub fn boost_gm200_clocks_mode(
                 true,
                 ltc_boosted && xbar_sys_to_810,
                 xbar_sys_to_810,
+                orig_gpc_div,
+                orig_ltc_div,
+                orig_xbar_div,
+                orig_sys_div,
                 ONESRC_DIV_810,
                 &mut delay_us,
             );
@@ -1333,7 +1601,10 @@ pub fn boost_gm200_clocks_mode(
     };
 
     if let Some((target_coeff, vbios_check)) = gpc_target_coeff {
-        if ref_src == 3 && ref_div == GPC_REF_DIV_405 && (orig_gpc_pll & PLL_ACTIVE_MASK) == 0 {
+        if matches!(ref_src, 3 | 0x1000_0003)
+            && ref_div == GPC_REF_DIV_405
+            && (orig_gpc_pll & PLL_ACTIVE_MASK) == 0
+        {
             let target_dvfs1 = orig_gpc_dvfs1 & GPC_DVFS1_NON_ADAPTIVE_MASK;
             let pre_enable_ok = wr_verify(io, GPC_DVFS1, target_dvfs1)
                 && wr_verify(io, GPC_COEFF, target_coeff)
@@ -1632,6 +1903,416 @@ pub fn restore_gm200_clocks(
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+/// Saved pre-enable state for Tesla M40 P0 `XBARPLL`, `LTCPLL`, and `SYSPLL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedGm200HubPlls {
+    orig_sel_vco: u32,
+    orig_xbar_src: u32,
+    orig_xbar_ref_src: u32,
+    orig_xbar_ref_div: u32,
+    orig_xbar_pll: u32,
+    orig_xbar_coeff: u32,
+    orig_ltc_src: u32,
+    orig_ltc_ref_src: u32,
+    orig_ltc_ref_div: u32,
+    orig_ltc_pll: u32,
+    orig_ltc_coeff: u32,
+    orig_sys_src: u32,
+    orig_sys_div: u32,
+    orig_sys_ref_src: u32,
+    orig_sys_ref_div: u32,
+    orig_sys_pll: u32,
+    orig_sys_coeff: u32,
+    xbar_pll_touched: bool,
+    xbar_mux_touched: bool,
+    ltc_pll_touched: bool,
+    ltc_mux_touched: bool,
+    sys_pll_touched: bool,
+    sys_mux_touched: bool,
+}
+
+const LTC_PLL: u32 = 0x13_7020;
+const LTC_COEFF: u32 = 0x13_7024;
+const LTC_CFG2: u32 = 0x13_702c;
+const LTC_REF_SRC: u32 = 0x13_7124;
+const LTC_REF_DIV: u32 = 0x13_7144;
+const XBAR_PLL: u32 = 0x13_7040;
+const XBAR_COEFF: u32 = 0x13_7044;
+const XBAR_CFG2: u32 = 0x13_704c;
+const XBAR_REF_SRC: u32 = 0x13_7128;
+const XBAR_REF_DIV: u32 = 0x13_7148;
+const SYS_PLL: u32 = 0x13_70e0;
+const SYS_COEFF: u32 = 0x13_70e4;
+const SYS_CFG2: u32 = 0x13_70ec;
+const SYS_REF_SRC: u32 = 0x13_713c;
+const SYS_REF_DIV: u32 = 0x13_715c;
+
+const XBAR_MUX_BIT: u32 = 1 << 2;
+const LTC_MUX_BIT: u32 = 1 << 1;
+const SYS_SOURCE_PLL_BIT: u32 = 1 << 8;
+const SYS_SOURCE_DIVIDER_BIT: u32 = 1 << 30;
+const HUB_REF_DIV_810: u32 = 0x8710_0202;
+/// Stock 580 `3004.json`: `M=21, N=52, PL=1` on `810 MHz` ref -> `1002.857 MHz 1x`.
+const M40_P0_XBAR_COEFF: u32 = 0x0001_3415;
+/// VBIOS `0x4d19`-valid integer coeff near `88% * 1113.75 = 980.10 MHz`:
+/// `M=31, N=75, PL=1` (`u=26.129 MHz`, `VCO=1959.68 MHz`) -> `979.839 MHz 1x`.
+const M40_P0_LTC_COEFF: u32 = 0x0001_4b1f;
+/// Stock 580 `3004.json`: `M=32, N=81, PL=1` on `810 MHz` ref -> `1025.156 MHz 1x`.
+const M40_P0_SYS_COEFF: u32 = 0x0001_5120;
+
+fn enable_single_hub_pll(
+    io: &mut impl RegisterIo,
+    ctrl: u32,
+    coeff_reg: u32,
+    ref_src_reg: u32,
+    ref_div_reg: u32,
+    coeff: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> bool {
+    if !wr(io, ref_div_reg, HUB_REF_DIV_810)
+        || !wr(io, ref_src_reg, 3)
+        || !wr(io, coeff_reg, coeff)
+        || !wr(io, ctrl, PLL_IDLE | PLL_ENABLE)
+    {
+        return false;
+    }
+    let mut locked = false;
+    for _ in 0..500u32 {
+        if rd(io, ctrl).is_some_and(|v| (v & PLL_LOCKED) != 0) {
+            locked = true;
+            break;
+        }
+        delay_us(1);
+    }
+    if !locked || !wr(io, ctrl, PLL_IDLE | PLL_ENABLE | PLL_SYNC) {
+        return false;
+    }
+    rd(io, ctrl).is_some_and(|v| (v & PLL_ACTIVE_MASK) == PLL_ACTIVE_MASK)
+        && rd(io, coeff_reg) == Some(coeff)
+        && rd(io, ref_src_reg) == Some(3)
+        && rd(io, ref_div_reg) == Some(HUB_REF_DIV_810)
+}
+
+fn disable_single_hub_pll(
+    io: &mut impl RegisterIo,
+    ctrl: u32,
+    coeff_reg: u32,
+    ref_src_reg: u32,
+    ref_div_reg: u32,
+    orig_pll: u32,
+    orig_coeff: u32,
+    orig_ref_src: u32,
+    orig_ref_div: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> bool {
+    // Clear SYNC first, then ENABLE (matches `_nv020866rm` / `gm107_p0_boost`).
+    let _ = wr(io, ctrl, PLL_IDLE | PLL_ENABLE);
+    let _ = wr(io, ctrl, PLL_IDLE);
+    let mut off = false;
+    for _ in 0..200u32 {
+        if rd(io, ctrl).is_some_and(|v| (v & PLL_ACTIVE_MASK) == 0) {
+            off = true;
+            break;
+        }
+        delay_us(1);
+    }
+    if !off {
+        return false;
+    }
+    let _ = wr(io, coeff_reg, orig_coeff);
+    let _ = wr(io, ctrl, orig_pll);
+    let _ = wr(io, ref_src_reg, orig_ref_src);
+    let _ = wr(io, ref_div_reg, orig_ref_div);
+    rd(io, ctrl).is_some_and(|v| (v & PLL_ACTIVE_MASK) == (orig_pll & PLL_ACTIVE_MASK))
+}
+
+/// Enables Tesla M40 stock P0 `XBARPLL`, `LTCPLL`, and `SYSPLL` (requires `VID0 >= 0x50`
+/// and `SPPLL0` locked at `1620 MHz`). On any mid-sequence failure, rolls back in exact
+/// reverse order and returns `Err(stage_code)`.
+pub fn enable_m40_hub_plls(
+    io: &mut impl RegisterIo,
+    pci_device: u16,
+    mut delay_us: impl FnMut(u32),
+    note: &mut impl FnMut(u32, u32),
+) -> Result<SavedGm200HubPlls, u32> {
+    if pci_device != PCI_DEVICE_TESLA_M40 {
+        return Err(0x8001);
+    }
+    let vid_duty = rd(io, 0x02_0344).ok_or(0x8002u32)?;
+    if (vid_duty & 0x8000_0000) != 0 || (vid_duty & 0xfff) < 0x50 {
+        note(0x4c47_04df, 0x8003_0000 | (vid_duty & 0xfff));
+        return Err(0x8003);
+    }
+    let sp0_cfg = rd(io, SPPLL0_CFG).ok_or(0x8004u32)?;
+    let sp0_coeff = rd(io, SPPLL0_COEFF).ok_or(0x8005u32)?;
+    if (sp0_cfg & SPPLL0_LOCKED_MASK) != SPPLL0_LOCKED_VAL || sp0_coeff != SPPLL0_1620_COEFF {
+        note(0x4c47_04df, 0x8006);
+        return Err(0x8006);
+    }
+    let orig_sel_vco = rd(io, SEL_VCO).ok_or(0x8007u32)?;
+    let orig_xbar_src = rd(io, XBAR_ALT_SRC).ok_or(0x8008u32)?;
+    let orig_xbar_ref_src = rd(io, XBAR_REF_SRC).ok_or(0x8009u32)?;
+    let orig_xbar_ref_div = rd(io, XBAR_REF_DIV).ok_or(0x800au32)?;
+    let orig_xbar_pll = rd(io, XBAR_PLL).ok_or(0x800bu32)?;
+    let orig_xbar_coeff = rd(io, XBAR_COEFF).ok_or(0x800cu32)?;
+    let xbar_cfg2 = rd(io, XBAR_CFG2).ok_or(0x800du32)?;
+    let orig_ltc_src = rd(io, LTC_ALT_SRC).ok_or(0x800eu32)?;
+    let orig_ltc_ref_src = rd(io, LTC_REF_SRC).ok_or(0x800fu32)?;
+    let orig_ltc_ref_div = rd(io, LTC_REF_DIV).ok_or(0x8010u32)?;
+    let orig_ltc_pll = rd(io, LTC_PLL).ok_or(0x8011u32)?;
+    let orig_ltc_coeff = rd(io, LTC_COEFF).ok_or(0x8012u32)?;
+    let ltc_cfg2 = rd(io, LTC_CFG2).ok_or(0x8013u32)?;
+    let orig_sys_src = rd(io, SYS_ALT_SRC).ok_or(0x8014u32)?;
+    let orig_sys_div = rd(io, SYS_ALT_DIV).ok_or(0x8015u32)?;
+    let orig_sys_ref_src = rd(io, SYS_REF_SRC).ok_or(0x8016u32)?;
+    let orig_sys_ref_div = rd(io, SYS_REF_DIV).ok_or(0x8017u32)?;
+    let orig_sys_pll = rd(io, SYS_PLL).ok_or(0x8018u32)?;
+    let orig_sys_coeff = rd(io, SYS_COEFF).ok_or(0x8019u32)?;
+    let sys_cfg2 = rd(io, SYS_CFG2).ok_or(0x801au32)?;
+
+    note(0x4c47_04d0, orig_sel_vco);
+    note(0x4c47_04d1, orig_xbar_pll);
+    note(0x4c47_04d2, orig_xbar_coeff);
+    note(0x4c47_04d3, orig_ltc_pll);
+    note(0x4c47_04d4, orig_ltc_coeff);
+    note(0x4c47_04d5, orig_ltc_ref_src);
+    note(0x4c47_04d6, orig_ltc_ref_div);
+    note(0x4c47_04d7, ltc_cfg2);
+    note(0x4c47_04d8, orig_sys_pll);
+    note(0x4c47_04d9, orig_sys_coeff);
+    note(0x4c47_04da, orig_sys_src);
+    note(0x4c47_04db, orig_sys_div);
+
+    if (orig_sel_vco & (XBAR_MUX_BIT | LTC_MUX_BIT)) != 0
+        || (orig_sys_src & SYS_SOURCE_PLL_BIT) != 0
+        || (orig_xbar_pll & PLL_ACTIVE_MASK) != 0
+        || (orig_ltc_pll & PLL_ACTIVE_MASK) != 0
+        || (orig_sys_pll & PLL_ACTIVE_MASK) != 0
+        || !matches!(orig_xbar_ref_src, 3 | 0x1000_0003)
+        || !matches!(orig_ltc_ref_src, 3 | 0x1000_0003)
+        || !matches!(orig_sys_ref_src, 3 | 0x1000_0003)
+        || orig_xbar_ref_div != HUB_REF_DIV_810
+        || orig_ltc_ref_div != HUB_REF_DIV_810
+        || orig_sys_ref_div != HUB_REF_DIV_810
+        || xbar_cfg2 != 0
+        || ltc_cfg2 != 0
+        || sys_cfg2 != 0
+    {
+        note(0x4c47_04df, 0x8020);
+        return Err(0x8020);
+    }
+
+    let mut saved = SavedGm200HubPlls {
+        orig_sel_vco,
+        orig_xbar_src,
+        orig_xbar_ref_src,
+        orig_xbar_ref_div,
+        orig_xbar_pll,
+        orig_xbar_coeff,
+        orig_ltc_src,
+        orig_ltc_ref_src,
+        orig_ltc_ref_div,
+        orig_ltc_pll,
+        orig_ltc_coeff,
+        orig_sys_src,
+        orig_sys_div,
+        orig_sys_ref_src,
+        orig_sys_ref_div,
+        orig_sys_pll,
+        orig_sys_coeff,
+        xbar_pll_touched: false,
+        xbar_mux_touched: false,
+        ltc_pll_touched: false,
+        ltc_mux_touched: false,
+        sys_pll_touched: false,
+        sys_mux_touched: false,
+    };
+
+    // 1. XBARPLL (`1002.86 MHz`, `SEL_VCO` bit 2).
+    saved.xbar_pll_touched = true;
+    if !enable_single_hub_pll(
+        io,
+        XBAR_PLL,
+        XBAR_COEFF,
+        XBAR_REF_SRC,
+        XBAR_REF_DIV,
+        M40_P0_XBAR_COEFF,
+        &mut delay_us,
+    ) {
+        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
+        note(0x4c47_04df, 0x8031);
+        return Err(0x8031);
+    }
+    saved.xbar_mux_touched = true;
+    let cur_mux = rd(io, SEL_VCO).unwrap_or(orig_sel_vco);
+    if !wr(io, SEL_VCO, cur_mux | XBAR_MUX_BIT)
+        || rd(io, SEL_VCO).is_none_or(|v| (v & XBAR_MUX_BIT) == 0)
+        || !wr(io, XBAR_ALT_SRC, orig_xbar_src | SOURCE_PLL_BIT)
+        || rd(io, XBAR_ALT_SRC).is_none_or(|v| (v & SOURCE_PLL_BIT) == 0)
+    {
+        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
+        note(0x4c47_04df, 0x8032);
+        return Err(0x8032);
+    }
+
+    // 2. LTCPLL (`979.84 MHz`, `SEL_VCO` bit 1).
+    saved.ltc_pll_touched = true;
+    if !enable_single_hub_pll(
+        io,
+        LTC_PLL,
+        LTC_COEFF,
+        LTC_REF_SRC,
+        LTC_REF_DIV,
+        M40_P0_LTC_COEFF,
+        &mut delay_us,
+    ) {
+        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
+        note(0x4c47_04df, 0x8041);
+        return Err(0x8041);
+    }
+    saved.ltc_mux_touched = true;
+    let cur_mux = rd(io, SEL_VCO).unwrap_or(orig_sel_vco | XBAR_MUX_BIT);
+    if !wr(io, SEL_VCO, cur_mux | LTC_MUX_BIT)
+        || rd(io, SEL_VCO).is_none_or(|v| (v & LTC_MUX_BIT) == 0)
+        || !wr(io, LTC_ALT_SRC, orig_ltc_src | SOURCE_PLL_BIT)
+        || rd(io, LTC_ALT_SRC).is_none_or(|v| (v & SOURCE_PLL_BIT) == 0)
+    {
+        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
+        note(0x4c47_04df, 0x8042);
+        return Err(0x8042);
+    }
+
+    // 3. SYSPLL (`1025.16 MHz`, `SYS_ALT_SRC` bit 8 — NOT `SEL_VCO`!).
+    saved.sys_pll_touched = true;
+    if !enable_single_hub_pll(
+        io,
+        SYS_PLL,
+        SYS_COEFF,
+        SYS_REF_SRC,
+        SYS_REF_DIV,
+        M40_P0_SYS_COEFF,
+        &mut delay_us,
+    ) {
+        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
+        note(0x4c47_04df, 0x8051);
+        return Err(0x8051);
+    }
+    saved.sys_mux_touched = true;
+    let sys_div_target = orig_sys_div & !0x3f00;
+    let sys_src_mid = orig_sys_src | SYS_SOURCE_DIVIDER_BIT;
+    let sys_src_final = sys_src_mid | SYS_SOURCE_PLL_BIT;
+    if !wr(io, SYS_ALT_DIV, sys_div_target)
+        || !wr(io, SYS_ALT_SRC, sys_src_mid)
+        || !wr(io, SYS_ALT_SRC, sys_src_final)
+        || rd(io, SYS_ALT_SRC).is_none_or(|v| (v & SYS_SOURCE_PLL_BIT) == 0)
+    {
+        let _ = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
+        note(0x4c47_04df, 0x8052);
+        return Err(0x8052);
+    }
+
+    note(0x4c47_04dc, rd(io, SEL_VCO).unwrap_or(u32::MAX));
+    note(0x4c47_04dd, rd(io, SYS_ALT_SRC).unwrap_or(u32::MAX));
+    note(0x4c47_04de, 0x0001_0000);
+    Ok(saved)
+}
+
+/// Restores `SYSPLL -> LTCPLL -> XBARPLL` back to exact saved boot values.
+pub fn restore_m40_hub_plls(
+    io: &mut impl RegisterIo,
+    saved: &mut SavedGm200HubPlls,
+    delay_us: &mut impl FnMut(u32),
+) -> bool {
+    let mut ok = true;
+    if saved.sys_mux_touched {
+        if wr(io, SYS_ALT_SRC, saved.orig_sys_src)
+            && wr(io, SYS_ALT_DIV, saved.orig_sys_div)
+            && rd(io, SYS_ALT_SRC).is_some_and(|v| (v & SYS_SOURCE_PLL_BIT) == 0)
+        {
+            saved.sys_mux_touched = false;
+        } else {
+            ok = false;
+        }
+    }
+    if saved.sys_pll_touched && !saved.sys_mux_touched {
+        if disable_single_hub_pll(
+            io,
+            SYS_PLL,
+            SYS_COEFF,
+            SYS_REF_SRC,
+            SYS_REF_DIV,
+            saved.orig_sys_pll,
+            saved.orig_sys_coeff,
+            saved.orig_sys_ref_src,
+            saved.orig_sys_ref_div,
+            delay_us,
+        ) {
+            saved.sys_pll_touched = false;
+        } else {
+            ok = false;
+        }
+    }
+    if saved.ltc_mux_touched {
+        let cur = rd(io, SEL_VCO).unwrap_or(saved.orig_sel_vco | LTC_MUX_BIT);
+        if wr(io, LTC_ALT_SRC, saved.orig_ltc_src)
+            && wr(io, SEL_VCO, cur & !LTC_MUX_BIT)
+            && rd(io, SEL_VCO).is_some_and(|v| (v & LTC_MUX_BIT) == 0)
+        {
+            saved.ltc_mux_touched = false;
+        } else {
+            ok = false;
+        }
+    }
+    if saved.ltc_pll_touched && !saved.ltc_mux_touched {
+        if disable_single_hub_pll(
+            io,
+            LTC_PLL,
+            LTC_COEFF,
+            LTC_REF_SRC,
+            LTC_REF_DIV,
+            saved.orig_ltc_pll,
+            saved.orig_ltc_coeff,
+            saved.orig_ltc_ref_src,
+            saved.orig_ltc_ref_div,
+            delay_us,
+        ) {
+            saved.ltc_pll_touched = false;
+        } else {
+            ok = false;
+        }
+    }
+    if saved.xbar_mux_touched {
+        let cur = rd(io, SEL_VCO).unwrap_or(saved.orig_sel_vco | XBAR_MUX_BIT);
+        if wr(io, XBAR_ALT_SRC, saved.orig_xbar_src)
+            && wr(io, SEL_VCO, cur & !XBAR_MUX_BIT)
+            && rd(io, SEL_VCO).is_some_and(|v| (v & XBAR_MUX_BIT) == 0)
+        {
+            saved.xbar_mux_touched = false;
+        } else {
+            ok = false;
+        }
+    }
+    if saved.xbar_pll_touched && !saved.xbar_mux_touched {
+        if disable_single_hub_pll(
+            io,
+            XBAR_PLL,
+            XBAR_COEFF,
+            XBAR_REF_SRC,
+            XBAR_REF_DIV,
+            saved.orig_xbar_pll,
+            saved.orig_xbar_coeff,
+            saved.orig_xbar_ref_src,
+            saved.orig_xbar_ref_div,
+            delay_us,
+        ) {
+            saved.xbar_pll_touched = false;
+        } else {
+            ok = false;
+        }
+    }
+    ok
 }
 
 #[cfg(test)]

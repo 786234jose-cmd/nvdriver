@@ -450,8 +450,9 @@ impl<S: PmaStorage> PmaRanges<S> {
         let capacity = self.storage.free_batch().len();
         for batch in pages.chunks(capacity) {
             let ordered = &mut self.storage.free_batch_mut()[..batch.len()];
+            // `black_box` prevents LLVM loop-idiom lowering to `memcpy` in kernel builds.
             for (dst, &src) in ordered.iter_mut().zip(batch) {
-                *dst = src;
+                *dst = core::hint::black_box(src);
             }
             if !ordered.is_sorted() {
                 heapsort_by_key(ordered, |&page| page);
@@ -2149,11 +2150,21 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         while idx < caps.copy_engine_caps.len() {
             if idx < num_ces {
                 let mut flags = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
-                if idx < 2 {
-                    flags |= ce_cap_bits::GRCE;
-                }
-                if idx == 2 {
-                    flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
+                if matches!(g.family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2) {
+                    // On Maxwell (GM10x/GM20x), CE0/CE1 are async SYSMEM engines and CE2 is GRCE,
+                    // matching `rmapi::gpu::ce_all_caps_for_arch`.
+                    if idx < 2 {
+                        flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
+                    } else if idx == 2 {
+                        flags |= ce_cap_bits::GRCE;
+                    }
+                } else {
+                    if idx < 2 {
+                        flags |= ce_cap_bits::GRCE;
+                    }
+                    if idx == 2 {
+                        flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
+                    }
                 }
                 if idx >= 3
                     && !integrated_volta

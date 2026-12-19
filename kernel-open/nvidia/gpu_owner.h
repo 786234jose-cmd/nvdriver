@@ -116,8 +116,13 @@ u32 nv_rs_maxwell_devinit(void);
 u32 nv_rs_gm200_core_clock(void);
 u32 nv_rs_gm200_gpc_khz(void);
 u32 nv_rs_gm200_pmu_script_test(void);
+u32 nv_rs_gm200_memclk_mhz(void);
+u32 nv_rs_gm200_memclk_probe(void);
+u32 nv_rs_gm200_p0_vid(void);
+u32 nv_rs_gm200_p0_hub(void);
 u32 nv_rs_vram_limit_mb(void);
 u32 nv_rs_v100_internal_vram_mb(void);
+u32 nv_rs_legacy_internal_vram_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
 void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz);
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,

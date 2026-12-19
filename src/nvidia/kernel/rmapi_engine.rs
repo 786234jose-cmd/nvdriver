@@ -28,8 +28,8 @@ use nv_rs_core::gpu::rc_recovery::{
 };
 use nv_rs_core::gpu::registers::RegisterIo;
 use nv_rs_core::gpu::thermal_power::{
-    ClockPerfTable, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
-    ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+    ClockPerfTable, DieSensor, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
+    ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_0, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
 };
 use crate::bar1_dynamic_hw::{DynBar1Io, DynamicBar1Hw};
 use nv_rs_core::mmu::bar1_dynamic::{force_64k_for_aperture, BAR1_MAILBOX_RESERVED};
@@ -1506,6 +1506,7 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
 const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
+const NOTE_PT_QUIESCENCE_MASK: u32 = 0x5054_0002;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
@@ -2904,7 +2905,11 @@ impl LiveEngine {
             }
             return;
         }
-        if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
+        if self.arch_mode.is_maxwell()
+            || !self.active
+            || self.pci.is_null()
+            || !unsafe { nv_rs_live_pci_irq() }
+        {
             return;
         }
         self.disarm_pgraph_irq();
@@ -8530,6 +8535,9 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
             return Err((status::INVALID_STATE, None));
         }
+        if !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            return Err((status::NOT_SUPPORTED, None));
+        }
         // Allocate or reuse the hidden BAR2 fault method buffer BEFORE saving
         // `self.vram_cursor` so a failure rollback can never rewind the bump
         // allocator past VRAM backing retained in `self.method_bufs`.
@@ -9708,17 +9716,21 @@ impl LiveEngine {
         use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         let mut ok = true;
         let mut wrote = false;
-        match self.pci_read32_checked(0x10_0e60) {
-            Ok(fstat) if !is_pri_fault_word(fstat) => {
-                if fstat != 0 {
-                    wrote = true;
-                    if self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
-                        ok = false;
+        // `0x10_0e60` (`NV_PFB_PRI_MMU_FAULT_STATUS`) is GV100-only in 580.196.07; reading it on
+        // Maxwell (GM200) returns a PRI fault word (`0xbadf_xxxx`).
+        if !self.arch_mode.is_maxwell() {
+            match self.pci_read32_checked(0x10_0e60) {
+                Ok(fstat) if !is_pri_fault_word(fstat) => {
+                    if fstat != 0 {
+                        wrote = true;
+                        if self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+                            ok = false;
+                        }
                     }
                 }
-            }
-            _ => {
-                ok = false;
+                _ => {
+                    ok = false;
+                }
             }
         }
         match self.pci_read32_checked(0x259c) {
@@ -9792,7 +9804,14 @@ impl LiveEngine {
         let mut pbdma_ok = true;
         let mut deferred_ctxsw_timeout = false;
         if self.arch_mode.is_maxwell() {
-            for p in 0..3u32 {
+            let num_pbdma = self
+                .pci_read32_checked(0x2004)
+                .ok()
+                .filter(|&cfg0| !is_pri_fault_word(cfg0))
+                .map(|cfg0| (cfg0 >> 16) & 0xff)
+                .filter(|&n| (1..=3).contains(&n))
+                .unwrap_or(3);
+            for p in 0..num_pbdma {
                 let base = 0x4_0000 + p * 0x2000;
                 let Ok(i0) = self.pci_read32_checked(u64::from(base + 0x108)) else {
                     pbdma_ok = false;
@@ -9907,14 +9926,18 @@ impl LiveEngine {
         if ack_intr != 0 && self.pci_write32_checked(0x2100, ack_intr).is_err() {
             pbdma_ok = false;
         }
-        match self.pci_read32_checked(0x10_0e60) {
-            Ok(fstat) if !is_pri_fault_word(fstat) => {
-                if fstat != 0 && self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+        // `0x10_0e60` (`NV_PFB_PRI_MMU_FAULT_STATUS`) is GV100-only in 580.196.07; reading it on
+        // Maxwell (GM200) returns a PRI fault word (`0xbadf_xxxx`).
+        if !self.arch_mode.is_maxwell() {
+            match self.pci_read32_checked(0x10_0e60) {
+                Ok(fstat) if !is_pri_fault_word(fstat) => {
+                    if fstat != 0 && self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+                        pbdma_ok = false;
+                    }
+                }
+                _ => {
                     pbdma_ok = false;
                 }
-            }
-            _ => {
-                pbdma_ok = false;
             }
         }
         match self.pci_read32_checked(0x259c) {
@@ -11792,50 +11815,59 @@ impl LiveEngine {
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
-            // PGRAPH can drain and `gr_unload` never times out.
-            let pmc0 = self.rd32(0x100);
-            if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
-                recovery_ran = true;
-                for _ in 0..10_000 {
-                    let v = self.rd32(0x10_0c80);
-                    if v == u32::MAX || (v & 0x00ff_0000) != 0 {
-                        break;
+            // PGRAPH can drain and `gr_unload` never times out. Maxwell MMU v1 has no
+            // replayable faults or `0x10_0e60`.
+            if !self.arch_mode.is_maxwell() {
+                let pmc0 = self.rd32(0x100);
+                if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+                    recovery_ran = true;
+                    for _ in 0..10_000 {
+                        let v = self.rd32(0x10_0c80);
+                        if v == u32::MAX || (v & 0x00ff_0000) != 0 {
+                            break;
+                        }
                     }
-                }
-                self.wr32(0x10_0cb8, 0);
-                self.wr32(0x10_0cec, 0);
-                // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
-                self.wr32(0x10_0cbc, 0x8000_00e3);
-                for _ in 0..10_000 {
-                    let v = self.rd32(0x10_0c80);
-                    if v == u32::MAX || (v & 0x8000) != 0 {
-                        break;
+                    self.wr32(0x10_0cb8, 0);
+                    self.wr32(0x10_0cec, 0);
+                    // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
+                    self.wr32(0x10_0cbc, 0x8000_00e3);
+                    for _ in 0..10_000 {
+                        let v = self.rd32(0x10_0c80);
+                        if v == u32::MAX || (v & 0x8000) != 0 {
+                            break;
+                        }
                     }
                 }
             }
-            // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31) or a stuck TSG
-            // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
+            // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31, GV100-only) or a stuck
+            // TSG preempt (`0x2634` PENDING bit 20) is latched, reset CEs via `NV_PMC_ENABLE`
             // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
-            let fstat = self.rd32(0x10_0e60);
+            let fstat_valid = if !self.arch_mode.is_maxwell() {
+                let fstat = self.rd32(0x10_0e60);
+                !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fstat) && (fstat & 0x8000_0000) != 0
+            } else {
+                false
+            };
             let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
-            if (fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
-                || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
-            {
+            let tsg_stuck = !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(tsg_preempt)
+                && (tsg_preempt & (1 << 20)) != 0;
+            if fstat_valid || tsg_stuck {
                 recovery_ran = true;
+                let ce_mask = if self.arch_mode.is_maxwell() {
+                    (1u32 << 6) | (1u32 << 7) | (1u32 << 21)
+                } else {
+                    nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE
+                };
                 let pmc = self.rd32(0x200);
-                self.wr32(
-                    0x200,
-                    pmc & !nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
-                );
-                let _ = self.rd32(0x200);
-                unsafe { nv_rs_os_busy_us(20) };
-                self.wr32(
-                    0x200,
-                    pmc | nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
-                );
-                let _ = self.rd32(0x200);
-                unsafe { nv_rs_os_busy_us(20) };
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pmc) {
+                    self.wr32(0x200, pmc & !ce_mask);
+                    let _ = self.rd32(0x200);
+                    unsafe { nv_rs_os_busy_us(20) };
+                    self.wr32(0x200, pmc | ce_mask);
+                    let _ = self.rd32(0x200);
+                    unsafe { nv_rs_os_busy_us(20) };
+                }
             }
             self.clear_pfifo_pbdma_intrs_inner(false);
             // If a recovery step (fault cancel or CE reset) ran after an initial runlist
@@ -12168,8 +12200,25 @@ impl LiveEngine {
                         .saturating_add(usize::from(!irq_clean))
                         .saturating_add(usize::from(!pbdma_clean))
                         .saturating_add(usize::from(!sysmem_flush_clean)) as u32;
+                let mask = u32::from(!runlist_clean)
+                    | (u32::from(!gr_idle_clean) << 1)
+                    | (u32::from(!gv100_bar1_clean) << 2)
+                    | (u32::from(!bar2_method_bufs_clean) << 3)
+                    | (u32::from(!irq_clean) << 4)
+                    | (u32::from(!pbdma_clean) << 5)
+                    | (u32::from(!sysmem_flush_clean) << 6)
+                    | (u32::from(self.golden_scratch_unretired) << 7)
+                    | (u32::from(!pt_clean) << 8)
+                    | (u32::from(!self.pending_promote_rollbacks.is_empty()) << 9)
+                    | (u32::from(self.pending_gr0_sched_restore.is_some()) << 10)
+                    | (u32::from(self.pending_zcull_rollback.is_some()) << 11)
+                    | (u32::from(!scheduler_clean) << 12)
+                    | (u32::from(!channels_clean) << 13)
+                    | (u32::from(self.pending_unmap_invalidation) << 14)
+                    | (u32::from(!bar1_clean) << 15);
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
+                    nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_MASK, mask);
                 }
             }
         }
@@ -12449,6 +12498,10 @@ impl LiveEngine {
             FanPolicyState::active_default()
         } else {
             FanPolicyState::passive_board()
+        };
+        self.thermal_policy = match self.arch_mode {
+            EngineArchMode::Maxwell(ChipId::Gm200) => ThermalPolicyState::gm200_default(),
+            _ => ThermalPolicyState::gv100_default(),
         };
         self.last_throttle = ThermalThrottleLevel::Nominal;
     }
@@ -12903,7 +12956,17 @@ impl LiveEngine {
         self.method_bufs.clear_and_free();
         self.raw_method_bufs.clear_and_free();
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        #[cfg(not(any(nv_rs_edu_guest, test)))]
+        let legacy_reserve_mb = unsafe {
+            unsafe extern "C" {
+                fn nv_rs_legacy_internal_vram_mb() -> u32;
+            }
+            nv_rs_legacy_internal_vram_mb()
+        };
+        #[cfg(any(nv_rs_edu_guest, test))]
+        let legacy_reserve_mb = 512u32;
+        let (cursor, floor, _video_last) =
+            nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(vram_bytes, legacy_reserve_mb);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
@@ -13087,16 +13150,24 @@ impl LiveEngine {
     }
 
     /// Dynamic PMU thermal/fan/power/P-state control loop tick:
-    /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x20460`, else `0x20400`),
-    /// evaluates `ThermalPolicyState`,
+    /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x200f8` on Maxwell, `0x20460` else `0x20400` on
+    /// Pascal/GV100), evaluates `ThermalPolicyState`,
     /// updates `FanPolicyState` PWM curve, and steps `ClockPerfTable` P-state when throttling.
     ///
     /// Matches stock `_nv059303rm`/`_nv059099rm`: when neither sensor returns a valid
     /// reading, leaves thermal throttle, fan PWM, and P-state unchanged and returns `None` (#1469).
     #[inline(never)]
     pub fn pmu_control_tick(&mut self) -> Option<(NvTemp, ThermalThrottleLevel, u8)> {
-        let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_BASE));
-        let temp = NvTemp::from_control_sensors(raw, self.rd32(0x2_0400))?;
+        let temp = match self.arch_mode {
+            EngineArchMode::Maxwell(_) => {
+                let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_0));
+                DieSensor::Single.decode(raw)?
+            }
+            _ => {
+                let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_BASE));
+                NvTemp::from_control_sensors(raw, self.rd32(0x2_0400))?
+            }
+        };
         let level = self.thermal_policy.evaluate(temp);
         self.last_throttle = level;
         let pct = self.fan_policy.curve_pct(
@@ -13344,19 +13415,23 @@ impl LiveEngine {
                     }
                 }
                 self.wr32(0x10_0cb8, 0);
-                self.wr32(0x10_0cec, 0);
-                // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
-                self.wr32(0x10_0cbc, 0x8000_00e3);
-                for _ in 0..10_000 {
-                    let v = self.rd32(0x10_0c80);
-                    if v == u32::MAX || (v & 0x8000) != 0 {
-                        break;
+                if !self.arch_mode.is_maxwell() {
+                    self.wr32(0x10_0cec, 0);
+                    // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
+                    self.wr32(0x10_0cbc, 0x8000_00e3);
+                    for _ in 0..10_000 {
+                        let v = self.rd32(0x10_0c80);
+                        if v == u32::MAX || (v & 0x8000) != 0 {
+                            break;
+                        }
                     }
                 }
             }
-            let fstat = self.rd32(0x10_0e60);
-            if fstat != 0 && fstat != u32::MAX {
-                self.wr32(0x10_0e60, 0x8000_0000);
+            if !self.arch_mode.is_maxwell() {
+                let fstat = self.rd32(0x10_0e60);
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fstat) && fstat != 0 {
+                    self.wr32(0x10_0e60, 0x8000_0000);
+                }
             }
         }
         let pre_clear = if gr_reset_in_flight {
@@ -13458,18 +13533,39 @@ impl LiveEngine {
         self.wr32(eng_reg, 0);
         self.wr32(0x262c, rl_bit);
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
-        self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+        if !self.arch_mode.is_maxwell() {
+            self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+        }
         if cancel_mmu_faults {
-            if self.rd32(0x10_0e60) != 0 {
-                self.wr32(0x10_0e60, 0x8000_0000);
-            }
-            // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
-            // are un-cancelled and all TLB entries are flushed.
-            self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
-            for _ in 0..10_000 {
-                let v = self.rd32(MMU_INVALIDATE_REG);
-                if v == u32::MAX || v & 0x8000_0000 == 0 {
-                    break;
+            if self.arch_mode.is_maxwell() {
+                let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+                    pdb_phys: 0,
+                    pdb_is_sysmem: false,
+                    all_va: true,
+                    all_pdb: true,
+                    hubtlb_only: false,
+                    sys_membar: false,
+                    ack_type: 0,
+                });
+                if self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space).is_ok() {
+                    for op in ops {
+                        let _ = self.exec_legacy_mmio_checked(op);
+                    }
+                    let _ = self.flush_bus_checked();
+                }
+            } else {
+                let fstat = self.rd32(0x10_0e60);
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fstat) && fstat != 0 {
+                    self.wr32(0x10_0e60, 0x8000_0000);
+                }
+                // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
+                // are un-cancelled and all TLB entries are flushed.
+                self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
+                for _ in 0..10_000 {
+                    let v = self.rd32(MMU_INVALIDATE_REG);
+                    if v == u32::MAX || v & 0x8000_0000 == 0 {
+                        break;
+                    }
                 }
             }
         }

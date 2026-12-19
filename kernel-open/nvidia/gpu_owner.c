@@ -632,6 +632,10 @@ static unsigned int v100_internal_vram_mb = 512;
 module_param(v100_internal_vram_mb, uint, 0444);
 MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 192..1024, rounded up to an even MiB, 0=default; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
 u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
+static unsigned int legacy_internal_vram_mb = 512;
+module_param(legacy_internal_vram_mb, uint, 0444);
+MODULE_PARM_DESC(legacy_internal_vram_mb, "Maxwell/Pascal top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 96..1024, rounded up to an even MiB, 0=default; includes 48 MiB top guard)");
+u32 nv_rs_legacy_internal_vram_mb(void) { return legacy_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
 MODULE_PARM_DESC(vram_limit_mb_map, "Optional per-PCI-BDF downward VRAM ceiling in MiB, e.g. '0000:41:00.0=40960,42:00.0=0' (0=full detected hardware VRAM, #174)");
@@ -661,8 +665,24 @@ MODULE_PARM_DESC(gm200_gpc_khz, "Target 1x GPC clock in kHz for gm200_core_clock
 u32 nv_rs_gm200_gpc_khz(void) { return gm200_gpc_khz; }
 static unsigned int gm200_pmu_script_test = 0;
 module_param(gm200_pmu_script_test, uint, 0444);
-MODULE_PARM_DESC(gm200_pmu_script_test, "Opt-in GM200 PMU sequencer smoke test at first open after PMU start (0=off default, 1=send a harmless delay+END script with no register writes through pmu_script_run::run)");
+MODULE_PARM_DESC(gm200_pmu_script_test, "Opt-in GM200 PMU sequencer smoke test at first open after PMU start (0=off default, 1=delay+END script, 2=GATE(1,0)->delay(1 ms)->GATE(0,0)->END with 20 ms blind wait, 3=PMU LS INA3221 probe on port 2)");
 u32 nv_rs_gm200_pmu_script_test(void) { return gm200_pmu_script_test; }
+static unsigned int gm200_memclk_mhz = 0;
+module_param(gm200_memclk_mhz, uint, 0444);
+MODULE_PARM_DESC(gm200_memclk_mhz, "Opt-in Tesla M40 PMU sequencer memory clock switch (0=off default, 3004=stock P0, 3505=+1000 ceiling; all other values refused)");
+u32 nv_rs_gm200_memclk_mhz(void) { return gm200_memclk_mhz; }
+static unsigned int gm200_memclk_probe = 0;
+module_param(gm200_memclk_probe, uint, 0444);
+MODULE_PARM_DESC(gm200_memclk_probe, "Diagnostic probe for gm200_memclk_mhz (0=normal boot, 1=BAR0-only up+down skip runtime, 2=single-dword PRAMIN r/w/flush + down skip runtime, 3=RO dual PRAMIN pre-warmed vs L2-cold +1MiB + down skip runtime)");
+u32 nv_rs_gm200_memclk_probe(void) { return gm200_memclk_probe; }
+static unsigned int gm200_p0_vid = 0;
+module_param(gm200_p0_vid, uint, 0444);
+MODULE_PARM_DESC(gm200_p0_vid, "Opt-in Tesla M40 stock P0 VID0 PWM (0=off default, 1=raise 0x020344 to verified VBIOS P0 0x50 / 1099.6mV before gm200_memclk_mhz switch, restore after clean DOWN)");
+u32 nv_rs_gm200_p0_vid(void) { return gm200_p0_vid; }
+static unsigned int gm200_p0_hub = 0;
+module_param(gm200_p0_hub, uint, 0444);
+MODULE_PARM_DESC(gm200_p0_hub, "Opt-in Tesla M40 stock P0 XBARPLL/LTCPLL/SYSPLL (0=off default, 1=enable XBAR=1002.9/LTC=979.8/SYS=1025.2 MHz after gm200_core_clock=2, reverse-restore before unload)");
+u32 nv_rs_gm200_p0_hub(void) { return gm200_p0_hub; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");

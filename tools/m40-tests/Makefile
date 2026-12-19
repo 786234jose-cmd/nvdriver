@@ -7,7 +7,7 @@ NVCC      ?= nvcc
 ARCH      ?= sm_52
 NVCCFLAGS ?= -O2 -std=c++17 -arch=$(ARCH) -Xcompiler "-Wall -Wextra -Wshadow"
 
-BINS := cuda_memcheck cuda_bw_bench cuda_launch_latency
+BINS := cuda_memcheck cuda_bw_bench cuda_launch_latency cuda_graph_latency
 
 .PHONY: all clean check-shell
 
@@ -20,6 +20,9 @@ cuda_bw_bench: cuda_bw_bench.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 
 cuda_launch_latency: cuda_launch_latency.cu
+	$(NVCC) $(NVCCFLAGS) -o $@ $<
+
+cuda_graph_latency: cuda_graph_latency.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 
 check-shell:

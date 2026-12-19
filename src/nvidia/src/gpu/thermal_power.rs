@@ -560,7 +560,7 @@ impl PowerCapGovernor {
             self.closed_loop_cap = target_ndiv;
             return target_ndiv;
         }
-        if let Some(mw) = hw_power_mw {
+        if let Some(mw) = hw_power_mw.filter(|&mw| mw > 0) {
             if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
                 self.closed_loop_cap = target_ndiv;
             }
@@ -636,6 +636,18 @@ impl ThermalPolicyState {
             slowdown_temp: NvTemp::from_celsius(87),
             shutdown_temp: NvTemp::from_celsius(90),
             acoustic_limit_temp: NvTemp::from_celsius(80),
+        }
+    }
+
+    /// Tesla M40 (GM200) thermal policy: 87°C target (VBIOS BIT 'P' v2 +0x50 = 0x0ae0),
+    /// 89°C slowdown, 92°C shutdown (stock 561.17 nvidia-smi -q), 85°C acoustic limit
+    /// (aligned with `reclock_thermal_guard::RECLOCK_MAX_CELSIUS`, 2°C below target).
+    pub const fn gm200_default() -> Self {
+        Self {
+            target_temp: NvTemp::from_celsius(87),
+            slowdown_temp: NvTemp::from_celsius(89),
+            shutdown_temp: NvTemp::from_celsius(92),
+            acoustic_limit_temp: NvTemp::from_celsius(85),
         }
     }
 
@@ -991,6 +1003,28 @@ mod tests {
             ThermalThrottleLevel::EmergencyShutdown
         );
 
+        let gm200 = ThermalPolicyState::gm200_default();
+        assert_eq!(gm200.target_temp, NvTemp::from_celsius(87));
+        assert_eq!(gm200.slowdown_temp, NvTemp::from_celsius(89));
+        assert_eq!(gm200.shutdown_temp, NvTemp::from_celsius(92));
+        assert_eq!(gm200.acoustic_limit_temp, NvTemp::from_celsius(85));
+        assert_eq!(
+            gm200.evaluate(NvTemp::from_celsius(84)),
+            ThermalThrottleLevel::Nominal
+        );
+        assert_eq!(
+            gm200.evaluate(NvTemp::from_celsius(85)),
+            ThermalThrottleLevel::AcousticCap
+        );
+        assert_eq!(
+            gm200.evaluate(NvTemp::from_celsius(89)),
+            ThermalThrottleLevel::HardwareSlowdown
+        );
+        assert_eq!(
+            gm200.evaluate(NvTemp::from_celsius(92)),
+            ThermalThrottleLevel::EmergencyShutdown
+        );
+
         let fan = FanPolicyState::active_default();
         assert_eq!(fan.compute_pwm_hi(0), 324); // clamped to 30% of 1080
         assert_eq!(fan.compute_pwm_hi(50), 540);
@@ -1161,5 +1195,15 @@ mod tests {
             0xbadf_1100,
             u32::MAX
         ));
+    }
+
+    #[test]
+    fn power_cap_governor_treats_zero_mw_as_unavailable() {
+        let mut gov_zero = PowerCapGovernor::new(250_000, 100, 172);
+        let mut gov_none = PowerCapGovernor::new(250_000, 100, 172);
+        assert_eq!(
+            gov_zero.tick(200_000, 172, Some(0)),
+            gov_none.tick(200_000, 172, None)
+        );
     }
 }

@@ -140,20 +140,37 @@ fn valid_message_queue(queue: Queue) -> bool {
         && end.is_multiple_of(4)
 }
 
-/// Runs `script`. `expired` is asked after every look at the message queue, so a stream of other
-/// messages cannot keep this waiting. `command` and `frame` are scratch memory.
-///
-/// A reply with a nonzero `status` is returned as a success: the script ran to its end, but at
-/// least one of its waits timed out. The caller has to check it.
-pub fn run(
+/// Words in the harmless `GATE` roundtrip smoke script:
+/// `[LOAD/GATE(1,0), DELAY(1 ms), GATE(0,0), END]` = `3 + 2 + 3 + 2 = 10` words.
+pub const GATE_SMOKE_SCRIPT_WORDS: usize = 10;
+
+/// Builds the `GATE`-only smoke-test script: `GATE(1, 0)` (hold), `1 ms` delay, `GATE(0, 0)`
+/// (release), `END(0)`. Touches zero clock/FB timing registers.
+pub fn build_gate_smoke_script(
+    out: &mut [u32; GATE_SMOKE_SCRIPT_WORDS],
+) -> Result<&[u32], pmu_seq_script::Error> {
+    let mut builder = Builder::new(out, 0);
+    builder.gate(false)?;
+    builder.delay_us(1_000)?;
+    builder.gate(true)?;
+    builder.end()?;
+    builder.finish()
+}
+
+/// Runs `script`. `before_first_poll` executes once right after `LPQ_HEAD` is written and
+/// BEFORE any BAR0 read of `MESSAGE_HEAD`/`MESSAGE_TAIL`, preventing non-posted CPU BAR0 reads
+/// from colliding with `op::GATE(1, 0)` closing host-interface gate `BAR0 0x001620` bit 0.
+pub fn run_paced_vars(
     registers: &mut impl RegisterIo,
     route: &mut Route<'_>,
     script: &[u32],
+    variables: u32,
+    before_first_poll: &mut dyn FnMut(),
     expired: &mut dyn FnMut() -> bool,
     command: &mut [u8; rpc::SIZE],
     frame: &mut [u8; MAX_FRAME],
 ) -> Result<rpc::Reply, Error> {
-    rpc::encode_inline(script, 0, command).map_err(Error::Encode)?;
+    rpc::encode_inline(script, variables, command).map_err(Error::Encode)?;
     validate_script_encode(script).map_err(Error::Encode)?;
     if !valid_message_queue(route.init.queues[2]) {
         return Err(Error::Send(pmu_sequence::Error::Rejected(
@@ -174,6 +191,7 @@ pub fn run(
             },
         )
         .map_err(Error::Send)?;
+    before_first_poll();
     let sequence = sent.ticket.sequence;
     let lost = |status| Error::Receive(sent, status);
     loop {
@@ -223,6 +241,41 @@ pub fn run(
             return Err(Error::Expired(sent));
         }
     }
+}
+
+/// Runs `script` with zero inline variables. `before_first_poll` executes once right after
+/// `LPQ_HEAD` is written and BEFORE any BAR0 read of `MESSAGE_HEAD`/`MESSAGE_TAIL`.
+pub fn run_paced(
+    registers: &mut impl RegisterIo,
+    route: &mut Route<'_>,
+    script: &[u32],
+    before_first_poll: &mut dyn FnMut(),
+    expired: &mut dyn FnMut() -> bool,
+    command: &mut [u8; rpc::SIZE],
+    frame: &mut [u8; MAX_FRAME],
+) -> Result<rpc::Reply, Error> {
+    run_paced_vars(
+        registers,
+        route,
+        script,
+        0,
+        before_first_poll,
+        expired,
+        command,
+        frame,
+    )
+}
+
+/// Runs `script` without an initial blind delay (legacy wrapper around [`run_paced`]).
+pub fn run(
+    registers: &mut impl RegisterIo,
+    route: &mut Route<'_>,
+    script: &[u32],
+    expired: &mut dyn FnMut() -> bool,
+    command: &mut [u8; rpc::SIZE],
+    frame: &mut [u8; MAX_FRAME],
+) -> Result<rpc::Reply, Error> {
+    run_paced(registers, route, script, &mut || {}, expired, command, frame)
 }
 
 /// Normalizes a GM200 read of `NV_PPWR_FALCON_DMEM_BOUNDARY` (`0x10_a268`) for `pmu_dmem`.
@@ -283,6 +336,7 @@ impl SessionError {
             Self::InvalidScript => 5,
             Self::Io(status) => (6 << 12) | (status.0 & 0xfff),
             Self::Run(Error::Encode(_)) => 0x7001,
+            Self::Run(Error::Send(super::pmu_sequence::Error::HeadUncertain(..))) => 0x7004,
             Self::Run(Error::Send(_)) => 0x7002,
             Self::Run(Error::Receive(_, status)) => 0x8000 | (status.0 & 0xfff),
             Self::Run(Error::Expired(_)) => 0x7003,
@@ -322,7 +376,10 @@ pub fn preflight_route(
     if !meta.running {
         return Err(SessionError::NotRunning);
     }
-    if route.sequences.has_in_flight() || route.publisher.uncertain_head().is_some() {
+    if route.sequences.has_in_flight()
+        || route.publisher.uncertain_head().is_some()
+        || route.replies.uncertain_tail().is_some()
+    {
         return Err(SessionError::CommandInFlight);
     }
     let available = route.init.command_memory.largest_free_bytes();
@@ -380,6 +437,59 @@ pub fn preflight_route(
     Ok(())
 }
 
+/// Validates `script` (with `variables` inline `u32` slots) and all PMU preconditions, then submits.
+#[allow(clippy::too_many_arguments)]
+pub fn run_script_vars_route_paced(
+    meta: RouteMeta,
+    route: &mut Route<'_>,
+    registers: &mut impl RegisterIo,
+    script: &[u32],
+    variables: u32,
+    before_first_poll: &mut dyn FnMut(),
+    expired: &mut dyn FnMut() -> bool,
+    command: &mut [u8; rpc::SIZE],
+    frame: &mut [u8; MAX_FRAME],
+) -> Result<rpc::Reply, SessionError> {
+    validate_script(script)?;
+    preflight_route(meta, route, registers)?;
+    run_paced_vars(
+        registers,
+        route,
+        script,
+        variables,
+        before_first_poll,
+        expired,
+        command,
+        frame,
+    )
+    .map_err(SessionError::Run)
+}
+
+/// Validates `script` and all PMU preconditions for `route`, then submits it through [`run_paced`].
+pub fn run_script_route_paced(
+    meta: RouteMeta,
+    route: &mut Route<'_>,
+    registers: &mut impl RegisterIo,
+    script: &[u32],
+    before_first_poll: &mut dyn FnMut(),
+    expired: &mut dyn FnMut() -> bool,
+    command: &mut [u8; rpc::SIZE],
+    frame: &mut [u8; MAX_FRAME],
+) -> Result<rpc::Reply, SessionError> {
+    validate_script(script)?;
+    preflight_route(meta, route, registers)?;
+    run_paced(
+        registers,
+        route,
+        script,
+        before_first_poll,
+        expired,
+        command,
+        frame,
+    )
+    .map_err(SessionError::Run)
+}
+
 /// Validates `script` and all PMU preconditions for `route`, then submits it through [`run`].
 pub fn run_script_route(
     meta: RouteMeta,
@@ -390,9 +500,41 @@ pub fn run_script_route(
     command: &mut [u8; rpc::SIZE],
     frame: &mut [u8; MAX_FRAME],
 ) -> Result<rpc::Reply, SessionError> {
-    validate_script(script)?;
-    preflight_route(meta, route, registers)?;
-    run(registers, route, script, expired, command, frame).map_err(SessionError::Run)
+    run_script_route_paced(
+        meta,
+        route,
+        registers,
+        script,
+        &mut || {},
+        expired,
+        command,
+        frame,
+    )
+}
+
+/// Sends the harmless `GATE(1,0) -> DELAY(1 ms) -> GATE(0,0) -> END` smoke test through
+/// [`run_script_route_paced`] with caller-supplied blind initial delay.
+pub fn run_gate_smoke_route(
+    meta: RouteMeta,
+    route: &mut Route<'_>,
+    registers: &mut impl RegisterIo,
+    before_first_poll: &mut dyn FnMut(),
+    expired: &mut dyn FnMut() -> bool,
+    command: &mut [u8; rpc::SIZE],
+    frame: &mut [u8; MAX_FRAME],
+) -> Result<rpc::Reply, SessionError> {
+    let mut words = [0u32; GATE_SMOKE_SCRIPT_WORDS];
+    let script = build_gate_smoke_script(&mut words).map_err(|_| SessionError::InvalidScript)?;
+    run_script_route_paced(
+        meta,
+        route,
+        registers,
+        script,
+        before_first_poll,
+        expired,
+        command,
+        frame,
+    )
 }
 
 /// Sends the harmless delay+END smoke-test script (no register writes) through [`run`].

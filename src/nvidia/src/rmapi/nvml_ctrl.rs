@@ -2363,6 +2363,9 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
+    if power_mw == 0 {
+        return status::NOT_SUPPORTED;
+    }
     const WORDS: [(usize, u32); 26] = [
         (0x000, 0xff),
         (0x004, 0x83),
@@ -2392,9 +2395,6 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
         (0xe38, 0x455),
     ];
     apply_words(params, &WORDS);
-    if power_mw == 0 {
-        return status::NOT_SUPPORTED;
-    }
     put(params, 0x008, power_mw);
     put(params, 0x010, power_mw);
     put(params, 0x024, power_mw);
@@ -2502,11 +2502,22 @@ pub const TU102_QUADRO_RTX_6000_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 260_000,
 };
 
+/// Tesla M40 24 GB (`GM200`, `10de:17fd`, VBIOS `84.00.56.00.03`) fallback board envelope:
+/// min 180 W, default and max 250 W, verified from `m40_vbios.bin` `PWR_POLICY` v3.0
+/// (`BIT 'P' +0x2c`, `tgpPolicyIdx = 5`, entry `@0x871b`).
+pub const GM200_TESLA_M40_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 180_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
     let dev = pci_device_id >> 16;
-    if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
+    if arch[0] == 0x120 && arch[1] == 0 && dev == 0x17fd {
+        GM200_TESLA_M40_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS
@@ -4853,6 +4864,25 @@ mod tests {
             pwr_limits_for_board([0x160, 2, 0xa1], 0x1e30_10de),
             TU102_QUADRO_RTX_6000_PWR_LIMITS
         );
+        // Tesla M40 24 GB (GM200 10de:17fd): PWR_POLICY v3.0 entry [5] = 180/250/250 W.
+        assert_eq!(
+            pwr_limits_for_board([0x120, 0, 0xa1], 0x17fd_10de),
+            GM200_TESLA_M40_PWR_LIMITS
+        );
+        assert_eq!(
+            GM200_TESLA_M40_PWR_LIMITS,
+            PwrLimits {
+                min_mw: 180_000,
+                default_mw: 250_000,
+                max_mw: 250_000,
+            }
+        );
+        // Zero power must return NOT_SUPPORTED without leaving 39.5 W (0x9a4c) in params.
+        let mut buf = [0u8; 16916];
+        assert_eq!(pmgr_pwr_monitor_status_with_mw(0, &mut buf), status::NOT_SUPPORTED);
+        assert_eq!(&buf[0x008..0x00c], &[0; 4]);
+        assert_eq!(&buf[0x010..0x014], &[0; 4]);
+        assert_eq!(&buf[0x024..0x028], &[0; 4]);
         assert_eq!(
             TU102_QUADRO_RTX_6000_PWR_LIMITS,
             PwrLimits {

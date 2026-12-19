@@ -448,19 +448,45 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
 /// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
 ///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
+pub const LEGACY_INTERNAL_RESERVE_MB_DEFAULT: u32 = 512;
+pub const LEGACY_INTERNAL_RESERVE_MB_MIN: u32 = 96;
+pub const LEGACY_INTERNAL_RESERVE_MB_MAX: u32 = 1024;
+
+#[inline]
+pub const fn clamp_legacy_internal_reserve_mb(raw: u32) -> u32 {
+    if raw == 0 {
+        return LEGACY_INTERNAL_RESERVE_MB_DEFAULT;
+    }
+    let clamped = if raw < LEGACY_INTERNAL_RESERVE_MB_MIN {
+        LEGACY_INTERNAL_RESERVE_MB_MIN
+    } else if raw > LEGACY_INTERNAL_RESERVE_MB_MAX {
+        LEGACY_INTERNAL_RESERVE_MB_MAX
+    } else {
+        raw
+    };
+    (clamped + 1) & !1
+}
+
 #[inline]
 pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
+    legacy_vram_window_with_reserve(vram_bytes, LEGACY_INTERNAL_RESERVE_MB_DEFAULT)
+}
+
+#[inline]
+pub const fn legacy_vram_window_with_reserve(vram_bytes: u64, reserve_mb: u32) -> (u64, u64, u64) {
+    let reserve_bytes = (clamp_legacy_internal_reserve_mb(reserve_mb) as u64) << 20;
     if vram_bytes == 0 {
         let top = 16 * 1024 * 1024 * 1024u64;
-        let floor = top - 512 * 1024 * 1024;
+        let floor = top - reserve_bytes;
         let cursor = top - 48 * 1024 * 1024;
         return (cursor, floor, floor - 1);
     }
     if vram_bytes >= 512 * 1024 * 1024 {
-        let reserved = if vram_bytes / 8 < 512 * 1024 * 1024 {
-            (vram_bytes / 8) & !0xfff
+        let max_eighth = (vram_bytes / 8) & !0xfff;
+        let reserved = if max_eighth < reserve_bytes {
+            max_eighth
         } else {
-            512 * 1024 * 1024
+            reserve_bytes
         };
         let floor = vram_bytes.saturating_sub(reserved);
         let cursor = vram_bytes.saturating_sub(48 * 1024 * 1024);

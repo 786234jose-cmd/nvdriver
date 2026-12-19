@@ -10356,26 +10356,46 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node,
 {
     u32 values[NV_RS_RMAPI_ATTACH_REGISTERS];
     u32 count = nv_rs_rmapi_attach_register_count(), index;
-    if (!node->read32 || count > NV_RS_RMAPI_ATTACH_REGISTERS ||
-        !nv_rs_rmapi_gpu_needs_registers(nv_rs_rmapi_state, gpu))
+    int attach_rc;
+    if (!node->read32) {
+        pr_info("nvidia_rs: attach_regs gpu%d skipped: read32 is NULL\n", gpu);
         return;
+    }
+    if (count > NV_RS_RMAPI_ATTACH_REGISTERS) {
+        pr_info("nvidia_rs: attach_regs gpu%d skipped: count=%u > %u\n",
+                gpu, count, NV_RS_RMAPI_ATTACH_REGISTERS);
+        return;
+    }
+    if (!nv_rs_rmapi_gpu_needs_registers(nv_rs_rmapi_state, gpu)) {
+        pr_info_once("nvidia_rs: attach_regs gpu%d skipped: needs_registers=0\n", gpu);
+        return;
+    }
     for (index = 0; index < count; index++) {
         bool optional = false;
         u32 offset = nv_rs_rmapi_attach_register(nv_rs_rmapi_state, gpu, index, &optional);
+        int rc;
         if (offset == U32_MAX) {
             /* This attach fact does not apply to this GPU (e.g. the Maxwell/Pascal
              * VGX fuse on a GV100/GSP GPU). Publish no reading for the slot. */
             values[index] = U32_MAX;
             continue;
         }
-        if (node->read32(node->cookie, offset, &values[index])) {
-            if (!optional)
+        rc = node->read32(node->cookie, offset, &values[index]);
+        if (rc) {
+            if (!optional) {
+                pr_info("nvidia_rs: attach_regs gpu%d failed idx=%u off=0x%x rc=%d\n",
+                        gpu, index, offset, rc);
                 return;
+            }
             /* The temperature: no reading; the other words still publish. */
             values[index] = U32_MAX;
         }
     }
-    nv_rs_rmapi_gpu_attach_registers(nv_rs_rmapi_state, gpu, values, count);
+    attach_rc = nv_rs_rmapi_gpu_attach_registers(nv_rs_rmapi_state, gpu, values, count);
+    pr_info("nvidia_rs: attach_regs gpu%d rc=%d count=%u fuse=[%08x %08x] gr_fs=[%08x %08x %08x %08x %08x %08x %08x %08x %08x]\n",
+            gpu, attach_rc, count, values[0], values[1],
+            values[13], values[14], values[15], values[16], values[17],
+            values[18], values[19], values[20], values[21]);
 }
 
 /* Device node. The open succeeds without engine initialization and attaches the GPU: it is

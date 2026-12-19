@@ -80,6 +80,9 @@ void nv_rs_hwmon_update(u32 gpu_id,
 /* Explicitly invalidate the cached memory-clock channel when GV100 loses HBM verification. */
 void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id);
 
+/* Explicitly invalidate the cached power channel when telemetry becomes unavailable. */
+void nv_rs_hwmon_invalidate_power(u32 gpu_id);
+
 /* Called from Rust GSP-RM control mirroring (zero extra RPCs) to publish partial/full snapshots. */
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);
 

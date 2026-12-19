@@ -32,9 +32,9 @@ WAIT_DEV_S=10
 CHECK_TIMEOUT=120
 MOD_PARAMS="runtime_engines=1 maxwell_devinit=2 live_pci_irq=0"
 CHECK_CMD=""
-# kernel-open/nvidia/gpu_owner.c:1965 emits decimal %u ("MAXWELL-STAGE %u detail=%08x"),
-# so stage 0x6f prints as "MAXWELL-STAGE 111". (maxwell_devinit.rs:14 comment is stale.)
-DMESG_FAIL_REGEX='(BUG:|Oops:|Call Trace:|kernel panic|general protection fault|Xid |PRI fault|MAXWELL-STAGE (111|0x6f)([^0-9a-fA-F]|$)|nvidia_rs.*(fail|error|timeout|hang|stuck|panic|abort))'
+# kernel-open/nvidia/gpu_owner.c emits decimal %u ("MAXWELL-STAGE %u detail=%08x"),
+# so stage 0x6f prints as "MAXWELL-STAGE 111".
+DMESG_FAIL_REGEX='(BUG:|Oops:|Call Trace:|kernel panic|general protection fault|unable to handle|Xid |PRI fault|MAXWELL-STAGE (111|0x6f)([^0-9a-fA-F]|$)|bringup note (50540001|4c4700a3) (0*[1-9a-fA-F])|nvidia_rs.*(\bfail(ed|ing|ure)\b|error|timeout|hang|stuck|panic|abort))'
 
 DMESG_PID=""
 DMESG_LOG=""
@@ -186,11 +186,15 @@ for cmd in modinfo insmod rmmod flock setpci dmesg timeout sha256sum python3 syn
     command -v "$cmd" >/dev/null 2>&1 || die_arg "Missing required command: $cmd"
 done
 
-# Acquire /tmp/m40.lock safely (reject symlinks).
+# Acquire /tmp/m40.lock safely (reject symlinks; open read-only because
+# fs.protected_regular blocks root from O_WRONLY|O_CREAT on another user's file in /tmp).
 if [[ -L "$LOCK_FILE" ]]; then
     die_arg "Refusing to use symlinked lock file: $LOCK_FILE"
 fi
-exec 9>>"$LOCK_FILE" || die_arg "Cannot open lock file: $LOCK_FILE"
+if [[ ! -e "$LOCK_FILE" ]]; then
+    die_arg "Lock file does not exist: $LOCK_FILE"
+fi
+exec 9<"$LOCK_FILE" || die_arg "Cannot open lock file: $LOCK_FILE"
 if ! flock -w 60 9; then
     die_arg "Could not acquire $LOCK_FILE within 60s (another M40 test may be running)"
 fi
@@ -328,9 +332,14 @@ busy_nodes=()
 for p in /dev/nvidia* /dev/nvidia-rs* /dev/nvidia-caps/* /dev/dri/*; do
     [[ -e "$p" ]] && busy_nodes+=("$p")
 done
-if (( ${#busy_nodes[@]} > 0 )) && fuser "${busy_nodes[@]}" >/dev/null 2>&1; then
-    say "STOP: a process is holding a GPU device node (/dev/nvidia*, /dev/nvidia-rs*, /dev/nvidia-caps/*, or /dev/dri/*)"
-    exit 2
+if (( ${#busy_nodes[@]} > 0 )); then
+    for pid in $(fuser "${busy_nodes[@]}" 2>/dev/null || true); do
+        comm="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
+        case "$comm" in
+            systemd-logind) ;;
+            *) say "STOP: $comm ($pid) is holding a GPU device node"; exit 2 ;;
+        esac
+    done
 fi
 check_pci_present "preflight" || exit 2
 

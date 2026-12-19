@@ -219,6 +219,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/generate_rmapi_tables.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_rmapi_binary.py
 	cd $(ROOT) && python3 tools/generate_rmapi_class_db.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_mclk_pll_oracle.py --check
 	cd $(ROOT) && NV_RS_RMAPI_ORACLE=$(ROOT)/target/rmapi/original-rmapi.txt $(CARGO) test -p nv-rs-core --lib rmapi::oracle_tests -- --include-ignored
 	cd $(ROOT) && NV_RS_RMAPI_GPU_ORACLE=$(ROOT)/target/rmapi/original-rmapi-gpu.txt $(CARGO) test -p nv-rs-core --lib rmapi::gpu_tests -- --include-ignored
 	cd $(ROOT) && NV_RS_RMAPI_CAPTURE=$(RMAPI_CAPTURES) $(CARGO) test -p nv-rs-core --lib rmapi::replay_tests -- --include-ignored

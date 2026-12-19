@@ -444,12 +444,13 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
 
 /// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell/Pascal legacy pre-GSP GPUs:
 /// - `vram_bytes == 0` (unprobed fallback): assumes 16 GiB (`0x4_0000_0000`).
-/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 48 MiB top guard.
+/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 4 MiB top guard
+///   (above GM200's subtracted 8 MiB firmware reserve, leaving >= 2.5 MiB below BAR1/EVO instmem).
 /// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
 ///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
 pub const LEGACY_INTERNAL_RESERVE_MB_DEFAULT: u32 = 512;
-pub const LEGACY_INTERNAL_RESERVE_MB_MIN: u32 = 96;
+pub const LEGACY_INTERNAL_RESERVE_MB_MIN: u32 = 48;
 pub const LEGACY_INTERNAL_RESERVE_MB_MAX: u32 = 1024;
 
 #[inline]
@@ -478,7 +479,7 @@ pub const fn legacy_vram_window_with_reserve(vram_bytes: u64, reserve_mb: u32) -
     if vram_bytes == 0 {
         let top = 16 * 1024 * 1024 * 1024u64;
         let floor = top - reserve_bytes;
-        let cursor = top - 48 * 1024 * 1024;
+        let cursor = top - 4 * 1024 * 1024;
         return (cursor, floor, floor - 1);
     }
     if vram_bytes >= 512 * 1024 * 1024 {
@@ -489,7 +490,7 @@ pub const fn legacy_vram_window_with_reserve(vram_bytes: u64, reserve_mb: u32) -
             reserve_bytes
         };
         let floor = vram_bytes.saturating_sub(reserved);
-        let cursor = vram_bytes.saturating_sub(48 * 1024 * 1024);
+        let cursor = vram_bytes.saturating_sub(4 * 1024 * 1024);
         return (cursor, floor, floor.saturating_sub(1));
     }
     let top = vram_bytes & !0xfff;
@@ -1360,9 +1361,25 @@ mod tests {
         assert_eq!(
             legacy_vram_window(0),
             (
-                (16u64 << 30) - (48 << 20),
+                (16u64 << 30) - (4 << 20),
                 (16u64 << 30) - (512 << 20),
                 (16u64 << 30) - (512 << 20) - 1,
+            )
+        );
+        assert_eq!(
+            legacy_vram_window_with_reserve(24_568 << 20, 56),
+            (
+                (24_568 << 20) - (4 << 20),
+                (24_568 << 20) - (56 << 20),
+                (24_568 << 20) - (56 << 20) - 1,
+            )
+        );
+        assert_eq!(
+            legacy_vram_window_with_reserve(24_568 << 20, 48),
+            (
+                (24_568 << 20) - (4 << 20),
+                (24_568 << 20) - (48 << 20),
+                (24_568 << 20) - (48 << 20) - 1,
             )
         );
         for mb in [16u64, 64, 128, 256, 512, 4096] {

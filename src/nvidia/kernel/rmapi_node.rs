@@ -3632,6 +3632,62 @@ pub(crate) unsafe fn legacy_ina3221_config(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn legacy_uvm_pt_alloc(
+    gpu_id: u32,
+    bytes: u32,
+    option_sys: bool,
+) -> Option<(u64, u32, crate::ga10x_mem::PtWindow)> {
+    unsafe { (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) }?
+        .legacy_uvm_pt_alloc(bytes, option_sys)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn legacy_uvm_pt_generation(gpu_id: u32) -> Option<u32> {
+    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) }?.legacy_uvm_pt_generation()
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn legacy_uvm_pt_free(gpu_id: u32, pa: u64, bytes: u32) {
+    if let Some(eng) = unsafe { (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
+        eng.legacy_uvm_pt_free(pa, bytes);
+    }
+}
+
+/// Runs `pmu_control_tick()` for the single live engine matching `pci`.
+///
+/// Caller MUST hold `nv_rs_rm_api_lock` and `nv_rs_rmapi_node_lock` in that order.
+/// Logs note `0x4c47_0500` only when the software throttle level changes.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn pmu_control_tick_for_pci(pci: *mut core::ffi::c_void) {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    }
+    if pci.is_null() {
+        return;
+    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == u32::MAX {
+        return;
+    }
+    if let Some(eng) = unsafe { (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
+        if eng.active && eng.pci == pci {
+            let prev = eng.last_throttle;
+            if let Some((temp, level, pct)) = eng.pmu_control_tick() {
+                if level != prev {
+                    let detail = ((prev as u32) << 24)
+                        | ((level as u32) << 16)
+                        | (u32::from(pct) << 8)
+                        | (temp.whole_celsius().clamp(0, 255) as u32);
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0500, detail) };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 unsafe fn read_p4_ce_topology(
     pci: *mut core::ffi::c_void,
 ) -> Option<nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology> {
@@ -4082,6 +4138,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 return Err(err);
             }
+            if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+                let _ = engine.init_maxwell_uvm_pt_window();
+            }
         }
         let legacy_family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(legacy_arch)
             .unwrap_or(if profile.id.is_pascal() {
@@ -4201,6 +4260,10 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .memory
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
+            unsafe extern "C" {
+                fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
+            }
+            nv_rs_uvm_vid_area_ending(gpu_id);
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]
         {

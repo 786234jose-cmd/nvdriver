@@ -634,7 +634,7 @@ MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for 
 u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
 static unsigned int legacy_internal_vram_mb = 512;
 module_param(legacy_internal_vram_mb, uint, 0444);
-MODULE_PARM_DESC(legacy_internal_vram_mb, "Maxwell/Pascal top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 96..1024, rounded up to an even MiB, 0=default; includes 48 MiB top guard)");
+MODULE_PARM_DESC(legacy_internal_vram_mb, "Maxwell/Pascal top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 48..1024, rounded up to an even MiB, 0=default; includes 4 MiB top guard)");
 u32 nv_rs_legacy_internal_vram_mb(void) { return legacy_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
@@ -663,6 +663,10 @@ static unsigned int gm200_gpc_khz = 0;
 module_param(gm200_gpc_khz, uint, 0444);
 MODULE_PARM_DESC(gm200_gpc_khz, "Target 1x GPC clock in kHz for gm200_core_clock=2 (0=safe default 1012500 kHz, clamped to VBIOS limits)");
 u32 nv_rs_gm200_gpc_khz(void) { return gm200_gpc_khz; }
+static unsigned int gm200_gpc_allow_vf_max = 0;
+module_param(gm200_gpc_allow_vf_max, uint, 0444);
+MODULE_PARM_DESC(gm200_gpc_allow_vf_max, "Opt-in for gm200_core_clock=2: allow capping at VBIOS VF ent[1] last_sub (1114 MHz on M40, enabling N=44 1113.75 MHz with VID0=0x50) instead of VPSTATE row 0 (1112 MHz); 0=off default, fails closed if VF table is absent/malformed");
+u32 nv_rs_gm200_gpc_allow_vf_max(void) { return gm200_gpc_allow_vf_max; }
 static unsigned int gm200_pmu_script_test = 0;
 module_param(gm200_pmu_script_test, uint, 0444);
 MODULE_PARM_DESC(gm200_pmu_script_test, "Opt-in GM200 PMU sequencer smoke test at first open after PMU start (0=off default, 1=delay+END script, 2=GATE(1,0)->delay(1 ms)->GATE(0,0)->END with 20 ms blind wait, 3=PMU LS INA3221 probe on port 2)");
@@ -683,6 +687,14 @@ static unsigned int gm200_p0_hub = 0;
 module_param(gm200_p0_hub, uint, 0444);
 MODULE_PARM_DESC(gm200_p0_hub, "Opt-in Tesla M40 stock P0 XBARPLL/LTCPLL/SYSPLL (0=off default, 1=enable XBAR=1002.9/LTC=979.8/SYS=1025.2 MHz after gm200_core_clock=2, reverse-restore before unload)");
 u32 nv_rs_gm200_p0_hub(void) { return gm200_p0_hub; }
+static unsigned int gm200_cg = 0;
+module_param(gm200_cg, uint, 0444);
+MODULE_PARM_DESC(gm200_cg, "Opt-in GM200 active-engine BLCG/SLCG from clock_gating_gm200_tables (0=off default, 1=15 active BLCG+SLCG, 2=BLCG only, 3=SLCG only, 4=19 powered BLCG+SLCG)");
+u32 nv_rs_gm200_cg(void) { return gm200_cg; }
+static unsigned int gm200_elcg = 0;
+module_param(gm200_elcg, uint, 0444);
+MODULE_PARM_DESC(gm200_elcg, "Opt-in GM200 ELCG (0x20200..0x2025c + 0x20288/8c) per 580 _nv019188rm/_nv019186rm (0=off default, 1=init+enable bit0, 2=dump-only + speedo/NAPLL, 3=init only bit4)");
+u32 nv_rs_gm200_elcg(void) { return gm200_elcg; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");

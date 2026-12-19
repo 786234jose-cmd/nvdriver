@@ -90,6 +90,8 @@ int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *pci, u64 rel_off, u64 *value);
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *pci, u64 rel_off, u64 value);
+int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *pci, u64 rel_off, const u64 *values, u32 count);
+int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *pci, u64 rel_off, u32 count);
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *pci, u64 rel_off, const u32 *words, u32 count);
 int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *pci, u64 rel_off, u32 value, u32 count);
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *pci, u64 rel_off, u64 phys_start,

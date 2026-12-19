@@ -1961,6 +1961,16 @@ pub(crate) fn gv100_vram_window_live(vram_usable: u64) -> (u64, u64, u64) {
     })
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct MaxwellUvmPtPool {
+    base: u64,
+    bytes: u64,
+    generation: u32,
+    bitmap: *mut u64,
+    pt_wc: bool,
+    used_pages: usize,
+}
+
 #[derive(Clone, Copy)]
 struct PascalUserdBar1 {
     data: u64,
@@ -2185,6 +2195,8 @@ pub struct LiveEngine {
     /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    #[cfg(not(nv_rs_edu_guest))]
+    maxwell_uvm_pt_pool: Option<MaxwellUvmPtPool>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -2523,6 +2535,8 @@ impl LiveEngine {
             method_bufs: KernelVec::new(),
             raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
+            #[cfg(not(nv_rs_edu_guest))]
+            maxwell_uvm_pt_pool: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_cursor_init: 0x7_fd00_0000,
@@ -10398,6 +10412,204 @@ impl LiveEngine {
     /// `MAXWELL_USERD_BAR1_VA` (`0x0f00_0000`) and programs `NV_PFIFO_BAR1_BASE` (`0x2254`).
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
+    pub fn init_maxwell_uvm_pt_window(&mut self) -> Result<(), i32> {
+        #[cfg(nv_rs_edu_guest)]
+        {
+            Ok(())
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            unsafe extern "C" {
+                fn nv_rs_pci_bar1_wc_map(
+                    pci: *mut core::ffi::c_void,
+                    offset: u64,
+                    bytes: u64,
+                ) -> i32;
+            }
+            if !self.active
+                || self.pci.is_null()
+                || !self.arch_mode.is_maxwell()
+                || self.maxwell_uvm_pt_pool.is_some()
+            {
+                return Ok(());
+            }
+            let avail = self.vram_cursor.saturating_sub(self.vram_floor);
+            let slice_bytes: u64 = if avail >= 32 * 1024 * 1024 {
+                16 * 1024 * 1024
+            } else if avail >= 24 * 1024 * 1024 {
+                8 * 1024 * 1024
+            } else {
+                return Err(-12);
+            };
+            let prev_cursor = self.vram_cursor;
+            let base = self.alloc_vram(slice_bytes, 0x2_0000).ok_or(-12)?;
+            let bitmap = crate::ga10x_gsp::alloc_zeroed(512).cast::<u64>();
+            if bitmap.is_null() {
+                if self.vram_cursor == base {
+                    self.vram_cursor = prev_cursor;
+                }
+                return Err(-12);
+            }
+            let va_base = match crate::evo_display::map_maxwell_bar1_slice(
+                self.gpu_id,
+                self.pci,
+                base,
+                slice_bytes,
+            ) {
+                Ok(va) => va,
+                Err(may_have_written_va) => {
+                    crate::ga10x_gsp::free(bitmap.cast());
+                    if may_have_written_va.is_none() && self.vram_cursor == base {
+                        self.vram_cursor = prev_cursor;
+                    }
+                    return Err(-5);
+                }
+            };
+            if self.bar1_identity_bytes > va_base {
+                self.bar1_identity_bytes = va_base;
+            }
+            let rc = unsafe { nv_rs_pci_bar1_wc_map(self.pci, va_base, slice_bytes) };
+            if rc != 0 {
+                crate::ga10x_gsp::free(bitmap.cast());
+                return Err(rc);
+            }
+            static NEXT_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+            let mut generation = NEXT_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if generation == 0 {
+                generation = NEXT_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            self.maxwell_uvm_pt_pool = Some(MaxwellUvmPtPool {
+                base,
+                bytes: slice_bytes,
+                generation,
+                bitmap,
+                pt_wc: true,
+                used_pages: 0,
+            });
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_0510, slice_bytes as u32);
+                nv_rs_bringup_note(self.pci, 0x4c47_0511, va_base as u32);
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub fn fini_maxwell_uvm_pt_window(&mut self) {
+        unsafe extern "C" {
+            fn nv_rs_pci_bar1_wc_unmap(pci: *mut core::ffi::c_void);
+        }
+        if let Some(pool) = self.maxwell_uvm_pt_pool.take() {
+            if pool.pt_wc && !self.pci.is_null() {
+                unsafe { nv_rs_pci_bar1_wc_unmap(self.pci) };
+            }
+            crate::ga10x_gsp::free(pool.bitmap.cast());
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn legacy_uvm_pt_alloc(
+        &mut self,
+        bytes: u32,
+        option_sys: bool,
+    ) -> Option<(u64, u32, crate::ga10x_mem::PtWindow)> {
+        unsafe extern "C" {
+            fn nv_rs_pci_bar1_wc_zero64_batch(
+                pci: *mut core::ffi::c_void,
+                rel_off: u64,
+                count: u32,
+            ) -> i32;
+        }
+        if option_sys || bytes == 0 || (bytes & 0xfff) != 0 || self.pci.is_null() {
+            return None;
+        }
+        let pool = self.maxwell_uvm_pt_pool.as_mut()?;
+        if !pool.pt_wc || pool.bitmap.is_null() {
+            return None;
+        }
+        let total_pages = (pool.bytes / 4096) as usize;
+        let need = (bytes / 4096) as usize;
+        if need == 0 || need > total_pages {
+            return None;
+        }
+        let words = unsafe { core::slice::from_raw_parts_mut(pool.bitmap, 64) };
+        let mut run = 0usize;
+        let mut start = 0usize;
+        let mut found = None;
+        for pg in 0..total_pages {
+            let bit = (words[pg / 64] >> (pg % 64)) & 1;
+            if bit == 0 {
+                if run == 0 {
+                    start = pg;
+                }
+                run += 1;
+                if run == need {
+                    found = Some(start);
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        let start_pg = found?;
+        for pg in start_pg..(start_pg + need) {
+            words[pg / 64] |= 1u64 << (pg % 64);
+        }
+        let rel_off = (start_pg as u64) * 4096;
+        if unsafe { nv_rs_pci_bar1_wc_zero64_batch(self.pci, rel_off, bytes / 8) } != 0 {
+            for pg in start_pg..(start_pg + need) {
+                words[pg / 64] &= !(1u64 << (pg % 64));
+            }
+            return None;
+        }
+        pool.used_pages = pool.used_pages.saturating_add(need);
+        let pa = pool.base + rel_off;
+        Some((
+            pa,
+            pool.generation,
+            crate::ga10x_mem::PtWindow::new(self.pci, pool.base, pool.base + pool.bytes),
+        ))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn legacy_uvm_pt_generation(&self) -> Option<u32> {
+        self.maxwell_uvm_pt_pool
+            .as_ref()
+            .filter(|p| p.pt_wc)
+            .map(|p| p.generation)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn legacy_uvm_pt_free(&mut self, pa: u64, bytes: u32) {
+        if bytes == 0 || (bytes & 0xfff) != 0 {
+            return;
+        }
+        let Some(pool) = self.maxwell_uvm_pt_pool.as_mut() else {
+            return;
+        };
+        if pool.bitmap.is_null() || pa < pool.base {
+            return;
+        }
+        let rel = pa - pool.base;
+        if (rel & 0xfff) != 0
+            || rel
+                .checked_add(u64::from(bytes))
+                .is_none_or(|end| end > pool.bytes)
+        {
+            return;
+        }
+        let start_pg = (rel / 4096) as usize;
+        let count = (bytes / 4096) as usize;
+        let words = unsafe { core::slice::from_raw_parts_mut(pool.bitmap, 64) };
+        for pg in start_pg..(start_pg + count) {
+            words[pg / 64] &= !(1u64 << (pg % 64));
+        }
+        pool.used_pages = pool.used_pages.saturating_sub(count);
+    }
+
+    #[inline(never)]
     pub fn init_maxwell_userd_bar1(&mut self) -> Result<(), i32> {
         use nv_rs_core::fifo::load::BAR1_USERD_BASE;
 
@@ -12128,6 +12340,8 @@ impl LiveEngine {
             && self.uncertain_v1_detaches.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
         let pbdma_clean = self.clear_pfifo_pbdma_intrs_inner(false) == PfifoDrainResult::Clean;
+        #[cfg(not(nv_rs_edu_guest))]
+        self.fini_maxwell_uvm_pt_window();
         let bar1_clean = match self.restore_pascal_userd_bar1() {
             Ok(()) => true,
             Err(error) => {
@@ -12281,7 +12495,7 @@ impl LiveEngine {
     fn tlb_root(&self, pdb_phys: u64) -> UvmPageDirectoryRoot {
         let vidmem = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
             && pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+            && pdb_phys < self.vram_cursor_init;
         UvmPageDirectoryRoot { phys: pdb_phys, vidmem }
     }
 
@@ -12324,6 +12538,19 @@ impl LiveEngine {
         let pdb_is_sysmem = !pdb.vidmem;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.maxwell_uvm_pt_pool.as_ref().is_some_and(|p| p.pt_wc) {
+                    unsafe extern "C" {
+                        fn nv_rs_pci_bar1_wc_read64(
+                            pci: *mut core::ffi::c_void,
+                            rel_off: u64,
+                            value: *mut u64,
+                        ) -> i32;
+                    }
+                    let mut dummy = 0u64;
+                    let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.pci, 0, &mut dummy) };
+                    self.flush_bus_checked()?;
+                }
                 let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
                     pdb_phys,
                     pdb_is_sysmem,
@@ -30144,7 +30371,7 @@ mod tests {
         eng.vram_cursor = leg_cursor;
         eng.vram_cursor_init = leg_cursor;
         eng.vram_floor = leg_floor;
-        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
+        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 508 << 20);
         assert_eq!(eng.internal_window_used_bytes(), 0);
     }
 

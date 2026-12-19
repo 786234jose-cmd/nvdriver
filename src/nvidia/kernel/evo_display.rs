@@ -599,7 +599,7 @@ unsafe fn setup_maxwell_bar1(
 fn maxwell_userd_bar1_va(bar1_identity_bytes: u64, bytes: u64, pde_span: u64) -> Option<u64> {
     const WINDOW_ALIGN: u64 = 0x0100_0000; // 16 MiB
     if bytes == 0
-        || bytes > 0x0040_0000
+        || bytes > WINDOW_ALIGN
         || pde_span < WINDOW_ALIGN
         || bar1_identity_bytes < 2 * WINDOW_ALIGN
     {
@@ -616,21 +616,18 @@ fn maxwell_userd_bar1_va(bar1_identity_bytes: u64, bytes: u64, pde_span: u64) ->
     Some(va_base)
 }
 
-/// Remaps `[va_base .. va_base + bytes)` at the top 16 MiB slot of the active Maxwell BAR1
-/// identity page tables (`setup_maxwell_bar1`) to `userd_vram_phys`, verifies FB flush and
-/// BAR1 TLB invalidation complete, and shrinks `bar1_identity_bytes` to `va_base` so user
-/// VRAM allocations cannot alias the remapped USERD window.
-/// Returns `Ok(va_base)` on success, or `Err(Some(va_base))` if any BAR1 PTE may have been
-/// modified (otherwise `Err(None)`) so the caller only rewinds its VRAM reservation when no
-/// BAR1 PTE was modified.
+/// Remaps a contiguous `<= 16 MiB` slot at the top 16 MiB boundary of the active Maxwell BAR1
+/// identity page tables (`setup_maxwell_bar1`) to `vram_phys`, verifies FB flush and BAR1 TLB
+/// invalidation complete, and shrinks `bar1_identity_bytes` to `va_base` so user VRAM
+/// allocations cannot alias the remapped window.
 #[inline(never)]
-pub(crate) fn map_maxwell_bar1_userd(
+pub(crate) fn map_maxwell_bar1_slice(
     gpu_id: u32,
     pci: *mut c_void,
-    userd_vram_phys: u64,
+    vram_phys: u64,
     bytes: u64,
 ) -> Result<u64, Option<u64>> {
-    if pci.is_null() || bytes == 0 || bytes > 0x0040_0000 {
+    if pci.is_null() || bytes == 0 || bytes > 0x0100_0000 {
         return Err(None);
     }
     unsafe {
@@ -643,7 +640,7 @@ pub(crate) fn map_maxwell_bar1_userd(
         let pde_span: u64 = 1u64 << (big_page_shift + 10);
         let va_base =
             maxwell_userd_bar1_va(slot.bar1_identity_bytes, bytes, pde_span).ok_or(None)?;
-        if (userd_vram_phys & (page_bytes - 1)) != 0 || (bytes & (page_bytes - 1)) != 0 {
+        if (vram_phys & (page_bytes - 1)) != 0 || (bytes & (page_bytes - 1)) != 0 {
             return Err(None);
         }
         let pdb_phys = slot.rt.bar1_pdb_phys;
@@ -659,7 +656,7 @@ pub(crate) fn map_maxwell_bar1_userd(
         let mut write_ok = true;
         let mut i = 0u64;
         while i < count {
-            let pa = userd_vram_phys + i * page_bytes;
+            let pa = vram_phys + i * page_bytes;
             let pte = v1_pte_vidmem(pa, true);
             let addr = pt_phys + (first_entry + i) * 8;
             let win = (addr >> 16) as u32;
@@ -673,7 +670,7 @@ pub(crate) fn map_maxwell_bar1_userd(
                 cur_win = win;
             }
             if !wrote_any_pte {
-                // Shrink the static 1:1 BAR1 identity extent BEFORE mutating the first USERD PTE
+                // Shrink the static 1:1 BAR1 identity extent BEFORE mutating the first PTE
                 // so partial publication can never expose `[va_base..)` as user VRAM.
                 slot.bar1_identity_bytes = slot.bar1_identity_bytes.min(va_base);
                 publish_slot_bar1(slot);
@@ -729,6 +726,21 @@ pub(crate) fn map_maxwell_bar1_userd(
         }
         Ok(va_base)
     }
+}
+
+/// Remaps `[va_base .. va_base + bytes)` at the top 16 MiB slot of the active Maxwell BAR1
+/// identity page tables (`setup_maxwell_bar1`) to `userd_vram_phys`.
+#[inline(never)]
+pub(crate) fn map_maxwell_bar1_userd(
+    gpu_id: u32,
+    pci: *mut c_void,
+    userd_vram_phys: u64,
+    bytes: u64,
+) -> Result<u64, Option<u64>> {
+    if bytes > 0x0040_0000 {
+        return Err(None);
+    }
+    map_maxwell_bar1_slice(gpu_id, pci, userd_vram_phys, bytes)
 }
 
 /// Clears any pending EVO channel exception via `NV_PDISP_EXCEPT(chn)` (`0x6101f0 + chn*0xc`):

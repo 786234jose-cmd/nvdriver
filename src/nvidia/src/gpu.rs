@@ -32,8 +32,7 @@ pub mod clock_cache;
 pub mod clock_factory;
 pub mod clock_gating;
 pub mod clock_gating_feature_tables;
-#[cfg(test)]
-mod clock_gating_gm200_tables;
+pub mod clock_gating_gm200_tables;
 #[cfg(test)]
 mod clock_gating_gm200_tests;
 pub mod clock_gating_providers;
@@ -189,6 +188,7 @@ pub mod pmu_deferred;
 pub mod pmu_dmem;
 pub mod pmu_events;
 pub mod pmu_fbq;
+pub mod pmu_i2c;
 pub mod pmu_init;
 pub mod pmu_irq;
 pub mod pmu_irq_service;

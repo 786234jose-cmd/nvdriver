@@ -376,6 +376,24 @@ fn rejects_m40_preset_coeff_and_clamps_to_vbios_limits() {
     assert_eq!(top_plan.pl, 1);
     assert_eq!(top_plan.out_1x_khz, 1_088_437);
     assert!(top_plan.out_1x_khz <= 1_112_000);
+    // Opt-in VF max ceiling (1_114_000 kHz on M40) unlocks N=44 (1_113_750 kHz, 0x0001_2c08).
+    let mut vf_limits = limits;
+    vf_limits.vpstate_boost_khz = Some(1_114_000);
+    let vf_plan = plan_gpc_pll_coeff(405_000, 1_114_000, &vf_limits).expect("VF-max M40 plan");
+    assert_eq!(vf_plan.coeff, 0x0001_2c08);
+    assert_eq!(vf_plan.n, 44);
+    assert_eq!(vf_plan.out_1x_khz, 1_113_750);
+    assert_eq!(
+        validate_gpc_pll_coeff(405_000, 0x0001_2c08, &vf_limits),
+        Ok(1_113_750)
+    );
+    assert_eq!(
+        validate_gpc_pll_coeff(405_000, 0x0001_2d08, &vf_limits),
+        Err(GpcPlanError::ExceedsVbiosMax {
+            out_1x_khz: 1_139_062,
+            max_khz: 1_114_000,
+        })
+    );
 }
 
 #[test]

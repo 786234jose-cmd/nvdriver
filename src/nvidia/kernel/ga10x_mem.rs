@@ -51,6 +51,13 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
     fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
+    fn nv_rs_pci_bar1_wc_write64_batch(
+        pci: *mut c_void,
+        rel_off: u64,
+        values: *const u64,
+        count: u32,
+    ) -> i32;
+    fn nv_rs_pci_bar1_wc_zero64_batch(pci: *mut c_void, rel_off: u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write_words(
         pci: *mut c_void,
         rel_off: u64,
@@ -176,6 +183,11 @@ pub(crate) struct PtWindow {
 }
 
 impl PtWindow {
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) const fn new(pci: *mut c_void, floor: u64, top: u64) -> Self {
+        Self { pci, floor, top }
+    }
+
     /// One 8-byte entry at FB address `fb`; false: not written (`fb` unaligned or outside the area, or the write
     /// failed).
     pub fn wr64(&self, fb: u64, v: u64) -> bool {
@@ -183,6 +195,44 @@ impl PtWindow {
             && fb >= self.floor
             && fb.checked_add(8).is_some_and(|end| end <= self.top)
             && unsafe { nv_rs_pci_bar1_wc_write64(self.pci, fb - self.floor, v) } == 0
+    }
+
+    /// Streams `vals` through write-combining BAR1 with one trailing `sfence`.
+    pub fn wr64_batch(&self, fb: u64, vals: &[u64]) -> bool {
+        if vals.is_empty() {
+            return true;
+        }
+        let Some(bytes) = (vals.len() as u64).checked_mul(8) else {
+            return false;
+        };
+        let Ok(count) = u32::try_from(vals.len()) else {
+            return false;
+        };
+        (fb & 7) == 0
+            && fb >= self.floor
+            && fb.checked_add(bytes).is_some_and(|end| end <= self.top)
+            && unsafe {
+                nv_rs_pci_bar1_wc_write64_batch(
+                    self.pci,
+                    fb - self.floor,
+                    vals.as_ptr(),
+                    count,
+                )
+            } == 0
+    }
+
+    /// Zeroes `count` 8-byte entries through write-combining BAR1 with one trailing `sfence`.
+    pub fn zero64_batch(&self, fb: u64, count: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Some(bytes) = u64::from(count).checked_mul(8) else {
+            return false;
+        };
+        (fb & 7) == 0
+            && fb >= self.floor
+            && fb.checked_add(bytes).is_some_and(|end| end <= self.top)
+            && unsafe { nv_rs_pci_bar1_wc_zero64_batch(self.pci, fb - self.floor, count) } == 0
     }
 
     /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is

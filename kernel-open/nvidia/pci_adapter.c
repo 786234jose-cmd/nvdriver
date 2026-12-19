@@ -2073,6 +2073,38 @@ int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
     }
     return 0;
 }
+int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *p, u64 rel_off, const u64 *values, u32 count)
+{
+    u32 i;
+    if (!p || (count && !values) || (rel_off & 7)) return -EINVAL;
+    if (count == 0) return 0;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            nv_rs_pci_write_pte64(values[i], dst + (u64)i * 8);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *p, u64 rel_off, u32 count)
+{
+    u32 i;
+    if (!p || (rel_off & 7)) return -EINVAL;
+    if (count == 0) return 0;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            nv_rs_pci_write_pte64(0, dst + (u64)i * 8);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
 {
     u32 i;

@@ -861,6 +861,87 @@ pub fn read_prom_gpc_vf_min_volt_uv(
     }
 }
 
+/// Reads the maximum 1x frequency (kHz) from `GPC2CLK` VF v0x10 `entry[1]` (`last_sub`)
+/// via BAR0 PROM reads only. Returns `None` on absent/malformed tables or bus/PRI faults.
+#[inline(never)]
+pub fn read_prom_gpc_vf_max_khz(mut rd32: impl FnMut(u64) -> u32) -> Option<u32> {
+    const TOKEN_PERF: u8 = 0x50;
+    const VF_PTR_SLOT: u32 = 0x34;
+
+    let bus_fault = core::cell::Cell::new(false);
+    let mut checked_rd = |addr: u64| -> u32 {
+        let v = rd32(addr);
+        if is_bus_error(v) {
+            bus_fault.set(true);
+            0
+        } else {
+            v
+        }
+    };
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut checked_rd)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut checked_rd);
+    if bus_fault.get() {
+        return None;
+    }
+    let mut vf_raw = 0u32;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut checked_rd, p) != TOKEN_PERF || prom_u8(&mut checked_rd, p + 1) != 2 {
+            continue;
+        }
+        let size = u32::from(prom_u16(&mut checked_rd, p + 2));
+        let dptr = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut checked_rd, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        )?;
+        if size > PROM_BYTES - dptr || size < VF_PTR_SLOT + 4 {
+            return None;
+        }
+        vf_raw = prom_u32(&mut checked_rd, dptr + VF_PTR_SLOT);
+        break;
+    }
+    if bus_fault.get() || vf_raw == 0 {
+        return None;
+    }
+    let vf = adjust_prom_ptr(vf_raw, image0_end, expansion_delta)?;
+    if vf.checked_add(6).is_none_or(|e| e > PROM_BYTES) || prom_u8(&mut checked_rd, vf) != 0x10 {
+        return None;
+    }
+    let vf_hdr = u32::from(prom_u8(&mut checked_rd, vf + 1));
+    let vf_esz = u32::from(prom_u8(&mut checked_rd, vf + 2));
+    let vf_ecnt = u32::from(prom_u8(&mut checked_rd, vf + 3));
+    let vf_ssz = u32::from(prom_u8(&mut checked_rd, vf + 4));
+    let vf_scnt = u32::from(prom_u8(&mut checked_rd, vf + 5));
+    if vf_ecnt < 2 || vf_esz < 4 || vf_ssz < 5 || vf_scnt == 0 || bus_fault.get() {
+        return None;
+    }
+    let ent1 = vf.checked_add(vf_hdr)?.checked_add(vf_esz)?;
+    if ent1.checked_add(vf_esz).is_none_or(|e| e > PROM_BYTES) {
+        return None;
+    }
+    let first_sub = u32::from(prom_u8(&mut checked_rd, ent1 + 2));
+    let last_sub = u32::from(prom_u8(&mut checked_rd, ent1 + 3));
+    if first_sub > last_sub || last_sub >= vf_scnt {
+        return None;
+    }
+    let sub_base = vf
+        .checked_add(vf_hdr)?
+        .checked_add(vf_ecnt.checked_mul(vf_esz)?)?;
+    let off = sub_base.checked_add(last_sub.checked_mul(vf_ssz)?)?;
+    if off.checked_add(vf_ssz).is_none_or(|e| e > PROM_BYTES) {
+        return None;
+    }
+    let freq_1x_khz = u32::from(prom_u16(&mut checked_rd, off)).saturating_mul(500);
+    if bus_fault.get() || freq_1x_khz == 0 {
+        None
+    } else {
+        Some(freq_1x_khz)
+    }
+}
+
 pub const fn live_volt_meets_vf_min(live_uv: u32, vf_min_uv: u32) -> bool {
     live_uv >= vf_min_uv
 }

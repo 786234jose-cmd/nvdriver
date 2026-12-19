@@ -25,9 +25,10 @@ use nv_rs_core::gpu::{
     gm107_clock::live_mclk_khz,
     m40_memclk_script::MAX_WORDS,
     m40_memclk_up::{encode_down, encode_up, M40MemclkTarget},
+    pmu_i2c,
     pmu_init::{rebuild, Init, Layout, MAX_FRAME},
     pmu_queue::{Publisher, GM200_QUEUES},
-    pmu_reply::Receiver,
+    pmu_reply::{self, Receiver},
     pmu_script_run::{
         normalize_gm200_dmem_boundary, run_gate_smoke_route, run_noop_route,
         run_script_route_paced, Route, RouteMeta, SessionError, PMU_DMEM_BOUNDARY,
@@ -67,6 +68,11 @@ const GATE_POLL_ITERS: u32 = 400; // 400 * 500 us = 200 ms max after blind delay
 struct Store {
     valid: bool,
     running: bool,
+    pmu_surface: u64,
+    i2c_hw_flag: bool,
+    i2c_ids_ok: bool,
+    i2c_disabled: bool,
+    i2c_mask_once_done: bool,
     layout: Layout,
     dmem_bytes: u32,
     init: MaybeUninit<Init>,
@@ -92,6 +98,18 @@ impl StoreGuard {
     /// stack. Returns `-12` on allocation failure and `-5` if `pmu_init::rebuild` rejects it.
     #[inline(never)]
     pub(crate) fn save_layout(&mut self, layout: Layout, dmem_bytes: u32) -> Result<(), i32> {
+        self.save_layout_with_surface(layout, dmem_bytes, 0)
+    }
+
+    /// Same as [`Self::save_layout`], also storing the PMU LS super-surface VRAM address used
+    /// by `RM_PMU_UNIT_I2C` (`0x01`) copy-out (`+0x1b8f0`).
+    #[inline(never)]
+    pub(crate) fn save_layout_with_surface(
+        &mut self,
+        layout: Layout,
+        dmem_bytes: u32,
+        pmu_surface: u64,
+    ) -> Result<(), i32> {
         let init = rebuild(layout, dmem_bytes).map_err(|_| -5)?;
         if self.0.is_null() {
             let raw =
@@ -115,6 +133,11 @@ impl StoreGuard {
             store_ref.valid = false;
             store_ref.sequences.reset();
         }
+        store_ref.pmu_surface = pmu_surface;
+        store_ref.i2c_hw_flag = false;
+        store_ref.i2c_ids_ok = false;
+        store_ref.i2c_disabled = false;
+        store_ref.i2c_mask_once_done = false;
         store_ref.layout = layout;
         store_ref.dmem_bytes = dmem_bytes;
         store_ref.init.write(init);
@@ -502,6 +525,349 @@ pub(crate) fn run_memclk_down(
     run_encoded_script(guard, store, 405, false, M40MemclkTarget::Off)
 }
 
+#[inline(never)]
+fn unit_i2c_read_reg16(
+    guard: &mut LockedGpuRegisters,
+    store_ref: &mut Store,
+    port: u8,
+    addr_7bit: u8,
+    reg: u8,
+    hw_flag: bool,
+    read_surface_bytes: fn(&mut LockedGpuRegisters, u64, &mut [u8]) -> Result<(), i32>,
+) -> Result<u16, (u8, u8)> {
+    // Error tuple: (tag, flcn_status_or_detail).
+    // tag: 1=encode, 2=submit, 3=receive, 4=expired, 5=bad_reply, 6=flcn_status, 7=surface_read
+    use nv_rs_core::gpu::pmu_sequence::Request;
+    let payload = pmu_i2c::encode_read_reg16(port, addr_7bit, reg, hw_flag).map_err(|_| (1, 0))?;
+    let mut io = Gm200Io(guard);
+    let init = unsafe { store_ref.init.assume_init_mut() };
+    let publisher = unsafe { store_ref.publisher.assume_init_mut() };
+    let replies = unsafe { store_ref.replies.assume_init_mut() };
+    let sent = store_ref
+        .sequences
+        .submit(
+            init,
+            publisher,
+            &mut io,
+            Request {
+                queue: pmu_i2c::QUEUE_LPQ,
+                payload: &payload,
+                output_bytes: pmu_i2c::READ_OUTPUT_BYTES,
+            },
+        )
+        .map_err(|_| (2, 0))?;
+    let seq = sent.ticket.sequence;
+    let mut waited = 0u32;
+    let mut got_flags = None;
+    loop {
+        match replies.receive(&mut io, init.queues[2], &mut store_ref.frame) {
+            Ok(Some(msg)) => match pmu_i2c::is_i2c_reply(msg, seq) {
+                Some(true) => {
+                    let flags = pmu_reply::classify(msg)
+                        .ok()
+                        .and_then(|m| match m {
+                            pmu_reply::Message::Command { flags, .. } => Some(flags),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    got_flags = Some(flags);
+                    break;
+                }
+                Some(false) => {
+                    got_flags = Some(0);
+                    break;
+                }
+                None => {}
+            },
+            Ok(None) => {}
+            Err(_) => {
+                let _ = store_ref.sequences.cancel(sent.ticket);
+                return Err((3, 0));
+            }
+        }
+        waited = waited.saturating_add(1);
+        if waited >= REPLY_WAIT_ITERS {
+            let _ = store_ref.sequences.cancel(sent.ticket);
+            return Err((4, 0));
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    let flags = got_flags.ok_or((5, 0))?;
+    let flcn_status = {
+        let slice = store_ref
+            .sequences
+            .read_reply(
+                &mut io,
+                &init.command_memory,
+                seq,
+                flags,
+                &mut store_ref.command[..pmu_i2c::CMD_READ_LEN],
+            )
+            .map_err(|_| (5, 1))?;
+        slice[5]
+    };
+    store_ref
+        .sequences
+        .retire(&mut init.command_memory, seq, |_| Ok(()))
+        .map_err(|_| (5, 2))?;
+    if flcn_status != 0 {
+        return Err((6, flcn_status));
+    }
+    let mut buf2 = [0u8; 2];
+    read_surface_bytes(
+        io.0,
+        store_ref.pmu_surface + pmu_i2c::SURFACE_DATA_OFFSET,
+        &mut buf2,
+    )
+    .map_err(|_| (7, 0))?;
+    Ok(u16::from_be_bytes(buf2))
+}
+
+/// Polls Tesla M40 INA3221 strictly read-only via `RM_PMU_UNIT_I2C` (`0x01`, `LPQ`, super-surface
+/// `+0x1b8f0`) after ACR/PMU LS has locked CPU I2C2 writes. Zero writes to sensor config/limits.
+///
+/// Per TI's INA3221 datasheet, reading `MASK_ENABLE` (`0x0f`) clears alert flags and can release
+/// latched alerts; continuous polling passes `read_mask_enable = false`.
+#[inline(never)]
+pub(crate) fn poll_m40_ina3221_via_unit_i2c(
+    pci: *mut c_void,
+    guard: &mut LockedGpuRegisters,
+    store: &mut StoreGuard,
+    cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
+    read_mask_enable: bool,
+    read_surface_bytes: fn(&mut LockedGpuRegisters, u64, &mut [u8]) -> Result<(), i32>,
+) -> Option<nv_rs_core::gpu::pmgr_i2c::Ina3221Telemetry> {
+    use nv_rs_core::gpu::pmgr_i2c::{
+        decode_ina3221_telemetry, INA3221_DIE_ID_3221, INA3221_MFG_ID_TI, INA3221_REG_CH1_BUS,
+        INA3221_REG_CH1_SHUNT, INA3221_REG_CH2_BUS, INA3221_REG_CH2_SHUNT, INA3221_REG_CH3_BUS,
+        INA3221_REG_CH3_SHUNT, INA3221_REG_CRIT1, INA3221_REG_DIE_ID, INA3221_REG_MASK_ENABLE,
+        INA3221_REG_MFG_ID, INA3221_REG_SUM, INA3221_REG_SUMLIM,
+    };
+    if store.0.is_null() {
+        return None;
+    }
+    let store_ref = unsafe { &mut *store.0 };
+    if !store_ref.valid || !store_ref.running || store_ref.pmu_surface == 0 || store_ref.i2c_disabled
+    {
+        return None;
+    }
+    let publisher = unsafe { store_ref.publisher.assume_init_ref() };
+    let replies = unsafe { store_ref.replies.assume_init_ref() };
+    if store_ref.sequences.has_in_flight()
+        || publisher.uncertain_head().is_some()
+        || replies.uncertain_tail().is_some()
+    {
+        return None;
+    }
+    unsafe extern "C" {
+        fn nv_rs_bringup_note(pci: *mut c_void, reg: u32, val: u32);
+    }
+
+    let read_one = |guard: &mut LockedGpuRegisters,
+                    store_ref: &mut Store,
+                    reg: u8|
+     -> Result<u16, (u8, u8)> {
+        let hw = store_ref.i2c_hw_flag;
+        match unit_i2c_read_reg16(guard, store_ref, cfg.port, cfg.addr_7bit, reg, hw, read_surface_bytes) {
+            Ok(v) => Ok(v),
+            Err((tag, st)) if tag == 6 && !hw => {
+                // Retry once with OBJI2C+0x24d flag (0x272f) if PMU rejected 0x262f.
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        0x4c47_070e,
+                        (u32::from(reg) << 24) | (u32::from(tag) << 8) | u32::from(st),
+                    );
+                }
+                let res = unit_i2c_read_reg16(
+                    guard,
+                    store_ref,
+                    cfg.port,
+                    cfg.addr_7bit,
+                    reg,
+                    true,
+                    read_surface_bytes,
+                );
+                if res.is_ok() {
+                    store_ref.i2c_hw_flag = true;
+                }
+                res
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    let mut swapped = false;
+    if !store_ref.i2c_ids_ok {
+        let mfg = match read_one(guard, store_ref, INA3221_REG_MFG_ID) {
+            Ok(v) => v,
+            Err((tag, st)) => {
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        0x4c47_070f,
+                        (u32::from(INA3221_REG_MFG_ID) << 24)
+                            | (u32::from(store_ref.i2c_hw_flag) << 16)
+                            | (u32::from(tag) << 8)
+                            | u32::from(st),
+                    );
+                }
+                store_ref.i2c_disabled = true;
+                return None;
+            }
+        };
+        let die = match read_one(guard, store_ref, INA3221_REG_DIE_ID) {
+            Ok(v) => v,
+            Err((tag, st)) => {
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        0x4c47_070f,
+                        (u32::from(INA3221_REG_DIE_ID) << 24)
+                            | (u32::from(store_ref.i2c_hw_flag) << 16)
+                            | (u32::from(tag) << 8)
+                            | u32::from(st),
+                    );
+                }
+                store_ref.i2c_disabled = true;
+                return None;
+            }
+        };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0700, (u32::from(mfg) << 16) | u32::from(die)) };
+        if mfg == INA3221_MFG_ID_TI && die == INA3221_DIE_ID_3221 {
+            swapped = false;
+        } else if mfg == INA3221_MFG_ID_TI.swap_bytes() && die == INA3221_DIE_ID_3221.swap_bytes() {
+            swapped = true;
+        } else {
+            store_ref.i2c_disabled = true;
+            return None;
+        }
+        store_ref.i2c_ids_ok = true;
+    }
+
+    const REGS: [u8; 10] = [
+        INA3221_REG_CH1_SHUNT,
+        INA3221_REG_CH1_BUS,
+        INA3221_REG_CH2_SHUNT,
+        INA3221_REG_CH2_BUS,
+        INA3221_REG_CH3_SHUNT,
+        INA3221_REG_CH3_BUS,
+        INA3221_REG_CRIT1,
+        INA3221_REG_SUM,
+        INA3221_REG_SUMLIM,
+        INA3221_REG_MASK_ENABLE,
+    ];
+    let n_regs = if read_mask_enable { 10 } else { 9 };
+    let pre_d794 = guard.read(0x00_d794).unwrap_or(u32::MAX);
+    let pre_1e0 = guard.read(0x02_01e0).unwrap_or(u32::MAX);
+    // Diagnostic: read MASK_ENABLE (0x0f) at most ONCE per boot when GPIO 9 is observed low,
+    // recording GPIO 9 immediately before and after (avoids clearing flags during continuous polling).
+    let do_mask_once = !read_mask_enable
+        && !store_ref.i2c_mask_once_done
+        && pre_d794 != u32::MAX
+        && (pre_d794 & 0x200) == 0;
+    let do_mask = read_mask_enable || do_mask_once;
+    let n_regs = if do_mask { 10 } else { 9 };
+    let mut raw = [0u16; 10];
+    let mut mask_pre_d794 = 0u32;
+    let mut mask_post_d794 = 0u32;
+    for (i, &reg) in REGS[..n_regs].iter().enumerate() {
+        if i == 9 {
+            mask_pre_d794 = guard.read(0x00_d794).unwrap_or(u32::MAX);
+        }
+        match read_one(guard, store_ref, reg) {
+            Ok(v) => raw[i] = if swapped { v.swap_bytes() } else { v },
+            Err((tag, st)) => {
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        0x4c47_070f,
+                        (u32::from(reg) << 24)
+                            | (u32::from(store_ref.i2c_hw_flag) << 16)
+                            | (u32::from(tag) << 8)
+                            | u32::from(st),
+                    );
+                }
+                if tag == 3 || tag == 4 || tag == 5 {
+                    store_ref.i2c_disabled = true;
+                }
+                return None;
+            }
+        }
+        if i == 9 {
+            mask_post_d794 = guard.read(0x00_d794).unwrap_or(u32::MAX);
+            if do_mask_once {
+                store_ref.i2c_mask_once_done = true;
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        0x4c47_070a,
+                        ((mask_pre_d794 & 0xffff) << 16) | (mask_post_d794 & 0xffff),
+                    );
+                    nv_rs_bringup_note(
+                        pci,
+                        0x4c47_070b,
+                        (u32::from(raw[6]) << 16) | u32::from(raw[9]),
+                    );
+                }
+            }
+        }
+    }
+    let post_d794 = guard.read(0x00_d794).unwrap_or(u32::MAX);
+    let post_1e0 = guard.read(0x02_01e0).unwrap_or(u32::MAX);
+    let shunts = [
+        u32::from(cfg.shunts_fxp8_8[0]),
+        u32::from(cfg.shunts_fxp8_8[1]),
+        u32::from(cfg.shunts_fxp8_8[2]),
+    ];
+    let telem = decode_ina3221_telemetry(&raw, shunts);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0701, telem.total_mw);
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0702,
+            (u32::from(telem.bus_raw[0]) << 16) | u32::from(telem.shunt_raw[0]),
+        );
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0703,
+            (u32::from(telem.bus_raw[1]) << 16) | u32::from(telem.shunt_raw[1]),
+        );
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0704,
+            (u32::from(telem.bus_raw[2]) << 16) | u32::from(telem.shunt_raw[2]),
+        );
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0705,
+            (u32::from(telem.sum_raw) << 16) | u32::from(telem.sumlim_raw),
+        );
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0706,
+            (u32::from(telem.crit1_raw) << 16)
+                | if read_mask_enable {
+                    u32::from(telem.mask_enable)
+                } else {
+                    0xffff
+                },
+        );
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0708,
+            ((pre_d794 & 0xffff) << 16) | (post_d794 & 0xffff),
+        );
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0709,
+            ((pre_1e0 & 0xffff) << 16) | (post_1e0 & 0xffff),
+        );
+        nv_rs_bringup_note(pci, 0x4c47_0707, u32::from(store_ref.i2c_hw_flag) << 8);
+    }
+    Some(telem)
+}
+
 /// Opt-in Tesla M40 (`gm200_pmu_script_test=3`) PMU LS `UNIT_SEQ` probe for PRIV-protected
 /// `PMGR_I2C2` (`0x00d040..0x00d05c`, INA3221 at 7-bit addr `0x40`). Zero `GATE`, zero super-surface.
 #[inline(never)]
@@ -535,6 +901,7 @@ pub(crate) fn probe_m40_ina3221_via_pmu_seq(
         0x00_d028,    // I2C1 TIMING
         0x00_d034,    // I2C1 OVERRIDE
         0x00_d038,    // I2C1 HYB/MODE (+0x18)
+        0x00_d7a8,    // NV_PMGR_I2C_PRIV_LEVEL_MASK(2)
     ];
     let len_a = {
         let mut b = Builder::new(&mut store_ref.words, step_a_regs.len() as u32);
@@ -594,14 +961,26 @@ pub(crate) fn probe_m40_ina3221_via_pmu_seq(
     //   - `0x00d040` command requires bit 5 (`0x20`), so START|STOP|READ|GEN_RAB|bit5|(2<<6) = `0xb7`
     //   - `0x00d040` busy is bit 31 (`0x8000_0000`), status is bits `[30:29]` (0=OK, 1=NO_ACK, 2=TO, 3=BUSY)
     let ina_regs: [u8; 8] = [0xfe, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+    let extra_vars = 3u32; // [16]=0x00d044 rb, [17]=0x00d7a8 rb, [18]=0x00d054 rb
+    let total_vars = (ina_regs.len() * 2) as u32 + extra_vars;
     let len_b = {
-        let mut b = Builder::new(&mut store_ref.words, (ina_regs.len() * 2) as u32);
+        let mut b = Builder::new(&mut store_ref.words, total_vars);
         // Ensure override bit 2 is cleared so HW FSM drives the pads (GM200 LS I2C helper writes 0x03).
         b.write(0x00_d054, 0x0000_0003).map_err(|_| -22)?;
-        b.write(0x00_d048, 0x0168_0050).map_err(|_| -22)?;
         b.write(0x00_d040, 0x0000_000c).map_err(|_| -22)?;
         b.poll(0x00_d040, 0x8000_0000, 0x0000_0000, 50_000)
             .map_err(|_| -22)?;
+        // Program TIMING after CMD_RESET so reset cannot clobber it.
+        b.write(0x00_d048, 0x0168_0050).map_err(|_| -22)?;
+        // 1-shot PLM probe: harmless ADDR write-then-readback + I2C2 PLM/OVERRIDE readback.
+        b.write(0x00_d044, 0x0000_0040 | (0xfeu32 << 11))
+            .map_err(|_| -22)?;
+        b.read(0x00_d044).map_err(|_| -22)?;
+        b.store_a(16, false).map_err(|_| -22)?;
+        b.read(0x00_d7a8).map_err(|_| -22)?;
+        b.store_a(17, false).map_err(|_| -22)?;
+        b.read(0x00_d054).map_err(|_| -22)?;
+        b.store_a(18, false).map_err(|_| -22)?;
         for (i, &reg) in ina_regs.iter().enumerate() {
             let addr = 0x0040u32 | (u32::from(reg) << 11);
             b.write(0x00_d044, addr).map_err(|_| -22)?;
@@ -634,7 +1013,7 @@ pub(crate) fn probe_m40_ina3221_via_pmu_seq(
         &mut route,
         &mut io,
         &store_ref.words[..len_b],
-        (ina_regs.len() * 2) as u32,
+        total_vars,
         &mut || {},
         &mut || {
             waited = waited.saturating_add(1);
@@ -652,6 +1031,10 @@ pub(crate) fn probe_m40_ina3221_via_pmu_seq(
         e.errno()
     })?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_032e, reply.status) };
+    for i in 0..extra_vars {
+        let v = rpc::variable(&store_ref.command, 16 + i).unwrap_or(u32::MAX);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0340 + i, v) };
+    }
     let mut raw_data = [0u16; 8];
     for i in 0..8usize {
         let cntl = rpc::variable(&store_ref.command, (i * 2) as u32).unwrap_or(u32::MAX);

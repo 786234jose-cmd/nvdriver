@@ -24,7 +24,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -377,12 +376,19 @@ static bool allocate_chunks(const Options &opts, std::vector<Chunk> *chunks,
         return false;
     }
 
-    uint64_t try_size = std::min(static_cast<uint64_t>(free_b) - reserve_bytes,
-                                 opts.single_alloc
-                                     ? (static_cast<uint64_t>(free_b) - reserve_bytes)
-                                     : max_chunk_bytes);
+    const uint64_t avail_bytes = static_cast<uint64_t>(free_b) - reserve_bytes;
+    uint64_t try_size = std::min(avail_bytes,
+                                 opts.single_alloc ? avail_bytes : max_chunk_bytes);
     // Align down to 1 MiB.
     try_size = (try_size / kMiB) * kMiB;
+    if (try_size < min_chunk_bytes) {
+        fprintf(stderr,
+                "Usable free VRAM after reserve (%.2f MiB) < --min-chunk-mib (%.2f MiB)\n",
+                static_cast<double>(avail_bytes) / static_cast<double>(kMiB),
+                static_cast<double>(min_chunk_bytes) / static_cast<double>(kMiB));
+        return false;
+    }
+    const uint64_t initial_try_size = try_size;
 
     while (try_size >= min_chunk_bytes) {
         err = cudaMemGetInfo(&free_b, &total_b);
@@ -405,12 +411,24 @@ static bool allocate_chunks(const Options &opts, std::vector<Chunk> *chunks,
         void *p = nullptr;
         err = cudaMalloc(&p, static_cast<size_t>(try_size));
         if (err == cudaSuccess) {
+            if (opts.single_alloc && try_size < initial_try_size) {
+                fprintf(stderr,
+                        "WARNING: --single-alloc shrank from %.2f MiB to %.2f MiB\n",
+                        static_cast<double>(initial_try_size) / static_cast<double>(kMiB),
+                        static_cast<double>(try_size) / static_cast<double>(kMiB));
+            }
             chunks->push_back({static_cast<uint8_t *>(p), static_cast<size_t>(try_size)});
             *total_allocated += try_size;
             if (opts.single_alloc) {
                 break;
             }
             continue;
+        }
+        if (err != cudaErrorMemoryAllocation) {
+            fprintf(stderr, "cudaMalloc(%.2f MiB) failed: %s (%d)\n",
+                    static_cast<double>(try_size) / static_cast<double>(kMiB),
+                    cudaGetErrorString(err), static_cast<int>(err));
+            return false;
         }
         (void)cudaGetLastError();
         if (try_size == min_chunk_bytes) {
@@ -419,6 +437,12 @@ static bool allocate_chunks(const Options &opts, std::vector<Chunk> *chunks,
         uint64_t next_size = ((try_size / 2) / kMiB) * kMiB;
         if (next_size < min_chunk_bytes) {
             next_size = min_chunk_bytes;
+        }
+        if (opts.single_alloc) {
+            fprintf(stderr,
+                    "WARNING: --single-alloc failed at %.2f MiB (OOM), retrying %.2f MiB\n",
+                    static_cast<double>(try_size) / static_cast<double>(kMiB),
+                    static_cast<double>(next_size) / static_cast<double>(kMiB));
         }
         try_size = next_size;
     }
@@ -554,7 +578,7 @@ int main(int argc, char **argv) {
                                   static_cast<size_t>(copy_count) * sizeof(ErrorRecord),
                                   cudaMemcpyDeviceToHost));
             std::sort(h_errors.begin(),
-                      h_errors.begin() + static_cast<ptrdiff_t>(copy_count),
+                      h_errors.begin() + static_cast<std::ptrdiff_t>(copy_count),
                       [](const ErrorRecord &a, const ErrorRecord &b) {
                           if (a.chunk_idx != b.chunk_idx) return a.chunk_idx < b.chunk_idx;
                           return a.offset < b.offset;

@@ -32,7 +32,9 @@ WAIT_DEV_S=10
 CHECK_TIMEOUT=120
 MOD_PARAMS="runtime_engines=1 maxwell_devinit=2 live_pci_irq=0"
 CHECK_CMD=""
-DMESG_FAIL_REGEX='(BUG:|Oops:|Call Trace:|kernel panic|general protection fault|Xid |PRI fault|MAXWELL-STAGE 0x6f|nvidia_rs.*(fail|error|timeout|hang|stuck|panic|abort))'
+# kernel-open/nvidia/gpu_owner.c:1965 emits decimal %u ("MAXWELL-STAGE %u detail=%08x"),
+# so stage 0x6f prints as "MAXWELL-STAGE 111". (maxwell_devinit.rs:14 comment is stale.)
+DMESG_FAIL_REGEX='(BUG:|Oops:|Call Trace:|kernel panic|general protection fault|Xid |PRI fault|MAXWELL-STAGE (111|0x6f)([^0-9a-fA-F]|$)|nvidia_rs.*(fail|error|timeout|hang|stuck|panic|abort))'
 
 DMESG_PID=""
 DMESG_LOG=""
@@ -221,6 +223,7 @@ stop_dmesg() {
 
 cleanup() {
     local rc=$?
+    trap '' INT TERM HUP
     stop_dmesg
     if (( CYCLE_STARTED )) && [[ -d /sys/module/nvidia_rs ]]; then
         say "NOTE: nvidia_rs is still loaded at exit (rc=$rc). Not auto-unloading after anomaly/signal; inspect logs before unloading or rebooting VM."
@@ -289,7 +292,7 @@ dmesg_line_count() {
 }
 
 open_close_devnode() {
-    timeout --kill-after=10 60 python3 -I - "$DEVNODE" >&8 2>&8 <<'PY'
+    timeout --kill-after=10 60 python3 -I - "$DEVNODE" >&8 2>&8 9>&- <<'PY'
 import os, sys
 path = sys.argv[1]
 fd = os.open(path, os.O_RDWR)
@@ -321,8 +324,12 @@ if pgrep -f 'qwen_swap\.py' >/dev/null 2>&1; then
     say "STOP: qwen_swap.py is running; refusing to run repeat test"
     exit 2
 fi
-if fuser /dev/nvidia* /dev/nvidia-rs* >/dev/null 2>&1; then
-    say "STOP: a process is holding /dev/nvidia* or /dev/nvidia-rs*"
+busy_nodes=()
+for p in /dev/nvidia* /dev/nvidia-rs* /dev/nvidia-caps/* /dev/dri/*; do
+    [[ -e "$p" ]] && busy_nodes+=("$p")
+done
+if (( ${#busy_nodes[@]} > 0 )) && fuser "${busy_nodes[@]}" >/dev/null 2>&1; then
+    say "STOP: a process is holding a GPU device node (/dev/nvidia*, /dev/nvidia-rs*, /dev/nvidia-caps/*, or /dev/dri/*)"
     exit 2
 fi
 check_pci_present "preflight" || exit 2
@@ -406,7 +413,7 @@ for (( i = 1; i <= CYCLES; i++ )); do
     if [[ -n "$CHECK_CMD" ]]; then
         say "cycle $i/$CYCLES: check_cmd ($CHECK_CMD)"
         M40_BDF="$BDF" M40_DEVNODE="$DEVNODE" \
-            timeout --kill-after=10 "$CHECK_TIMEOUT" bash -c "$CHECK_CMD" >&8 2>&8
+            timeout --kill-after=10 "$CHECK_TIMEOUT" bash -c "$CHECK_CMD" >&8 2>&8 8>&- 9>&-
         rc=$?
         if (( rc != 0 )); then
             say "FAIL cycle=$i phase=check_cmd rc=$rc"

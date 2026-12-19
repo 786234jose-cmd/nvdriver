@@ -2316,6 +2316,7 @@ struct nv_rs_kms_device {
     u64 detach_clear_gen;
     u64 bar1_revoke_epoch;
     bool evo_needs_rebuild;
+    bool evo_suspended;
     u64 evo_rebind_gen;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
@@ -2324,6 +2325,7 @@ struct nv_rs_kms_device {
 #define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
 static inline int kms_evo_rebind_entry_locked(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem_entry *e) { (void)dev; (void)e; return 0; }
+static inline int kms_evo_rebuild_device(struct nv_rs_kms_device *dev) { (void)dev; return -5; }
 static inline bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
 static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev);
 static u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,

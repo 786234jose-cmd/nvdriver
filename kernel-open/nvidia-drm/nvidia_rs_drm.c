@@ -5683,16 +5683,28 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 
 				mutex_lock(&nv_dev->suspend_lock);
 				if (!READ_ONCE(nv_dev->removing) &&
-				    !READ_ONCE(nv_dev->suspended) &&
-				    nv_dev->evo_rebuild_retries < 5U) {
-					nv_dev->evo_rebuild_retries++;
-					pr_warn("nvidia_rs_drm: EVO KMS channel rebuild failed for gpu_id=0x%x (ret=%d, attempt=%u/5); retrying\n",
-						nv_dev->gpu_id, ret, nv_dev->evo_rebuild_retries);
-					schedule_delayed_work(&nv_dev->evo_resume_work,
-							      msecs_to_jiffies(200));
+				    !READ_ONCE(nv_dev->suspended)) {
+					if (nv_dev->evo_rebuild_retries < 5U) {
+						nv_dev->evo_rebuild_retries++;
+						pr_warn("nvidia_rs_drm: EVO KMS channel rebuild failed for gpu_id=0x%x (ret=%d, attempt=%u/5); retrying\n",
+							nv_dev->gpu_id, ret, nv_dev->evo_rebuild_retries);
+						schedule_delayed_work(&nv_dev->evo_resume_work,
+								      msecs_to_jiffies(200));
+					} else {
+						/* Drop any stale pre-suspend snapshot once the fast
+						 * retry window expires, but keep evo_rebuild_pending
+						 * set and retry slowly so Core recovers once RM is ready. */
+						drop_st = nv_dev->suspend_state;
+						nv_dev->suspend_state = NULL;
+						nv_dev->evo_resume_retries = 0;
+						schedule_delayed_work(&nv_dev->evo_resume_work,
+								      msecs_to_jiffies(2000));
+					}
 				} else {
-					nv_dev->evo_rebuild_pending = false;
-					nv_dev->evo_rebuild_retries = 0;
+					if (READ_ONCE(nv_dev->removing)) {
+						nv_dev->evo_rebuild_pending = false;
+						nv_dev->evo_rebuild_retries = 0;
+					}
 					drop_st = nv_dev->suspend_state;
 					nv_dev->suspend_state = NULL;
 					nv_dev->evo_resume_retries = 0;

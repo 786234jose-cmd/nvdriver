@@ -30,8 +30,8 @@ static ktime_t now_us, step_us = 700000;
 static ktime_t ktime_get(void) { return now_us += step_us; } /* each poll "takes" 0.7 s */
 #define ktime_add_us(t, us) ((t) + (us))
 #define ktime_after(a, b) ((a) > (b))
-struct nv_rs_kms_head_state { bool active, hw_active; };
-struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
+struct nv_rs_kms_head_state { bool active, hw_active, hw_detach_pending; };
+struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; bool has_physical_connectors; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
 struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;

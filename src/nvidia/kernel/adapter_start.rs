@@ -3295,6 +3295,10 @@ fn gm200_boot_acr_and_fecs(
     {
         return Err(-22);
     }
+    // Region 6 (`sw_nonctx`) is in the 580 GM200 netlist; without it GR would start unprepared.
+    if netlist.get(6).is_none() {
+        return Err(-5);
+    }
     if let Some(nonctx) = netlist.get(6) {
         if (nonctx.bytes.len() & 7) != 0 {
             return Err(-22);

@@ -3378,44 +3378,9 @@ fn gm200_validate_pmu_loader_ranges(
     Ok(())
 }
 
-/// Composes GM200 WPR1 (`PMU` + `FECS` + `GPCCS` LS images), writes it to VRAM via PRAMIN,
-/// replays `sw_nonctx`, runs PMU ACR HS to lock WPR1 and bootstrap PMU LS, starts PMU LS and
-/// issues `UNIT_ACR` region + FECS/GPCCS bootstrap commands, starts FECS & GPCCS in LS mode,
-/// queries `FECS_METHOD_DISCOVER_IMAGE_SIZE`, and populates `scratch` for golden init.
-/// Sets `*wpr1_locked = true` as soon as ACR HS locks WPR1 so callers always unlock WPR1 on error.
 #[inline(never)]
-fn gm200_boot_acr_and_fecs(
-    pci: *mut core::ffi::c_void,
-    guard: &mut LockedGpuRegisters,
-    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
-    phys_vram_bytes: u64,
-    scratch: &mut Gm200GrScratch,
-    acr_scratch: &mut LegacyAcrScratch,
-    wpr1_locked: &mut bool,
-    acr_falcon_halted: &mut bool,
-    pmu_layout_out: &mut Option<(nv_rs_core::gpu::pmu_init::Layout, u32)>,
-) -> Result<u64, i32> {
-    use nv_rs_core::gpu::{
-        gr_images::{Architecture, Images},
-        gr_netlist::{Limits as NetLimits, Netlist},
-        legacy_hal::{chip::ChipId, pre_gsp_boot},
-        lsf_entry::{self, BootstrapOwner, Entry, Loader, Policy},
-        lsf_image::{Assets, Kind, Plan, Signature},
-        pmu_ls_start,
-    };
-
-    // 1. Unpack GM200 netlist + PMU/FECS/GPCCS bootloaders & LSF signatures from gm20x.fw.
-    gm200_unpack_wpr_inputs(pack, scratch)?;
-    let pmu_img_rec = pack.tagged(GM200_PMU_LS_BUNDLE, 0x23).ok_or(-2)?;
-    let pmu_img_bytes = pmu_img_rec.header.decoded_size;
-    let pmu_loader =
-        Loader::parse(&scratch.pmu_loader[..scratch.pmu_loader_len]).map_err(|_| -22)?;
-    let pmu_sig = Signature::parse(&scratch.pmu_sig[..scratch.pmu_sig_len]).map_err(|_| -22)?;
-    if pmu_sig.falcon_id() != 0 {
-        return Err(-22);
-    }
-    let pmu_bl_imem_off = pmu_loader.bootloader_imem_offset;
-
+fn gm200_validate_netlist_regions(scratch: &Gm200GrScratch) -> Result<(), i32> {
+    use nv_rs_core::gpu::gr_netlist::{Limits as NetLimits, Netlist};
     let netlist = Netlist::parse(
         &scratch.netlist[..scratch.netlist_len],
         NetLimits {
@@ -3424,8 +3389,6 @@ fn gm200_boot_acr_and_fecs(
         },
     )
     .map_err(|_| -22)?;
-    // Validate required golden-context replay regions (4: 8B sw_bundle_init, 5: 12B sw_ctx_load,
-    // 7: 8B sw_method_init) and optional region 6 (8B sw_nonctx) BEFORE any MMU/PMC write or WPR1 lock.
     let r4 = netlist.get(4).ok_or(-22)?;
     let r5 = netlist.get(5).ok_or(-22)?;
     let r7 = netlist.get(7).ok_or(-22)?;
@@ -3439,96 +3402,55 @@ fn gm200_boot_acr_and_fecs(
         return Err(-22);
     }
     // Region 6 (`sw_nonctx`) is in the 580 GM200 netlist; without it GR would start unprepared.
-    if netlist.get(6).is_none() {
-        return Err(-5);
+    let nonctx = netlist.get(6).ok_or(-5)?;
+    if (nonctx.bytes.len() & 7) != 0 {
+        return Err(-22);
     }
-    if let Some(nonctx) = netlist.get(6) {
-        if (nonctx.bytes.len() & 7) != 0 {
-            return Err(-22);
-        }
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_write_pmu_wpr_slot(
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    wpr_start: u64,
+    pmu_args_off: u32,
+    cursor: u32,
+    scratch: &mut Gm200GrScratch,
+) -> Result<(u32, u32), i32> {
+    use nv_rs_core::gpu::{
+        lsf_entry::{BootstrapOwner, Entry, Loader, Policy},
+        lsf_image::Signature,
+    };
+    let pmu_img_rec = pack.tagged(GM200_PMU_LS_BUNDLE, 0x23).ok_or(-2)?;
+    let pmu_img_bytes = pmu_img_rec.header.decoded_size;
+    let pmu_loader =
+        Loader::parse(&scratch.pmu_loader[..scratch.pmu_loader_len]).map_err(|_| -22)?;
+    let pmu_sig = Signature::parse(&scratch.pmu_sig[..scratch.pmu_sig_len]).map_err(|_| -22)?;
+    if pmu_sig.falcon_id() != 0 {
+        return Err(-22);
     }
-    let images = Images::from_selected(&netlist, 3, Architecture::Falcon).map_err(|_| -22)?;
-
-    let fecs_plan = Plan::selected_gv100(
-        &images,
-        Kind::Fecs,
-        Assets {
-            bootloader: &scratch.fecs_bl[..scratch.fecs_bl_len],
-            metadata: &scratch.fecs_meta[..scratch.fecs_meta_len],
-            signature: &scratch.fecs_sig[..scratch.fecs_sig_len],
-        },
-        1,
-        false,
-    )
-    .map_err(|_| -22)?;
-    let gpccs_plan = Plan::selected_gv100(
-        &images,
-        Kind::Gpccs,
-        Assets {
-            bootloader: &scratch.gpccs_bl[..scratch.gpccs_bl_len],
-            metadata: &scratch.gpccs_meta[..scratch.gpccs_meta_len],
-            signature: &scratch.gpccs_sig[..scratch.gpccs_sig_len],
-        },
-        1,
-        false,
-    )
-    .map_err(|_| -22)?;
-
+    let pmu_bl_imem_off = pmu_loader.bootloader_imem_offset;
+    gm200_validate_pmu_loader_ranges(&pmu_loader, pmu_img_bytes)?;
     let policy = Policy {
         bootstrap_owner: BootstrapOwner::None, // 0 = PMU
         falcon_3a2: false,
         owner_513: false,
     };
-    // Validate PMU LS Loader ranges stay within both `app_size` and the decoded PMU image,
-    // and ensure derived LSB header sizes (`Entry::write_headers`) cannot overflow or underflow.
-    gm200_validate_pmu_loader_ranges(&pmu_loader, pmu_img_bytes)?;
     let mut pmu_entry = Entry::from_loader(pmu_sig, pmu_loader, pmu_img_bytes, policy);
-    let mut fecs_entry = Entry::from_plan(&fecs_plan, policy);
-    let mut gpccs_entry = Entry::from_plan(&gpccs_plan, policy);
-    let cursor = lsf_entry::initial_cursor(3, 0).map_err(|_| -22)?;
     let pmu_pl = pmu_entry.place(cursor).map_err(|_| -22)?;
-    let fecs_pl = fecs_entry.place(pmu_pl.next_offset).map_err(|_| -22)?;
-    let gpccs_pl = gpccs_entry.place(fecs_pl.next_offset).map_err(|_| -22)?;
-    let total_blob = (gpccs_pl.next_offset.checked_add(0xfff).ok_or(-22)? & !0xfff) as usize;
-    if total_blob > scratch.wpr_blob.len() || total_blob > GM200_WPR1_BYTES as usize {
+    let end = pmu_pl.next_offset as usize;
+    if end > scratch.wpr_blob.len() || end > GM200_WPR1_BYTES as usize {
         return Err(-12);
     }
-
-    for b in scratch.wpr_blob[..total_blob].iter_mut() {
+    for b in scratch.wpr_blob[cursor as usize..end].iter_mut() {
         *b = core::hint::black_box(0);
     }
-
-    let phys_top = phys_vram_bytes & !0x000f_ffff;
-    if phys_top < 0x0400_0000 {
-        return Err(-12);
-    }
-    let wpr_start = phys_top - 0x0040_0000;
-    let pmu_hwcfg = guard.read(pmu_ls_start::HWCFG)?;
-    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pmu_hwcfg) {
-        return Err(-5);
-    }
-    let pmu_args_off = gm200_pmu_args_offset(pmu_ls_start::dmem_bytes(pmu_hwcfg))?;
-    // Write WPR headers (PMU slot 0, FECS slot 1, GPCCS slot 2, terminator slot 3) and LSB headers
-    // directly in `scratch.wpr_blob` (avoiding stack zero-init `memset`).
     {
         let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pmu_pl.lsb_offset as usize);
         pmu_entry
             .write_headers(&mut hdr_area[0..24], &mut rest[0..240], true)
             .map_err(|_| -22)?;
-        let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(fecs_pl.lsb_offset as usize);
-        fecs_entry
-            .write_headers(&mut hdr_area[24..48], &mut rest[0..240], true)
-            .map_err(|_| -22)?;
-        let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(gpccs_pl.lsb_offset as usize);
-        gpccs_entry
-            .write_headers(&mut hdr_area[48..72], &mut rest[0..240], true)
-            .map_err(|_| -22)?;
-        // Terminator at slot 3 (+72): falcon_id = 0xffff_ffff.
-        for i in 0..4 {
-            scratch.wpr_blob[72 + i] = core::hint::black_box(0xff);
-        }
     }
-    // Unpack PMU LS image directly into WPR blob and write its 84-byte boot descriptor.
     let pmu_decoded = gm200_unpack_tagged(
         pack,
         GM200_PMU_LS_BUNDLE,
@@ -3549,37 +3471,192 @@ fn gm200_boot_acr_and_fecs(
                 ..pmu_pl.bootloader_data_offset as usize + 84],
         )
         .map_err(|_| -22)?;
-    // Assemble FECS & GPCCS images and write 84-byte boot descriptors.
-    fecs_plan
-        .assemble(
-            &mut scratch.wpr_blob[fecs_pl.image_offset as usize
-                ..fecs_pl.image_offset as usize + fecs_entry.image_bytes() as usize],
-        )
-        .map_err(|_| -22)?;
-    fecs_entry
+    Ok((pmu_pl.next_offset, pmu_bl_imem_off))
+}
+
+#[inline(never)]
+fn gm200_write_gr_wpr_slot(
+    kind: nv_rs_core::gpu::lsf_image::Kind,
+    slot: usize,
+    start_offset: u32,
+    wpr_start: u64,
+    scratch: &mut Gm200GrScratch,
+) -> Result<u32, i32> {
+    use nv_rs_core::gpu::{
+        gr_images::{Architecture, Images},
+        gr_netlist::{Limits as NetLimits, Netlist},
+        lsf_entry::{BootstrapOwner, Entry, Policy},
+        lsf_image::{Assets, Kind, Plan},
+    };
+    let netlist = Netlist::parse(
+        &scratch.netlist[..scratch.netlist_len],
+        NetLimits {
+            max_bytes: scratch.netlist_len,
+            max_regions: 64,
+        },
+    )
+    .map_err(|_| -22)?;
+    let images = Images::from_selected(&netlist, 3, Architecture::Falcon).map_err(|_| -22)?;
+    let assets = match kind {
+        Kind::Fecs => Assets {
+            bootloader: &scratch.fecs_bl[..scratch.fecs_bl_len],
+            metadata: &scratch.fecs_meta[..scratch.fecs_meta_len],
+            signature: &scratch.fecs_sig[..scratch.fecs_sig_len],
+        },
+        Kind::Gpccs => Assets {
+            bootloader: &scratch.gpccs_bl[..scratch.gpccs_bl_len],
+            metadata: &scratch.gpccs_meta[..scratch.gpccs_meta_len],
+            signature: &scratch.gpccs_sig[..scratch.gpccs_sig_len],
+        },
+        _ => return Err(-22),
+    };
+    let plan = Plan::selected_gv100(&images, kind, assets, 1, false).map_err(|_| -22)?;
+    let policy = Policy {
+        bootstrap_owner: BootstrapOwner::None, // 0 = PMU
+        falcon_3a2: false,
+        owner_513: false,
+    };
+    let mut entry = Entry::from_plan(&plan, policy);
+    let pl = entry.place(start_offset).map_err(|_| -22)?;
+    let end = pl.next_offset as usize;
+    if end > scratch.wpr_blob.len() || end > GM200_WPR1_BYTES as usize {
+        return Err(-12);
+    }
+    for b in scratch.wpr_blob[start_offset as usize..end].iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+    {
+        let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pl.lsb_offset as usize);
+        let h = slot * 24;
+        entry
+            .write_headers(&mut hdr_area[h..h + 24], &mut rest[0..240], true)
+            .map_err(|_| -22)?;
+    }
+    plan.assemble(
+        &mut scratch.wpr_blob
+            [pl.image_offset as usize..pl.image_offset as usize + entry.image_bytes() as usize],
+    )
+    .map_err(|_| -22)?;
+    entry
         .write_boot_descriptor(
             wpr_start,
             0,
             None,
-            &mut scratch.wpr_blob[fecs_pl.bootloader_data_offset as usize
-                ..fecs_pl.bootloader_data_offset as usize + 84],
+            &mut scratch.wpr_blob
+                [pl.bootloader_data_offset as usize..pl.bootloader_data_offset as usize + 84],
         )
         .map_err(|_| -22)?;
-    gpccs_plan
-        .assemble(
-            &mut scratch.wpr_blob[gpccs_pl.image_offset as usize
-                ..gpccs_pl.image_offset as usize + gpccs_entry.image_bytes() as usize],
-        )
-        .map_err(|_| -22)?;
-    gpccs_entry
-        .write_boot_descriptor(
-            wpr_start,
-            0,
-            None,
-            &mut scratch.wpr_blob[gpccs_pl.bootloader_data_offset as usize
-                ..gpccs_pl.bootloader_data_offset as usize + 84],
-        )
-        .map_err(|_| -22)?;
+    Ok(pl.next_offset)
+}
+
+#[inline(never)]
+fn gm200_compose_wpr1_blob(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    phys_vram_bytes: u64,
+    scratch: &mut Gm200GrScratch,
+) -> Result<(usize, u64, u32, u32), i32> {
+    use nv_rs_core::gpu::{lsf_entry, lsf_image::Kind, pmu_ls_start};
+
+    // 1. Unpack GM200 netlist + PMU/FECS/GPCCS bootloaders & LSF signatures from gm20x.fw.
+    gm200_unpack_wpr_inputs(pack, scratch)?;
+    // Validate required golden-context replay regions (4, 5, 6, 7) BEFORE any MMU/PMC write or WPR1 lock.
+    gm200_validate_netlist_regions(scratch)?;
+
+    let phys_top = phys_vram_bytes & !0x000f_ffff;
+    if phys_top < 0x0400_0000 {
+        return Err(-12);
+    }
+    let wpr_start = phys_top - 0x0040_0000;
+    let pmu_hwcfg = guard.read(pmu_ls_start::HWCFG)?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pmu_hwcfg) {
+        return Err(-5);
+    }
+    let pmu_args_off = gm200_pmu_args_offset(pmu_ls_start::dmem_bytes(pmu_hwcfg))?;
+
+    let cursor = lsf_entry::initial_cursor(3, 0).map_err(|_| -22)?;
+    if (cursor as usize) > scratch.wpr_blob.len() || (cursor as usize) > GM200_WPR1_BYTES as usize {
+        return Err(-12);
+    }
+    for b in scratch.wpr_blob[..cursor as usize].iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+    // Write PMU (slot 0), FECS (slot 1), GPCCS (slot 2), and terminator (slot 3).
+    let (after_pmu, pmu_bl_imem_off) =
+        gm200_write_pmu_wpr_slot(pack, wpr_start, pmu_args_off, cursor, scratch)?;
+    let after_fecs = gm200_write_gr_wpr_slot(Kind::Fecs, 1, after_pmu, wpr_start, scratch)?;
+    let after_gpccs = gm200_write_gr_wpr_slot(Kind::Gpccs, 2, after_fecs, wpr_start, scratch)?;
+    // Terminator at slot 3 (+72): falcon_id = 0xffff_ffff.
+    for i in 0..4 {
+        scratch.wpr_blob[72 + i] = core::hint::black_box(0xff);
+    }
+    let total_blob = (after_gpccs.checked_add(0xfff).ok_or(-22)? & !0xfff) as usize;
+    if total_blob > scratch.wpr_blob.len() || total_blob > GM200_WPR1_BYTES as usize {
+        return Err(-12);
+    }
+    for b in scratch.wpr_blob[after_gpccs as usize..total_blob].iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+    Ok((total_blob, wpr_start, pmu_bl_imem_off, pmu_args_off))
+}
+
+#[inline(never)]
+fn gm200_replay_sw_nonctx(
+    guard: &mut LockedGpuRegisters,
+    scratch: &Gm200GrScratch,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gr_netlist::{Limits as NetLimits, Netlist};
+    let netlist = Netlist::parse(
+        &scratch.netlist[..scratch.netlist_len],
+        NetLimits {
+            max_bytes: scratch.netlist_len,
+            max_regions: 64,
+        },
+    )
+    .map_err(|_| -22)?;
+    if let Some(nonctx) = netlist.get(6) {
+        let mut off = 0usize;
+        while off + 8 <= nonctx.bytes.len() {
+            let reg = u32::from_le_bytes([
+                nonctx.bytes[off],
+                nonctx.bytes[off + 1],
+                nonctx.bytes[off + 2],
+                nonctx.bytes[off + 3],
+            ]);
+            let val = u32::from_le_bytes([
+                nonctx.bytes[off + 4],
+                nonctx.bytes[off + 5],
+                nonctx.bytes[off + 6],
+                nonctx.bytes[off + 7],
+            ]);
+            guard.write(reg, val)?;
+            off += 8;
+        }
+    }
+    Ok(())
+}
+
+/// Composes GM200 WPR1 (`PMU` + `FECS` + `GPCCS` LS images), writes it to VRAM via PRAMIN,
+/// replays `sw_nonctx`, runs PMU ACR HS to lock WPR1 and bootstrap PMU LS, starts PMU LS and
+/// issues `UNIT_ACR` region + FECS/GPCCS bootstrap commands, starts FECS & GPCCS in LS mode,
+/// queries `FECS_METHOD_DISCOVER_IMAGE_SIZE`, and populates `scratch` for golden init.
+/// Sets `*wpr1_locked = true` as soon as ACR HS locks WPR1 so callers always unlock WPR1 on error.
+#[inline(never)]
+fn gm200_boot_acr_and_fecs(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    phys_vram_bytes: u64,
+    scratch: &mut Gm200GrScratch,
+    acr_scratch: &mut LegacyAcrScratch,
+    wpr1_locked: &mut bool,
+    acr_falcon_halted: &mut bool,
+    pmu_layout_out: &mut Option<(nv_rs_core::gpu::pmu_init::Layout, u32)>,
+) -> Result<u64, i32> {
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, pre_gsp_boot};
+
+    let (total_blob, wpr_start, pmu_bl_imem_off, pmu_args_off) =
+        gm200_compose_wpr1_blob(guard, pack, phys_vram_bytes, scratch)?;
 
     // Establish before any MMU/PMC write, engine reset, or WPR1 shadow upload that the loaded
     // pack carries valid, unpackable GM200 ACR unload and load images (including the load
@@ -3684,25 +3761,7 @@ fn gm200_boot_acr_and_fecs(
     guard.write(0x41_8880, 0xf300_187f & mmu_now)?;
     guard.write(0x41_8890, 0)?;
     guard.write(0x41_8894, 0)?;
-    if let Some(nonctx) = netlist.get(6) {
-        let mut off = 0usize;
-        while off + 8 <= nonctx.bytes.len() {
-            let reg = u32::from_le_bytes([
-                nonctx.bytes[off],
-                nonctx.bytes[off + 1],
-                nonctx.bytes[off + 2],
-                nonctx.bytes[off + 3],
-            ]);
-            let val = u32::from_le_bytes([
-                nonctx.bytes[off + 4],
-                nonctx.bytes[off + 5],
-                nonctx.bytes[off + 6],
-                nonctx.bytes[off + 7],
-            ]);
-            guard.write(reg, val)?;
-            off += 8;
-        }
-    }
+    gm200_replay_sw_nonctx(guard, scratch)?;
     let fb_cfg0 = read_checked(guard, 0x10_0800)?;
     guard.write(0x41_88ac, fb_cfg0)?;
     // `_nv033559rm` (`OBJGR+0xe88` in `grStateLoad`): program 64 KiB big-page size (`bits 18:17 = 1`)

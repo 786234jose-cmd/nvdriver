@@ -8779,6 +8779,7 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 #define KMS_SEMSURF_STRIDE            32ULL
 #define KMS_SEMSURF_MAX_SUBMITTED_OFF 0x18ULL
 #define KMS_SEMSURF_MAX_WAITERS       256U
+#define KMS_SEMSURF_MAX_SW_ADVANCES   32768U
 #define KMS_SEMSURF_FIRE_PASS_BUDGET  16U
 
 /* Shared RM+KMS leaf spinlock (`nv_rs_modeset_semsurf_io_{lock,unlock}` in nvidia_rs.ko)
@@ -10450,9 +10451,17 @@ static void kms_semsurf_cancel_auto_updates(struct nv_rs_kms_semsurf *ss,
 
 		if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
 			u64 params[3] = { w_index, w_wait_value, w_notify_handle };
-			u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-						NV_SEMSURF_CMD_UNREGISTER_WAITER,
-						params, sizeof(params));
+			u32 st = 0U;
+			int retry;
+
+			for (retry = 0; retry < 200; retry++) {
+				st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+						    NV_SEMSURF_CMD_UNREGISTER_WAITER,
+						    params, sizeof(params));
+				if (st != NV_ERR_BUSY_RETRY)
+					break;
+				usleep_range(50, 100);
+			}
 			if (st == 0U) {
 				bool drop_rm_ref = false;
 
@@ -10470,6 +10479,12 @@ static void kms_semsurf_cancel_auto_updates(struct nv_rs_kms_semsurf *ss,
 				spin_unlock_irqrestore(&ss->lock, flags);
 				if (drop_rm_ref)
 					kms_semsurf_waiter_put(matched);
+			} else if (st != NV_ERR_OBJECT_NOT_FOUND) {
+				spin_lock_irqsave(&ss->lock, flags);
+				matched->canceling = false;
+				spin_unlock_irqrestore(&ss->lock, flags);
+				kms_semsurf_waiter_put(matched);
+				break;
 			}
 		}
 		kms_semsurf_waiter_put(matched); /* Drop temporary cancel ref. */
@@ -10651,7 +10666,8 @@ static int kms_semsurf_arm(struct nv_rs_kms_semsurf *ss,
 		return 1; /* Already signaled. */
 	}
 arm_local_waiter:
-	if ((ss->sem_va || post == 0) && ss->waiter_count >= KMS_SEMSURF_MAX_WAITERS) {
+	if (ss->waiter_count >=
+	    ((ss->sem_va || post == 0) ? KMS_SEMSURF_MAX_WAITERS : KMS_SEMSURF_MAX_SW_ADVANCES)) {
 		spin_unlock_irqrestore(&ss->lock, flags);
 		kfree(w);
 		return -ENOSPC;

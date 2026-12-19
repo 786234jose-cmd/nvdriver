@@ -691,14 +691,30 @@ pub(crate) fn bar1_identity_bytes_checked(gpu_id: u32) -> Result<u64, NvStatus> 
     if bar1_identity_unmapped(gpu_id) {
         return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
     }
-    let bytes = bar1_identity_bytes(gpu_id);
-    if bytes != 0 {
-        return Ok(bytes);
+    if let Some(e) = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) } {
+        let live = if e.bar1_identity_base == 0 {
+            0
+        } else if e.bar1_ext_bytes != 0 {
+            e.bar1_ext_bytes
+        } else {
+            e.bar1_identity_bytes
+        };
+        if live != 0 {
+            return Ok(live);
+        }
     }
+    // Single snapshot of EVO BAR1 state so concurrent teardown cannot slip
+    // between two separate queries.
     match unsafe { crate::evo_display::bar1_identity_window(gpu_id) } {
-        Some(0) => Err(nv_rs_core::rmapi::status::NOT_SUPPORTED),
-        Some(evo_bytes) => Ok(evo_bytes),
-        None => Ok(0),
+        Some(0) => return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED),
+        Some(evo_bytes) => return Ok(evo_bytes),
+        None => {}
+    }
+    let gsp_bytes = crate::gsp_bringup::bar1_identity_window_locked(gpu_id).1;
+    if gsp_bytes != 0 {
+        Ok(gsp_bytes)
+    } else {
+        Ok(crate::ga10x::bar1_mapped_end(gpu_id))
     }
 }
 

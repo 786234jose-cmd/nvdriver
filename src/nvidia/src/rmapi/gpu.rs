@@ -9858,7 +9858,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         self.drain_deferred_pdbs();
         let directory = match space {
             Constructed::New(va) if !va.externally_owned => {
-                if !self.classes.reserve_deferred_pdb_capacity() {
+                if self.engine.uses_mmu_v1(device.gpu_id)
+                    && !self.classes.reserve_deferred_pdb_capacity()
+                {
                     return status::NO_MEMORY;
                 }
                 match self.engine.alloc_vaspace_page_dir(device.gpu_id) {

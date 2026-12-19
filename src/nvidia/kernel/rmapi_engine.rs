@@ -2126,6 +2126,10 @@ pub struct LiveEngine {
     /// Bounded deferred-poll retry budget for `live_pci_irq=0` (per-GPU, reset on every
     /// runtime activation, deactivation, and clean poll).
     non_irq_retry_budget: u8,
+    /// True when GM200 golden-context creation failed to confirm `GR_CUR_CTX` bit 31
+    /// retirement for the scratch context; retained into rollback/deactivation until
+    /// quiesced GR teardown confirms retirement.
+    golden_scratch_unretired: bool,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
     /// deferred RC recovery work from a prior runtime activation never targets a recycled
     /// instance-block address in a successor activation.
@@ -2434,6 +2438,7 @@ impl LiveEngine {
             bound_irq_gen: 0,
             irq_ctx_slot: u8::MAX,
             non_irq_retry_budget: 4,
+            golden_scratch_unretired: false,
             runtime_gen: 0,
             scrub_ce: ScrubCeState::empty(),
             ce_pce2lce_key: u64::MAX,
@@ -6659,6 +6664,15 @@ impl LiveEngine {
             if (va_base & 0xfff) != 0 {
                 return status::INVALID_ARGUMENT;
             }
+            let Some(va_span) = page_count.checked_mul(0x1000) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let Some(va_end) = va_base.checked_add(va_span) else {
+                return status::INVALID_ARGUMENT;
+            };
+            if va_end > (1u64 << 40) {
+                return status::INVALID_ARGUMENT;
+            }
             if start_page.checked_add(page_count).is_none() {
                 return status::INVALID_ARGUMENT;
             }
@@ -9854,6 +9868,9 @@ impl LiveEngine {
         );
         let first_err = checked_io.first_err;
         let first_err_offset = checked_io.first_err_offset;
+        if out.unload_failed {
+            self.golden_scratch_unretired = true;
+        }
         let io_ok = first_err.is_none();
         let flush_res = if io_ok && out.status == NvStatus::OK {
             self.flush_l2_and_bus_checked()
@@ -11527,9 +11544,48 @@ impl LiveEngine {
             self.drain_abandoned_v1_map_links();
             self.reconcile_pending_v1_pt_publishes(None);
             self.reconcile_uncertain_v1_detaches();
+            // If final reconciliation uncovered new Maxwell v1 detach invalidation debt,
+            // run one bounded checked root-invalidation pass before retrying reclaims.
+            if self.arch_mode.is_maxwell() {
+                for _ in 0..64 {
+                    let next_pdb = self
+                        .pending_v1_reclaim_128k
+                        .as_slice()
+                        .iter()
+                        .find_map(|&(rec_pdb, _)| (rec_pdb != 0).then_some(rec_pdb))
+                        .or_else(|| {
+                            self.pending_v1_reclaim_8k
+                                .as_slice()
+                                .iter()
+                                .find_map(|&(rec_pdb, _)| (rec_pdb != 0).then_some(rec_pdb))
+                        })
+                        .or_else(|| {
+                            (self.pending_unmap_invalidation
+                                && self.pending_unmap_invalidation_pdb != 0)
+                                .then_some(self.pending_unmap_invalidation_pdb)
+                        });
+                    let Some(pdb) = next_pdb else {
+                        break;
+                    };
+                    if self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok() {
+                        let _ = self.on_root_invalidation_confirmed(&[pdb], retirement);
+                    } else {
+                        break;
+                    }
+                }
+            }
             self.retry_confirmed_v1_reclaims();
             self.drain_pending_promote_rollbacks();
             let _ = self.resolve_pending_gr0_sched_restore();
+            if self.golden_scratch_unretired && quiesced {
+                use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+                if self
+                    .pci_read32_checked(u64::from(nv_rs_core::gpu::gr_golden::GR_CUR_CTX))
+                    .is_ok_and(|cur| !is_pri_fault_word(cur) && (cur & 0x8000_0000) == 0)
+                {
+                    self.golden_scratch_unretired = false;
+                }
+            }
         }
         let pt_clean = self.unresolved_pt_detaches.is_empty()
             && self.prepared_map_links.is_empty()
@@ -11581,6 +11637,7 @@ impl LiveEngine {
             && irq_clean
             && pbdma_clean
             && sysmem_flush_clean
+            && !self.golden_scratch_unretired
             && self.pending_promote_rollbacks.is_empty()
             && self.pending_gr0_sched_restore.is_none()
             && self.pending_zcull_rollback.is_none();
@@ -13805,11 +13862,11 @@ impl Engine for LiveEngine {
     }
 
     fn free_vaspace_page_dir(&mut self, _gpu: u32, pdb: u64) -> bool {
-        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() || pdb == 0 {
+        if !self.arch_mode.is_maxwell() || pdb == 0 || pdb == self.rm_default_pdb {
             return true;
         }
-        if pdb == self.rm_default_pdb {
-            return true;
+        if !self.active || self.pci.is_null() {
+            return false;
         }
         self.reconcile_pending_v1_pt_publishes(Some(pdb));
         self.drain_abandoned_v1_map_links();
@@ -15269,6 +15326,13 @@ impl Engine for LiveEngine {
             {
                 let _ = self.restore_gr0_sched(was_disabled);
             }
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0
+                && (!self.pending_promote_rollbacks.is_empty()
+                    || self.pending_gr0_sched_restore.is_some())
+            {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+            }
             return st;
         }
         let flush_st = self.flush_bus_checked();
@@ -15282,10 +15346,21 @@ impl Engine for LiveEngine {
             {
                 let _ = self.restore_gr0_sched(was_disabled);
             }
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0
+                && (!self.pending_promote_rollbacks.is_empty()
+                    || self.pending_gr0_sched_restore.is_some())
+            {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+            }
             return flush_st.and(tlb_st).err().unwrap_or(status::INVALID_STATE);
         }
         let restore_st = self.restore_gr0_sched(was_disabled);
         if let Err(st) = restore_st {
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+            }
             return st;
         }
         status::OK
@@ -15522,6 +15597,13 @@ impl Engine for LiveEngine {
                     } else {
                         self.pending_zcull_rollback = Some((ctx_vram, old_mode, old_va));
                     }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0
+                        && (self.pending_zcull_rollback.is_some()
+                            || self.pending_gr0_sched_restore.is_some())
+                    {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
                     st
                 }
             },
@@ -15532,9 +15614,17 @@ impl Engine for LiveEngine {
                     .is_err()
                 {
                     self.pending_zcull_rollback = Some((ctx_vram, old_mode, old_va));
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
                     return st;
                 }
                 let _ = self.restore_gr0_sched(was_disabled);
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                }
                 st
             }
         }
@@ -17253,13 +17343,16 @@ impl LiveEnginePool {
         irq_quiesced: bool,
     ) -> (bool, bool) {
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
+            let mut sched_restore_ok = true;
             if eng.active
                 && !eng.pci.is_null()
                 && (!eng.pending_promote_rollbacks.is_empty()
                     || eng.pending_zcull_rollback.is_some()
                     || eng.pending_gr0_sched_restore.is_some())
+                && eng.resolve_pending_gr0_sched_restore().is_err()
+                && (eng.hbm_sched_held() & 1) == 0
             {
-                let _ = eng.resolve_pending_gr0_sched_restore();
+                sched_restore_ok = false;
             }
             let mut ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
             eng.service_interrupts();
@@ -17269,7 +17362,11 @@ impl LiveEnginePool {
                 // ctxsw_ok = false so the bounded non-IRQ retry schedules another poll.
                 ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
             }
-            let non_irq_poll_allowed = if ctxsw_ok {
+            let pgraph_fifo_pending = eng
+                .live_irq_ctx()
+                .is_some_and(|irq| irq.pgraph_fifo_enable_pending.load(Ordering::Acquire));
+            let poll_clean = ctxsw_ok && sched_restore_ok && !pgraph_fifo_pending;
+            let non_irq_poll_allowed = if poll_clean {
                 eng.non_irq_retry_budget = 4;
                 false
             } else if !irq_quiesced && eng.non_irq_retry_budget > 0 {
@@ -17278,7 +17375,7 @@ impl LiveEnginePool {
             } else {
                 false
             };
-            (ctxsw_ok, non_irq_poll_allowed)
+            (poll_clean, non_irq_poll_allowed)
         } else {
             (true, false)
         }

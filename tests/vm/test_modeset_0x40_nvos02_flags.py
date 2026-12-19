@@ -83,7 +83,6 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_retry_pending_free_mem_budget("),
                 extract_function(source, "static void kms_retry_pending_free_mem("),
-                extract_function(source, "static void kms_retry_pending_free_mem_budget("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static void kms_evo_reconcile_suspended_entry_locked("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),

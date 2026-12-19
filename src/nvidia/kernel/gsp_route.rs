@@ -9591,7 +9591,7 @@ trait FastSemSurfMem {
             }
             let cur = (max_sub & 0xffff_ffff_0000_0000) | sem32;
             if cur >= target {
-                return Ok(false);
+                return Ok(max_bumped);
             }
             match self.cmpxchg_u32(gpu, sem_pages, sem_off, sem32 as u32, target as u32) {
                 Ok(prev) if prev == sem32 as u32 => return Ok(true),
@@ -10621,20 +10621,40 @@ fn pre_semsurf_unregister_with(
             wait_val,
             notify_handle,
         );
-        if let Some((fast_ord, idx)) = first {
-            if rm_ord.is_none_or(|ro| fast_ord < ro) {
-                retire_fast_semsurf_waiter(&mut waiters[idx]);
+        // Select the oldest matching waiter across removable fast waiters,
+        // firing/partial-raise fast waiters, and RM waiters BEFORE applying the
+        // removal/defer/cancel rule so an older firing or partial-raise waiter is
+        // never skipped in favor of a newer waiter with the same key.
+        let mut best_ord = u64::MAX;
+        let mut best_kind = 3u8;
+        let mut best_idx = 0usize;
+        if let Some((ord, idx)) = first {
+            best_ord = ord;
+            best_kind = 0;
+            best_idx = idx;
+        }
+        if let Some((ord, idx)) = first_firing {
+            if best_kind == 3 || ord < best_ord {
+                best_ord = ord;
+                best_kind = 1;
+                best_idx = idx;
+            }
+        }
+        if let Some(ord) = rm_ord {
+            if best_kind == 3 || ord < best_ord {
+                best_kind = 2;
+            }
+        }
+        match best_kind {
+            0 => {
+                retire_fast_semsurf_waiter(&mut waiters[best_idx]);
                 UnregAction::RemovedFast
-            } else {
-                UnregAction::DeferToRm
             }
-        } else if rm_ord.is_some() {
-            UnregAction::DeferToRm
-        } else {
-            if let Some((_, idx)) = first_firing {
-                return Some(cancel_firing_waiter(&mut waiters[idx]));
+            1 => {
+                return Some(cancel_firing_waiter(&mut waiters[best_idx]));
             }
-            UnregAction::NotFound
+            2 => UnregAction::DeferToRm,
+            _ => UnregAction::NotFound,
         }
     };
     match action {
@@ -11141,6 +11161,7 @@ fn fast_semsurf_control_with(
                 Ok(v) => v,
                 Err(st) => return Some(st),
             };
+            let mut initial_partial_32bit_raise = false;
             if cur >= wait_val {
                 let sid = pin.rec.semsurf_id;
                 let mut wrote = false;
@@ -11148,21 +11169,46 @@ fn fast_semsurf_control_with(
                     match raise_fast_semsurf_value(&pin.rec, index, new_val, os) {
                         Ok(raised) => wrote = raised,
                         Err(err) if err.status == ST_NOT_SUPPORTED => return None,
+                        Err(err) if err.partial_32bit_raise => {
+                            let mut settled = false;
+                            for _ in 0..8 {
+                                match raise_fast_semsurf_value(&pin.rec, index, new_val, os) {
+                                    Ok(raised) => {
+                                        wrote = raised || true;
+                                        settled = true;
+                                        break;
+                                    }
+                                    Err(e2) if e2.status == ST_NOT_SUPPORTED => return None,
+                                    Err(_) => {}
+                                }
+                            }
+                            if !settled {
+                                if try_raise_only {
+                                    // Preserve try-only no-waiter contract while letting RM
+                                    // reconcile the bumped maxSubmitted value.
+                                    return None;
+                                }
+                                // Fall through to register a waiter owning the partial 32-bit raise.
+                                initial_partial_32bit_raise = true;
+                            }
+                        }
                         Err(err) => return Some(err.status),
                     }
                 }
-                drop(pin);
-                if wrote {
-                    if HAS_RM_SEMSURF_OR_MM_WAITERS.load(core::sync::atomic::Ordering::Acquire) {
-                        schedule_engine_events_now();
+                if !initial_partial_32bit_raise {
+                    drop(pin);
+                    if wrote {
+                        if HAS_RM_SEMSURF_OR_MM_WAITERS.load(core::sync::atomic::Ordering::Acquire) {
+                            schedule_engine_events_now();
+                        }
+                        let _ = pump_fast_semsurf_waiters_inner(None, Some(sid), direct_cb, true, os);
                     }
-                    let _ = pump_fast_semsurf_waiters_inner(None, Some(sid), direct_cb, true, os);
+                    return Some(if notify_handle == 0 || try_raise_only {
+                        0
+                    } else {
+                        ST_ALREADY_SIGNALLED
+                    });
                 }
-                return Some(if notify_handle == 0 || try_raise_only {
-                    0
-                } else {
-                    ST_ALREADY_SIGNALLED
-                });
             }
             if try_raise_only {
                 return Some(ST_INSUFFICIENT_RESOURCES);
@@ -11189,7 +11235,7 @@ fn fast_semsurf_control_with(
                         }
                         i += 1;
                     }
-                    if let Some(s) = slot {
+                    if slot.is_some() {
                         let kcb_reserved = if callback_fn != 0 {
                             if !crate::ga10x_events::SEMSURF_KCB
                                 .try_reserve(RM_DEFERRED_KCB_RESERVE)
@@ -11210,7 +11256,7 @@ fn fast_semsurf_control_with(
                             w.firing = false;
                             w.satisfied = false;
                             w.cancel_requested = false;
-                            w.partial_32bit_raise = false;
+                            w.partial_32bit_raise = initial_partial_32bit_raise;
                             w.direct_cb = direct_cb;
                             w.threshold_pending = false;
                             w.kcb_reserved = kcb_reserved;

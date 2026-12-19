@@ -8176,7 +8176,7 @@ u32 nv_rs_rmapi_os_semsurf_raise_32(u32 sem_gpu, u64 sem_token, u64 sem_off,
                             eff_max -= 0x100000000ULL;
                         cur = (eff_max & 0xffffffff00000000ULL) | sem32;
                         if (cur >= target) {
-                            *out_raised = false;
+                            *out_raised = max_bumped;
                             done = true;
                             break;
                         }

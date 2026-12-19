@@ -820,11 +820,12 @@ pub fn program_global_ctx_buffers_gm200<I: Io>(
 /// `GPCS_PPCS_WWDX_MAP_TABLE_*` (`0x41bfd0`, `0x41bfe4`, `0x41bf00..0x41bf14`),
 /// `RSTR2D_MAP_TABLE_*` (`0x4078bc`, `0x40780c..0x407820`), and
 /// `PD_DIST_SKIP_TABLE(0..7)` (`0x4064d0..0x4064ec`).
-pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
+#[must_use]
+pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) -> NvStatus {
     let gpc_count = usize::from(regions.gpc_count).min(6);
     let total_tpcs = usize::from(regions.tpc_count).min(32);
     if gpc_count == 0 || total_tpcs == 0 {
-        return;
+        return NvStatus::OK;
     }
     // `_nv033211rm`: distribute `total_tpcs` tiles evenly across active GPCs proportional to
     // each GPC's active TPC count, and pick the first odd prime not dividing `total_tpcs`.
@@ -846,7 +847,7 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
     }
     let n = idx as u32;
     if n == 0 {
-        return;
+        return NvStatus::OK;
     }
     let mut row_offset = 1u32;
     for p in [3u32, 5, 7, 11, 13] {
@@ -930,12 +931,17 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
         io.write32(gpc_base + 0x910, (n & 0x1ff) | ((cnt & 0xf) << 16));
         io.write32(gpc_base + 0x918, share);
         let c50 = io.read32(gpc_base + 0xc50);
-        if !is_pri_error(c50) {
+        if is_pri_error(c50) {
+            if cnt > 0 {
+                return TIMEOUT;
+            }
+        } else {
             fs_1d0 |= (c50 & 0xf) << ((4 * gpc) & 31);
         }
     }
     io.write32(0x41_bfd4, share);
     io.write32(0x41_81d0, fs_1d0);
+    NvStatus::OK
 }
 
 /// `_nv033196rm` (`_nv033195rm` + `_nv033400rm`/`_nv033409rm` + `_nv033310rm`):
@@ -1408,7 +1414,11 @@ fn replay_init_lists_impl<I: Io>(
     // Slot +0xa48 (_nv033196rm -> _nv033195rm): CWD/PD floorsweep + SM ID tables.
     program_cwd_floorsweep_for(io, regions, is_gm200);
     if is_gm200 {
-        program_tile_map_gm200(io, regions);
+        let st = program_tile_map_gm200(io, regions);
+        if st != NvStatus::OK {
+            io.write32(FE_CTXSW_HALT_REG, saved_404154);
+            return (st, 43);
+        }
     }
 
     let st = wait_gr_idle_for(io, is_gm200);

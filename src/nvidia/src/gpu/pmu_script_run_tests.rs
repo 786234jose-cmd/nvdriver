@@ -303,10 +303,18 @@ fn unsafe_or_malformed_scripts_are_refused_before_submit() {
             pmu_seq_script::header(op::END, 2),
             0,
         ],
-        // Leaves memory traffic gated (unbalanced GATE).
+        // Leaves memory traffic gated (firmware polarity: imm0 & 0xff != 0 holds).
         &[
             pmu_seq_script::header(op::GATE, 3),
+            1,
             0,
+            pmu_seq_script::header(op::END, 2),
+            0,
+        ],
+        // Low byte 0x00 is release even when upper bits are set (ld.b in 0x0fdb4).
+        &[
+            pmu_seq_script::header(op::GATE, 3),
+            0x100,
             0,
             pmu_seq_script::header(op::END, 2),
             0,
@@ -321,6 +329,170 @@ fn unsafe_or_malformed_scripts_are_refused_before_submit() {
         );
         assert_eq!(pmu.head, COMMANDS, "script {script:#x?} was published");
         assert_eq!(boot.free(), 0x800);
+    }
+}
+
+/// Simulated GM200 host view with `PMC_ENABLE`, `CPUCTL`, HPQ/LPQ/MSGQ registers, and optional
+/// GM200 `DMEM_BOUNDARY` normalization (checking bit 28 `PROTECTED` is never set on `0x10a1c0`).
+struct HostPmu {
+    inner: Pmu,
+    pmc_enable: u32,
+    cpuctl: u32,
+    q0_head: u32,
+    q0_tail: u32,
+    boundary: u32,
+    saw_protected_port: bool,
+    last_script: Vec<u32>,
+}
+
+impl HostPmu {
+    fn new(answer: Answer) -> Self {
+        Self {
+            inner: Pmu::new(answer),
+            pmc_enable: PMC_ENABLE_PMU,
+            cpuctl: 0,
+            q0_head: 0x9600,
+            q0_tail: 0x9600,
+            boundary: 0,
+            saw_protected_port: false,
+            last_script: Vec::new(),
+        }
+    }
+}
+
+impl RegisterIo for HostPmu {
+    fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
+        Ok(match register {
+            PMC_ENABLE => self.pmc_enable,
+            PMU_CPUCTL => self.cpuctl,
+            PMU_DMEM_BOUNDARY => normalize_gm200_dmem_boundary(self.boundary)?,
+            0x10a4a0 => self.q0_head,
+            0x10a4b0 => self.q0_tail,
+            _ => return self.inner.read32(register),
+        })
+    }
+
+    fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
+        if register == 0x10a1c0 && value & (1 << 28) != 0 {
+            self.saw_protected_port = true;
+        }
+        if register == 0x10a4a4 {
+            // Capture the exact script words written into the staged inline command before running.
+            let frame = self.inner.head as usize;
+            let frame = if self.inner.dmem[frame..frame + 4] == [0, 4, 0, 0] {
+                COMMANDS as usize
+            } else {
+                frame
+            };
+            let at = self.inner.word(frame + 8) as usize;
+            let bytes = self.inner.word(at + rpc::SCRIPT_BYTES) as usize;
+            self.last_script = (0..bytes / 4)
+                .map(|i| self.inner.word(at + rpc::SCRIPT + 4 * i))
+                .collect();
+        }
+        self.inner.write32(register, value)
+    }
+}
+
+fn run_noop_on(session: &mut Session, pmu: &mut HostPmu) -> Result<rpc::Reply, SessionError> {
+    let mut looks = 0;
+    session.run_noop_script(
+        pmu,
+        &mut || {
+            looks += 1;
+            looks == 50
+        },
+        &mut [0; rpc::SIZE],
+        &mut [0; MAX_FRAME],
+    )
+}
+
+#[test]
+fn noop_script_contains_only_delay_and_end_without_writes() {
+    let mut words = [0u32; NOOP_SCRIPT_WORDS];
+    let script = build_noop_script(&mut words).unwrap();
+    assert_eq!(
+        script,
+        &[
+            pmu_seq_script::header(op::DELAY, 2),
+            NOOP_DELAY_US * 1000,
+            pmu_seq_script::header(op::END, 2),
+            0,
+        ]
+    );
+    let parsed: Vec<_> = commands(script).map(Result::unwrap).collect();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].opcode, op::DELAY);
+    assert_eq!(parsed[0].operands, &[100_000]);
+    assert_eq!(parsed[1].opcode, op::END);
+    assert_eq!(parsed[1].operands, &[0]);
+    assert!(validate_script(script).is_ok());
+    assert!(parsed.iter().all(|c| c.opcode != op::WRITE));
+    assert!(script.iter().all(|&w| w != 0x10_a250));
+}
+
+#[test]
+fn validate_script_rejects_pmu_register_writes_including_10a250_and_malformed_scripts() {
+    // Empty and unterminated scripts.
+    assert_eq!(validate_script(&[]), Err(SessionError::InvalidScript));
+    assert_eq!(
+        validate_script(&[pmu_seq_script::header(op::DELAY, 2), 1000]),
+        Err(SessionError::InvalidScript)
+    );
+    // Truncated command header.
+    assert_eq!(
+        validate_script(&[pmu_seq_script::header(op::END, 3), 0]),
+        Err(SessionError::InvalidScript)
+    );
+    // Odd operand count for op::WRITE.
+    assert_eq!(
+        validate_script(&[
+            pmu_seq_script::header(op::WRITE, 2),
+            0x10_f400,
+            pmu_seq_script::header(op::END, 2),
+            0,
+        ]),
+        Err(SessionError::InvalidScript)
+    );
+    // Forbidden PMU Falcon registers, including SCTL1 (0x10a250).
+    for reg in [0x10_a250, 0x10_a000, 0x10_afff] {
+        let mut words = [0u32; 8];
+        let mut builder = Builder::new(&mut words, 0);
+        builder.write(0x10_f400, 1).unwrap();
+        builder.write(reg, 0).unwrap();
+        builder.end().unwrap();
+        let script = builder.finish().unwrap();
+        assert_eq!(
+            validate_script(script),
+            Err(SessionError::ForbiddenRegister(reg))
+        );
+    }
+    // Non-PMU write followed by END is accepted.
+    let mut words = [0u32; 8];
+    let script = short(&mut words);
+    assert_eq!(validate_script(script), Ok(()));
+}
+
+#[test]
+fn session_runs_noop_when_ready_and_leaves_queue_clean() {
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::EventFirst);
+    for _ in 0..2 {
+        let reply = run_noop_on(&mut session, &mut pmu).unwrap();
+        assert_eq!((reply.interpreter, reply.status), (0, 0));
+        assert!(pmu.inner.ran.is_empty());
+        assert!(!pmu.saw_protected_port);
+        assert_eq!(
+            pmu.last_script,
+            vec![
+                pmu_seq_script::header(op::DELAY, 2),
+                NOOP_DELAY_US * 1000,
+                pmu_seq_script::header(op::END, 2),
+                0,
+            ]
+        );
+        assert!(!session.has_in_flight());
+        assert_eq!(session.largest_free_bytes(), 0x800);
     }
 }
 
@@ -347,4 +519,140 @@ fn expired_run_cancels_sequence_while_keeping_memory_reserved() {
     };
     assert!(boot.1.is_cancelled(sent.ticket.sequence));
     assert!(boot.free() < rpc::SIZE as u32);
+}
+
+#[test]
+fn session_refuses_when_pmu_not_running() {
+    // 1. Session marked stopped.
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    session.mark_stopped();
+    assert!(!session.is_running());
+    assert_eq!(
+        run_noop_on(&mut session, &mut pmu),
+        Err(SessionError::NotRunning)
+    );
+    assert_eq!(pmu.inner.head, COMMANDS);
+
+    // 2. PMU held in reset (PMC_ENABLE bit 13 clear).
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    pmu.pmc_enable = 0;
+    assert_eq!(
+        run_noop_on(&mut session, &mut pmu),
+        Err(SessionError::NotRunning)
+    );
+    assert_eq!(pmu.inner.head, COMMANDS);
+
+    // 3. PMU halted (CPUCTL bit 4 set).
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    pmu.cpuctl = CPUCTL_HALTED;
+    assert_eq!(
+        run_noop_on(&mut session, &mut pmu),
+        Err(SessionError::NotRunning)
+    );
+    assert_eq!(pmu.inner.head, COMMANDS);
+
+    // 4. Queue pointers outside INIT layout (e.g. reset to 0).
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    pmu.inner.head = 0;
+    pmu.inner.tail = 0;
+    assert_eq!(
+        run_noop_on(&mut session, &mut pmu),
+        Err(SessionError::NotRunning)
+    );
+    assert_eq!(pmu.inner.head, 0);
+
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    pmu.inner.message_head = 0;
+    pmu.inner.message_tail = 0;
+    assert_eq!(
+        run_noop_on(&mut session, &mut pmu),
+        Err(SessionError::NotRunning)
+    );
+    assert_eq!(pmu.inner.head, COMMANDS);
+}
+
+#[test]
+fn session_refuses_when_command_memory_too_small() {
+    let small = Layout {
+        pool_bytes: (rpc::SIZE - 32) as u16,
+        ..M40
+    };
+    let mut session = Session::from_layout(small, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    assert_eq!(
+        run_noop_on(&mut session, &mut pmu),
+        Err(SessionError::MemoryTooSmall {
+            available: (rpc::SIZE - 32) as u32,
+            required: rpc::SIZE as u32,
+        })
+    );
+    assert_eq!(pmu.inner.head, COMMANDS);
+}
+
+#[test]
+fn session_refuses_when_command_in_flight() {
+    // 1. Software sequence left in flight after timeout (both M40 0x800 and larger 0x1000 pool).
+    for (pool_bytes, dmem_bytes) in [(0x800u16, DMEM_BYTES), (0x1000u16, 0xa800u32)] {
+        let layout = Layout { pool_bytes, ..M40 };
+        let mut session = Session::from_layout(layout, dmem_bytes).unwrap();
+        let mut pmu = HostPmu::new(Answer::Nothing);
+        assert!(matches!(
+            run_noop_on(&mut session, &mut pmu),
+            Err(SessionError::Run(Error::Expired(_)))
+        ));
+        assert!(session.has_in_flight());
+        let head_after_first = pmu.inner.head;
+        pmu.inner.answer = Answer::Reply(0, 0, 0);
+        // Simulate hardware having consumed queue 1 while host sequence stays unresolved.
+        assert_eq!(
+            run_noop_on(&mut session, &mut pmu),
+            Err(SessionError::CommandInFlight)
+        );
+        assert_eq!(pmu.inner.head, head_after_first);
+    }
+
+    // 2. Hardware HPQ (queue 0) head != tail.
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    pmu.q0_head = 0x960c;
+    assert_eq!(
+        run_noop_on(&mut session, &mut pmu),
+        Err(SessionError::CommandInFlight)
+    );
+    assert_eq!(pmu.inner.head, COMMANDS);
+
+    // 3. Hardware LPQ (queue 1) head != tail.
+    let mut session = Session::from_layout(M40, DMEM_BYTES).unwrap();
+    let mut pmu = HostPmu::new(Answer::Reply(0, 0, 0));
+    pmu.inner.head = COMMANDS + 12;
+    assert_eq!(
+        run_noop_on(&mut session, &mut pmu),
+        Err(SessionError::CommandInFlight)
+    );
+    assert_eq!(pmu.inner.head, COMMANDS + 12);
+}
+
+#[test]
+fn normalize_gm200_dmem_boundary_handles_absent_and_fault_reads() {
+    assert_eq!(normalize_gm200_dmem_boundary(0), Ok(0x100));
+    assert_eq!(normalize_gm200_dmem_boundary(0xbad0_0000), Ok(0x100));
+    assert_eq!(normalize_gm200_dmem_boundary(0xbadf_5040), Ok(0x100));
+    assert_eq!(normalize_gm200_dmem_boundary(0x080), Ok(0x080));
+    assert_eq!(
+        normalize_gm200_dmem_boundary(u32::MAX),
+        Err(NvStatus(0xffff))
+    );
+}
+
+#[test]
+fn session_and_error_refusal_are_compact() {
+    assert!(core::mem::size_of::<Session>() <= 1280);
+    assert_eq!(SessionError::ForbiddenRegister(0x10_a250).code(), 0x4250);
+    assert_eq!(SessionError::CommandInFlight.errno(), -16);
+    assert_eq!(SessionError::NotRunning.errno(), -5);
 }

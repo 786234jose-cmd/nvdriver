@@ -115,6 +115,7 @@ u32 nv_rs_pascal_tlb_ack(void);
 u32 nv_rs_maxwell_devinit(void);
 u32 nv_rs_gm200_core_clock(void);
 u32 nv_rs_gm200_gpc_khz(void);
+u32 nv_rs_gm200_pmu_script_test(void);
 u32 nv_rs_vram_limit_mb(void);
 u32 nv_rs_v100_internal_vram_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);

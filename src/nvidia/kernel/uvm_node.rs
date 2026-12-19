@@ -1852,6 +1852,16 @@ impl SysmemPageTree {
         cached: bool,
         kind: u64,
     ) -> bool {
+        if self.v1 {
+            let aperture = if is_video {
+                mmu_v1::Aperture::Video
+            } else {
+                mmu_v1::Aperture::SystemCoherent
+            };
+            if !mmu_v1::phys_fits(aperture, phys) {
+                return false;
+            }
+        }
         let pte = self.encode_pte_4k_kind(phys, is_video, prot, cached, kind);
         self.write_pte_4k(va, pte)
     }
@@ -1876,6 +1886,9 @@ impl SysmemPageTree {
         cached: bool,
         tlb: SplitTlb,
     ) -> bool {
+        if self.v1 && !mmu_v1::phys_fits(mmu_v1::Aperture::SystemCoherent, phys) {
+            return false;
+        }
         let pte = self.encode_pte_4k_kind(phys, false, prot, cached, mmu_v2::PTE_KIND_PITCH);
         let pte = self.convert_pte(pte);
         self.write_pte_4k_in(va, pte, tlb)
@@ -2923,6 +2936,16 @@ fn map_external_sysmem_runs_into(
                     mapped_bytes: cur,
                 });
             }
+            if dma_buf[..n]
+                .iter()
+                .any(|&dma| !mmu_v1::phys_fits(mmu_v1::Aperture::SystemCoherent, dma))
+            {
+                return Err(ExternalHostMapFailure {
+                    status: status::INVALID_ARGUMENT,
+                    stage: c"host-dma",
+                    mapped_bytes: cur,
+                });
+            }
             for slot in &mut dma_buf[..n] {
                 let raw = tree.encode_pte_4k_kind(*slot, false, prot, cached, kind);
                 *slot = tree.convert_pte(raw);
@@ -3203,6 +3226,28 @@ fn map_peer_bar1(
     Ok(())
 }
 
+/// Returns whether `[base, base + length)` overlaps any non-empty global GR context buffer
+/// interval `(va, phys, size)` (or overflows `u64`).
+fn overlaps_global_ctx_buffers(
+    base: u64,
+    length: u64,
+    globals: &[(u64, u64, u64); 3],
+) -> bool {
+    if length == 0 {
+        return false;
+    }
+    let Some(end) = base.checked_add(length) else {
+        return true;
+    };
+    globals.iter().any(|&(g_va, _g_phys, g_size)| {
+        if g_va == 0 || g_size == 0 {
+            return false;
+        }
+        let g_end = g_va.saturating_add(g_size);
+        base < g_end && end > g_va
+    })
+}
+
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
 /// On OOM, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
@@ -3472,7 +3517,22 @@ fn map_vram_4k_run(
     while done < count {
         let n = (count - done).min(64);
         for i in 0..n {
-            let p = phys + ((done + i) as u64) * PAGE_4K;
+            let Some(p) = ((done + i) as u64)
+                .checked_mul(PAGE_4K)
+                .and_then(|off| phys.checked_add(off))
+            else {
+                return done;
+            };
+            if tree.v1 {
+                let aperture = if is_peer_vram {
+                    mmu_v1::Aperture::Peer(pid)
+                } else {
+                    mmu_v1::Aperture::Video
+                };
+                if !mmu_v1::phys_fits(aperture, p) {
+                    return done;
+                }
+            }
             let raw = if is_peer_vram {
                 tree.encode_pte_peer_4k_kind(p, pid, prot, cached, kind)
             } else {
@@ -3528,6 +3588,17 @@ fn map_external_sysmem_batched(
         let count = remain_total.min(remain_in_window).min(buf.len() as u64) as usize;
         let batch = &mut buf[..count];
         if !page_dma_batch(done / PAGE_4K, batch) {
+            return Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: done,
+            });
+        }
+        if tree.v1
+            && batch
+                .iter()
+                .any(|&dma| !mmu_v1::phys_fits(mmu_v1::Aperture::SystemCoherent, dma))
+        {
             return Err(ExternalHostMapFailure {
                 status: status::INVALID_ARGUMENT,
                 stage: c"host-dma",
@@ -3996,6 +4067,12 @@ impl Backend for KernelUvmBackend {
         if has_pending_unmap_overlap(tree.owner, base, length) {
             return Ok(status::BUSY_RETRY);
         }
+        if tree.v1 {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(tree.gpu_id) };
+            if overlaps_global_ctx_buffers(base, length, &globals) {
+                return Ok(status::INVALID_ARGUMENT);
+            }
+        }
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
         let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
             attributes.mapping_type,
@@ -4460,6 +4537,22 @@ impl Backend for KernelUvmBackend {
             resource.descriptor >> 63 == 0,
         );
         let pages = resource.size / PAGE_4K;
+        if tree.v1 && pages > 0 {
+            let aperture = if video {
+                mmu_v1::Aperture::Video
+            } else {
+                mmu_v1::Aperture::SystemCoherent
+            };
+            let Some(last) = (pages - 1)
+                .checked_mul(PAGE_4K)
+                .and_then(|off| descriptor.checked_add(off))
+            else {
+                return Ok(status::INVALID_ARGUMENT);
+            };
+            if !mmu_v1::phys_fits(aperture, descriptor) || !mmu_v1::phys_fits(aperture, last) {
+                return Ok(status::INVALID_ARGUMENT);
+            }
+        }
         for i in 0..pages {
             let pte = tree.encode_channel_resource_pte(resource.id, descriptor + i * PAGE_4K, video);
             if !tree.write_pte_4k(va + i * PAGE_4K, pte) {
@@ -4712,6 +4805,12 @@ impl Backend for KernelUvmBackend {
         }
         if has_pending_unmap_overlap(tree.owner, base, length) {
             return Ok(status::BUSY_RETRY);
+        }
+        if tree.v1 {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(tree.gpu_id) };
+            if overlaps_global_ctx_buffers(base, length, &globals) {
+                return Ok(status::INVALID_ARGUMENT);
+            }
         }
         let pages = length / PAGE_4K;
         for i in 0..pages {
@@ -11768,5 +11867,120 @@ mod tests {
             assert!(!tree.v1_big_128k);
             pools.pools.clear_and_free();
         }
+    }
+
+    #[test]
+    fn maxwell_mmu_v1_rejects_unrepresentable_phys_and_global_va_overlap() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.v1 = true;
+        tree.v1_big_128k = false;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        let va = 0x2000_0000u64;
+        // Sysmem >= 40 bits rejected before encoding or writing any PTE.
+        assert!(!tree.map_page_4k(va, 1u64 << 40, false, Protection::ReadWriteAtomic, false));
+        assert!(!tree.map_page_4k_in(
+            va,
+            1u64 << 40,
+            Protection::ReadWriteAtomic,
+            false,
+            SplitTlb::Locked,
+        ));
+        assert_eq!(read_pte_v1(&tree, va), 0);
+        assert!(tree.map_page_4k_in(
+            va,
+            (1u64 << 40) - PAGE_4K,
+            Protection::ReadWriteAtomic,
+            false,
+            SplitTlb::Locked,
+        ));
+        assert_ne!(read_pte_v1(&tree, va), 0);
+
+        // Video and peer >= 37 bits rejected before encoding or writing any PTE.
+        let va_vid = 0x2001_0000u64;
+        assert!(!tree.map_page_4k(va_vid, 1u64 << 37, true, Protection::ReadWriteAtomic, true));
+        assert_eq!(
+            map_vram_4k_run(
+                &mut tree,
+                va_vid,
+                (1u64 << 37) - PAGE_4K,
+                2,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v1::PTE_KIND_PITCH,
+            ),
+            0
+        );
+        assert_eq!(
+            map_vram_4k_run(
+                &mut tree,
+                va_vid,
+                1u64 << 37,
+                1,
+                true,
+                1,
+                Protection::ReadWrite,
+                false,
+                mmu_v1::PTE_KIND_PITCH,
+            ),
+            0
+        );
+        assert_eq!(read_pte_v1(&tree, va_vid), 0);
+        assert_eq!(
+            map_vram_4k_run(
+                &mut tree,
+                va_vid,
+                (1u64 << 37) - PAGE_4K,
+                1,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v1::PTE_KIND_PITCH,
+            ),
+            1
+        );
+        assert_ne!(read_pte_v1(&tree, va_vid), 0);
+
+        // Batched external sysmem map rejects >= 40-bit DMA addresses without writing PTEs.
+        let va_batch = 0x2002_0000u64;
+        let err = map_external_sysmem_batched(
+            &mut tree,
+            va_batch,
+            2 * PAGE_4K,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v1::PTE_KIND_PITCH,
+            |_, out| {
+                out[0] = 0x1000_0000;
+                out[1] = 1u64 << 40;
+                true
+            },
+        );
+        assert_eq!(err.unwrap_err().status, status::INVALID_ARGUMENT);
+        assert_eq!(read_pte_v1(&tree, va_batch), 0);
+        assert_eq!(read_pte_v1(&tree, va_batch + PAGE_4K), 0);
+
+        // Global GR context buffer overlap detection (covers exact, partial, 64 KiB spanning,
+        // adjacent, zero-size, and overflow cases).
+        let globals = [
+            (0x0000_00f0_0000_6000, 0x1000_0000, 0x2000),
+            (0x0000_00f0_0020_0000, 0x1001_0000, 0x2_0000),
+            (0x0000_00f0_0100_0000, 0, 0),
+        ];
+        assert!(overlaps_global_ctx_buffers(0x0000_00f0_0000_0000, 0x1_0000, &globals));
+        assert!(overlaps_global_ctx_buffers(0x0000_00f0_0000_7000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_5000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_8000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0100_0000, PAGE_4K, &globals));
+        assert!(overlaps_global_ctx_buffers(u64::MAX - PAGE_4K + 1, 2 * PAGE_4K, &globals));
+
+        tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
     }
 }

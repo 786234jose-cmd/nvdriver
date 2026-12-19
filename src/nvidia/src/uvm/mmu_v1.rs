@@ -12,6 +12,25 @@ pub const PAGE_4K: u64 = 1 << 12;
 pub const PAGE_64K: u64 = 1 << 16;
 pub const PAGE_128K: u64 = 1 << 17;
 pub const NUM_VA_BITS: u32 = 40;
+/// Physical address width limits for Maxwell MMU v1 PTEs (`uvm_maxwell_mmu.c:213-287`,
+/// matching the PFN masks in [`make_pte_kind`] and [`make_pte_sys_non_coherent_kind`]).
+pub const SYS_PHYS_BITS: u32 = 40;
+pub const VID_PHYS_BITS: u32 = 37;
+
+/// Returns whether `phys` fits without truncation in an MMU v1 PTE for `aperture`.
+#[inline]
+pub const fn phys_fits(aperture: Aperture, phys: u64) -> bool {
+    match aperture {
+        Aperture::SystemCoherent => (phys >> SYS_PHYS_BITS) == 0,
+        Aperture::Video | Aperture::Peer(_) => (phys >> VID_PHYS_BITS) == 0,
+    }
+}
+
+/// Returns whether `phys` fits without truncation in an MMU v1 non-coherent sysmem PTE.
+#[inline]
+pub const fn sys_non_coherent_phys_fits(phys: u64) -> bool {
+    (phys >> SYS_PHYS_BITS) == 0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aperture {
@@ -294,5 +313,14 @@ mod tests {
         assert_eq!(ctx_pte, 0x0000_0000_0080_0003);
         let priv_ro = channel_resource_pte(10, 0x0_8000_0000, true);
         assert_eq!(priv_ro, 0x8000_0000_0080_0007);
+
+        assert!(phys_fits(Aperture::SystemCoherent, (1u64 << 40) - PAGE_4K));
+        assert!(!phys_fits(Aperture::SystemCoherent, 1u64 << 40));
+        assert!(sys_non_coherent_phys_fits((1u64 << 40) - PAGE_4K));
+        assert!(!sys_non_coherent_phys_fits(1u64 << 40));
+        assert!(phys_fits(Aperture::Video, (1u64 << 37) - PAGE_4K));
+        assert!(!phys_fits(Aperture::Video, 1u64 << 37));
+        assert!(phys_fits(Aperture::Peer(0), (1u64 << 37) - PAGE_4K));
+        assert!(!phys_fits(Aperture::Peer(0), 1u64 << 37));
     }
 }

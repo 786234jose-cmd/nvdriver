@@ -11,7 +11,7 @@
 //! In modes 2 and 3 a GPU that is still not posted afterwards fails the open: nothing that needs its
 //! memory can work. A dry run never fails it.
 //!
-//! Every step logs `MAXWELL-STAGE 0x6N detail=...` through `nv_rs_stage_mark` (dev_alert).
+//! Every step logs `MAXWELL-STAGE <decimal> detail=...` through `nv_rs_stage_mark` (dev_alert).
 use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{gm200_devinit as dv, registers::RegisterIo};
@@ -65,9 +65,7 @@ pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> 
     }
     attempt(guard, mode)?;
     // All ones or a PRI error word also has the posted bit set.
-    let posted = guard.read(dv::REG_POSTED).is_ok_and(|value| {
-        !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) && value & dv::POSTED_BIT != 0
-    });
+    let posted = guard.read(dv::REG_POSTED).is_ok_and(dv::is_posted);
     if mode >= 2 && !posted {
         return Err(-5);
     }
@@ -82,7 +80,11 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
         return Ok(());
     };
     mark(pci, ST_ENTER, (mode << 24) | (posted_reg & 0x00ff_ffff));
-    let posted = posted_reg & dv::POSTED_BIT != 0;
+    if posted_reg == u32::MAX {
+        fail(pci, 1, dv::Error::Io(NvStatus(0xffff)));
+        return Ok(());
+    }
+    let posted = dv::is_posted(posted_reg);
     if posted {
         mark(pci, ST_POSTED, 1);
         if mode >= 2 {
@@ -95,6 +97,10 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
         fail(pci, 2, dv::Error::Io(NvStatus(0xffff)));
         return Ok(());
     };
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(shadow) {
+        fail(pci, 2, dv::Error::Io(NvStatus(0xffff)));
+        return Ok(());
+    }
     if guard.write(dv::PCI_ROM_SHADOW_REG, shadow & !1).is_err() {
         fail(pci, 2, dv::Error::Io(NvStatus(0xffff)));
         return Ok(());

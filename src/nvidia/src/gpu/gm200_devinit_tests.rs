@@ -305,6 +305,108 @@ fn devinit_timeout_is_reported() {
     );
 }
 
+#[test]
+fn corrupt_pmu_table_and_app_pointers_near_u32_max_return_out_of_bounds() {
+    // Table pointer at u32::MAX overflows `table + 1` in debug or wraps to offset 0 in release.
+    let mut b = synthetic_rom();
+    put32(&mut b, 0x220, u32::MAX);
+    let rom = Rom::new(&b).unwrap();
+    assert!(matches!(plan(&rom), Err(Error::OutOfBounds(_))));
+
+    // Entry length < 6 causes `e + 2` to read past the entry header.
+    let mut b = synthetic_rom();
+    b[0x2100 + 2] = 4;
+    let rom = Rom::new(&b).unwrap();
+    assert!(matches!(plan(&rom), Err(Error::OutOfBounds(_))));
+
+    // App data pointer near u32::MAX overflows `d + 0x18` in debug or wraps to offset 0 in release.
+    let mut b = synthetic_rom();
+    put32(&mut b, 0x2100 + 10 + 2, 0xffff_fff0);
+    let rom = Rom::new(&b).unwrap();
+    assert!(matches!(plan(&rom), Err(Error::OutOfBounds(_))));
+}
+
+#[test]
+fn pri_fault_words_never_complete_scrub_or_devinit() {
+    struct FaultReg {
+        inner: Mock,
+        scrub_word: Option<u32>,
+        status_word: Option<u32>,
+    }
+    impl RegisterIo for FaultReg {
+        fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+            if o == 0x10a10c {
+                if let Some(v) = self.scrub_word {
+                    return Ok(v);
+                }
+            }
+            if o == 0x10a040 {
+                if let Some(v) = self.status_word {
+                    return Ok(v);
+                }
+            }
+            self.inner.read32(o)
+        }
+        fn write32(&mut self, o: u32, v: u32) -> Result<(), NvStatus> {
+            self.inner.write32(o, v)
+        }
+    }
+
+    // 0xbadf_5000 has bits 2:1 clear, so a naive `& 0x6 == 0` check mistakes a PRI fault for scrubbed.
+    let mut io = FaultReg {
+        inner: Mock::default(),
+        scrub_word: Some(0xbadf_5000),
+        status_word: None,
+    };
+    assert_eq!(
+        pmu_falcon_reset(&mut io, &mut |_| {}),
+        Err(Error::ScrubTimeout)
+    );
+
+    // Bus-loss 0xffff_ffff and PRI fault 0xbadf_2000 both have bit 13 set; neither may complete POST
+    // or advance into PRE_OS upload/reset.
+    let b = synthetic_rom();
+    let rom = Rom::new(&b).unwrap();
+    let p = plan(&rom).unwrap();
+    for bad in [u32::MAX, 0xbadf_2000] {
+        let mut io = FaultReg {
+            inner: Mock::default(),
+            scrub_word: None,
+            status_word: Some(bad),
+        };
+        let res = post(&rom, &p, &mut io, &mut |_| {}, true);
+        assert!(
+            matches!(res, Err(Error::Io(_)) | Err(Error::DevinitTimeout)),
+            "bad status {bad:#010x} returned {res:?}"
+        );
+        let start_writes = io
+            .inner
+            .writes
+            .iter()
+            .filter(|&&(reg, val)| reg == 0x10a100 && val == 2)
+            .count();
+        assert_eq!(start_writes, 1, "PRE_OS must not start after {bad:#010x}");
+    }
+}
+
+#[test]
+fn maxwell_devinit_attempt_guards_pri_faults_like_run() {
+    assert!(is_posted(POSTED_BIT));
+    assert!(!is_posted(0));
+    assert!(!is_posted(u32::MAX));
+    assert!(!is_posted(0xbadf_3002));
+    assert!(!is_posted(0xbad0_0002));
+    let src = include_str!("../../kernel/maxwell_devinit.rs");
+    assert!(
+        !src.contains("let posted = posted_reg & dv::POSTED_BIT != 0;"),
+        "maxwell_devinit::attempt must reject PRI fault words just like run()"
+    );
+    assert!(
+        src.contains("is_pri_fault_word(shadow)"),
+        "maxwell_devinit::attempt must not write back a faulted PCI_ROM_SHADOW_REG value"
+    );
+}
+
 /// Real-ROM check (skipped unless `NV_RS_GM200_ROM` points at a PROM dump).
 #[test]
 fn real_rom_plan_if_available() {

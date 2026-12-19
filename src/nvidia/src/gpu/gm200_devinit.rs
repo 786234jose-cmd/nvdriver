@@ -43,6 +43,12 @@ use nv_rs_abi::NvStatus;
 /// `NV_PGC6_SCI_SW_INTR0_STATUS_CURR`; bit 1 is set by devinit (`gf100_devinit_preinit`).
 pub const REG_POSTED: u32 = 0x2_240c;
 pub const POSTED_BIT: u32 = 1 << 1;
+
+/// True when a `REG_POSTED` (`0x2240c`) readback is valid (not a PCIe bus-loss or PRI fault word)
+/// and has `POSTED_BIT` set.
+pub const fn is_posted(value: u32) -> bool {
+    !super::bar0_poll::is_pri_fault_word(value) && value & POSTED_BIT != 0
+}
 /// BAR0 PROM window (`nvbios_prom_read`), 1 MiB.
 pub const PROM_BASE: u32 = 0x30_0000;
 pub const PROM_WINDOW: u32 = 0x10_0000;
@@ -276,19 +282,19 @@ impl<'a> Rom<'a> {
             return Err(Error::NoBit);
         }
         let b = self.bit_offset;
-        let entries = self.rd08(b + 10)?;
-        let step = u32::from(self.rd08(b + 9)?);
-        let mut entry = b + 12;
+        let entries = self.rd08(checked_off(b, 10)?)?;
+        let step = u32::from(self.rd08(checked_off(b, 9)?)?);
+        let mut entry = checked_off(b, 12)?;
         for _ in 0..entries {
             if self.rd08(entry)? == id {
                 return Ok(Some(BitEntry {
                     id,
-                    version: self.rd08(entry + 1)?,
-                    length: self.rd16(entry + 2)?,
-                    offset: u32::from(self.rd16(entry + 4)?),
+                    version: self.rd08(checked_off(entry, 1)?)?,
+                    length: self.rd16(checked_off(entry, 2)?)?,
+                    offset: u32::from(self.rd16(checked_off(entry, 4)?)?),
                 }));
             }
-            entry = entry.checked_add(step).ok_or(Error::OutOfBounds(entry))?;
+            entry = checked_off(entry, step)?;
         }
         Ok(None)
     }
@@ -305,27 +311,32 @@ impl<'a> Rom<'a> {
         if table == 0 {
             return Ok(None);
         }
-        let hdr = u32::from(self.rd08(table + 1)?);
-        let len = u32::from(self.rd08(table + 2)?);
-        let cnt = u32::from(self.rd08(table + 3)?);
+        let hdr = u32::from(self.rd08(checked_off(table, 1)?)?);
+        let len = u32::from(self.rd08(checked_off(table, 2)?)?);
+        let cnt = u32::from(self.rd08(checked_off(table, 3)?)?);
+        if len < 6 {
+            return Err(Error::OutOfBounds(table));
+        }
+        let entries_base = checked_off(table, hdr)?;
         for idx in 0..cnt {
-            let e = table + hdr + idx * len;
+            let off = idx.checked_mul(len).ok_or(Error::OutOfBounds(table))?;
+            let e = checked_off(entries_base, off)?;
             let etype = self.rd08(e)?;
-            let edata = self.rd32(e + 2)?;
+            let edata = self.rd32(checked_off(e, 2)?)?;
             if etype != kind || edata == 0 {
                 continue;
             }
             let d = edata;
-            let boot_addr = d.checked_add(0x30).ok_or(Error::OutOfBounds(d))?;
-            let boot_lo = self.rd32(d + 0x18)?;
+            let boot_addr = checked_off(d, 0x30)?;
+            let boot_lo = self.rd32(checked_off(d, 0x18)?)?;
             let boot_size = self
-                .rd32(d + 0x1c)?
+                .rd32(checked_off(d, 0x1c)?)?
                 .checked_sub(boot_lo)
                 .ok_or(Error::OutOfBounds(d))?;
-            let boot_addr_pmu = self.rd32(d + 0x10)?.wrapping_add(boot_lo);
+            let boot_addr_pmu = self.rd32(checked_off(d, 0x10)?)?.wrapping_add(boot_lo);
             return Ok(Some(PmuApp {
-                init_addr_pmu: self.rd32(d + 0x08)?,
-                args_addr_pmu: self.rd32(d + 0x0c)?,
+                init_addr_pmu: self.rd32(checked_off(d, 0x08)?)?,
+                args_addr_pmu: self.rd32(checked_off(d, 0x0c)?)?,
                 boot_addr,
                 boot_addr_pmu,
                 boot_size,
@@ -333,16 +344,20 @@ impl<'a> Rom<'a> {
                     .checked_add(boot_size)
                     .ok_or(Error::OutOfBounds(d))?,
                 code_addr_pmu: boot_addr_pmu.wrapping_add(boot_size),
-                code_size: self.rd32(d + 0x20)?,
+                code_size: self.rd32(checked_off(d, 0x20)?)?,
                 data_addr: boot_addr
-                    .checked_add(self.rd32(d + 0x24)?)
+                    .checked_add(self.rd32(checked_off(d, 0x24)?)?)
                     .ok_or(Error::OutOfBounds(d))?,
-                data_addr_pmu: self.rd32(d + 0x28)?,
-                data_size: self.rd32(d + 0x2c)?,
+                data_addr_pmu: self.rd32(checked_off(d, 0x28)?)?,
+                data_size: self.rd32(checked_off(d, 0x2c)?)?,
             }));
         }
         Ok(None)
     }
+}
+
+fn checked_off(base: u32, off: u32) -> Result<u32, Error> {
+    base.checked_add(off).ok_or(Error::OutOfBounds(base))
 }
 
 /// `nvbios_findstr(data, size, "\xff\xb8BIT", 5)`; 0 = not found.
@@ -427,7 +442,12 @@ pub fn pmu_falcon_reset<I: RegisterIo, D: FnMut(u32)>(
     mask(io, PMU + 0x040, 0, 0)?;
     let mut scrubbed = false;
     for _ in 0..100 {
-        if io.read32(PMU + 0x10c)? & 0x6 == 0 {
+        let status = io.read32(PMU + 0x10c)?;
+        if status == u32::MAX {
+            return Err(Error::Io(NvStatus(0xffff)));
+        }
+        // Reject PRI fault words (e.g. 0xbadf_5000 has bits 2:1 clear).
+        if !super::bar0_poll::is_pri_fault_word(status) && status & 0x6 == 0 {
             scrubbed = true;
             break;
         }
@@ -570,7 +590,12 @@ pub fn post<I: RegisterIo, D: FnMut(u32)>(
     pmu_exec(io, app.init_addr_pmu)?;
     let mut done = false;
     for _ in 0..20_000 {
-        if io.read32(PMU + 0x040)? & 0x2000 != 0 {
+        let status = io.read32(PMU + 0x040)?;
+        if status == u32::MAX {
+            return Err(Error::Io(NvStatus(0xffff)));
+        }
+        // Reject PRI fault words (0xffff_ffff and e.g. 0xbadf_2000 both have bit 13 set).
+        if !super::bar0_poll::is_pri_fault_word(status) && status & 0x2000 != 0 {
             done = true;
             break;
         }

@@ -3259,33 +3259,11 @@ fn gm200_acr_unload_verified(
 /// (`phys_top - 8 MiB .. phys_top`).
 const GM200_FIRMWARE_VRAM_RESERVE: u64 = 0x0080_0000;
 
-/// Composes GM200 WPR1 (`PMU` + `FECS` + `GPCCS` LS images), writes it to VRAM via PRAMIN,
-/// replays `sw_nonctx`, runs PMU ACR HS to lock WPR1 and bootstrap PMU LS, starts PMU LS and
-/// issues `UNIT_ACR` region + FECS/GPCCS bootstrap commands, starts FECS & GPCCS in LS mode,
-/// queries `FECS_METHOD_DISCOVER_IMAGE_SIZE`, and populates `scratch` for golden init.
-/// Sets `*wpr1_locked = true` as soon as ACR HS locks WPR1 so callers always unlock WPR1 on error.
 #[inline(never)]
-fn gm200_boot_acr_and_fecs(
-    pci: *mut core::ffi::c_void,
-    guard: &mut LockedGpuRegisters,
+fn gm200_unpack_wpr_inputs(
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
-    phys_vram_bytes: u64,
     scratch: &mut Gm200GrScratch,
-    acr_scratch: &mut LegacyAcrScratch,
-    wpr1_locked: &mut bool,
-    acr_falcon_halted: &mut bool,
-    pmu_layout_out: &mut Option<(nv_rs_core::gpu::pmu_init::Layout, u32)>,
-) -> Result<u64, i32> {
-    use nv_rs_core::gpu::{
-        gr_images::{Architecture, Images},
-        gr_netlist::{Limits as NetLimits, Netlist},
-        legacy_hal::{chip::ChipId, pre_gsp_boot},
-        lsf_entry::{self, BootstrapOwner, Entry, Loader, Policy},
-        lsf_image::{Assets, Kind, Plan, Signature},
-        pmu_ls_start,
-    };
-
-    // 1. Unpack GM200 netlist + PMU/FECS/GPCCS bootloaders & LSF signatures from gm20x.fw.
+) -> Result<(), i32> {
     scratch.netlist_len = gm200_unpack_direct(
         pack,
         GM200_NETLIST_DESC,
@@ -3341,6 +3319,93 @@ fn gm200_boot_acr_and_fecs(
         &mut scratch.ws,
         &mut scratch.pmu_loader,
     )?;
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_validate_pmu_loader_ranges(
+    pmu_loader: &nv_rs_core::gpu::lsf_entry::Loader,
+    pmu_img_bytes: u32,
+) -> Result<(), i32> {
+    let img = u64::from(pmu_img_bytes);
+    let app_size = u64::from(pmu_loader.app_size);
+    let aligned =
+        ((pmu_loader.app_start | pmu_loader.code_offset | pmu_loader.data_offset) & 255) == 0;
+    let bl_aligned = pmu_loader
+        .bootloader_size
+        .checked_add(255)
+        .map(|v| u64::from(v & !255));
+    let data_off_aligned = pmu_loader
+        .data_offset
+        .checked_add(255)
+        .map(|v| u64::from(v & !255));
+    let app_size_aligned = pmu_loader
+        .app_size
+        .checked_add(255)
+        .map(|v| u64::from(v & !255));
+    let img_aligned = img.checked_add(255).map(|v| v & !255);
+    let lsb_ok = match (bl_aligned, data_off_aligned, app_size_aligned, img_aligned) {
+        (Some(bl), Some(code_span), Some(app_aligned), Some(img_al)) => {
+            u64::from(pmu_loader.bootloader_size) <= img
+                && bl <= img_al
+                && app_aligned
+                    .checked_sub(code_span)
+                    .and_then(|lsb_data| bl.checked_add(code_span)?.checked_add(lsb_data))
+                    .is_some_and(|total| total <= img_al)
+        }
+        _ => false,
+    };
+    let app_ok = u64::from(pmu_loader.app_start)
+        .checked_add(app_size)
+        .is_some_and(|end| end <= img);
+    let code_in_app = u64::from(pmu_loader.code_offset)
+        .checked_add(u64::from(pmu_loader.code_size))
+        .is_some_and(|end| end <= app_size);
+    let data_in_app = u64::from(pmu_loader.data_offset)
+        .checked_add(u64::from(pmu_loader.data_size))
+        .is_some_and(|end| end <= app_size);
+    let code_ok = u64::from(pmu_loader.app_start)
+        .checked_add(u64::from(pmu_loader.code_offset))
+        .and_then(|start| start.checked_add(u64::from(pmu_loader.code_size)))
+        .is_some_and(|end| end <= img);
+    let data_ok = u64::from(pmu_loader.app_start)
+        .checked_add(u64::from(pmu_loader.data_offset))
+        .and_then(|start| start.checked_add(u64::from(pmu_loader.data_size)))
+        .is_some_and(|end| end <= img);
+    if !aligned || !lsb_ok || !app_ok || !code_in_app || !data_in_app || !code_ok || !data_ok {
+        return Err(-22);
+    }
+    Ok(())
+}
+
+/// Composes GM200 WPR1 (`PMU` + `FECS` + `GPCCS` LS images), writes it to VRAM via PRAMIN,
+/// replays `sw_nonctx`, runs PMU ACR HS to lock WPR1 and bootstrap PMU LS, starts PMU LS and
+/// issues `UNIT_ACR` region + FECS/GPCCS bootstrap commands, starts FECS & GPCCS in LS mode,
+/// queries `FECS_METHOD_DISCOVER_IMAGE_SIZE`, and populates `scratch` for golden init.
+/// Sets `*wpr1_locked = true` as soon as ACR HS locks WPR1 so callers always unlock WPR1 on error.
+#[inline(never)]
+fn gm200_boot_acr_and_fecs(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    phys_vram_bytes: u64,
+    scratch: &mut Gm200GrScratch,
+    acr_scratch: &mut LegacyAcrScratch,
+    wpr1_locked: &mut bool,
+    acr_falcon_halted: &mut bool,
+    pmu_layout_out: &mut Option<(nv_rs_core::gpu::pmu_init::Layout, u32)>,
+) -> Result<u64, i32> {
+    use nv_rs_core::gpu::{
+        gr_images::{Architecture, Images},
+        gr_netlist::{Limits as NetLimits, Netlist},
+        legacy_hal::{chip::ChipId, pre_gsp_boot},
+        lsf_entry::{self, BootstrapOwner, Entry, Loader, Policy},
+        lsf_image::{Assets, Kind, Plan, Signature},
+        pmu_ls_start,
+    };
+
+    // 1. Unpack GM200 netlist + PMU/FECS/GPCCS bootloaders & LSF signatures from gm20x.fw.
+    gm200_unpack_wpr_inputs(pack, scratch)?;
     let pmu_img_rec = pack.tagged(GM200_PMU_LS_BUNDLE, 0x23).ok_or(-2)?;
     let pmu_img_bytes = pmu_img_rec.header.decoded_size;
     let pmu_loader =
@@ -3416,56 +3481,7 @@ fn gm200_boot_acr_and_fecs(
     };
     // Validate PMU LS Loader ranges stay within both `app_size` and the decoded PMU image,
     // and ensure derived LSB header sizes (`Entry::write_headers`) cannot overflow or underflow.
-    {
-        let img = u64::from(pmu_img_bytes);
-        let app_size = u64::from(pmu_loader.app_size);
-        let aligned =
-            ((pmu_loader.app_start | pmu_loader.code_offset | pmu_loader.data_offset) & 255) == 0;
-        let bl_aligned = pmu_loader
-            .bootloader_size
-            .checked_add(255)
-            .map(|v| u64::from(v & !255));
-        let data_off_aligned = pmu_loader
-            .data_offset
-            .checked_add(255)
-            .map(|v| u64::from(v & !255));
-        let app_size_aligned = pmu_loader
-            .app_size
-            .checked_add(255)
-            .map(|v| u64::from(v & !255));
-        let img_aligned = img.checked_add(255).map(|v| v & !255);
-        let lsb_ok = match (bl_aligned, data_off_aligned, app_size_aligned, img_aligned) {
-            (Some(bl), Some(code_span), Some(app_aligned), Some(img_al)) => {
-                u64::from(pmu_loader.bootloader_size) <= img
-                    && bl <= img_al
-                    && app_aligned
-                        .checked_sub(code_span)
-                        .and_then(|lsb_data| bl.checked_add(code_span)?.checked_add(lsb_data))
-                        .is_some_and(|total| total <= img_al)
-            }
-            _ => false,
-        };
-        let app_ok = u64::from(pmu_loader.app_start)
-            .checked_add(app_size)
-            .is_some_and(|end| end <= img);
-        let code_in_app = u64::from(pmu_loader.code_offset)
-            .checked_add(u64::from(pmu_loader.code_size))
-            .is_some_and(|end| end <= app_size);
-        let data_in_app = u64::from(pmu_loader.data_offset)
-            .checked_add(u64::from(pmu_loader.data_size))
-            .is_some_and(|end| end <= app_size);
-        let code_ok = u64::from(pmu_loader.app_start)
-            .checked_add(u64::from(pmu_loader.code_offset))
-            .and_then(|start| start.checked_add(u64::from(pmu_loader.code_size)))
-            .is_some_and(|end| end <= img);
-        let data_ok = u64::from(pmu_loader.app_start)
-            .checked_add(u64::from(pmu_loader.data_offset))
-            .and_then(|start| start.checked_add(u64::from(pmu_loader.data_size)))
-            .is_some_and(|end| end <= img);
-        if !aligned || !lsb_ok || !app_ok || !code_in_app || !data_in_app || !code_ok || !data_ok {
-            return Err(-22);
-        }
-    }
+    gm200_validate_pmu_loader_ranges(&pmu_loader, pmu_img_bytes)?;
     let mut pmu_entry = Entry::from_loader(pmu_sig, pmu_loader, pmu_img_bytes, policy);
     let mut fecs_entry = Entry::from_plan(&fecs_plan, policy);
     let mut gpccs_entry = Entry::from_plan(&gpccs_plan, policy);
@@ -4417,6 +4433,73 @@ fn poll_legacy_ina3221(
 }
 
 #[inline(never)]
+fn legacy_pre_bringup_clocks(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
+    // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
+    // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
+    if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+        if let Some(pending) = lease.gp100_hbm_baseline() {
+            if restore_gp100_hbm_baseline(pci, guard, pending) {
+                lease.clear_gp100_hbm_baseline();
+            } else {
+                return Err(-5);
+            }
+        }
+        if !lease.reserve_gp100_hbm_slot() {
+            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
+        } else {
+            match apply_opt_in_gp100_hbm(pci, guard) {
+                Gp100HbmTuneOutcome::Unchanged => {
+                    lease.release_unused_gp100_hbm_slot();
+                }
+                Gp100HbmTuneOutcome::Tuned { baseline } => {
+                    lease.record_gp100_hbm_baseline(baseline);
+                }
+                Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
+                    lease.record_gp100_hbm_baseline(baseline);
+                    if restore_gp100_hbm_baseline(pci, guard, baseline) {
+                        lease.clear_gp100_hbm_baseline();
+                    }
+                    return Err(-5);
+                }
+            }
+        }
+    }
+    // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
+    // Any pending baseline from an earlier failed restore or failed rollback lives in
+    // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
+    // new tuning or ACR/FECS bring-up.
+    if chip_id.is_pascal() {
+        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &pending).is_ok() {
+                clear_retained_gddr5x_baseline(pci);
+            } else {
+                return Err(-5);
+            }
+        }
+        match apply_opt_in_gddr5x_timings(pci, guard) {
+            Gddr5xApplyOutcome::Unchanged => {}
+            Gddr5xApplyOutcome::Applied(snap) => {
+                retain_gddr5x_baseline(pci, snap);
+            }
+            Gddr5xApplyOutcome::RollbackFailed(snap) => {
+                retain_gddr5x_baseline(pci, snap);
+                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+                    clear_retained_gddr5x_baseline(pci);
+                }
+                return Err(-5);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
@@ -4560,63 +4643,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
-    // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
-    // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
-    // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-        if let Some(pending) = lease.gp100_hbm_baseline() {
-            if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
-                lease.clear_gp100_hbm_baseline();
-            } else {
-                return Err(-5);
-            }
-        }
-        if !lease.reserve_gp100_hbm_slot() {
-            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
-        } else {
-            match apply_opt_in_gp100_hbm(pci, &mut guard) {
-                Gp100HbmTuneOutcome::Unchanged => {
-                    lease.release_unused_gp100_hbm_slot();
-                }
-                Gp100HbmTuneOutcome::Tuned { baseline } => {
-                    lease.record_gp100_hbm_baseline(baseline);
-                }
-                Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
-                    lease.record_gp100_hbm_baseline(baseline);
-                    if restore_gp100_hbm_baseline(pci, &mut guard, baseline) {
-                        lease.clear_gp100_hbm_baseline();
-                    }
-                    return Err(-5);
-                }
-            }
-        }
-    }
-    // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
-    // Any pending baseline from an earlier failed restore or failed rollback lives in
-    // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
-    // new tuning or ACR/FECS bring-up.
-    if profile.id.is_pascal() {
-        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
-            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
-                clear_retained_gddr5x_baseline(pci);
-            } else {
-                return Err(-5);
-            }
-        }
-        match apply_opt_in_gddr5x_timings(pci, &mut guard) {
-            Gddr5xApplyOutcome::Unchanged => {}
-            Gddr5xApplyOutcome::Applied(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-            }
-            Gddr5xApplyOutcome::RollbackFailed(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
-                }
-                return Err(-5);
-            }
-        }
-    }
+    legacy_pre_bringup_clocks(pci, lease, profile.id, &mut guard)?;
 
     let mut gm200_scratch = Gm200GrScratchGuard(core::ptr::null_mut());
     let mut gm200_acr_scratch = LegacyAcrScratchGuard(core::ptr::null_mut());

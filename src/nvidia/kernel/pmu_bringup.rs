@@ -2741,15 +2741,15 @@ fn runtime_gr_reset_and_reload(
     // Clear PFIFO TRIGGER_MMU_FAULT (0x2a30) before running FECS golden init.
     let _ = RegisterIo::write32(reset_io.registers, 0x2a30, 0);
     if fecs_ok {
+        let pci = reset_io.registers.pci_token();
         let mut golden_io = RegsGoldenIo(reset_io.registers);
-        if let Some((scratch_inst, global_cbs)) = crate::rmapi_engine::golden_reset_params() {
+        if let Some((scratch_inst, global_cbs)) = crate::rmapi_engine::golden_reset_params(pci) {
             let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                 &mut golden_io,
                 scratch_inst,
                 &loaded.golden,
                 &global_cbs,
             );
-            let pci = reset_io.registers.pci_token();
             Notes(pci).note(0x474f_0011, out.status.0);
             Notes(pci).note(0x474f_0012, out.step);
         }

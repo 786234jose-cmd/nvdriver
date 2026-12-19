@@ -139,7 +139,10 @@ unsafe extern "C" {
     );
 }
 
-static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
+static GOLDEN_SCRATCH_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+static GOLDEN_SCRATCH_INST: [AtomicU64; MAX_LIVE_GPUS] =
+    [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
 static NEXT_RUNTIME_GEN: AtomicU64 = AtomicU64::new(1);
 
 const MAX_FATAL_FAULTS_PER_SERVICE: usize = 8;
@@ -348,10 +351,51 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
     batch.release_unused_reservations();
 }
 
+fn register_golden_scratch(pci: *mut c_void, inst: u64) {
+    if pci.is_null() {
+        return;
+    }
+    if inst == 0 {
+        for i in 0..MAX_LIVE_GPUS {
+            if GOLDEN_SCRATCH_PCI[i].load(Ordering::Acquire) == pci {
+                GOLDEN_SCRATCH_INST[i].store(0, Ordering::Release);
+                GOLDEN_SCRATCH_PCI[i].store(core::ptr::null_mut(), Ordering::Release);
+            }
+        }
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Acquire) == pci {
+            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Release);
+            return;
+        }
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GOLDEN_SCRATCH_PCI[i]
+            .compare_exchange(core::ptr::null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Release);
+            return;
+        }
+    }
+}
+
 /// Returns the scratch instance block VRAM physical address and global CB layout
-/// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
-pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
-    let inst = GOLDEN_SCRATCH_INST.load(Ordering::Acquire);
+/// for `pci` used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
+pub(crate) fn golden_reset_params(
+    pci: *mut c_void,
+) -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
+    if pci.is_null() {
+        return None;
+    }
+    let mut inst = 0u64;
+    for i in 0..MAX_LIVE_GPUS {
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Acquire) == pci {
+            inst = GOLDEN_SCRATCH_INST[i].load(Ordering::Acquire);
+            break;
+        }
+    }
     if inst == 0 {
         return None;
     }
@@ -465,7 +509,6 @@ struct LiveIrqContext {
     runtime_gen: AtomicU64,
     is_maxwell: AtomicBool,
     armed: AtomicBool,
-    quiescing: AtomicBool,
     pmc_lock: AtomicBool,
     rearm_failed: AtomicBool,
     pgraph_fifo_enable_pending: AtomicBool,
@@ -483,7 +526,6 @@ impl LiveIrqContext {
             runtime_gen: AtomicU64::new(0),
             is_maxwell: AtomicBool::new(false),
             armed: AtomicBool::new(false),
-            quiescing: AtomicBool::new(false),
             pmc_lock: AtomicBool::new(false),
             rearm_failed: AtomicBool::new(false),
             pgraph_fifo_enable_pending: AtomicBool::new(false),
@@ -777,10 +819,11 @@ impl LiveIrqContext {
                     && (raw & mask) == 0
                     && !self.pgraph_fifo_enable_pending.load(Ordering::Acquire)
                 {
-                    // Serialize the final `armed`/`quiescing` check and PMC rearm write against
-                    // `live_irq_mask` so a confirmed mask can never be undone by a racing thread.
+                    // Serialize the final `armed` check and PMC rearm write against
+                    // `live_irq_mask` so `closed_intentionally` is only latched after a
+                    // confirmed mask clears `armed` under `pmc_lock`.
                     self.lock_pmc();
-                    if !self.armed.load(Ordering::SeqCst) || self.quiescing.load(Ordering::SeqCst) {
+                    if !self.armed.load(Ordering::SeqCst) {
                         self.unlock_pmc();
                         closed_intentionally = true;
                         break;
@@ -1270,12 +1313,10 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
         let mut irq_io = IrqTopIo(pci);
         let is_maxwell = irq.is_maxwell.load(Ordering::Acquire);
         if is_maxwell {
-            // Set `quiescing` (not `armed = false`) and serialize under `pmc_lock` against
-            // `service_maxwell_thread`'s rearm write:
+            // Serialize under `pmc_lock` against `service_maxwell_thread`'s rearm write:
             // - A confirmed mask sets `armed = false` before releasing `pmc_lock`.
-            // - A failed mask clears `quiescing` while leaving `armed` intact so the C owner's
-            //   still-armed handler can continue servicing live interrupt sources.
-            irq.quiescing.store(true, Ordering::SeqCst);
+            // - A failed mask leaves `armed` intact so the C owner's still-armed handler
+            //   can continue servicing live interrupt sources without false intentional-close.
             irq.lock_pmc();
             let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
             let tree_ok = irq_io.write32(0x640, 0).is_ok();
@@ -1285,8 +1326,6 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
             let masked = en_ok && tree_ok && rb_ok;
             if masked {
                 irq.armed.store(false, Ordering::SeqCst);
-            } else {
-                irq.quiescing.store(false, Ordering::SeqCst);
             }
             irq.unlock_pmc();
             if !masked {
@@ -1350,7 +1389,6 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             // raced out of order; recheck `armed`/`rearm_failed` after enabling with a SeqCst fence,
             // and replenish `rearm_retry_budget` only once arming is confirmed.
             irq.stuck_mask.fetch_and(!mask, Ordering::SeqCst);
-            irq.quiescing.store(false, Ordering::SeqCst);
             irq.rearm_failed.store(false, Ordering::SeqCst);
             irq.armed.store(true, Ordering::SeqCst);
             if irq_io.write32(XVE_EOI, 0).is_err() || irq_io.write32(PMC_INTR_EN_0, 1).is_err() {
@@ -2926,7 +2964,6 @@ impl LiveEngine {
             return Err(-16);
         }
         irq_ctx.is_maxwell.store(true, Ordering::Release);
-        irq_ctx.quiescing.store(false, Ordering::Release);
         irq_ctx.rearm_failed.store(false, Ordering::Release);
         irq_ctx.pgraph_fifo_enable_pending.store(false, Ordering::Release);
         irq_ctx.rearm_retry_budget.store(4, Ordering::Release);
@@ -3035,17 +3072,20 @@ impl LiveEngine {
         }
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
-            self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
             if self.irq_handle.is_null() {
+                self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
                 irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
             }
         }
-        if self.irq_armed && !self.pci.is_null() {
+        if self.irq_handle.is_null() && self.irq_armed && !self.pci.is_null() {
             let mut irq_io = IrqTopIo(self.pci);
             let masked = if self.arch_mode.is_maxwell() {
-                irq_io.write32(PMC_INTR_EN_0, 0).is_ok()
-                    && irq_io.write32(0x640, 0).is_ok()
-                    && irq_io.read32(PMC_INTR_EN_0).is_ok()
+                let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
+                let tree_ok = irq_io.write32(0x640, 0).is_ok();
+                let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
+                    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
+                });
+                en_ok && tree_ok && rb_ok
             } else {
                 StormGuardedServicer::mask_all(&mut irq_io).is_ok()
             };
@@ -6534,6 +6574,7 @@ impl LiveEngine {
                 touched = true;
             }
         }
+        let prev_restores = self.failed_pte_restores.len();
         if touched || self.has_pending_unmap_invalidation_for(pdb) {
             if let Err(st) = self.flush_bus_checked() {
                 self.record_pending_unmap_invalidation(pdb);
@@ -6554,6 +6595,13 @@ impl LiveEngine {
                     || !(va_base..va_end).contains(&restore.va)
             });
         }
+        let cleared_restores = self.failed_pte_restores.len() < prev_restores;
+        #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+        if cleared_restores {
+            crate::uvm_interface_ffi::notify_backing_retirement();
+        }
+        #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+        let _ = cleared_restores;
         self.release_empty_pte_restore_capacity();
         if !restore_sparse {
             self.reclaim_empty_v1_tables_in_range(pdb, va_base, va_end);
@@ -9403,6 +9451,43 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn drain_pfifo_hub_faults_checked(&self) -> bool {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        let mut ok = true;
+        let mut wrote = false;
+        match self.pci_read32_checked(0x10_0e60) {
+            Ok(fstat) if !is_pri_fault_word(fstat) => {
+                if fstat != 0 {
+                    wrote = true;
+                    if self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+                        ok = false;
+                    }
+                }
+            }
+            _ => {
+                ok = false;
+            }
+        }
+        match self.pci_read32_checked(0x259c) {
+            Ok(fid) if !is_pri_fault_word(fid) => {
+                if fid != 0 {
+                    wrote = true;
+                    if self.pci_write32_checked(0x259c, fid).is_err() {
+                        ok = false;
+                    }
+                }
+            }
+            _ => {
+                ok = false;
+            }
+        }
+        if wrote && self.flush_bus_checked().is_err() {
+            ok = false;
+        }
+        ok
+    }
+
+    #[inline(never)]
     fn drain_pfifo_pbdma_checked(&self) -> PfifoDrainResult {
         use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         if !self.active || self.pci.is_null() {
@@ -9429,8 +9514,10 @@ impl LiveEngine {
         }
         let inner = if (fifo & !0x4000_0000) != 0 {
             self.clear_pfifo_pbdma_intrs_inner(true)
-        } else {
+        } else if self.drain_pfifo_hub_faults_checked() {
             PfifoDrainResult::Clean
+        } else {
+            PfifoDrainResult::Failed
         };
         if !ok || inner == PfifoDrainResult::Failed {
             PfifoDrainResult::Failed
@@ -9753,6 +9840,7 @@ impl LiveEngine {
         self.gr_ctx_count = 2;
         self.gr_ctx_measured_mask = if valid_main_ctx { 1 << 0 } else { 0 };
         let mut golden_ok = false;
+        let mut published_scratch_inst = 0u64;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
@@ -9763,7 +9851,6 @@ impl LiveEngine {
                 if let Some(global_cbs) =
                     self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
                 {
-                    GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
                     let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                         self,
                         scratch_inst,
@@ -9777,6 +9864,9 @@ impl LiveEngine {
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
                     }
                     golden_ok = out.status == NvStatus::OK;
+                    if golden_ok {
+                        published_scratch_inst = scratch_inst;
+                    }
                 }
             }
             if golden_ok && self.flush_bus_checked().is_err() {
@@ -9786,7 +9876,7 @@ impl LiveEngine {
         // Fail-closed: only expose live channel scheduling if golden context creation succeeded
         // and, when dynamic BAR1 mode was selected, dynamic BAR1 initialized cleanly.
         if !golden_ok {
-            GOLDEN_SCRATCH_INST.store(0, Ordering::Release);
+            register_golden_scratch(pci, 0);
             self.active = false;
             return Err(-5);
         }
@@ -9796,10 +9886,12 @@ impl LiveEngine {
                 || unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0
                 || self.init_dynamic_bar1(aperture).is_err()
             {
+                register_golden_scratch(pci, 0);
                 self.active = false;
                 return Err(-5);
             }
         }
+        register_golden_scratch(pci, published_scratch_inst);
         self.active = true;
         self.arm_pgraph_irq();
         self.enable_replayable_fault_buffer();
@@ -11334,6 +11426,7 @@ impl LiveEngine {
         if self.active {
             self.note_internal_window();
         }
+        register_golden_scratch(self.pci, 0);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
         self.scrub_ce.active = false;
@@ -11756,12 +11849,21 @@ impl LiveEngine {
             }
         };
         // Keep the Maxwell sysmem flush page (`NV_PFB_NISO_FLUSH_SYSMEM_ADDR` `0x100c10`)
-        // installed until AFTER every flush-issuing teardown step (`invalidate_for_quiesced_teardown`,
-        // `clear_pfifo_pbdma_intrs`, and `restore_pascal_userd_bar1`) has completed.
+        // installed until AFTER every flush-issuing teardown step has completed cleanly so
+        // `retry_retirement` always has a valid flush target on retry.
+        let flush_deps_clean = quiesced
+            && pt_clean
+            && gv100_bar1_clean
+            && bar2_method_bufs_clean
+            && pbdma_clean
+            && bar1_clean
+            && !self.golden_scratch_unretired
+            && self.pending_promote_rollbacks.is_empty()
+            && self.pending_gr0_sched_restore.is_none()
+            && self.pending_zcull_rollback.is_none();
         let mut sysmem_flush_clean = true;
         if !self.sysmem_flush_cpu.is_null() || !self.sysmem_flush_dev.is_null() {
-            let clear_confirmed = quiesced
-                && bar1_clean
+            let clear_confirmed = flush_deps_clean
                 && (self.pci.is_null()
                     || (self.pci_write32_checked(0x10_0c10, 0).is_ok()
                         && self.pci_read32_checked(0x10_0c10).is_ok_and(|v| v == 0)));
@@ -13270,9 +13372,17 @@ impl LiveEngine {
                     ack_mask &= !0x0020_0000;
                 } else {
                     let mut summary = PgraphExceptionSummary::default();
-                    let clear_res = clear_pgraph_exceptions_into(self, false, &mut summary);
+                    let (capture_ok, cleanup_ok) = if self.arch_mode.is_maxwell() {
+                        match clear_pgraph_exceptions_capturing(self, false, &mut summary) {
+                            Ok(()) => (true, true),
+                            Err(PgraphClearPhaseError::CleanupFailed(_)) => (true, false),
+                            Err(PgraphClearPhaseError::CaptureFailed(_)) => (false, false),
+                        }
+                    } else {
+                        (true, clear_pgraph_exceptions_into(self, false, &mut summary).is_ok())
+                    };
                     #[cfg(not(nv_rs_edu_guest))]
-                    if let Some(xid) = summary.fatal_xid_code() {
+                    if capture_ok && let Some(xid) = summary.fatal_xid_code() {
                         unsafe {
                             nv_rs_rmapi_schedule_pgraph_rc_fault(
                                 self.gpu_id,
@@ -13288,10 +13398,8 @@ impl LiveEngine {
                     } else if res_epoch != 0 {
                         unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, res_epoch, 1) };
                     }
-                    let invalid_maxwell_snapshot =
-                        self.arch_mode.is_maxwell() && summary.exception == u32::MAX;
-                    if clear_res.is_err()
-                        || invalid_maxwell_snapshot
+                    if !capture_ok
+                        || !cleanup_ok
                         || (self.arch_mode.is_maxwell()
                             && (summary.exception & 0x0100_0000) != 0
                             && !clear_maxwell_pgraph_gpc_esr(
@@ -15371,7 +15479,9 @@ impl Engine for LiveEngine {
                 match self.alloc_vram(main_sz, 0x1000) {
                     Some(v) => v,
                     None => {
-                        let _ = self.restore_gr0_sched(was_disabled);
+                        if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
+                            unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                        }
                         return status::NO_MEMORY;
                     }
                 }
@@ -15385,7 +15495,9 @@ impl Engine for LiveEngine {
                 if self.tsg_gr_ctxs.as_slice()[pos].vram == 0 {
                     self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
                 }
-                let _ = self.restore_gr0_sched(was_disabled);
+                if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                }
                 return st;
             }
             if let Some(pp) = pending_pos {
@@ -15403,11 +15515,15 @@ impl Engine for LiveEngine {
             vram
         } else {
             if !self.tsg_gr_ctxs.reserve_one() {
-                let _ = self.restore_gr0_sched(was_disabled);
+                if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                }
                 return status::NO_MEMORY;
             }
             let Some(vram) = self.alloc_vram(main_sz, 0x1000) else {
-                let _ = self.restore_gr0_sched(was_disabled);
+                if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                }
                 return status::NO_MEMORY;
             };
             let clone_res = self
@@ -15423,7 +15539,9 @@ impl Engine for LiveEngine {
                     zcull_mode: 1,
                     zcull_va: 0,
                 });
-                let _ = self.restore_gr0_sched(was_disabled);
+                if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                }
                 return st;
             }
             if let Some(pp) = pending_pos {

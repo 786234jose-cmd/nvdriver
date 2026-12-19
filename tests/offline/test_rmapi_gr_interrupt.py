@@ -123,6 +123,21 @@ fn clear_pgraph_exceptions_into(
     panic!("fixture has no PGRAPH exception interrupt");
 }
 
+#[allow(dead_code)]
+enum PgraphClearPhaseError {
+    CaptureFailed(NvStatus),
+    CleanupFailed(NvStatus),
+}
+
+#[allow(dead_code)]
+fn clear_pgraph_exceptions_capturing(
+    _: &mut LiveEngine,
+    _: bool,
+    _: &mut PgraphExceptionSummary,
+) -> Result<(), PgraphClearPhaseError> {
+    panic!("fixture has no PGRAPH exception interrupt");
+}
+
 struct LiveIrqContext {
     pgraph_fifo_enable_pending: std::sync::atomic::AtomicBool,
 }

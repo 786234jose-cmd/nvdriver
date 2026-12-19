@@ -911,6 +911,7 @@ struct nv_rs_kms_head_state {
 	atomic64_t hw_vblank_seq;
 	u64 last_hw_vblank_seq;
 	ktime_t last_hw_vblank_ts;
+	ktime_t last_synth_vblank_ts;
 	spinlock_t vblank_work_lock;
 	struct mutex vblank_deliver_lock;
 	struct nv_rs_kms_mode_timings mode;
@@ -1280,6 +1281,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	u64 cur_hw_seq, period_ns, watchdog_ns;
 	ktime_t now;
 	bool keep_running, hw_triggered, suppress_stale_timer = false;
+	bool suppress_dup_drm_vblank = false;
 
 	if (!dev)
 		return;
@@ -1304,6 +1306,18 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		if (hw_triggered) {
 			hs->last_hw_vblank_seq = cur_hw_seq;
 			hs->last_hw_vblank_ts = now;
+			if (hs->last_synth_vblank_ts != 0) {
+				s64 since_synth =
+					ktime_to_ns(ktime_sub(now, hs->last_synth_vblank_ts));
+
+				/* An IRQ arrived right after a watchdog pass committed a
+				 * synthetic DRM vblank for this frame interval: keep waiter
+				 * delivery and watchdog backoff, but suppress the duplicate
+				 * DRM vblank callback. */
+				if (since_synth >= 0 && (u64)since_synth < (period_ns / 2ULL))
+					suppress_dup_drm_vblank = true;
+				hs->last_synth_vblank_ts = 0;
+			}
 		} else if (dev->has_physical_connectors && hs->last_hw_vblank_ts != 0) {
 			s64 elapsed_ns = ktime_to_ns(ktime_sub(now, hs->last_hw_vblank_ts));
 
@@ -1358,15 +1372,18 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	    dev->has_physical_connectors) {
 		unsigned long flags;
 
-		/* Re-check hw_vblank_seq under vblank_work_lock right before synthetic
-		 * delivery so an IRQ arriving between the initial sample and this point
-		 * cannot produce a duplicate DRM vblank callback for the same interval. */
+		/* Coordinate synthetic delivery with the physical IRQ pass under
+		 * vblank_work_lock: if an IRQ already arrived, skip synthetic delivery;
+		 * otherwise stamp last_synth_vblank_ts so an IRQ arriving immediately
+		 * after lock release does not emit a second DRM vblank for the same frame. */
 		spin_lock_irqsave(&hs->vblank_work_lock, flags);
 		if ((u64)atomic64_read(&hs->hw_vblank_seq) != cur_hw_seq)
 			suppress_stale_timer = true;
+		else
+			hs->last_synth_vblank_ts = ktime_get();
 		spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	}
-	if (keep_running && !suppress_stale_timer) {
+	if (keep_running && !suppress_stale_timer && !suppress_dup_drm_vblank) {
 		down_read(&nv_rs_drm_cbs_rwsem);
 		if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank)
 			nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head);
@@ -2627,9 +2644,10 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		} else {
 			rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
 			if (rc == 0) {
-				if (kms_is_evo(dev)) {
-					/* Registered EVO GPU failed to open in RM: enforce the
-					 * EVO session gate by propagating the open error. */
+				if (kms_is_evo(dev) || dev->caps.display_present) {
+					/* Registered physical display GPU failed to open in RM:
+					 * propagate the startup failure instead of publishing an
+					 * uninitialized display device with no RM session. */
 					ida_destroy(&dev->fb_slot_ida);
 					mutex_destroy(&dev->scanout_bind_lock);
 					mutex_destroy(&dev->commit_lock);
@@ -8724,6 +8742,7 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	atomic_set(&hs->hw_vblank_seen, 0);
 	hs->last_hw_vblank_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
 	hs->last_hw_vblank_ts = 0;
+	hs->last_synth_vblank_ts = 0;
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
 		kms_vblank_arm_timer_locked(hs, kms_vblank_period_ns(hs), true);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
@@ -8899,12 +8918,15 @@ static void kms_semsurf_write_slot_locked(struct nv_rs_kms_semsurf *ss,
 	nv_rs_modeset_semsurf_io_unlock(io_flags);
 }
 
-static bool kms_semsurf_raise_slot_io(struct nv_rs_kms_semsurf *ss,
-				      u64 index, u64 wait_value,
-				      u64 new_value, bool *out_ready)
+static bool kms_semsurf_raise_slot_checked_io(struct nv_rs_kms_semsurf *ss,
+					      u64 index, u64 wait_value,
+					      u64 new_value, bool *out_ready,
+					      bool *out_contended)
 {
 	u64 off = index * KMS_SEMSURF_STRIDE;
 
+	if (out_contended)
+		*out_contended = false;
 	if (ss->sem_va && off + KMS_SEMSURF_STRIDE <= ss->sem_size) {
 		rmb();
 		if (!ss->is_64bit && ss->max_va && off + KMS_SEMSURF_STRIDE <= ss->max_size) {
@@ -8966,8 +8988,10 @@ static bool kms_semsurf_raise_slot_io(struct nv_rs_kms_semsurf *ss,
 					return true;
 				}
 			}
-			/* Contended: keep the waiter armed so polling retries the raise. */
+			/* Contended: keep the waiter armed (or return -EAGAIN on ready-only). */
 			*out_ready = false;
+			if (out_contended)
+				*out_contended = true;
 			return false;
 		} else {
 			u64 *sem_ptr = (u64 *)(ss->sem_va + off);
@@ -8994,8 +9018,10 @@ static bool kms_semsurf_raise_slot_io(struct nv_rs_kms_semsurf *ss,
 				}
 				cur = prev;
 			}
-			/* Contended: keep the waiter armed so polling retries the raise. */
+			/* Contended: keep the waiter armed (or return -EAGAIN on ready-only). */
 			*out_ready = false;
+			if (out_contended)
+				*out_contended = true;
 			return false;
 		}
 	}
@@ -9015,19 +9041,31 @@ static bool kms_semsurf_raise_slot_io(struct nv_rs_kms_semsurf *ss,
 	}
 }
 
-static bool kms_semsurf_advance_slot_locked(struct nv_rs_kms_semsurf *ss,
-					    u64 index, u64 wait_value,
-					    bool has_new_value, u64 new_value,
-					    bool *out_advanced)
+static bool kms_semsurf_raise_slot_io(struct nv_rs_kms_semsurf *ss,
+				      u64 index, u64 wait_value,
+				      u64 new_value, bool *out_ready)
+{
+	return kms_semsurf_raise_slot_checked_io(ss, index, wait_value,
+						 new_value, out_ready, NULL);
+}
+
+static bool kms_semsurf_advance_slot_checked_locked(struct nv_rs_kms_semsurf *ss,
+						    u64 index, u64 wait_value,
+						    bool has_new_value, u64 new_value,
+						    bool *out_advanced,
+						    bool *out_contended)
 {
 	unsigned long io_flags;
 	bool ready = false;
 	bool advanced = false;
 
+	if (out_contended)
+		*out_contended = false;
 	io_flags = nv_rs_modeset_semsurf_io_lock();
 	if (has_new_value) {
-		advanced = kms_semsurf_raise_slot_io(ss, index, wait_value,
-						     new_value, &ready);
+		advanced = kms_semsurf_raise_slot_checked_io(ss, index, wait_value,
+							     new_value, &ready,
+							     out_contended);
 	} else {
 		ready = (kms_semsurf_read_slot_io(ss, index) >= wait_value);
 	}
@@ -9035,6 +9073,16 @@ static bool kms_semsurf_advance_slot_locked(struct nv_rs_kms_semsurf *ss,
 	if (out_advanced)
 		*out_advanced = advanced;
 	return ready;
+}
+
+static bool kms_semsurf_advance_slot_locked(struct nv_rs_kms_semsurf *ss,
+					    u64 index, u64 wait_value,
+					    bool has_new_value, u64 new_value,
+					    bool *out_advanced)
+{
+	return kms_semsurf_advance_slot_checked_locked(ss, index, wait_value,
+						       has_new_value, new_value,
+						       out_advanced, NULL);
 }
 
 static void kms_semsurf_schedule_continuation_locked(struct nv_rs_kms_semsurf *ss);
@@ -10367,20 +10415,25 @@ static int kms_semsurf_auto_update_reserved(struct nv_rs_kms_semsurf *ss,
 	/* Fast path: check under lock first so an already-satisfied threshold
 	 * advances the slot with zero memory allocation, and consume any
 	 * caller-reserved waiter without dropping ss->lock. */
-	spin_lock_irqsave(&ss->lock, flags);
-	if (ss->destroying) {
-		spin_unlock_irqrestore(&ss->lock, flags);
-		return -ENODEV;
-	}
-	if (kms_semsurf_advance_slot_locked(ss, index, wait_value, true, new_value, NULL)) {
-		kms_semsurf_fire_ready_locked(ss, &ready);
-		spin_unlock_irqrestore(&ss->lock, flags);
-		kms_semsurf_dispatch_ready(&ready);
-		return 0;
-	}
-	if (ready_only) {
-		spin_unlock_irqrestore(&ss->lock, flags);
-		return -ENOSPC;
+	{
+		bool contended = false;
+
+		spin_lock_irqsave(&ss->lock, flags);
+		if (ss->destroying) {
+			spin_unlock_irqrestore(&ss->lock, flags);
+			return -ENODEV;
+		}
+		if (kms_semsurf_advance_slot_checked_locked(ss, index, wait_value, true,
+							    new_value, NULL, &contended)) {
+			kms_semsurf_fire_ready_locked(ss, &ready);
+			spin_unlock_irqrestore(&ss->lock, flags);
+			kms_semsurf_dispatch_ready(&ready);
+			return 0;
+		}
+		if (ready_only) {
+			spin_unlock_irqrestore(&ss->lock, flags);
+			return contended ? -EAGAIN : -ENOSPC;
+		}
 	}
 	if (reserved && *reserved) {
 		bool has_slot = ((*reserved)->slot_reserved && (*reserved)->ss == ss);

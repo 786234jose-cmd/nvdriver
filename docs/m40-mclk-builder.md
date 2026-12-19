@@ -266,9 +266,9 @@ Unless `[rbx+0x638] != 0` (jumps to `+2918`):
 - **`_nv012779rm` (`0x220900`) & `_nv012780rm` (`0x220820`):**
   - Bypass mux on `0x1373f4`:
     - `_nv012779rm`: if `from==1` `| 0x10000`; if `from==2` `| 0x1100` (write if changed). Then `| 0x10` (if changed), then `(& ~3) | 0x10` (if changed).
-      - If `to == 0`: disable idle PLL (`0x132000` or `0x132020`, `& ~1`), set `val = (old & ~0x13) | 0x100` (`+013f..+014d`).
+      - If `to == 0`: disable idle PLL (`0x132000` or `0x132020`, `& ~1`), set `val = (old & ~0x13) | 0x10100` (`+01bf..+01c2`, `0x220ac2`).
       - If `to == 1`: clear `0x13`, call REFPLL (`clk+0x2f8`), set `val = (old & ~0x13) | 0x10100` (`+01bf..+01c2`).
-      - If `to == 2`: clear `0x13`, call REFPLL (`clk+0x2f8`), clear `0x10013` (`0xfffeffec`), call DRAMPLL (`clk+0x2a0`), set `val = (old & ~0x10013) | 0x1100` (`+02b7..+0326`).
+      - If `to == 2`: clear `0x13`, call REFPLL (`clk+0x2f8`), clear `0x10013` in place (`andl $0xfffeffec, %r15d` at `+02b7` / `0x220bb7`), call DRAMPLL (`clk+0x2a0`), set `val = (r15) | 0x1100` (`+0320..+032d`).
       - Emit `val` if changed, then `val | 0x10` if changed.
     - `_nv012780rm`:
       - `mode == 0`: write `old & ~0x13`, then `old & ~0x13`.

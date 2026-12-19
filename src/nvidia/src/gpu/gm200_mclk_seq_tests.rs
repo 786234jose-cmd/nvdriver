@@ -49,12 +49,15 @@ fn bypass_mux_matches_recorded_m40_transition_bit_for_bit() {
         use_refpll_for_off: true,
         idle_pll_val: 0,
     };
-    bypass_mux_pre(
-        ctx,
-        &mut mux,
-        &mut trace,
-        |s| s.write(REFPLL_MARK, 0),
-        |_s| panic!("DRAMPLL must not be called for to_mode == 1"),
+    assert_eq!(
+        bypass_mux_pre(
+            ctx,
+            &mut mux,
+            &mut trace,
+            |s| s.write(REFPLL_MARK, 0),
+            |_s| panic!("DRAMPLL must not be called for to_mode == 1"),
+        ),
+        Some(())
     );
     assert_eq!(mux, 0x1_1110);
     bypass_mux_post(1, &mut mux, &mut trace);
@@ -86,16 +89,20 @@ fn bypass_mux_mode2_calls_refpll_then_drampll_and_clears_bit_16() {
         use_refpll_for_off: false,
         idle_pll_val: 0,
     };
-    bypass_mux_pre(
-        ctx,
-        &mut mux,
-        &mut trace,
-        |s| s.write(REFPLL_MARK, 0),
-        |s| s.write(DRAMPLL_MARK, 0),
+    assert_eq!(
+        bypass_mux_pre(
+            ctx,
+            &mut mux,
+            &mut trace,
+            |s| s.write(REFPLL_MARK, 0),
+            |s| s.write(DRAMPLL_MARK, 0),
+        ),
+        Some(())
     );
-    assert_eq!(mux, 0x1_1111);
+    // `r15` is masked with `0xfffe_ffec` in place (`_nv012779rm+02b7`), so bits `0x10013` stay clear.
+    assert_eq!(mux, 0x1110);
     bypass_mux_post(2, &mut mux, &mut trace);
-    assert_eq!(mux, 0x1_0012);
+    assert_eq!(mux, 0x0012);
 
     assert_eq!(
         trace.0,
@@ -106,12 +113,38 @@ fn bypass_mux_mode2_calls_refpll_then_drampll_and_clears_bit_16() {
             Op::Write(REFPLL_MARK, 0),
             Op::Write(reg::MCLK_BYPASS_MUX, 0x100),
             Op::Write(DRAMPLL_MARK, 0),
-            Op::Write(reg::MCLK_BYPASS_MUX, 0x1_1101),
-            Op::Write(reg::MCLK_BYPASS_MUX, 0x1_1111),
-            Op::Write(reg::MCLK_BYPASS_MUX, 0x1_1112),
-            Op::Write(reg::MCLK_BYPASS_MUX, 0x1_0012),
+            Op::Write(reg::MCLK_BYPASS_MUX, 0x1100),
+            Op::Write(reg::MCLK_BYPASS_MUX, 0x1110),
+            Op::Write(reg::MCLK_BYPASS_MUX, 0x1112),
+            Op::Write(reg::MCLK_BYPASS_MUX, 0x0012),
         ]
     );
+}
+
+#[test]
+fn bypass_mux_pre_rejects_unknown_to_mode() {
+    let mut trace = Trace::new();
+    let mut mux = 0x1_0101;
+    let ctx = BypassMuxCtx {
+        from_mode: 1,
+        to_mode: 3,
+        skip_refpll: false,
+        skip_drampll: false,
+        use_refpll_for_off: false,
+        idle_pll_val: 0,
+    };
+    assert_eq!(
+        bypass_mux_pre(
+            ctx,
+            &mut mux,
+            &mut trace,
+            |_| panic!("refpll must not run"),
+            |_| panic!("drampll must not run"),
+        ),
+        None
+    );
+    assert_eq!(mux, 0x1_0101);
+    assert!(trace.0.is_empty());
 }
 
 #[test]
@@ -126,12 +159,15 @@ fn bypass_mux_mode0_disables_selected_idle_pll_only_when_enabled() {
         use_refpll_for_off: true,
         idle_pll_val: 0x2003_0001,
     };
-    bypass_mux_pre(
-        ctx,
-        &mut mux,
-        &mut trace,
-        |_| panic!("must not call REFPLL for to_mode == 0"),
-        |_| panic!("must not call DRAMPLL for to_mode == 0"),
+    assert_eq!(
+        bypass_mux_pre(
+            ctx,
+            &mut mux,
+            &mut trace,
+            |_| panic!("must not call REFPLL for to_mode == 0"),
+            |_| panic!("must not call DRAMPLL for to_mode == 0"),
+        ),
+        Some(())
     );
     assert_eq!(
         trace.0[0..3],
@@ -225,11 +261,37 @@ fn refpll_rejects_zero_mnp_and_handles_sdm_bit9_timing() {
         lock_timeout_ns: 50_000,
     };
     let mut trace = Trace::new();
-    assert_eq!(program_refpll(regs, &cfg, &mut trace), None);
-    assert!(trace.0.is_empty());
+    for (m, n, p) in [
+        (0, 0x1d, 2),
+        (1, 0, 2),
+        (1, 0x1d, 0),
+        (0x100, 0x1d, 2),
+        (1, 0x100, 2),
+        (1, 0x1d, 0x40),
+    ] {
+        cfg.m = m;
+        cfg.n = n;
+        cfg.p = p;
+        assert_eq!(
+            program_refpll(regs, &cfg, &mut trace),
+            None,
+            "refpll must reject m={m:#x} n={n:#x} p={p:#x}"
+        );
+        assert!(trace.0.is_empty());
+    }
+
+    // Boundary maxima (0xff, 0xff, 0x3f) are accepted.
+    cfg.m = 0xff;
+    cfg.n = 0xff;
+    cfg.p = 0x3f;
+    assert_eq!(program_refpll(regs, &cfg, &mut trace), Some(()));
+    assert!(trace.0.contains(&Op::Write(reg::REFPLL_COEFF, 0x003f_ffff)));
+    trace.0.clear();
 
     // With clk_7ec == true and sdm_bit9 == true, bit 9 is applied AFTER lock poll.
     cfg.m = 1;
+    cfg.n = 0x1d;
+    cfg.p = 2;
     assert_eq!(program_refpll(regs, &cfg, &mut trace), Some(()));
     assert_eq!(
         trace.0,
@@ -289,6 +351,45 @@ fn drampll_pulses_bit1_when_bit16_clear_and_encodes_p2_bit28() {
             Op::Poll(reg::MCLK_PLL_READY, 0x2, 0x2, 100),
         ]
     );
+}
+
+#[test]
+fn drampll_rejects_zero_and_out_of_range_mnp() {
+    let mut trace = Trace::new();
+    for (m, n, p) in [
+        (0, 0x34, 2),
+        (2, 0, 2),
+        (2, 0x34, 0),
+        (0x100, 0x34, 2),
+        (2, 0x100, 2),
+        (2, 0x34, 3),
+    ] {
+        let cfg = DramPllConfig {
+            m,
+            n,
+            p,
+            lock_timeout_ns: 100_000,
+        };
+        assert_eq!(
+            program_drampll(0x8803_0001, 0x5001_3402, &cfg, &mut trace),
+            None,
+            "drampll must reject m={m:#x} n={n:#x} p={p:#x}"
+        );
+        assert!(trace.0.is_empty());
+    }
+    let max_cfg = DramPllConfig {
+        m: 0xff,
+        n: 0xff,
+        p: 2,
+        lock_timeout_ns: 100_000,
+    };
+    assert_eq!(
+        program_drampll(0x8803_0001, 0x5001_3402, &max_cfg, &mut trace),
+        Some(())
+    );
+    assert!(trace
+        .0
+        .contains(&Op::Write(reg::DRAMPLL_COEFF, 0x5001_ffff)));
 }
 
 #[test]

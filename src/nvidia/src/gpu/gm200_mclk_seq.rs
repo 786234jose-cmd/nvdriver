@@ -22,6 +22,9 @@ pub const fn fb_bcast(offset: u32) -> u32 {
 }
 
 /// Unicast FBPA register address from `_nv045589rm` (`fb+0x6d0`) mode 1.
+///
+/// Caller must pass `fbpa < 16` (matching [`poll_link_training`]). Like stock `_nv045589rm`,
+/// this computes `(0x110 + fbpa) * 0x1000 + (offset & 0xfff)` without runtime clamping.
 pub const fn fb_unicast(fbpa: u32, offset: u32) -> u32 {
     (0x110 + fbpa) * 0x1000 + (offset & 0xfff)
 }
@@ -106,6 +109,9 @@ pub struct RefPllRegs {
     pub ssd1_30: u32,
     pub ssd2_34: u32,
     /// Value of `0x137390` (`MCLK_PLL_READY`) when checking bit `0x10000`.
+    ///
+    /// Intentionally unused during script-only emission: stock checks this before emitting the
+    /// CPU-side bit-1 pulse (`_nv020855rm+0102..+0160`), which is outside `sink`.
     pub ready_90: u32,
 }
 
@@ -141,6 +147,8 @@ pub const fn pll_poll_spec(
     fb_e20: u32,
     timeout_ns: u32,
 ) -> PllPollSpec {
+    // Stock truncates via unsigned multiply-shift (`imulq $0x10624dd3; shrq $0x26`,
+    // i.e. exact `timeout_ns / 1000`) at `_nv020670rm+00fe..+0105`.
     let timeout_us = timeout_ns / 1000;
     if target_reg == reg::DRAMPLL_CFG || target_reg == fb_e00 {
         PllPollSpec {
@@ -188,7 +196,10 @@ pub fn emit_pll_lock_poll(
 /// Emits REFPLL (`0x132020`) programming steps matching `_nv020855rm` (`0x226710`, script mode)
 /// plus the trailing `clk+0x300` (`_nv021104rm`, `0x222760`) clear of `0x132028` bits `[19:18]`.
 ///
-/// Returns `None` when `m`, `n`, or `p` is zero (stock returns `0x1f`, `_nv020855rm+0051..+03e6`).
+/// Returns `None` when `m`/`n` are outside `1..=0xff` or `p` is outside `1..=0x3f`. Stock checks
+/// only `!= 0` (`_nv020855rm+0051..+03e6`, status `0x1f`) before masking `m & 0xff`, `n & 0xff`,
+/// and `(p << 16) & 0x003f_0000` (`+0274..+0298`), so out-of-range inputs are rejected here instead
+/// of silently wrapping to zero.
 /// Note: when `cfg_20 & 2 == 0 && ready_90 & 0x10000 == 0`, stock pulses bit 1 via direct MMIO
 /// (`_nv053918rm`) and waits via CPU helper `clk+0x5f8` (`_nv020682rm`) before writing the script;
 /// that CPU-side pulse is not emitted into `sink`.
@@ -197,7 +208,8 @@ pub fn program_refpll(
     cfg: &RefPllConfig,
     sink: &mut dyn ScriptSink,
 ) -> Option<()> {
-    if cfg.m == 0 || cfg.n == 0 || cfg.p == 0 {
+    if !(1..=0xff).contains(&cfg.m) || !(1..=0xff).contains(&cfg.n) || !(1..=0x3f).contains(&cfg.p)
+    {
         return None;
     }
 
@@ -263,14 +275,17 @@ pub fn program_refpll(
 
 /// Emits DRAMPLL (`0x132000`) programming steps matching `_nv020832rm` (`0x226e10`, script mode).
 ///
-/// Returns `None` when `m`, `n`, or `p` is zero (stock returns `0x1f`, `_nv020832rm+0046..+0226`).
+/// Returns `None` when `m`/`n` are outside `1..=0xff` or `p` is outside `1..=2`. Stock checks
+/// only `!= 0` (`_nv020832rm+0046..+0226`, status `0x1f`) before masking `m & 0xff`, `n & 0xff`
+/// and testing `p == 2` for bit 28 (`+013b..+0174`); out-of-range inputs are rejected here so
+/// `m`/`n` cannot silently wrap to zero and `p` stays within GM200 DRAMPLL's supported range.
 pub fn program_drampll(
     cfg_00: u32,
     coeff_04: u32,
     cfg: &DramPllConfig,
     sink: &mut dyn ScriptSink,
 ) -> Option<()> {
-    if cfg.m == 0 || cfg.n == 0 || cfg.p == 0 {
+    if !(1..=0xff).contains(&cfg.m) || !(1..=0xff).contains(&cfg.n) || !(1..=2).contains(&cfg.p) {
         return None;
     }
 
@@ -283,6 +298,8 @@ pub fn program_drampll(
         sink.write(reg::DRAMPLL_CFG, r00);
         r00 &= !0x2;
         sink.write(reg::DRAMPLL_CFG, r00);
+        // Stock truncates via `imulq $0x10624dd3; shrq $0x26` (`timeout_ns / 1000`) at
+        // `_nv020680rm+00aa..+00b1`.
         sink.poll(reg::MCLK_PLL_READY, 0x1, 0x1, cfg.lock_timeout_ns / 1000);
     }
 
@@ -325,16 +342,22 @@ pub struct BypassMuxCtx {
 /// Emits pre-switch bypass mux transitions on `0x1373f4` matching `_nv012779rm` (`0x220900`),
 /// invoking the caller's REFPLL / DRAMPLL hooks at the exact points stock calls `clk+0x2f8` /
 /// `clk+0x2a0`.
+///
+/// Returns `None` without touching `mux` or `sink` if `ctx.to_mode > 2`.
 pub fn bypass_mux_pre<FRef, FDram>(
     ctx: BypassMuxCtx,
     mux: &mut u32,
     sink: &mut dyn ScriptSink,
     mut refpll: FRef,
     mut drampll: FDram,
-) where
+) -> Option<()>
+where
     FRef: FnMut(&mut dyn ScriptSink),
     FDram: FnMut(&mut dyn ScriptSink),
 {
+    if ctx.to_mode > 2 {
+        return None;
+    }
     let orig = *mux;
     let mut r15 = orig;
     let mut eax = orig;
@@ -379,9 +402,11 @@ pub fn bypass_mux_pre<FRef, FDram>(
         if !ctx.skip_refpll {
             refpll(sink);
         }
-        let next = r15 & 0xfffe_ffec;
-        if ebx != next {
-            sink.write(reg::MCLK_BYPASS_MUX, next);
+        // Stock disassembly: `_nv012779rm+02b7` (`andl $0xfffeffec, %r15d`) updates `r15` in place,
+        // and `+0320..+032d` sets `ebx = r15` and `r12 = r15 | 0x1100`.
+        r15 &= 0xfffe_ffec;
+        if ebx != r15 {
+            sink.write(reg::MCLK_BYPASS_MUX, r15);
         }
         if !ctx.skip_drampll {
             drampll(sink);
@@ -389,17 +414,14 @@ pub fn bypass_mux_pre<FRef, FDram>(
         ebx = r15;
         r12 = r15 | 0x1100;
     } else {
+        // `ctx.to_mode == 1` (values > 2 rejected above).
         // Stock disassembly: `_nv012779rm+00b3..+014f`, `+01bf..+01c2`.
         ebx = r15 & !0x13;
         sink.write(reg::MCLK_BYPASS_MUX, ebx);
         if !ctx.skip_refpll {
             refpll(sink);
         }
-        r12 = if ctx.to_mode == 1 {
-            ebx | 0x1_0100
-        } else {
-            ebx | 0x100
-        };
+        r12 = ebx | 0x1_0100;
     }
 
     // Stock disassembly: `_nv012779rm+01c9..+01fc`.
@@ -411,6 +433,7 @@ pub fn bypass_mux_pre<FRef, FDram>(
         sink.write(reg::MCLK_BYPASS_MUX, final_val);
     }
     *mux = final_val;
+    Some(())
 }
 
 /// Emits post-switch mux select transitions on `0x1373f4` matching `_nv012780rm` (`0x220820`).

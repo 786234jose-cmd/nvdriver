@@ -2910,11 +2910,11 @@ static void kms_retry_pending_free_mem_budget(struct nv_rs_kms_device *dev,
 		if (list_empty(&still_pending))
 			break;
 		mutex_lock(&nv_rs_kms_lock);
-		if (max_entries == 0U &&
-		    dev->detach_clear_gen != gen && !kms_dev_has_pending_detach(dev)) {
+		if (dev->detach_clear_gen != gen && !kms_dev_has_pending_detach(dev)) {
 			gen = dev->detach_clear_gen;
 			list_splice_init(&still_pending, &retry_list);
-			list_splice_tail_init(&dev->pending_free_mem_list, &retry_list);
+			if (max_entries == 0U)
+				list_splice_tail_init(&dev->pending_free_mem_list, &retry_list);
 			mutex_unlock(&nv_rs_kms_lock);
 			continue;
 		}
@@ -3902,6 +3902,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_mem_entry *entry;
 	u64 aligned_size, max_bytes;
 	u32 page_count, i;
+	bool require_rm_handle = false;
 
 	if (!dev || size == 0)
 		return NULL;
@@ -4215,6 +4216,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 							return NULL;
 						}
 						entry = fallback_entry;
+						require_rm_handle = true;
 						goto alloc_sysmem_fallback;
 					}
 					ida_free(&dev->fb_slot_ida, slot);
@@ -4308,6 +4310,11 @@ alloc_sysmem_fallback:
 	 * (fbdev=1), require a bound display ctxdma so commits never silently skip ISO0. */
 	if (dev->rm_disp_ready && dev->h_client != 0)
 		(void)kms_attach_sysmem_rm_handle(dev, entry);
+	if (require_rm_handle && dev->rm_disp_ready && dev->h_client != 0 &&
+	    entry->mem.rm_mem_handle == 0U) {
+		kms_free_memory_entry(dev, entry);
+		return NULL;
+	}
 	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !entry->mem.no_scanout &&
 	    ((dev->rm_disp_ready && dev->h_client != 0 &&
 	      dev->caps.window_channel_class < 0xc97eU) ||
@@ -10944,8 +10951,20 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 	}
 	mutex_lock(&nv_rs_kms_lock);
 	if (kms_is_evo(kms_dev)) {
+		bool active_selected = false;
+
+		for (head = 0; head < kms_dev->num_heads && head < 4u; head++) {
+			if ((req[1 + head] & 1u) && kms_dev->heads[head].active) {
+				active_selected = true;
+				break;
+			}
+		}
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_close_device(kms_dev);
+		if (!active_selected) {
+			memset(stop, 0, sizeof(stop));
+			goto reply;
+		}
 		return -EOPNOTSUPP;
 	}
 	mutex_unlock(&nv_rs_kms_lock);

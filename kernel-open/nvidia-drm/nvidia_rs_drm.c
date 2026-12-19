@@ -5756,12 +5756,15 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 	}
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
 
-	if (!st) {
-		if (delayed_rebuild_recovered && !READ_ONCE(nv_dev->removing) &&
-		    !READ_ONCE(nv_dev->suspended))
-			schedule_work(&nv_dev->evo_hotplug_work);
+	/* Notify display clients whenever delayed channel reconstruction succeeded,
+	 * outside modeset locks and independently of whether snapshot replay succeeds
+	 * or needs another retry. */
+	if (delayed_rebuild_recovered && !READ_ONCE(nv_dev->removing) &&
+	    !READ_ONCE(nv_dev->suspended))
+		schedule_work(&nv_dev->evo_hotplug_work);
+
+	if (!st)
 		return;
-	}
 
 	if (ret == 0) {
 		if (READ_ONCE(nv_dev->evo_resume_hw_failed))
@@ -5771,9 +5774,6 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 		mutex_lock(&nv_dev->suspend_lock);
 		nv_dev->evo_resume_retries = 0;
 		mutex_unlock(&nv_dev->suspend_lock);
-		if (delayed_rebuild_recovered && !READ_ONCE(nv_dev->removing) &&
-		    !READ_ONCE(nv_dev->suspended))
-			schedule_work(&nv_dev->evo_hotplug_work);
 		return;
 	}
 

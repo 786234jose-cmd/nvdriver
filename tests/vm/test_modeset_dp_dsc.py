@@ -3232,10 +3232,6 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
 }};
-static inline int kms_test_list_empty(const struct list_head *h) {{ return h->next == h; }}
-#ifndef list_empty
-#define list_empty(h) kms_test_list_empty(h)
-#endif
 static inline void list_splice_tail_init(struct list_head *list, struct list_head *head) {{
     if (list->next != list) {{
         struct list_head *first = list->next, *last = list->prev, *at = head->prev;

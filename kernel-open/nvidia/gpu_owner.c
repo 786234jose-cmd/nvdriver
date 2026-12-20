@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
+#include <linux/ratelimit.h>
 #include <linux/interrupt.h>
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
@@ -685,7 +686,7 @@ MODULE_PARM_DESC(gm200_p0_vid, "Opt-in Tesla M40 stock P0 VID0 PWM (0=off defaul
 u32 nv_rs_gm200_p0_vid(void) { return gm200_p0_vid; }
 static unsigned int gm200_p0_hub = 0;
 module_param(gm200_p0_hub, uint, 0444);
-MODULE_PARM_DESC(gm200_p0_hub, "Opt-in Tesla M40 stock P0 XBARPLL/LTCPLL/SYSPLL (0=off default, 1=enable XBAR=1002.9/LTC=979.8/SYS=1025.2 MHz after gm200_core_clock=2, reverse-restore before unload)");
+MODULE_PARM_DESC(gm200_p0_hub, "Opt-in Tesla M40 P0 XBARPLL/LTCPLL/SYSPLL (0=off default, 1=XBAR=1002.9/LTC=979.8/SYS=1025.2 MHz, 5=explicit LTC=864.0 MHz fallback, 11=exact stock 580 LTC=980.5 MHz; reverse-restore before unload)");
 u32 nv_rs_gm200_p0_hub(void) { return gm200_p0_hub; }
 static unsigned int gm200_cg = 0;
 module_param(gm200_cg, uint, 0444);
@@ -701,8 +702,16 @@ MODULE_PARM_DESC(gm200_hub2, "Opt-in GM200 HUB2CLK (0x137270) + HW freq counter 
 u32 nv_rs_gm200_hub2(void) { return gm200_hub2; }
 static unsigned int gm200_ltc244 = 0;
 module_param(gm200_ltc244, uint, 0444);
-MODULE_PARM_DESC(gm200_ltc244, "Opt-in GM200 LTC 0x17e244 |= 0x180000 per 580 _nv045438rm (0=off default, 1=apply + restore on teardown)");
+MODULE_PARM_DESC(gm200_ltc244, "Opt-in GM200 LTC 0x17e244 |= 0x180000 per 580 _nv045438rm (0=off default, 1=apply + restore on teardown, 2=0x100c80/0x418880 bit12, 3=both)");
 u32 nv_rs_gm200_ltc244(void) { return gm200_ltc244; }
+static unsigned int gm200_dbg_buf = 1;
+module_param(gm200_dbg_buf, uint, 0444);
+MODULE_PARM_DESC(gm200_dbg_buf, "Maxwell MMU debug WR/RD buffer sizing (1=default: two separate 128 KiB-aligned VRAM buffers matching 580 0x100cc4=0x40000, 0=legacy shared 4 KiB dummy_page at 0x20000 for A/B attribution)");
+u32 nv_rs_gm200_dbg_buf(void) { return gm200_dbg_buf; }
+static unsigned int gm200_hang_watch_s = 10;
+module_param(gm200_hang_watch_s, uint, 0444);
+MODULE_PARM_DESC(gm200_hang_watch_s, "Quarantine a Maxwell GPU whose PGRAPH stays busy without any progress for this many seconds (10=default, 0=off; raise it for single kernels that run longer)");
+u32 nv_rs_gm200_hang_watch_s(void) { return gm200_hang_watch_s; }
 static unsigned int gm200_gpio6 = 0;
 module_param(gm200_gpio6, uint, 0444);
 MODULE_PARM_DESC(gm200_gpio6, "Opt-in M40 GPIO 6/10 boot-time test (0=off default, 1=control: 0x00d638=0x2000 + 0x00d604=1, 2=test: 0x00d638=0x2000 + 0x00d628=0x3000 + 0x00d604=1; verifies all 32 pins, 20us settle, restores GPIO 6 w/ GPIO 10 low then stages 0x3000 unlatched)");
@@ -1981,8 +1990,8 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
              * until it retires and join via kthread_stop() before returning. */
             while (!wait_for_completion_timeout(&owner->runtime_stopped,
                                                 msecs_to_jiffies(10000))) {
-                dev_warn(nv_rs_pci_device(owner->pci),
-                         "nvidia_rs: runtime stop still waiting for worker exit\n");
+                dev_warn_ratelimited(nv_rs_pci_device(owner->pci),
+                                     "nvidia_rs: runtime stop still waiting for worker exit\n");
             }
         } else {
             unsigned long rem = time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
@@ -2046,9 +2055,16 @@ void nv_rs_stage_mark(struct nv_rs_pci *pci, u32 stage, u32 detail)
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
+    static DEFINE_RATELIMIT_STATE(note_rl, 5 * HZ, 512);
+
     if (!pci)
         return;
-    dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+    if (nv_rs_pci_is_removed(pci)) {
+        dev_info_ratelimited(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+        return;
+    }
+    if (__ratelimit(&note_rl))
+        dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
 {

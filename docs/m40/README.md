@@ -11,34 +11,33 @@ This branch runs stock CUDA and a patched `llama.cpp` on a Tesla M40 (GM200, Max
 
 **Experimental. One card, one machine, short runs.** Every M40 feature is off by default.
 
-| | Stable profile | Fast profile |
+| | Full clocks (recommended) | Lower clocks |
 |---|---|---|
-| Core / memory clock | 1012.5 / 3004 MHz | 1113.75 / 3505 MHz (memory is a +1000 overclock) |
-| Best five-text speed, text unchanged | 73.0 tok/s (engine v21-exp, still in testing) | **77.3 tok/s** (engine v19; NVIDIA 580: 74.7) |
-| Longest prompt passed | 15,670 tokens | 8,652 tokens |
+| Core / memory clock | 1113.75 / 3505 MHz (memory is a +1000 overclock) | 1012.5 / 3004 MHz |
+| L2 cache clock | 864 MHz (`gm200_p0_hub=5`) | 980 MHz (`gm200_p0_hub=1`) |
+| Long prompts passed | **60 of 60** (8,290 and 15,024 tokens, 37 minutes) | 15,670 tokens, single runs |
+| Five-text speed, text unchanged | **76.0 tok/s** (engine v21, in testing) | 73.0 tok/s (engine v21, in testing) |
 | Video memory check | 0 errors | 0 errors |
-| Unload after the run | clean | clean after the short suites |
-| Known failures | none in these runs | **stalls on longer prompts, see below** |
+| Unload after the run | clean | clean |
 
-### Known problem with the fast profile
+### Do not use 980 MHz L2 with 3505 MHz memory
 
-At 1113.75 / 3505 MHz the card beat NVIDIA's driver in the short suites, but it is **not stable**:
+`gm200_p0_hub=1` or `11` together with 3505 MHz memory stalls on long prompts and has frozen the host. Use `gm200_p0_hub=5`. NVIDIA's
+driver does run 980 MHz here without trouble (12 of 12 prompts), so something in this driver still differs. See
+[what has been ruled out](FINDINGS.md#open).
 
-- Older build: an 8,652-token prompt stalled after 4,109 tokens, and the host froze when the server was stopped.
-- Hardened build (this branch): the 8.6k prompt passed, one of three 2.9k runs was slower and gave different text, and a
-  16k prompt stalled after 4,109 tokens with a PCIe completion timeout. The host stayed up, but the VM needed a reboot.
+### What exactly was tested
 
-The same 16k prompt passed at 1012.5 / 3004 MHz. The cause is not proven. Use the stable profile, and use a machine you
-can power-cycle.
+The 60-prompt run used a build made just before the current commits: the same clock, page table and debug buffer code, plus the first
+version of the hang detection. **The code on this branch has not been run on the card as a whole.** The later hang watch only had a short
+run, and the five review fixes in `ca03761f` have passed offline tests only.
 
-Not working or not verified: adaptive clocking (`gm200_napll`), clocks above 1114 MHz (changed output or GPU errors),
-memory above 3505 MHz (froze the host), the software power cap (`gm200_pwr_cap`), display output, and any other M40.
+Not working or not verified: adaptive clocking (`gm200_napll`), core clocks above 1114 MHz (changed output or GPU errors, tested only with
+the 980 MHz L2 clock), memory above 3505 MHz (froze the host), the software power cap (`gm200_pwr_cap`), display output, and any other M40.
 
-Offline tests: 396 kernel unit tests and 3,540 core tests pass. One core test fails,
+Offline tests: 412 kernel unit tests, 256 C fixture checks and 3,540 core tests pass. One core test fails,
 `gv100_display_rm_objects_and_ctxdma_bind_gated_by_display_fuse`. It covers the Tesla V100, so **do not use this branch for a
-V100**. The stable-profile runs used a module built from
-`be630d4b`; the 77.3 tok/s suite used the one before it, `56a7d214`. Later commits here change only formatting, one test, tools and
-documents, and have not been rebuilt and run on the card.
+V100**.
 
 ## Hardware used
 
@@ -61,21 +60,24 @@ NVIDIA's firmware is not in this repository. You extract it from your own copy o
 
 Stop everything that uses the card and unload NVIDIA's modules first. Replace the PCI address with yours.
 
-Stable profile:
+Full clocks:
 
 ```bash
 sudo insmod kernel-open/nvidia_rs.ko runtime_engines=1 maxwell_devinit=2 live_pci_irq=0 \
   pci_target=0000:01:00.0 driver_version=580.196.07 legacy_internal_vram_mb=80 force_pcie_gen=3 \
-  gm200_gpio6=2 gm200_core_clock=2 gm200_gpc_khz=1012500 gm200_p0_hub=1 gm200_p0_vid=1 \
-  gm200_memclk_mhz=3004 gm200_cg=4 gm200_elcg=1 gm200_hub2=1
+  gm200_gpio6=2 gm200_core_clock=2 gm200_gpc_khz=1113750 gm200_gpc_allow_vf_max=1 gm200_p0_hub=5 gm200_p0_vid=1 \
+  gm200_memclk_mhz=3505 gm200_cg=4 gm200_elcg=1 gm200_hub2=1 gm200_ltc244=3 gm200_dbg_buf=1
 ```
 
-Fast profile (unstable): the same line with `gm200_gpc_khz=1113750 gm200_memclk_mhz=3505 gm200_gpc_allow_vf_max=1`.
+Lower clocks, with stock memory speed: the same line with `gm200_gpc_khz=1012500 gm200_p0_hub=1 gm200_memclk_mhz=3004` and without
+`gm200_gpc_allow_vf_max` and `gm200_ltc244`.
 
 | Parameter | Why it matters |
 |---|---|
 | `gm200_gpio6=2` | Without it the board alarm halves the core clock under load |
-| `gm200_p0_hub=1 gm200_hub2=1` | Turns on the crossbar, L2 and system clocks; without it memory bandwidth is capped |
+| `gm200_p0_hub gm200_hub2=1` | Turns on the crossbar, L2 and system clocks; without it memory bandwidth is capped. `5` runs the L2 at 864 MHz, `1` at 980 MHz |
+| `gm200_ltc244=3 gm200_dbg_buf=1` | Two memory settings copied from NVIDIA's driver, used in the 60-prompt run |
+| `gm200_hang_watch_s` | Seconds without progress before a hung GPU is cut off, so it cannot take the host down (default 10, 0 is off) |
 | `gm200_p0_vid=1` | NVIDIA's own full-speed voltage (1.0996 V), needed for the clocks above |
 | `gm200_memclk_mhz` | 3004 is the stock memory clock, 3505 is an overclock |
 | `legacy_internal_vram_mb=80` | Keeps all page tables in video memory; 48 spilled about 20 MiB to system RAM |

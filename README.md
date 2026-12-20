@@ -5,11 +5,15 @@
 This fork runs **Qwen4-35B-A3B with all its weights on one Tesla M40 24 GB** and the KV cache in system RAM, using custom CUDA kernels
 and an open-source Rust driver.
 
-| Setup | Five-text speed | Long prompts |
-|---|---:|---|
-| Our driver, 1113.75 / 3505 MHz, engine v19 | **77.3 tok/s** | stalls, not stable |
-| NVIDIA 580, 1113 / 3505 MHz, engine v19 | 74.7 tok/s | works |
-| Our driver, 1012.5 / 3004 MHz, engine v21 (in testing, not published yet) | **73.0 tok/s** | 15,670 tokens passed (v19) |
+**At full clocks it passed 60 of 60 long prompts and is slightly faster than NVIDIA's own driver** on the same card and engine:
+
+| 1113.75 / 3505 MHz, total time per prompt | This driver | NVIDIA 580 |
+|---|---:|---:|
+| 8,290-token prompt | **25.9 s** | 26.3 s |
+| 15,024-token prompt | **47.3 s** | 48.2 s |
+| Five-text writing speed, 3 drafts | 76.0 tok/s | not measured with this engine |
+
+Those runs used engine v21, which is still in testing and not published yet. The published v19 engine writes 74.7 tok/s on NVIDIA's driver.
 
 ### The Qwen4 engine
 

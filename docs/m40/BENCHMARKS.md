@@ -1,10 +1,32 @@
 # Tesla M40 benchmarks
 
-All measured on 2026-12-19 on one Tesla M40 24 GB. Model: Qwen4-35B-A3B, `UD-IQ4_XS` GGUF with its vision file loaded, 1M-token
+All measured on 2026-12-19 and 2026-12-20 on one Tesla M40 24 GB. Model: Qwen4-35B-A3B, `UD-IQ4_XS` GGUF with its vision file loaded, 1M-token
 context setting, KV cache (q8_0) in host RAM, greedy sampling. `tok/s` is writing speed unless it says reading.
 **Text identical** means the output hash matches the same engine on NVIDIA's driver, or the v19 reference text.
 
-## Same engine, Rust driver against NVIDIA 580.196.07
+## Full clocks: 60 of 60 prompts (2026-12-20)
+
+1113.75 / 3505 MHz on both drivers, engine v21 (in testing) with 3 drafts and the 48k draft head. Medians.
+
+| | nvidia_rs, L2 at 864 MHz | NVIDIA 580, L2 at 980 MHz |
+|---|---:|---:|
+| Prompts passed | **60 of 60** | 12 of 12 |
+| 8,290 tokens: total time | **25.9 s** | 26.3 s |
+| 8,290 tokens: reading / writing | **371.9 / 47.9 tok/s** | 364.1 / 47.6 |
+| 15,024 tokens: total time | **47.3 s** | 48.2 s |
+| 15,024 tokens: reading / writing | **341.1 / 53.5 tok/s** | 333.2 / 53.3 |
+| Highest board power | 248 W | **222 W** |
+| Highest temperature | 66 °C | 64 °C |
+
+The text was identical in all 72 runs, and the planted passphrase was found every time. This run took 37 minutes and unloaded cleanly.
+Writing speed here includes a prompt of thousands of tokens, so it is lower than in the five-text test.
+
+Five texts at the same settings, one run: **76.0 tok/s** (code 81.9, prose 56.7, json 77.4, math 76.6, edit 87.3), text identical.
+
+Raw: [60-prompt run](results/full-clock-864-soak-60of60.log), [NVIDIA control](results/nvidia-580-control-12of12.log),
+[five texts](results/full-clock-864-five-texts.log).
+
+## Engine v19 with the 980 MHz L2 clock (2026-12-19)
 
 Engine v19 on both. Clocks: 1113.75 / 3505 MHz on the Rust driver, 1113 / 3505 MHz on NVIDIA.
 
@@ -16,8 +38,8 @@ Engine v19 on both. Clocks: 1113.75 / 3505 MHz on the Rust driver, 1113 / 3505 M
 | 8,652-token prompt | 52.4 | **53.3** | -1.7% | identical |
 
 The long-prompt rows are single runs on the Rust driver and the better of two runs on NVIDIA, so differences of 1-2%
-are within the noise. **These Rust clocks are not stable on longer prompts**
-([details](README.md#known-problem-with-the-fast-profile)).
+are within the noise. **This L2 clock is not stable on
+longer prompts** ([details](README.md#do-not-use-980-mhz-l2-with-3505-mhz-memory)), so use the 864 MHz result above.
 
 Per text, in tok/s:
 
@@ -31,7 +53,7 @@ Per text, in tok/s:
 Raw: [Rust short suite](results/fast-1113-3505-short-suite.log), [Rust 8k](results/fast-1113-3505-8k.log),
 [NVIDIA](results/nvidia-580-v18-vs-v19.log).
 
-## Stable profile: 1012.5 / 3004 MHz on this branch's driver
+## Lower clocks: 1012.5 / 3004 MHz
 
 | Engine | Five texts, 2 drafts | Five texts, 3 drafts | 2,901-token prompt | 8,627-token prompt | Text |
 |---|---:|---:|---:|---:|---|
@@ -60,7 +82,7 @@ flag did show in 21-34% of samples under load; its effect on speed was not measu
 Raw: [v19 and v20-exp](results/stable-1012-3004-v19-v20exp.log), [v21-exp](results/stable-1012-3004-v21exp.log),
 [v21-exp with the 48k head](results/stable-1012-3004-v21exp-48k-head.log).
 
-## Clock steps tried (short suites, memory at 3505 MHz)
+## Clock steps tried (short suites, memory at 3505 MHz, L2 at 980 MHz)
 
 | Core | Five texts, 2 / 3 drafts | Result |
 |---:|---:|---|
@@ -69,6 +91,8 @@ Raw: [v19 and v20-exp](results/stable-1012-3004-v19-v20exp.log), [v21-exp](resul
 | 1139.1 | 74.6 / 78.1 | passed the short suite only |
 | 1164.3 | 75.2 / 79.0 | a repeat run changed the text, and a GPU error was seen |
 | 1189.7 | - | text changed |
+
+These steps have not been repeated with the 864 MHz L2 clock.
 
 Memory above 3505 MHz: 3548 and 3557 MHz passed one prompt, 3580 gave a GPU error and 3591 froze the host.
 

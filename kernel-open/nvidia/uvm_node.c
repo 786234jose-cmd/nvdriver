@@ -50,6 +50,7 @@ extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
+extern void nv_rs_rmapi_quarantine_hung_engines(void);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
@@ -811,6 +812,8 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     if (!handle)
         return 0;
     nv_rs_rmapi_node_lock();
+    /* Before any TLB/page-table/channel write of this close reaches a wedged GPU. */
+    nv_rs_rmapi_quarantine_hung_engines();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);

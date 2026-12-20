@@ -15,19 +15,22 @@ driver, and tests on the card. "Confirmed" below means it was seen on the card.
 | High idle power | No clock gating | `gm200_cg=4 gm200_elcg=1`: about 94 to 68 W idle at full clocks |
 | Error handling wrote the wrong registers | Maxwell used Volta offsets, which also produced false Xid 13 / 48 messages | Maxwell-specific exception clearing |
 | Two code paths moved the same memory window (`0x1700`) at once | Different locks | One lock per device |
+| A hung GPU could freeze the host | The driver kept touching a card that no longer answered | Detects the hang or the lost card, then blocks all access and bus mastering |
+| Clock gating registers were zeroed on unload | Old values were not saved | Saved at start and restored in reverse order |
 
 **Order matters for GPIO 6.** The latch `0x00d604` applies every pending GPIO change. Writing it before setting
 `0x00d638=0x2000` also drove GPIO 10 high, and the machine crashed.
 
 ## Open
 
-1. **Stall at 1113.75 / 3505 MHz.** Long prompts stop after 4,109 tokens. The last build showed a PCIe completion timeout.
-   The same prompt passes at 1012.5 / 3004 MHz. One possible cause is a short voltage drop: NVIDIA uses adaptive clocking here
-   and this driver runs a fixed clock. Not proven.
-2. **Adaptive clocking.** NVIDIA runs the core PLL at a 911.25 MHz base and lifts it to about 1113 MHz
-   (`0x137004=0x00012408`, `0x13700c=0x02000909`, `0x137014=0xf6001e00`, calibration read from `0x137018[30:24]`).
-   `gm200_napll=1` follows the GM20x sequence but **has not been tested on the card in its current form**. An earlier version
-   failed calibration and fell back to 810 MHz.
+1. **980 MHz L2 clock with 3505 MHz memory stalls.** The graphics engine stops on long prompts, sometimes with the card dropping off
+   the bus. At 864 MHz the same test passed 60 of 60. NVIDIA's driver runs 980.53 MHz without trouble, so this is a difference in this
+   driver, not a limit of the card. It still fails with NVIDIA's exact L2 clock setting (`0x137024=0x00012e13`), with matching
+   `0x17e244`, `0x100c80` and debug buffer settings, with clock gating off, and with the crossbar and system clocks at their low speed.
+2. **Adaptive clocking.** NVIDIA runs the core PLL at a 911.25 MHz base and lifts it to about 1113 MHz. An unpublished build now does this
+   on the card: with `0x137010=0x40001321` the measured core clock rose from 931 to 1087 MHz. It did not fix the stall above
+   ([log](results/l2-980-adaptive-clock-STALLED.log)), and it was slower than the fixed clock. The published `gm200_napll=1` is the older,
+   incomplete version.
 3. **Power sensor errors.** The PMU sometimes stops answering sensor reads shortly before a stall or freeze. It is not known
    whether that is a cause or a symptom.
 4. **No board power limit is enforced by default.** `gm200_pwr_cap=1` exists but is not validated. Short peaks of 254-257 W were
@@ -35,7 +38,7 @@ driver, and tests on the card. "Confirmed" below means it was seen on the card.
 5. **Review fixes not yet run on the card.** An empty netlist region 6 is refused, a failed memory-window restore blocks that window
    until the next open repairs it, the engine reset is checked by readback, and copy-engine runlists 4 and 5 are preempted at
    shutdown. They pass the offline tests only. `bar1_bringup.rs` and `pmu_bringup.rs` still use the window without this check.
-6. Clock gating registers are set to zero on unload instead of restored to their old values.
+6. On removal, two PCI steps (`pci_disable_device` and the wait for pending transactions) still touch a GPU that was cut off after a hang.
 
 ## Safety notes
 

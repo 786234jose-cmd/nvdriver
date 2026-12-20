@@ -6060,6 +6060,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             #[cfg(not(nv_rs_edu_guest))]
             if profile.id == ChipId::Gm200 && gm200_hub_init_err.is_none() {
                 gm200_apply_gating_params(pci, lease, gm200_saved_hub_plls.is_some());
+                gm200_log_fbhub_snap(pci, lease);
             }
             #[cfg(nv_rs_edu_guest)]
             let (gm200_clock_attempted, gm200_mclk_may_bypass) = (false, false);
@@ -7512,6 +7513,31 @@ fn gm200_enable_hub_plls_checked(
         Err(e) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_04de, 0xdead_8000 | (e as u32 & 0x7fff)) };
             (None, Some(if e < 0 { e } else { -5 }))
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_log_fbhub_snap(pci: *mut core::ffi::c_void, lease: &GpuLease) {
+    // Read-only FBHUB / FBIO / FBPA diagnostic snapshot for comparison vs stock 580
+    // (0x100710/14 shift cleanly only at 3505 MHz; zero writes).
+    if let Ok(mut g) = unsafe { lease.lock_register_io() } {
+        const SNAP: [(u32, u32); 10] = [
+            (0x4c47_08c0, 0x10_0710),
+            (0x4c47_08c1, 0x10_0714),
+            (0x4c47_08c2, 0x10_fb04),
+            (0x4c47_08c3, 0x10_fb08),
+            (0x4c47_08c4, 0x10_fb14),
+            (0x4c47_08c5, 0x10_fb18),
+            (0x4c47_08c6, 0x10_f958),
+            (0x4c47_08c7, 0x10_f95c),
+            (0x4c47_08c8, 0x10_f960),
+            (0x4c47_08c9, 0x10_f964),
+        ];
+        for (note, reg) in SNAP {
+            let v = g.read(reg).unwrap_or(u32::MAX);
+            unsafe { nv_rs_bringup_note(pci, note, v) };
         }
     }
 }

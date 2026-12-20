@@ -55,8 +55,8 @@ Engine v19 on both. Clocks: 1113.75 / 3505 MHz on the Rust driver, 1113 / 3505 M
 | 8,652-token prompt | 52.4 | **53.3** | -1.7% | identical |
 
 The long-prompt rows are single runs on the Rust driver and the better of two runs on NVIDIA, so differences of 1-2%
-are within the noise. **This L2 clock is not stable on
-longer prompts** ([details](README.md#do-not-use-980-mhz-l2-with-3505-mhz-memory)), so use the 864 MHz result above.
+are within the noise. **At the time these
+settings stalled on longer prompts.** The [cause has since been fixed](README.md#nvidias-own-980-mhz-l2-clock-also-works-now).
 
 Per text, in tok/s:
 

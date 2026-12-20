@@ -2399,9 +2399,13 @@ const SYS_SOURCE_DIVIDER_BIT: u32 = 1 << 30;
 const HUB_REF_DIV_810: u32 = 0x8710_0202;
 /// Stock 580 `3004.json`: `M=21, N=52, PL=1` on `810 MHz` ref -> `1002.857 MHz 1x`.
 const M40_P0_XBAR_COEFF: u32 = 0x0001_3415;
-/// VBIOS `0x4d19`-valid integer coeff near `88% * 1113.75 = 980.10 MHz`:
+/// Legacy VBIOS `0x4d19`-valid integer coeff near `88% * 1113.75 = 980.10 MHz`:
 /// `M=31, N=75, PL=1` (`u=26.129 MHz`, `VCO=1959.68 MHz`) -> `979.839 MHz 1x`.
 const M40_P0_LTC_COEFF: u32 = 0x0001_4b1f;
+/// Explicit fallback `gm200_p0_hub=5`: `M=15, N=32, PL=1` (`u=54 MHz`, `VCO=1728 MHz`) -> `864.0 MHz 1x`.
+const M40_P0_LTC_864_COEFF: u32 = 0x0001_200f;
+/// Explicit stock 580 `1113/3505` `gm200_p0_hub=11`: `M=19, N=46, PL=1` (`u=42.632 MHz`) -> `980.526 MHz 1x`.
+const M40_P0_LTC_STOCK580_COEFF: u32 = 0x0001_2e13;
 /// Stock 580 `3004.json`: `M=32, N=81, PL=1` on `810 MHz` ref -> `1025.156 MHz 1x`.
 const M40_P0_SYS_COEFF: u32 = 0x0001_5120;
 
@@ -2477,9 +2481,53 @@ fn disable_single_hub_pll(
 pub fn enable_m40_hub_plls(
     io: &mut impl RegisterIo,
     pci_device: u16,
+    delay_us: impl FnMut(u32),
+    note: &mut impl FnMut(u32, u32),
+) -> Result<SavedGm200HubPlls, u32> {
+    enable_m40_hub_plls_mode(io, pci_device, 1, delay_us, note)
+}
+
+/// Diagnostic selector for `gm200_p0_hub` (`1..=13`) to bisect `XBARPLL`/`LTCPLL`/`SYSPLL`
+/// interactions at `3505 MHz`:
+/// - `1`: XBAR (1002.86) + LTC (`0x0001_4b1f`, 979.84, `u=26.13`) + SYS (1025.16)
+/// - `2`: XBAR + SYS only (LTC stays 540 MHz)
+/// - `3`: XBAR + LTC (`0x0001_1e0f`, 810.0, `u=54.0`) + SYS
+/// - `4`: XBAR + LTC (`0x0001_2c12`, 990.0, `u=45.0`) + SYS
+/// - `5`: XBAR + LTC (`0x0001_200f`, 864.0, `u=54.0`, validated fallback) + SYS
+/// - `6`: LTC (`0x0001_4b1f`) + SYS only (XBAR stays 540 MHz)
+/// - `7`: XBAR + LTC (`0x0001_4b1f`) only (SYS stays 540 MHz)
+/// - `8`: LTC (`0x0001_4b1f`) only
+/// - `9`: XBAR only
+/// - `10`: SYS only
+/// - `11`: XBAR + LTC (`0x0001_2e13`, exact stock 580 `1113/3505`: 980.53, `u=42.63`) + SYS
+/// - `12`: XBAR + LTC (`0x0001_220f`, 918.0, `u=54.0`) + SYS
+/// - `13`: XBAR + LTC (`0x0001_230f`, 945.0, `u=54.0`) + SYS
+pub fn enable_m40_hub_plls_mode(
+    io: &mut impl RegisterIo,
+    pci_device: u16,
+    mode: u32,
     mut delay_us: impl FnMut(u32),
     note: &mut impl FnMut(u32, u32),
 ) -> Result<SavedGm200HubPlls, u32> {
+    let (en_xbar, en_ltc, en_sys, ltc_coeff) = match mode {
+        1 => (true, true, true, M40_P0_LTC_COEFF),
+        2 => (true, false, true, M40_P0_LTC_COEFF),
+        3 => (true, true, true, 0x0001_1e0f),
+        4 => (true, true, true, 0x0001_2c12),
+        5 => (true, true, true, M40_P0_LTC_864_COEFF),
+        6 => (false, true, true, M40_P0_LTC_COEFF),
+        7 => (true, true, false, M40_P0_LTC_COEFF),
+        8 => (false, true, false, M40_P0_LTC_COEFF),
+        9 => (true, false, false, M40_P0_LTC_COEFF),
+        10 => (false, false, true, M40_P0_LTC_COEFF),
+        11 => (true, true, true, M40_P0_LTC_STOCK580_COEFF),
+        12 => (true, true, true, 0x0001_220f),
+        13 => (true, true, true, 0x0001_230f),
+        _ => {
+            note(0x4c47_04df, 0x8000);
+            return Err(0x8000);
+        }
+    };
     if pci_device != PCI_DEVICE_TESLA_M40 {
         note(0x4c47_04df, 0x8001);
         return Err(0x8001);
@@ -2602,79 +2650,85 @@ pub fn enable_m40_hub_plls(
     }
 
     // 1. XBARPLL (`1002.86 MHz`, `SEL_VCO` bit 2).
-    saved.xbar_pll_touched = true;
-    if !enable_single_hub_pll(
-        io,
-        XBAR_PLL,
-        XBAR_COEFF,
-        XBAR_REF_SRC,
-        XBAR_REF_DIV,
-        M40_P0_XBAR_COEFF,
-        &mut delay_us,
-    ) {
-        rollback_hub!(0x8031);
-    }
-    saved.xbar_mux_touched = true;
-    let cur_mux = rd(io, SEL_VCO).unwrap_or(orig_sel_vco);
-    if !wr(io, SEL_VCO, cur_mux | XBAR_MUX_BIT)
-        || rd(io, SEL_VCO).is_none_or(|v| (v & XBAR_MUX_BIT) == 0)
-        || !wr(io, XBAR_ALT_SRC, orig_xbar_src | SOURCE_PLL_BIT)
-        || rd(io, XBAR_ALT_SRC).is_none_or(|v| (v & SOURCE_PLL_BIT) == 0)
-    {
-        rollback_hub!(0x8032);
+    if en_xbar {
+        saved.xbar_pll_touched = true;
+        if !enable_single_hub_pll(
+            io,
+            XBAR_PLL,
+            XBAR_COEFF,
+            XBAR_REF_SRC,
+            XBAR_REF_DIV,
+            M40_P0_XBAR_COEFF,
+            &mut delay_us,
+        ) {
+            rollback_hub!(0x8031);
+        }
+        saved.xbar_mux_touched = true;
+        let cur_mux = rd(io, SEL_VCO).unwrap_or(orig_sel_vco);
+        if !wr(io, SEL_VCO, cur_mux | XBAR_MUX_BIT)
+            || rd(io, SEL_VCO).is_none_or(|v| (v & XBAR_MUX_BIT) == 0)
+            || !wr(io, XBAR_ALT_SRC, orig_xbar_src | SOURCE_PLL_BIT)
+            || rd(io, XBAR_ALT_SRC).is_none_or(|v| (v & SOURCE_PLL_BIT) == 0)
+        {
+            rollback_hub!(0x8032);
+        }
     }
 
-    // 2. LTCPLL (`979.84 MHz`, `SEL_VCO` bit 1).
-    saved.ltc_pll_touched = true;
-    if !enable_single_hub_pll(
-        io,
-        LTC_PLL,
-        LTC_COEFF,
-        LTC_REF_SRC,
-        LTC_REF_DIV,
-        M40_P0_LTC_COEFF,
-        &mut delay_us,
-    ) {
-        rollback_hub!(0x8041);
-    }
-    saved.ltc_mux_touched = true;
-    let cur_mux = rd(io, SEL_VCO).unwrap_or(orig_sel_vco | XBAR_MUX_BIT);
-    if !wr(io, SEL_VCO, cur_mux | LTC_MUX_BIT)
-        || rd(io, SEL_VCO).is_none_or(|v| (v & LTC_MUX_BIT) == 0)
-        || !wr(io, LTC_ALT_SRC, orig_ltc_src | SOURCE_PLL_BIT)
-        || rd(io, LTC_ALT_SRC).is_none_or(|v| (v & SOURCE_PLL_BIT) == 0)
-    {
-        rollback_hub!(0x8042);
+    // 2. LTCPLL (`SEL_VCO` bit 1).
+    if en_ltc {
+        saved.ltc_pll_touched = true;
+        if !enable_single_hub_pll(
+            io,
+            LTC_PLL,
+            LTC_COEFF,
+            LTC_REF_SRC,
+            LTC_REF_DIV,
+            ltc_coeff,
+            &mut delay_us,
+        ) {
+            rollback_hub!(0x8041);
+        }
+        saved.ltc_mux_touched = true;
+        let cur_mux = rd(io, SEL_VCO).unwrap_or(orig_sel_vco);
+        if !wr(io, SEL_VCO, cur_mux | LTC_MUX_BIT)
+            || rd(io, SEL_VCO).is_none_or(|v| (v & LTC_MUX_BIT) == 0)
+            || !wr(io, LTC_ALT_SRC, orig_ltc_src | SOURCE_PLL_BIT)
+            || rd(io, LTC_ALT_SRC).is_none_or(|v| (v & SOURCE_PLL_BIT) == 0)
+        {
+            rollback_hub!(0x8042);
+        }
     }
 
     // 3. SYSPLL (`1025.16 MHz`, `SYS_ALT_SRC` bit 8 — NOT `SEL_VCO`!).
-    saved.sys_pll_touched = true;
-    if !enable_single_hub_pll(
-        io,
-        SYS_PLL,
-        SYS_COEFF,
-        SYS_REF_SRC,
-        SYS_REF_DIV,
-        M40_P0_SYS_COEFF,
-        &mut delay_us,
-    ) {
-        rollback_hub!(0x8051);
-    }
-    saved.sys_mux_touched = true;
-    let sys_div_target = orig_sys_div & !0x3f00;
-    let sys_src_mid = orig_sys_src | SYS_SOURCE_DIVIDER_BIT;
-    let sys_src_final = sys_src_mid | SYS_SOURCE_PLL_BIT;
-    if !wr(io, SYS_ALT_DIV, sys_div_target)
-        || !wr(io, SYS_ALT_SRC, sys_src_mid)
-        || !wr(io, SYS_ALT_SRC, sys_src_final)
-        || rd(io, SYS_ALT_SRC).is_none_or(|v| (v & SYS_SOURCE_PLL_BIT) == 0)
-    {
-        rollback_hub!(0x8052);
+    if en_sys {
+        saved.sys_pll_touched = true;
+        if !enable_single_hub_pll(
+            io,
+            SYS_PLL,
+            SYS_COEFF,
+            SYS_REF_SRC,
+            SYS_REF_DIV,
+            M40_P0_SYS_COEFF,
+            &mut delay_us,
+        ) {
+            rollback_hub!(0x8051);
+        }
+        saved.sys_mux_touched = true;
+        let sys_div_target = orig_sys_div & !0x3f00;
+        let sys_src_mid = orig_sys_src | SYS_SOURCE_DIVIDER_BIT;
+        let sys_src_final = sys_src_mid | SYS_SOURCE_PLL_BIT;
+        if !wr(io, SYS_ALT_DIV, sys_div_target)
+            || !wr(io, SYS_ALT_SRC, sys_src_mid)
+            || !wr(io, SYS_ALT_SRC, sys_src_final)
+            || rd(io, SYS_ALT_SRC).is_none_or(|v| (v & SYS_SOURCE_PLL_BIT) == 0)
+        {
+            rollback_hub!(0x8052);
+        }
     }
 
     note(0x4c47_04dc, rd(io, SEL_VCO).unwrap_or(u32::MAX));
     note(0x4c47_04dd, rd(io, SYS_ALT_SRC).unwrap_or(u32::MAX));
-    note(0x4c47_04de, 0x0001_0000);
+    note(0x4c47_04de, 0x0001_0000 | mode);
     Ok(saved)
 }
 

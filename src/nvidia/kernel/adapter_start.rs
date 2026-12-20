@@ -6022,47 +6022,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 (false, false)
             };
             #[cfg(not(nv_rs_edu_guest))]
-            let mut gm200_saved_hub_plls: Option<
-                nv_rs_core::gpu::gm200_clock_boost::SavedGm200HubPlls,
-            > = if profile.id == ChipId::Gm200 {
-                unsafe extern "C" {
-                    fn nv_rs_gm200_p0_hub() -> u32;
-                }
-                if unsafe { nv_rs_gm200_p0_hub() } == 1 {
-                    if !gm200_clock_attempted {
-                        nv_rs_bringup_note(pci, 0x4c47_04de, 0xdead_0001);
-                        None
-                    } else {
-                        match lease.lock_register_io() {
-                            Ok(mut g) => {
-                                match nv_rs_core::gpu::gm200_clock_boost::enable_m40_hub_plls(
-                                    &mut g,
-                                    pci_device,
-                                    &mut |us| unsafe { nv_rs_os_busy_us(us) },
-                                    &mut |k, v| unsafe { nv_rs_bringup_note(pci, k, v) },
-                                ) {
-                                    Ok(s) => Some(s),
-                                    Err(code) => {
-                                        nv_rs_bringup_note(pci, 0x4c47_04de, 0xdead_0000 | code);
-                                        None
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                nv_rs_bringup_note(pci, 0x4c47_04de, 0xdead_8000 | (e as u32 & 0x7fff));
-                                None
-                            }
-                        }
-                    }
-                } else {
-                    None
-                }
+            let (mut gm200_saved_hub_plls, gm200_hub_init_err) = if profile.id == ChipId::Gm200 {
+                gm200_enable_hub_plls_checked(pci, lease, pci_device, gm200_clock_attempted)
             } else {
-                None
+                (None, None)
             };
+            #[cfg(nv_rs_edu_guest)]
+            let gm200_hub_init_err: Option<i32> = None;
             #[cfg(not(nv_rs_edu_guest))]
             let mut gm200_cg_saved: Option<crate::ga10x_gsp::Heap<Gm200CgSaved>> =
-                if profile.id == ChipId::Gm200 {
+                if profile.id == ChipId::Gm200 && gm200_hub_init_err.is_none() {
                     unsafe extern "C" {
                         fn nv_rs_gm200_cg() -> u32;
                     }
@@ -6076,7 +6045,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     None
                 };
             #[cfg(not(nv_rs_edu_guest))]
-            if profile.id == ChipId::Gm200 {
+            if profile.id == ChipId::Gm200 && gm200_hub_init_err.is_none() {
                 gm200_apply_gating_params(pci, lease, gm200_saved_hub_plls.is_some());
             }
             #[cfg(nv_rs_edu_guest)]
@@ -6165,11 +6134,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 None,
             );
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            let mut park_err: Option<i32> = None;
+            let mut park_err: Option<i32> = gm200_hub_init_err;
             let mut park_tick: u32 = 0;
             let mut last_pmu_power_mw: Option<u32> = None;
             #[cfg(not(nv_rs_edu_guest))]
             let mut gm200_park_ctx = Gm200ParkCtx::new(pci, lease, profile.id == ChipId::Gm200);
+            if park_err.is_none() {
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
@@ -6254,6 +6224,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         break;
                     }
                 }
+            }
             }
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
@@ -7434,6 +7405,49 @@ fn ensure_gm200_gating_slot(g: &mut crate::gpu::LockedGpuRegisters) -> *mut Gm20
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn gm200_enable_hub_plls_checked(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+    gm200_clock_attempted: bool,
+) -> (
+    Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200HubPlls>,
+    Option<i32>,
+) {
+    unsafe extern "C" {
+        fn nv_rs_gm200_p0_hub() -> u32;
+    }
+    let hub_mode = unsafe { nv_rs_gm200_p0_hub() };
+    if !(1..=13).contains(&hub_mode) {
+        return (None, None);
+    }
+    if !gm200_clock_attempted {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04de, 0xdead_0001) };
+        return (None, Some(-5));
+    }
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => match nv_rs_core::gpu::gm200_clock_boost::enable_m40_hub_plls_mode(
+            &mut g,
+            pci_device,
+            hub_mode,
+            &mut |us| unsafe { nv_rs_os_busy_us(us) },
+            &mut |k, v| unsafe { nv_rs_bringup_note(pci, k, v) },
+        ) {
+            Ok(s) => (Some(s), None),
+            Err(code) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_04de, 0xdead_0000 | code) };
+                (None, Some(-5))
+            }
+        },
+        Err(e) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_04de, 0xdead_8000 | (e as u32 & 0x7fff)) };
+            (None, Some(if e < 0 { e } else { -5 }))
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn gm200_apply_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease, hub_ok: bool) {
     unsafe extern "C" {
         fn nv_rs_gm200_elcg() -> u32;
@@ -7509,7 +7523,7 @@ fn gm200_apply_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease, hub_
         unsafe extern "C" {
             fn nv_rs_gm200_p0_hub() -> u32;
         }
-        u32::from(nv_rs_gm200_p0_hub() == 1)
+        u32::from((1..=13).contains(&nv_rs_gm200_p0_hub()))
     } | (u32::from(elcg_mode == 1 || elcg_mode == 3) << 1)
         | (u32::from(hub2_mode == 1) << 2)
         | (u32::from(ltc244_mode == 1) << 3);

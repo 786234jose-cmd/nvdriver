@@ -1339,6 +1339,28 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
     assert!(restore_m40_hub_plls(&mut io, &mut saved, &mut |_| {}));
     assert_eq!(io.regs, snap);
 
+    // 2b. Explicit mode checks: hub1=979.84 MHz, hub5=864.0 MHz, hub11=980.53 MHz (stock 580).
+    for (mode, expected_ltc) in [(1, 0x0001_4b1f), (5, 0x0001_200f), (11, 0x0001_2e13)] {
+        let mut m = MockHubRegs::new(0x50);
+        let m_snap = m.regs.clone();
+        let mut s = enable_m40_hub_plls_mode(&mut m, PCI_DEVICE_TESLA_M40, mode, |_| {}, &mut |_, _| {})
+            .expect("explicit hub mode must enable at VID0=0x50");
+        assert_eq!(m.regs.get(&SEL_VCO), Some(&0x7));
+        assert_eq!(m.regs.get(&XBAR_COEFF), Some(&M40_P0_XBAR_COEFF));
+        assert_eq!(m.regs.get(&LTC_COEFF), Some(&expected_ltc));
+        assert_eq!(m.regs.get(&SYS_COEFF), Some(&M40_P0_SYS_COEFF));
+        assert!(restore_m40_hub_plls(&mut m, &mut s, &mut |_| {}));
+        assert_eq!(m.regs, m_snap);
+    }
+
+    // 2c. Invalid hub mode fails cleanly without touching registers.
+    let mut bad = MockHubRegs::new(0x50);
+    assert_eq!(
+        enable_m40_hub_plls_mode(&mut bad, PCI_DEVICE_TESLA_M40, 99, |_| {}, &mut |_, _| {}),
+        Err(0x8000)
+    );
+    assert_eq!(bad.writes, 0);
+
     // 3. Mid-sequence LTC lock timeout rolls back XBARPLL cleanly to boot snapshot.
     let mut fail = MockHubRegs::new(0x50);
     fail.fail_ltc_lock = true;

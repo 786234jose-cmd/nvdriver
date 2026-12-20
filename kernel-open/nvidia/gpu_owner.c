@@ -685,7 +685,7 @@ MODULE_PARM_DESC(gm200_p0_vid, "Opt-in Tesla M40 stock P0 VID0 PWM (0=off defaul
 u32 nv_rs_gm200_p0_vid(void) { return gm200_p0_vid; }
 static unsigned int gm200_p0_hub = 0;
 module_param(gm200_p0_hub, uint, 0444);
-MODULE_PARM_DESC(gm200_p0_hub, "Opt-in Tesla M40 stock P0 XBARPLL/LTCPLL/SYSPLL (0=off default, 1=enable XBAR=1002.9/LTC=979.8/SYS=1025.2 MHz after gm200_core_clock=2, reverse-restore before unload)");
+MODULE_PARM_DESC(gm200_p0_hub, "Opt-in Tesla M40 P0 XBARPLL/LTCPLL/SYSPLL (0=off default, 1=XBAR=1002.9/LTC=979.8/SYS=1025.2 MHz, 5=explicit LTC=864.0 MHz fallback, 11=exact stock 580 LTC=980.5 MHz; reverse-restore before unload)");
 u32 nv_rs_gm200_p0_hub(void) { return gm200_p0_hub; }
 static unsigned int gm200_cg = 0;
 module_param(gm200_cg, uint, 0444);

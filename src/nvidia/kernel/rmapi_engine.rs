@@ -12523,10 +12523,28 @@ impl LiveEngine {
     }
 
     fn tlb_root(&self, pdb_phys: u64) -> UvmPageDirectoryRoot {
-        let vidmem = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
-            && pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_cursor_init;
-        UvmPageDirectoryRoot { phys: pdb_phys, vidmem }
+        if matches!(
+            self.arch_mode,
+            EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_)
+        ) {
+            if let Some(r) = self
+                .external_pd_roots
+                .as_slice()
+                .iter()
+                .find(|r| r.root.phys == pdb_phys)
+            {
+                return r.root;
+            }
+            let vidmem = pdb_phys >= self.vram_floor && pdb_phys < self.vram_cursor_init;
+            return UvmPageDirectoryRoot {
+                phys: pdb_phys,
+                vidmem,
+            };
+        }
+        UvmPageDirectoryRoot {
+            phys: pdb_phys,
+            vidmem: false,
+        }
     }
 
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:

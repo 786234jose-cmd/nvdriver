@@ -1,9 +1,41 @@
 # nvdriver
 
-> **Tesla M40 fork.** This branch runs CUDA and Qwen4-35B-A3B on a Tesla M40 24 GB: 77.3 tok/s at 1113.75/3505 MHz against 74.7 on
-> NVIDIA 580 (fast but not stable on long prompts), and up to 73.0 tok/s at the stable 1012.5/3004 MHz.
-> Start with **[docs/m40](docs/m40/README.md)**, the **[benchmarks](docs/m40/BENCHMARKS.md)** and the
-> **[LLM engine](contrib/m40-llm/README.md)**. Everything below is the upstream README.
+## Tesla M40 fork: Qwen4-35B on a 2015 GPU
+
+This fork runs **Qwen4-35B-A3B with all its weights on one Tesla M40 24 GB** and the KV cache in system RAM, using custom CUDA kernels
+and an open-source Rust driver.
+
+| Setup | Five-text speed | Long prompts |
+|---|---:|---|
+| Our driver, 1113.75 / 3505 MHz, engine v19 | **77.3 tok/s** | stalls, not stable |
+| NVIDIA 580, 1113 / 3505 MHz, engine v19 | 74.7 tok/s | works |
+| Our driver, 1012.5 / 3004 MHz, engine v21 (in testing, not published yet) | **73.0 tok/s** | 15,670 tokens passed (v19) |
+
+### The Qwen4 engine
+
+- **[Engine: build, run and benchmark](contrib/m40-llm/README.md)**, a patch for `llama.cpp` that also works on NVIDIA's own driver
+- **[The CUDA kernels, as readable source](contrib/m40-llm/src/README.md)**, with one line on what each file does
+
+| Kernel | What it does |
+|---|---|
+| [`mx_mmv.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_mmv.cuh) | Main matrix kernels: each weight is decoded once and used for every drafted token |
+| [`mx_moe.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_moe.cu) | All experts of a prompt batch in one launch |
+| [`mx_rp.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_rp.cu) | Small matrix products on weights laid out for the hardware |
+| [`fattn.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/fattn.cu) | Sparse attention with the KV cache in system RAM, for the 1M-token setting |
+| [`gdn_pre.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/gdn_pre.cuh), [`gdn_post.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/gdn_post.cuh) | Recurrent layers: 15 launches become 2 |
+
+### The driver
+
+- **[Status, load settings and known problems](docs/m40/README.md)**
+- **[All benchmarks, with raw logs](docs/m40/BENCHMARKS.md)**
+- **[What was broken and how it was fixed](docs/m40/FINDINGS.md)**: memory training, the half-speed alarm, page tables, clock gating
+
+Experimental: one card, one machine. Built on work by [nvdriver](https://github.com/nvdriver/nvdriver), `sithglan`, `Tom-Neverwinter`,
+`h4rm0n1c` and [`feveromo`](https://github.com/feveromo/qwen4-3090); [full credits](docs/m40/README.md#credits).
+
+---
+
+**Everything below is the upstream nvdriver README.**
 
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 

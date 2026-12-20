@@ -101,6 +101,7 @@ This branch stands on other people's work:
   [#1493](https://github.com/nvdriver/nvdriver/pull/1493) and [#1623](https://github.com/nvdriver/nvdriver/pull/1623)
 - `Tom-Neverwinter`, who also works on the M40: PMU script encoder, memory clock tables and PLL search,
   [#1753](https://github.com/nvdriver/nvdriver/pull/1753)
+- `h4rm0n1c`: the GM200 clock gating tables, [#1791](https://github.com/nvdriver/nvdriver/pull/1791)
 - Maxwell coordination in [#1337](https://github.com/nvdriver/nvdriver/issues/1337); the M40 memory clock problem is
   [#859](https://github.com/nvdriver/nvdriver/issues/859) and clock gating is
   [#1750](https://github.com/nvdriver/nvdriver/issues/1750)

@@ -12,7 +12,7 @@ driver, and tests on the card. "Confirmed" below means it was seen on the card.
 | Bandwidth stuck below NVIDIA's | A clock floor in the VBIOS performance table was read as the ceiling, so the crossbar, L2 and system PLLs stayed off | `gm200_p0_hub=1` (1002.9 / 979.8 / 1025.2 MHz) and `gm200_hub2=1` |
 | Slow access across large memory ranges | Page tables lived in system RAM and used small pages | 64 KiB pages and page tables in video memory: 52 to 110 GB/s on a 16 GiB scattered read |
 | Page tables spilled to system RAM | The reserved area silently fell back to an 8 MiB pool | 32 and 48 MiB pools; `legacy_internal_vram_mb=80` gives 0 bytes spilled |
-| High idle power | No clock gating | `gm200_cg=4 gm200_elcg=1`: about 94 to 68 W idle, and a few watts more with `gm200_elcg` |
+| High idle power | No clock gating | `gm200_cg=4 gm200_elcg=1`: about 94 to 68 W idle at full clocks |
 | Error handling wrote the wrong registers | Maxwell used Volta offsets, which also produced false Xid 13 / 48 messages | Maxwell-specific exception clearing |
 | Two code paths moved the same memory window (`0x1700`) at once | Different locks | One lock per device |
 
@@ -32,7 +32,8 @@ driver, and tests on the card. "Confirmed" below means it was seen on the card.
    whether that is a cause or a symptom.
 4. **No board power limit is enforced by default.** `gm200_pwr_cap=1` exists but is not validated. Short peaks of 254-257 W were
    seen in the memory and math tests against a 250 W rating.
-5. Clock gating registers are set to zero on unload instead of restored to their old values.
+5. An empty netlist region 6 is accepted at start, and a failed memory-window restore is not remembered across opens.
+6. Clock gating registers are set to zero on unload instead of restored to their old values.
 
 ## Safety notes
 

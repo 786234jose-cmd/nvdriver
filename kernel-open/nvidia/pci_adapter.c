@@ -228,6 +228,10 @@ struct nv_rs_pci {
      * rmapi_engine, evo_display, and adapter_start. Ordered strictly inside
      * owner->operation / nv_rs_rmapi_lock / nv_rs_rm_api_lock and outside access. */
     struct mutex pramin_lock;
+    /* Set when a BAR0 PRAMIN window (0x1700) restore fails write or readback;
+     * survives close/reopen so further PRAMIN use is refused until a window
+     * write is verified by readback. Protected by pramin_lock. */
+    bool pramin_window_dirty;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -1386,6 +1390,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
     mutex_init(&p->pramin_lock);
+    p->pramin_window_dirty = false;
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -2486,8 +2491,31 @@ void nv_rs_pci_pramin_lock(struct nv_rs_pci *p)
         mutex_lock(&p->pramin_lock);
 }
 
+bool nv_rs_pci_pramin_lock_checked(struct nv_rs_pci *p)
+{
+    if (!p)
+        return false;
+    mutex_lock(&p->pramin_lock);
+    if (READ_ONCE(p->pramin_window_dirty)) {
+        mutex_unlock(&p->pramin_lock);
+        return false;
+    }
+    return true;
+}
+
 void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
 {
     if (p)
         mutex_unlock(&p->pramin_lock);
+}
+
+void nv_rs_pci_pramin_set_dirty(struct nv_rs_pci *p, bool dirty)
+{
+    if (p)
+        WRITE_ONCE(p->pramin_window_dirty, dirty);
+}
+
+bool nv_rs_pci_pramin_is_dirty(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->pramin_window_dirty);
 }

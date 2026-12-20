@@ -32,7 +32,9 @@ driver, and tests on the card. "Confirmed" below means it was seen on the card.
    whether that is a cause or a symptom.
 4. **No board power limit is enforced by default.** `gm200_pwr_cap=1` exists but is not validated. Short peaks of 254-257 W were
    seen in the memory and math tests against a 250 W rating.
-5. An empty netlist region 6 is accepted at start, and a failed memory-window restore is not remembered across opens.
+5. **Review fixes not yet run on the card.** An empty netlist region 6 is refused, a failed memory-window restore blocks that window
+   until the next open repairs it, the engine reset is checked by readback, and copy-engine runlists 4 and 5 are preempted at
+   shutdown. They pass the offline tests only. `bar1_bringup.rs` and `pmu_bringup.rs` still use the window without this check.
 6. Clock gating registers are set to zero on unload instead of restored to their old values.
 
 ## Safety notes

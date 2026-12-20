@@ -1016,6 +1016,7 @@ fn bar2_bringup(
     .map_err(|error| error.kernel)?
     .map_err(|_| -95)?;
     let computed = compute_placement(guard, verified_display)?;
+    recover_pramin_window(pci, guard)?;
     let saved_window = guard.read(PRAMIN_WINDOW_REGISTER)?;
     let inputs = bar2_setup::Inputs {
         visible_limit: computed.ranges.visible_limit,
@@ -1115,7 +1116,17 @@ fn teardown_bar2(
         nv_rs_bringup_note(pci, NOTE_BAR2_TEARDOWN, status);
         nv_rs_pci_bar2_unmap(pci);
     }
-    let restored = guard.write(PRAMIN_WINDOW_REGISTER, saved_window);
+    let restored = if crate::gpu::pramin_verify_restore(
+        pci,
+        guard,
+        saved_window,
+        |g, w| g.write(PRAMIN_WINDOW_REGISTER, w).is_ok(),
+        |g| g.read(PRAMIN_WINDOW_REGISTER).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    };
     #[cfg(not(nv_rs_edu_guest))]
     if let (Ok(()), Some(retirement)) = (torn_down, runtime_retirement) {
         unsafe { crate::rmapi_node::confirm_runtime_bar2_disabled(retirement.slot) };
@@ -2326,6 +2337,24 @@ impl Drop for Gm200GrScratchGuard {
     }
 }
 
+/// Repairs a PRAMIN window left dirty by an earlier failed restore, or fails the open.
+#[inline(never)]
+fn recover_pramin_window(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    if crate::gpu::pramin_recover_if_dirty(
+        pci,
+        guard,
+        |g, w| g.write(PRAMIN_WINDOW_REGISTER, w).is_ok(),
+        |g| g.read(PRAMIN_WINDOW_REGISTER).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
 #[inline(never)]
 fn gm200_pramin_select_checked(guard: &mut LockedGpuRegisters, win: u32) -> Result<(), i32> {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
@@ -2344,7 +2373,8 @@ fn gm200_pramin_write_bytes(
     data: &[u8],
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-    let _pramin = guard.lock_pramin();
+    let pci = guard.pci_token();
+    let _pramin = guard.try_lock_pramin()?;
     let saved = guard.read(0x1700)?;
     if is_pri_fault_word(saved) {
         return Err(-5);
@@ -2385,7 +2415,17 @@ fn gm200_pramin_write_bytes(
         }
         off += 4;
     }
-    let restore_res = gm200_pramin_select_checked(guard, saved);
+    let restore_res = if crate::gpu::pramin_verify_restore(
+        pci,
+        guard,
+        saved,
+        |g, w| g.write(0x1700, w).is_ok(),
+        |g| g.read(0x1700).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    };
     res?;
     restore_res?;
     guard.write(0x7_0000, 1)?;
@@ -2413,7 +2453,8 @@ fn gm200_pramin_zero_bytes(
     len: usize,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-    let _pramin = guard.lock_pramin();
+    let pci = guard.pci_token();
+    let _pramin = guard.try_lock_pramin()?;
     let saved = guard.read(0x1700)?;
     if is_pri_fault_word(saved) {
         return Err(-5);
@@ -2437,7 +2478,17 @@ fn gm200_pramin_zero_bytes(
         }
         off += 4;
     }
-    let restore_res = gm200_pramin_select_checked(guard, saved);
+    let restore_res = if crate::gpu::pramin_verify_restore(
+        pci,
+        guard,
+        saved,
+        |g, w| g.write(0x1700, w).is_ok(),
+        |g| g.read(0x1700).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    };
     res?;
     restore_res?;
     guard.write(0x7_0000, 1)?;
@@ -2465,7 +2516,8 @@ fn gm200_pramin_read_bytes(
     out: &mut [u8],
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-    let _pramin = guard.lock_pramin();
+    let pci = guard.pci_token();
+    let _pramin = guard.try_lock_pramin()?;
     let saved = guard.read(0x1700)?;
     if is_pri_fault_word(saved) {
         return Err(-5);
@@ -2501,7 +2553,17 @@ fn gm200_pramin_read_bytes(
         }
         off += 4;
     }
-    let restore_res = gm200_pramin_select_checked(guard, saved);
+    let restore_res = if crate::gpu::pramin_verify_restore(
+        pci,
+        guard,
+        saved,
+        |g, w| g.write(0x1700, w).is_ok(),
+        |g| g.read(0x1700).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    };
     res?;
     restore_res?;
     Ok(())
@@ -3435,7 +3497,7 @@ fn gm200_validate_netlist_regions(scratch: &Gm200GrScratch) -> Result<(), i32> {
     }
     // Region 6 (`sw_nonctx`) is in the 580 GM200 netlist; without it GR would start unprepared.
     let nonctx = netlist.get(6).ok_or(-5)?;
-    if (nonctx.bytes.len() & 7) != 0 {
+    if nonctx.bytes.is_empty() || (nonctx.bytes.len() & 7) != 0 {
         return Err(-22);
     }
     Ok(())
@@ -3743,12 +3805,15 @@ fn gm200_boot_acr_and_fecs(
     // PMU bit 13 and PDISP bit 30 untouched) + clear pending GR/PFIFO interrupts so any
     // wedged PFIFO/PBDMA/FECS state from a prior session is cleanly reset.
     let reset_mask = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 21);
-    guard.write(0x200, want_pmc & !reset_mask)?;
-    let _ = guard.read(0x200)?;
-    unsafe { nv_rs_os_busy_us(100) };
-    guard.write(0x200, want_pmc)?;
-    let _ = guard.read(0x200)?;
-    unsafe { nv_rs_os_busy_us(100) };
+    gm200_pulse_pmc_reset(
+        guard,
+        pmc,
+        want_pmc,
+        reset_mask,
+        |g, r| g.read(r),
+        |g, r, v| g.write(r, v),
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    )?;
     guard.write(0x7_0000, 1)?;
     let mut flushed = false;
     for _ in 0..10_000 {
@@ -4619,11 +4684,18 @@ fn probe_gm200_pramin_ro_control(
 ) -> bool {
     const PRAMIN_WIN_REG: u32 = 0x0000_1700;
     const PRAMIN_DATA: u32 = 0x0070_0000;
-    let _pramin = guard.lock_pramin();
+    let Ok(_pramin) = guard.try_lock_pramin() else {
+        unsafe { nv_rs_bringup_note(pci, base_note, 0x8000) };
+        return false;
+    };
     let Ok(saved_win) = guard.read(PRAMIN_WIN_REG) else {
         unsafe { nv_rs_bringup_note(pci, base_note, 0x8001) };
         return false;
     };
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved_win) {
+        unsafe { nv_rs_bringup_note(pci, base_note, 0x8001) };
+        return false;
+    }
     let win = (vram_addr >> 16) as u32;
     let off = (vram_addr & 0xfffc) as u32;
     if guard.write(PRAMIN_WIN_REG, win).is_err() {
@@ -4634,8 +4706,15 @@ fn probe_gm200_pramin_ro_control(
     unsafe { nv_rs_bringup_note(pci, base_note, win_rb) };
     let val = guard.read(PRAMIN_DATA + off).unwrap_or(u32::MAX);
     unsafe { nv_rs_bringup_note(pci, base_note + 1, val) };
-    let _ = guard.write(PRAMIN_WIN_REG, saved_win);
-    let ok = win_rb == win
+    let restore_ok = crate::gpu::pramin_verify_restore(
+        pci,
+        guard,
+        saved_win,
+        |g, w| g.write(PRAMIN_WIN_REG, w).is_ok(),
+        |g| g.read(PRAMIN_WIN_REG).ok(),
+    );
+    let ok = restore_ok
+        && win_rb == win
         && val != u32::MAX
         && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(val);
     unsafe { nv_rs_bringup_note(pci, base_note + 2, u32::from(ok)) };
@@ -4684,9 +4763,26 @@ fn probe_gm200_single_pramin_dword(
     const PATTERN: u32 = 0xa5a5_5a5a;
 
     unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 1) };
+    let Ok(_pramin) = guard.try_lock_pramin() else {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8000) };
+        return false;
+    };
     let Ok(saved_win) = guard.read(PRAMIN_WIN_REG) else {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8001) };
         return false;
+    };
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved_win) {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8001) };
+        return false;
+    }
+    let restore = |g: &mut LockedGpuRegisters| {
+        crate::gpu::pramin_verify_restore(
+            pci,
+            g,
+            saved_win,
+            |g, w| g.write(PRAMIN_WIN_REG, w).is_ok(),
+            |g| g.read(PRAMIN_WIN_REG).ok(),
+        )
     };
     let win = (vram_addr >> 16) as u32;
     let off = (vram_addr & 0xfffc) as u32;
@@ -4699,7 +4795,7 @@ fn probe_gm200_single_pramin_dword(
         nv_rs_bringup_note(pci, 0x4c47_02fc, orig);
     }
     if orig == u32::MAX || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(orig) {
-        let _ = guard.write(PRAMIN_WIN_REG, saved_win);
+        let _ = restore(guard);
         unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8003) };
         return false;
     }
@@ -4709,13 +4805,13 @@ fn probe_gm200_single_pramin_dword(
     for _ in 0..1_000u32 {
         match guard.read(NV_UFLUSH_FB_FLUSH) {
             Ok(v) if v == u32::MAX || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
-                let _ = guard.write(PRAMIN_WIN_REG, saved_win);
+                let _ = restore(guard);
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8005) };
                 return false;
             }
             Ok(v) if (v & 1) == 0 => break,
             Err(_) => {
-                let _ = guard.write(PRAMIN_WIN_REG, saved_win);
+                let _ = restore(guard);
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8005) };
                 return false;
             }
@@ -4726,7 +4822,7 @@ fn probe_gm200_single_pramin_dword(
     let got = guard.read(PRAMIN_DATA + off).unwrap_or(u32::MAX);
     unsafe { nv_rs_bringup_note(pci, 0x4c47_02fd, got) };
     if got == u32::MAX || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(got) {
-        let _ = guard.write(PRAMIN_WIN_REG, saved_win);
+        let _ = restore(guard);
         unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8004) };
         return false;
     }
@@ -4735,22 +4831,22 @@ fn probe_gm200_single_pramin_dword(
     for _ in 0..1_000u32 {
         match guard.read(NV_UFLUSH_FB_FLUSH) {
             Ok(v) if v == u32::MAX || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
-                let _ = guard.write(PRAMIN_WIN_REG, saved_win);
+                let _ = restore(guard);
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8006) };
                 return false;
             }
             Ok(v) if (v & 1) == 0 => break,
             Err(_) => {
-                let _ = guard.write(PRAMIN_WIN_REG, saved_win);
+                let _ = restore(guard);
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 0x8006) };
                 return false;
             }
             _ => unsafe { nv_rs_os_busy_us(1) },
         }
     }
-    let _ = guard.write(PRAMIN_WIN_REG, saved_win);
+    let restore_ok = restore(guard);
     unsafe { nv_rs_bringup_note(pci, 0x4c47_02fb, 4) };
-    got == PATTERN
+    restore_ok && got == PATTERN
 }
 
 #[inline(never)]
@@ -4941,6 +5037,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
     }
+
+    // A window restore that failed in an earlier session must be repaired before PRAMIN is used.
+    recover_pramin_window(pci, &mut guard)?;
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
@@ -8575,8 +8674,51 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
     }
 }
 
+/// Pulses `NV_PMC_ENABLE` (`0x200`) reset for `reset_mask` and verifies both
+/// readbacks against the written values, checking only bits that were readable
+/// as set immediately before the reset so absent engines cannot fail bring-up.
+/// On any write/read error or mismatch, restores `saved_pmc` and returns `Err`.
+fn gm200_pulse_pmc_reset<C>(
+    ctx: &mut C,
+    saved_pmc: u32,
+    want_pmc: u32,
+    reset_mask: u32,
+    mut read: impl FnMut(&mut C, u32) -> Result<u32, i32>,
+    mut write: impl FnMut(&mut C, u32, u32) -> Result<(), i32>,
+    mut delay_us: impl FnMut(u32),
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    const NV_PMC_ENABLE: u32 = 0x200;
+    let pmc_before = read(ctx, NV_PMC_ENABLE)?;
+    if is_pri_fault_word(pmc_before) {
+        return Err(-5);
+    }
+    let check_mask = pmc_before;
+    for target in [want_pmc & !reset_mask, want_pmc] {
+        if let Err(e) = write(ctx, NV_PMC_ENABLE, target) {
+            let _ = write(ctx, NV_PMC_ENABLE, saved_pmc);
+            return Err(e);
+        }
+        match read(ctx, NV_PMC_ENABLE) {
+            Ok(rb)
+                if !is_pri_fault_word(rb) && (rb & check_mask) == (target & check_mask) => {}
+            Ok(_) => {
+                let _ = write(ctx, NV_PMC_ENABLE, saved_pmc);
+                return Err(-5);
+            }
+            Err(e) => {
+                let _ = write(ctx, NV_PMC_ENABLE, saved_pmc);
+                return Err(e);
+            }
+        }
+        delay_us(100);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod pm_verify_tests {
+    extern crate std as alloc;
     use super::verify_boot0_alive;
 
     #[test]
@@ -8622,5 +8764,218 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    fn alloc_zeroed_gr_scratch() -> *mut super::Gm200GrScratch {
+        let layout = core::alloc::Layout::new::<super::Gm200GrScratch>();
+        // SAFETY: `Gm200GrScratch` consists solely of integer/array POD fields and
+        // `nv_rs_core::gpu::firmware_unpack::Workspace` which is valid all-zero.
+        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut super::Gm200GrScratch };
+        assert!(!ptr.is_null());
+        ptr
+    }
+
+    fn free_gr_scratch(ptr: *mut super::Gm200GrScratch) {
+        let layout = core::alloc::Layout::new::<super::Gm200GrScratch>();
+        // SAFETY: `ptr` was allocated with `alloc_zeroed_gr_scratch` using `layout`.
+        unsafe { alloc::alloc::dealloc(ptr as *mut u8, layout) };
+    }
+
+    fn build_netlist_bytes(r6_len: usize) -> alloc::vec::Vec<u8> {
+        let specs: &[(u32, usize)] = &[(4, 8), (5, 12), (6, r6_len), (7, 8)];
+        let hdr_len = 8 + specs.len() * 12;
+        let total = hdr_len + specs.iter().map(|(_, n)| *n).sum::<usize>();
+        let mut buf = alloc::vec![0u8; total];
+        buf[4..8].copy_from_slice(&(specs.len() as u32).to_le_bytes());
+        let mut off = hdr_len as u32;
+        for (i, &(id, size)) in specs.iter().enumerate() {
+            let e = 8 + i * 12;
+            buf[e..e + 4].copy_from_slice(&id.to_le_bytes());
+            buf[e + 4..e + 8].copy_from_slice(&(size as u32).to_le_bytes());
+            buf[e + 8..e + 12].copy_from_slice(&off.to_le_bytes());
+            off += size as u32;
+        }
+        buf
+    }
+
+    #[test]
+    fn gm200_validate_netlist_regions_rejects_empty_region_6() {
+        let ptr = alloc_zeroed_gr_scratch();
+        // SAFETY: exclusively owned heap allocation for this test.
+        let scratch = unsafe { &mut *ptr };
+
+        let empty_r6 = build_netlist_bytes(0);
+        scratch.netlist[..empty_r6.len()].copy_from_slice(&empty_r6);
+        scratch.netlist_len = empty_r6.len();
+        assert_eq!(super::gm200_validate_netlist_regions(scratch), Err(-22));
+
+        let valid = build_netlist_bytes(8);
+        scratch.netlist[..valid.len()].copy_from_slice(&valid);
+        scratch.netlist_len = valid.len();
+        assert_eq!(super::gm200_validate_netlist_regions(scratch), Ok(()));
+
+        free_gr_scratch(ptr);
+    }
+
+    #[test]
+    fn gm200_pulse_pmc_reset_verifies_present_bits_and_restores_on_mismatch() {
+        let reset_mask = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 21);
+        let saved_pmc = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 13) | (1 << 30);
+        let want_pmc = saved_pmc | (1 << 21); // bit 21 absent on chip (reads 0)
+
+        // (a) Absent bit 21 reading 0 on both readbacks succeeds.
+        let mut writes = alloc::vec::Vec::new();
+        let mut reads = [saved_pmc, saved_pmc & !reset_mask, saved_pmc].into_iter();
+        let res = super::gm200_pulse_pmc_reset(
+            &mut writes,
+            saved_pmc,
+            want_pmc,
+            reset_mask,
+            |_, _| Ok(reads.next().unwrap()),
+            |w, _, v| {
+                w.push(v);
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(writes, alloc::vec![want_pmc & !reset_mask, want_pmc]);
+
+        // (b) Assert readback mismatch (bit 12 stuck set) restores saved_pmc and errors.
+        writes.clear();
+        let mut reads = [saved_pmc, (saved_pmc & !reset_mask) | (1 << 12)].into_iter();
+        let res = super::gm200_pulse_pmc_reset(
+            &mut writes,
+            saved_pmc,
+            want_pmc,
+            reset_mask,
+            |_, _| Ok(reads.next().unwrap()),
+            |w, _, v| {
+                w.push(v);
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(res, Err(-5));
+        assert_eq!(writes.last(), Some(&saved_pmc));
+
+        // (c) Deassert readback mismatch (bit 12 failed to re-enable) restores saved_pmc.
+        writes.clear();
+        let mut reads = [saved_pmc, saved_pmc & !reset_mask, saved_pmc & !(1 << 12)].into_iter();
+        let res = super::gm200_pulse_pmc_reset(
+            &mut writes,
+            saved_pmc,
+            want_pmc,
+            reset_mask,
+            |_, _| Ok(reads.next().unwrap()),
+            |w, _, v| {
+                w.push(v);
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(res, Err(-5));
+        assert_eq!(writes.last(), Some(&saved_pmc));
+
+        // (d) PRI fault word on readback restores saved_pmc and errors.
+        writes.clear();
+        let mut reads = [saved_pmc, 0xbadf_0000].into_iter();
+        let res = super::gm200_pulse_pmc_reset(
+            &mut writes,
+            saved_pmc,
+            want_pmc,
+            reset_mask,
+            |_, _| Ok(reads.next().unwrap()),
+            |w, _, v| {
+                w.push(v);
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(res, Err(-5));
+        assert_eq!(writes.last(), Some(&saved_pmc));
+    }
+
+    #[test]
+    fn gm200_write_pmu_wpr_slot_writes_pmu_args_offset_in_boot_desc() {
+        use nv_rs_core::gpu::{
+            firmware_pack::{MAGIC, Pack, VERSION},
+            lsf_entry::{BootstrapOwner, Entry, Loader, Policy, initial_cursor},
+            lsf_image::Signature,
+        };
+
+        let pmu_img = alloc::vec![0x33u8; 0x300];
+        let mut pack_bytes = alloc::vec::Vec::new();
+        let table_end = 48 + 64;
+        pack_bytes.extend_from_slice(&MAGIC);
+        pack_bytes.extend_from_slice(&VERSION.to_le_bytes());
+        pack_bytes.extend_from_slice(&1u32.to_le_bytes());
+        pack_bytes.extend_from_slice(&[0x5a; 32]);
+        for v in [
+            0x1234_5678u32,
+            super::GM200_PMU_LS_BUNDLE,
+            0x23u32,
+            pmu_img.len() as u32,
+            pmu_img.len() as u32,
+            0u32, // flags: uncompressed stored-only
+            table_end as u32,
+            0u32,
+        ] {
+            pack_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        pack_bytes.extend_from_slice(&[0u8; 32]);
+        pack_bytes.extend_from_slice(&pmu_img);
+        let pack = Pack::parse(&pack_bytes).expect("valid synthetic pack");
+
+        let ptr = alloc_zeroed_gr_scratch();
+        // SAFETY: exclusively owned heap allocation for this test.
+        let scratch = unsafe { &mut *ptr };
+
+        // Minimal v4 Loader descriptor (`0x88` bytes): bl=0x100, app=0x100..0x300,
+        // code=0..0x100, data=0x100..0x200.
+        let put_u32 = |buf: &mut [u8], off: usize, val: u32| {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        put_u32(&mut scratch.pmu_loader, 0x08, 4);
+        put_u32(&mut scratch.pmu_loader, 0x58, 0x100); // bootloader_size
+        put_u32(&mut scratch.pmu_loader, 0x5c, 0x40); // bootloader_imem_offset
+        put_u32(&mut scratch.pmu_loader, 0x64, 0x100); // app_start
+        put_u32(&mut scratch.pmu_loader, 0x68, 0x200); // app_size
+        put_u32(&mut scratch.pmu_loader, 0x70, 0x10); // app_entry
+        put_u32(&mut scratch.pmu_loader, 0x78, 0x0); // code_offset
+        put_u32(&mut scratch.pmu_loader, 0x7c, 0x100); // code_size
+        put_u32(&mut scratch.pmu_loader, 0x80, 0x100); // data_offset
+        put_u32(&mut scratch.pmu_loader, 0x84, 0x100); // data_size
+        scratch.pmu_loader_len = 0x88;
+
+        // Valid 192-byte signature for falcon_id 0 (PMU).
+        scratch.pmu_sig_len = 192;
+
+        let cursor = initial_cursor(3, 0).expect("cursor");
+        let wpr_start = 0x5_fc00_0000u64;
+        let pmu_args_off = super::gm200_pmu_args_offset(0x1_0000).expect("args off");
+        let (_next, bl_imem_off) =
+            super::gm200_write_pmu_wpr_slot(&pack, wpr_start, pmu_args_off, cursor, scratch)
+                .expect("gm200_write_pmu_wpr_slot");
+        assert_eq!(bl_imem_off, 0x40);
+
+        let loader = Loader::parse(&scratch.pmu_loader[..scratch.pmu_loader_len]).unwrap();
+        let sig = Signature::parse(&scratch.pmu_sig[..scratch.pmu_sig_len]).unwrap();
+        let policy = Policy {
+            bootstrap_owner: BootstrapOwner::None,
+            falcon_3a2: false,
+            owner_513: false,
+        };
+        let pl = Entry::from_loader(sig, loader, pmu_img.len() as u32, policy)
+            .place(cursor)
+            .unwrap();
+        let desc = &scratch.wpr_blob
+            [pl.bootloader_data_offset as usize..pl.bootloader_data_offset as usize + 84];
+        let argc = u32::from_le_bytes(desc[0x4c..0x50].try_into().unwrap());
+        let argv_off = u32::from_le_bytes(desc[0x50..0x54].try_into().unwrap());
+        assert_eq!(argc, 1);
+        assert_eq!(argv_off, pmu_args_off);
+
+        free_gr_scratch(ptr);
     }
 }

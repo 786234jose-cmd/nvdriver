@@ -22,7 +22,13 @@ unsafe extern "C" {
     #[cfg(not(test))]
     fn nv_rs_pci_pramin_lock(pci: *mut c_void);
     #[cfg(not(test))]
+    fn nv_rs_pci_pramin_lock_checked(pci: *mut c_void) -> bool;
+    #[cfg(not(test))]
     fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
+    #[cfg(not(test))]
+    fn nv_rs_pci_pramin_set_dirty(pci: *mut c_void, dirty: bool);
+    #[cfg(not(test))]
+    fn nv_rs_pci_pramin_is_dirty(pci: *mut c_void) -> bool;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -793,7 +799,51 @@ impl Drop for PowerReference {
     }
 }
 
-pub struct PraminLockGuard {
+#[cfg(test)]
+mod pramin_dirty_mock {
+    use core::{
+        ffi::c_void,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    const SLOTS: usize = 16;
+    static DIRTY: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+
+    pub(super) fn is_dirty(pci: *mut c_void) -> bool {
+        let key = pci as usize;
+        key != 0 && DIRTY.iter().any(|s| s.load(Ordering::Acquire) == key)
+    }
+
+    pub(super) fn set_dirty(pci: *mut c_void, dirty: bool) {
+        let key = pci as usize;
+        if key == 0 {
+            return;
+        }
+        if dirty {
+            if DIRTY.iter().any(|s| s.load(Ordering::Acquire) == key) {
+                return;
+            }
+            for s in &DIRTY {
+                if s.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            panic!("pramin_dirty_mock slots exhausted");
+        } else {
+            for s in &DIRTY {
+                let _ = s.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+
+    pub(super) fn lock_checked(pci: *mut c_void) -> bool {
+        !is_dirty(pci)
+    }
+}
+
+pub(crate) struct PraminLockGuard {
     #[cfg(not(test))]
     pci: *mut c_void,
 }
@@ -807,22 +857,149 @@ impl Drop for PraminLockGuard {
     }
 }
 
+pub(crate) fn pramin_is_dirty(pci: *mut c_void) -> bool {
+    #[cfg(not(test))]
+    {
+        !pci.is_null() && unsafe { nv_rs_pci_pramin_is_dirty(pci) }
+    }
+    #[cfg(test)]
+    {
+        pramin_dirty_mock::is_dirty(pci)
+    }
+}
+
+pub(crate) fn pramin_set_dirty(pci: *mut c_void, dirty: bool) {
+    #[cfg(not(test))]
+    if !pci.is_null() {
+        unsafe { nv_rs_pci_pramin_set_dirty(pci, dirty) };
+    }
+    #[cfg(test)]
+    {
+        pramin_dirty_mock::set_dirty(pci, dirty);
+    }
+}
+
+pub(crate) fn pramin_try_lock(pci: *mut c_void) -> Option<PraminLockGuard> {
+    #[cfg(not(test))]
+    {
+        if !pci.is_null() && !unsafe { nv_rs_pci_pramin_lock_checked(pci) } {
+            return None;
+        }
+        Some(PraminLockGuard { pci })
+    }
+    #[cfg(test)]
+    {
+        if !pci.is_null() && !pramin_dirty_mock::lock_checked(pci) {
+            return None;
+        }
+        Some(PraminLockGuard {})
+    }
+}
+
+/// Verifies a PRAMIN window (`0x1700`) restore write by readback and updates the
+/// per-GPU dirty latch accordingly.
+pub(crate) fn pramin_verify_restore<C>(
+    pci: *mut c_void,
+    ctx: &mut C,
+    saved: u32,
+    write: impl FnOnce(&mut C, u32) -> bool,
+    read: impl FnOnce(&mut C) -> Option<u32>,
+) -> bool {
+    let ok = write(ctx, saved)
+        && read(ctx)
+            .is_some_and(|rb| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(rb) && rb == saved);
+    pramin_set_dirty(pci, !ok);
+    ok
+}
+
+/// Acquires `pramin_lock` even while the per-GPU dirty flag is set, writes `win`
+/// to `0x1700`, and clears the dirty flag only if readback matches `win`.
+pub(crate) fn pramin_recover_window<C>(
+    pci: *mut c_void,
+    ctx: &mut C,
+    win: u32,
+    write: impl FnOnce(&mut C, u32) -> bool,
+    read: impl FnOnce(&mut C) -> Option<u32>,
+) -> bool {
+    #[cfg(not(test))]
+    let _guard = {
+        if !pci.is_null() {
+            unsafe { nv_rs_pci_pramin_lock(pci) };
+        }
+        PraminLockGuard { pci }
+    };
+    #[cfg(test)]
+    let _guard = {
+        let _ = pci;
+        PraminLockGuard {}
+    };
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(win) {
+        pramin_set_dirty(pci, true);
+        return false;
+    }
+    let ok = write(ctx, win)
+        && read(ctx)
+            .is_some_and(|rb| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(rb) && rb == win);
+    pramin_set_dirty(pci, !ok);
+    ok
+}
+
+/// Run at the start of an open: if an earlier restore left the window dirty, tries one
+/// verified write of window 0. `false` when the window is still unusable, so the open fails.
+#[inline(never)]
+pub(crate) fn pramin_recover_if_dirty<C>(
+    pci: *mut c_void,
+    ctx: &mut C,
+    write: impl FnOnce(&mut C, u32) -> bool,
+    read: impl FnOnce(&mut C) -> Option<u32>,
+) -> bool {
+    !pramin_is_dirty(pci) || pramin_recover_window(pci, ctx, 0, write, read)
+}
+
+#[cfg(test)]
+mod pramin_recovery_tests {
+    use super::{pramin_is_dirty, pramin_recover_if_dirty, pramin_set_dirty, pramin_try_lock};
+    use core::ffi::c_void;
+
+    #[test]
+    fn next_open_recovers_a_dirty_window_only_after_a_verified_write() {
+        let gpu = 0x6100 as *mut c_void;
+        let mut window = 0x1234u32;
+
+        // A clean window is left alone.
+        assert!(pramin_recover_if_dirty(gpu, &mut window, |_, _| panic!("write"), |_| None));
+        assert_eq!(window, 0x1234);
+
+        // The card still returns an error word: the open must fail and the latch stay set.
+        pramin_set_dirty(gpu, true);
+        assert!(!pramin_recover_if_dirty(gpu, &mut window, |_, _| true, |_| Some(u32::MAX)));
+        assert!(pramin_is_dirty(gpu) && pramin_try_lock(gpu).is_none());
+
+        // The card answers again: one verified write makes the window usable.
+        assert!(pramin_recover_if_dirty(
+            gpu,
+            &mut window,
+            |w, v| {
+                *w = v;
+                true
+            },
+            |w| Some(*w),
+        ));
+        assert_eq!(window, 0);
+        assert!(!pramin_is_dirty(gpu) && pramin_try_lock(gpu).is_some());
+    }
+}
+
 impl LockedGpuRegisters {
     /// Serializes BAR0 PRAMIN window (`0x1700`) save/select/access/restore against
-    /// concurrent `rmapi_engine` and `evo_display` callers.
-    pub fn lock_pramin(&self) -> PraminLockGuard {
+    /// concurrent `rmapi_engine` and `evo_display` callers, refusing access if a
+    /// prior window restore failed verification.
+    pub(crate) fn try_lock_pramin(&self) -> Result<PraminLockGuard, i32> {
         #[cfg(not(test))]
-        {
-            let pci = unsafe { (*self.registers.gpu.raw.as_ptr()).pci.as_ptr() };
-            if !pci.is_null() {
-                unsafe { nv_rs_pci_pramin_lock(pci) };
-            }
-            PraminLockGuard { pci }
-        }
+        let pci = unsafe { (*self.registers.gpu.raw.as_ptr()).pci.as_ptr() };
         #[cfg(test)]
-        {
-            PraminLockGuard {}
-        }
+        let pci = self.pci_token();
+        pramin_try_lock(pci).ok_or(-5)
     }
 
     /// Execute a sleepable adapter operation under a temporary PCI runtime

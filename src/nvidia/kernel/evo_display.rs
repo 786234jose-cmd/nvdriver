@@ -39,41 +39,6 @@ unsafe extern "C" {
     fn nv_rs_pci_get(pci: *mut c_void) -> bool;
     fn nv_rs_pci_put(pci: *mut c_void);
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    #[cfg(not(test))]
-    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
-    #[cfg(not(test))]
-    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
-}
-
-struct PraminLockGuard {
-    #[cfg(not(test))]
-    pci: *mut c_void,
-}
-
-impl PraminLockGuard {
-    #[inline]
-    fn acquire(pci: *mut c_void) -> Self {
-        #[cfg(not(test))]
-        if !pci.is_null() {
-            unsafe { nv_rs_pci_pramin_lock(pci) };
-        }
-        #[cfg(test)]
-        let _ = pci;
-        Self {
-            #[cfg(not(test))]
-            pci,
-        }
-    }
-}
-
-impl Drop for PraminLockGuard {
-    #[inline]
-    fn drop(&mut self) {
-        #[cfg(not(test))]
-        if !self.pci.is_null() {
-            unsafe { nv_rs_pci_pramin_unlock(self.pci) };
-        }
-    }
 }
 
 static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
@@ -355,7 +320,9 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
         if words.is_empty() {
             return Ok(());
         }
-        let _pramin = PraminLockGuard::acquire(pci);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return Err(u32::MAX);
+        };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
         let mut cur_win = u32::MAX;
         let mut result = Ok(());
@@ -380,10 +347,17 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
             }
             i += 1;
         }
-        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).and_then(|()| {
-            let rb = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
-            if rb == saved_win { Ok(()) } else { Err(rb) }
-        });
+        let restore_res = if crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), w| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, w).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(u32::MAX)
+        };
         result.and(restore_res)
     }
 }
@@ -392,7 +366,9 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
 #[inline(never)]
 unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> Result<(), u32> {
     unsafe {
-        let _pramin = PraminLockGuard::acquire(pci);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return Err(u32::MAX);
+        };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
         let mut cur_win = u32::MAX;
         let mut result = Ok(());
@@ -417,10 +393,17 @@ unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> R
             }
             off_bytes += 4;
         }
-        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).and_then(|()| {
-            let rb = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
-            if rb == saved_win { Ok(()) } else { Err(rb) }
-        });
+        let restore_res = if crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), w| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, w).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(u32::MAX)
+        };
         result.and(restore_res)
     }
 }
@@ -485,7 +468,9 @@ unsafe fn setup_maxwell_bar1(
         }
 
         // Populate big-page PTs and PDEs using checked MMIO so any BAR0 fault aborts before bind.
-        let pramin = PraminLockGuard::acquire(pci);
+        let Some(pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return;
+        };
         let Ok(saved_win) = rd32_valid(pci, REG_PBUS_BAR0_WINDOW) else {
             return;
         };
@@ -542,8 +527,13 @@ unsafe fn setup_maxwell_bar1(
             }
             pde_idx += 1;
         }
-        let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
-            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW) == Ok(saved_win);
+        let restore_ok = crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), w| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, w).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        );
         drop(pramin);
         if !pt_ok || !restore_ok {
             return;
@@ -711,7 +701,9 @@ pub(crate) fn map_maxwell_bar1_slice(
         let count = bytes / page_bytes;
         let pt_phys = pt_base + pde_idx * 0x4000;
 
-        let pramin = PraminLockGuard::acquire(pci);
+        let Some(pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return Err(None);
+        };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map_err(|_| None)?;
         let mut cur_win = u32::MAX;
         let mut wrote_any_pte = false;
@@ -747,8 +739,13 @@ pub(crate) fn map_maxwell_bar1_slice(
             }
             i += 1;
         }
-        let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
-            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW) == Ok(saved_win);
+        let restore_ok = crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), w| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, w).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        );
         drop(pramin);
         if !write_ok || !restore_ok {
             return Err(wrote_any_pte.then_some(va_base));
@@ -2780,5 +2777,23 @@ pub(crate) unsafe fn try_handle_nv0073_ctrl(
         };
         slot.topo
             .handle_nv0073_ctrl(cmd, params, Some(&mut io), &mut delay)
+    }
+}
+
+#[cfg(test)]
+mod pramin_dirty_tests {
+    use super::{pramin_write_words, pramin_zero_vram};
+    use core::ffi::c_void;
+
+    #[test]
+    fn evo_display_refuses_pramin_when_gpu_window_is_dirty() {
+        let gpu = 0x5000 as *mut c_void;
+        crate::gpu::pramin_set_dirty(gpu, true);
+        // SAFETY: `pramin_try_lock` returns `None` immediately when dirty, before any PCI I/O.
+        let write_res = unsafe { pramin_write_words(gpu, 0x2_0000, &[0x1234_5678]) };
+        let zero_res = unsafe { pramin_zero_vram(gpu, 0x2_0000, 4) };
+        crate::gpu::pramin_set_dirty(gpu, false);
+        assert_eq!(write_res, Err(u32::MAX));
+        assert_eq!(zero_res, Err(u32::MAX));
     }
 }

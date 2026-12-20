@@ -140,6 +140,9 @@ void nv_rs_pci_pmu_mutex_unlock(struct nv_rs_pci *pci, unsigned long flags);
 unsigned long nv_rs_pci_pmu_dmem_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *pci, unsigned long flags);
 void nv_rs_pci_pramin_lock(struct nv_rs_pci *pci);
+bool nv_rs_pci_pramin_lock_checked(struct nv_rs_pci *pci);
 void nv_rs_pci_pramin_unlock(struct nv_rs_pci *pci);
+void nv_rs_pci_pramin_set_dirty(struct nv_rs_pci *pci, bool dirty);
+bool nv_rs_pci_pramin_is_dirty(struct nv_rs_pci *pci);
 int nv_rs_pci_flush32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 #endif

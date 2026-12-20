@@ -50,10 +50,6 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
-    #[cfg(not(test))]
-    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
-    #[cfg(not(test))]
-    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
@@ -2058,7 +2054,7 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
 }
 
 fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatus> {
-    let _pramin = PraminLockGuard::acquire(pci);
+    let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(status::INVALID_STATE)?;
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
     if saved == u32::MAX {
         return Err(status::INVALID_STATE);
@@ -2074,7 +2070,17 @@ fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatu
         let hi = pci_read32_checked(pci, PRAMIN_BASE + ((phys + 4) & 0xffff))?;
         Ok(u64::from(lo) | (u64::from(hi) << 32))
     })();
-    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    let restore = if crate::gpu::pramin_verify_restore(
+        pci,
+        &mut (),
+        saved,
+        |(), w| pci_write32_checked(pci, PRAMIN_WIN_REG, w).is_ok(),
+        |()| pci_read32_checked(pci, PRAMIN_WIN_REG).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(status::INVALID_STATE)
+    };
     let val = res?;
     restore?;
     Ok(val)
@@ -2085,7 +2091,7 @@ fn pramin_write_pair_checked_pci(
     first: (u64, u32),
     second: (u64, u32),
 ) -> Result<(), (NvStatus, bool)> {
-    let _pramin = PraminLockGuard::acquire(pci);
+    let _pramin = crate::gpu::pramin_try_lock(pci).ok_or((status::INVALID_STATE, false))?;
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG).map_err(|st| (st, false))?;
     if saved == u32::MAX {
         return Err((status::INVALID_STATE, false));
@@ -2102,7 +2108,17 @@ fn pramin_write_pair_checked_pci(
         }
         pci_write32_checked(pci, PRAMIN_BASE + (second.0 & 0xffff), second.1)
     })();
-    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    let restore = if crate::gpu::pramin_verify_restore(
+        pci,
+        &mut (),
+        saved,
+        |(), w| pci_write32_checked(pci, PRAMIN_WIN_REG, w).is_ok(),
+        |()| pci_read32_checked(pci, PRAMIN_WIN_REG).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(status::INVALID_STATE)
+    };
     if let Err(st) = res {
         return Err((st, may_have_stored));
     }
@@ -2714,6 +2730,26 @@ impl LiveEngine {
         self.ptop_copy_runlists()
             .map(legacy_fifo::copy_runlist_mask)
             .unwrap_or(0)
+    }
+
+    fn skips_tsg_preempt_for_runlist(
+        &mut self,
+        rl_u8: u8,
+        cached_copy_rl_mask: &mut Option<u32>,
+    ) -> bool {
+        let copy_runlist_mask = if matches!(rl_u8, 1..=5)
+            && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
+        {
+            *cached_copy_rl_mask.get_or_insert_with(|| self.maxwell_copy_runlist_mask())
+        } else {
+            0
+        };
+        legacy_fifo::skips_tsg_preempt(
+            self.arch_mode.is_legacy_8b_runlist(),
+            self.arch_mode.is_maxwell(),
+            rl_u8,
+            copy_runlist_mask,
+        )
     }
 
     pub const fn pt_quiescence_unconfirmed(&self) -> bool {
@@ -3390,7 +3426,7 @@ impl LiveEngine {
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
-        let _pramin = PraminLockGuard::acquire(self.pci);
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -3410,7 +3446,17 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         res?;
         restore
     }
@@ -3426,50 +3472,107 @@ impl LiveEngine {
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
-        let _pramin = PraminLockGuard::acquire(self.pci);
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
-        self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return;
+        }
+        let _ = self.pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32);
+        let _ = self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), val);
+        let _ = crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        );
     }
 
     fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
-        let _pramin = PraminLockGuard::acquire(self.pci);
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
         }
         let write = self.pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
             .and_then(|()| self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), value));
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         write.and(restore)
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
-        let _pramin = PraminLockGuard::acquire(self.pci);
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
-        let val = self.rd32(PRAMIN_BASE + (phys & 0xffff));
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return u32::MAX;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return u32::MAX;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return u32::MAX;
+        }
+        let val = self
+            .pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
+            .and_then(|()| self.pci_read32_checked(PRAMIN_BASE + (phys & 0xffff)))
+            .unwrap_or(u32::MAX);
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            return u32::MAX;
+        }
         val
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
-        let _pramin = PraminLockGuard::acquire(self.pci);
-        let saved = self.rd32(PRAMIN_WIN_REG);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return;
+        }
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
         while off < bytes {
             let addr = phys + off;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                self.wr32(PRAMIN_WIN_REG, win);
+                if self.pci_write32_checked(PRAMIN_WIN_REG, win).is_err() {
+                    break;
+                }
                 cur_win = win;
             }
-            self.wr32(PRAMIN_BASE + (addr & 0xffff), 0);
+            if self.pci_write32_checked(PRAMIN_BASE + (addr & 0xffff), 0).is_err() {
+                break;
+            }
             off += 4;
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let _ = crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        );
     }
 
     fn pramin_write64(&self, phys: u64, val: u64) {
@@ -3485,7 +3588,7 @@ impl LiveEngine {
         if (bytes & 3) != 0 || (dst & 3) != 0 || (src & 3) != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
-        let _pramin = PraminLockGuard::acquire(self.pci);
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX || (saved >> 20) == 0xbad {
             return Err(status::INVALID_STATE);
@@ -3541,7 +3644,17 @@ impl LiveEngine {
             }
             off += (chunk as u64) * 4;
         }
-        let restore_res = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore_res = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         res.and(restore_res)
     }
 
@@ -3552,8 +3665,15 @@ impl LiveEngine {
         if (bytes & 3) != 0 || (dst & 3) != 0 || (src & 3) != 0 {
             return;
         }
-        let _pramin = PraminLockGuard::acquire(self.pci);
-        let saved = self.rd32(PRAMIN_WIN_REG);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return;
+        }
         let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
         let mut off = 0u64;
         while off < bytes {
@@ -3580,7 +3700,13 @@ impl LiveEngine {
             }
             off += (chunk as u64) * 4;
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let _ = crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        );
     }
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
@@ -5131,7 +5257,7 @@ impl LiveEngine {
         phys: u64,
         bytes: u64,
     ) -> Result<Option<u64>, NvStatus> {
-        let _pramin = PraminLockGuard::acquire(self.pci);
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -5157,7 +5283,17 @@ impl LiveEngine {
             }
             Ok(None)
         })();
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         let first_nz = res?;
         restore?;
         Ok(first_nz)
@@ -11965,8 +12101,12 @@ impl LiveEngine {
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            for &entry in self.tracked_tsgs.as_slice() {
-                if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
+            //    Use the same PTOP copy-runlist rule as `preempt_group` so Maxwell
+            //    copy-engine runlists 4 and 5 get hardware TSG preempt at teardown.
+            let mut cached_copy_rl_mask = None;
+            for i in 0..self.tracked_tsgs.len() {
+                let entry = self.tracked_tsgs.as_slice()[i];
+                if self.skips_tsg_preempt_for_runlist(entry.runlist, &mut cached_copy_rl_mask) {
                     continue;
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
@@ -12852,19 +12992,27 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
-        let _pramin = PraminLockGuard::acquire(self.pci);
+        let _pramin = crate::gpu::pramin_try_lock(self.pci)?;
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
             .filter(|_| self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
-        self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.write_pascal_register(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.read_pri_register(PRAMIN_WIN_REG as u32),
+        ) {
+            return None;
+        }
+        word
     }
 
     #[inline(never)]
     fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        let _pramin = PraminLockGuard::acquire(self.pci);
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(-5)?;
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
             let mut selected = None;
@@ -12882,8 +13030,13 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
-        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.write_pascal_register(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.read_pri_register(PRAMIN_WIN_REG as u32),
+        ) {
             return Err(-5);
         }
         result
@@ -15424,8 +15577,17 @@ impl Engine for LiveEngine {
     }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
+        if crate::gpu::pramin_is_dirty(self.pci) {
+            return status::INVALID_STATE;
+        }
         if self.pramin_depth == 0 {
-            self.saved_pramin = self.rd32(PRAMIN_WIN_REG);
+            let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+                return status::INVALID_STATE;
+            };
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+                return status::INVALID_STATE;
+            }
+            self.saved_pramin = saved;
         }
         self.pramin_depth += 1;
         status::OK
@@ -15435,7 +15597,13 @@ impl Engine for LiveEngine {
         self.flush_bus();
         self.pramin_depth = self.pramin_depth.saturating_sub(1);
         if self.pramin_depth == 0 {
-            self.wr32(PRAMIN_WIN_REG, self.saved_pramin);
+            let _ = crate::gpu::pramin_verify_restore(
+                self.pci,
+                &mut (),
+                self.saved_pramin,
+                |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+                |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+            );
         }
     }
 
@@ -15887,19 +16055,8 @@ impl Engine for LiveEngine {
         // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
         // TSG_PREEMPT (0x2634).
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
-            let copy_runlist_mask = if matches!(rl_u8, 1..=5)
-                && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
-            {
-                self.maxwell_copy_runlist_mask()
-            } else {
-                0
-            };
-            if legacy_fifo::skips_tsg_preempt(
-                self.arch_mode.is_legacy_8b_runlist(),
-                self.arch_mode.is_maxwell(),
-                rl_u8,
-                copy_runlist_mask,
-            ) {
+            let mut cached_copy_rl_mask = None;
+            if self.skips_tsg_preempt_for_runlist(rl_u8, &mut cached_copy_rl_mask) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);
@@ -16779,35 +16936,6 @@ where
 /// Clears Maxwell (`GM200`) TPC SM/TEX/PE and GCC/PROP/SETUP HWW ESRs when a captured
 /// PGRAPH exception has GPC bit 24 (`0x0100_0000`) set, shared between the threaded IRQ
 /// handler and the polled `LiveEngine::service_interrupts` path.
-struct PraminLockGuard {
-    #[cfg(not(test))]
-    pci: *mut c_void,
-}
-
-impl PraminLockGuard {
-    #[inline]
-    fn acquire(pci: *mut c_void) -> Self {
-        #[cfg(not(test))]
-        if !pci.is_null() {
-            unsafe { nv_rs_pci_pramin_lock(pci) };
-        }
-        Self {
-            #[cfg(not(test))]
-            pci,
-        }
-    }
-}
-
-impl Drop for PraminLockGuard {
-    #[inline]
-    fn drop(&mut self) {
-        #[cfg(not(test))]
-        if !self.pci.is_null() {
-            unsafe { nv_rs_pci_pramin_unlock(self.pci) };
-        }
-    }
-}
-
 /// Maxwell-native PGRAPH exception capture & clear. Avoids Volta `gv100_irq_service`
 /// offsets (`0x419e4c` is `SM_HWW_GLOBAL_ESR_REPORT_MASK` on GM200, `+0x730/+0x7b0`
 /// are not Maxwell warp ESRs, and Volta overwrites `0x419c30 = 0x403f_0000`).
@@ -20219,6 +20347,9 @@ mod tests {
         fail_runlist_preempt_write: bool,
         tsg_preempt_read: Result<u32, NvStatus>,
         fail_tsg_preempt_write: bool,
+        tsg_preempt_writes: Vec<u32>,
+        pramin_win_writes: usize,
+        pramin_win_read_mismatch: Option<u32>,
         clear_runlist_preempt_on_ce_reset: bool,
         hub_fault_status: u32,
         gr_busy_forever: bool,
@@ -20288,6 +20419,9 @@ mod tests {
                 fail_runlist_preempt_write: false,
                 tsg_preempt_read: Ok(0),
                 fail_tsg_preempt_write: false,
+                tsg_preempt_writes: Vec::new(),
+                pramin_win_writes: 0,
+                pramin_win_read_mismatch: None,
                 clear_runlist_preempt_on_ce_reset: false,
                 hub_fault_status: 0,
                 gr_busy_forever: false,
@@ -20312,6 +20446,11 @@ mod tests {
             if offset == PRAMIN_WIN_REG {
                 if self.fail_pramin_win_read_armed {
                     return Err(status::INVALID_STATE);
+                }
+                if self.pramin_win_writes >= 2
+                    && let Some(bad) = self.pramin_win_read_mismatch
+                {
+                    return Ok(bad);
                 }
                 return Ok(self.win);
             }
@@ -20443,6 +20582,7 @@ mod tests {
                 return Ok(());
             }
             if offset == PRAMIN_WIN_REG {
+                self.pramin_win_writes += 1;
                 if core::mem::take(&mut self.fail_window_restore_armed) {
                     return Err(status::INVALID_STATE);
                 }
@@ -20482,8 +20622,11 @@ mod tests {
             if offset == RUNLIST_PREEMPT_REG && self.fail_runlist_preempt_write {
                 return Err(status::INVALID_STATE);
             }
-            if offset == TSG_PREEMPT_REG && core::mem::take(&mut self.fail_tsg_preempt_write) {
-                return Err(status::INVALID_STATE);
+            if offset == TSG_PREEMPT_REG {
+                self.tsg_preempt_writes.push(val);
+                if core::mem::take(&mut self.fail_tsg_preempt_write) {
+                    return Err(status::INVALID_STATE);
+                }
             }
             if offset == 0x1704 {
                 if self.fail_bar1_write {
@@ -20632,6 +20775,7 @@ mod tests {
 
     impl Drop for MockPraminGuard {
         fn drop(&mut self) {
+            crate::gpu::pramin_set_dirty(self.0, false);
             ACTIVE_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = None);
         }
@@ -22982,12 +23126,24 @@ mod tests {
 
         // Retry #1: PRAMIN reads succeed (reading `slot1 == 0`), but TLB invalidation fails ->
         // `predicted_pte4k_1` MUST NOT be recycled yet and the record must stay queued.
+        // Because rollback's `0x1700` restore readback failed, the per-GPU dirty latch stays
+        // set until a verified window write recovers `0x1700`.
+        assert!(crate::gpu::pramin_is_dirty(mock.pci()));
         mock.with(|m| {
             m.fail_write_phys = None;
             m.fail_pramin_win_read_after_write_fail = false;
             m.fail_pramin_win_read_armed = false;
             m.fail_tlb_flush = true;
         });
+        let recover_win = mock.with(|m| m.win);
+        assert!(crate::gpu::pramin_recover_window(
+            mock.pci(),
+            &mut (),
+            recover_win,
+            |(), w| pci_write32_checked(mock.pci(), PRAMIN_WIN_REG, w).is_ok(),
+            |()| pci_read32_checked(mock.pci(), PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(mock.pci()));
         eng.retry_unresolved_pt_detaches_for_pdb(pde3);
         assert!(eng.free_pt_4k.is_empty());
         assert_eq!(eng.unresolved_pt_detaches.len(), 1);
@@ -25256,6 +25412,22 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(next_pte)), 0);
         assert_eq!(eng.failed_pte_restores.len(), 1);
         assert_eq!(eng.failed_pte_restores.as_slice()[0].va, va + 0x1000);
+        // The failed `0x1700` restore latches the per-GPU dirty flag and refuses
+        // further PRAMIN use until a window write is verified by readback.
+        assert!(crate::gpu::pramin_is_dirty(mock.pci()));
+        assert_eq!(
+            eng.unmap_space_checked(0, pdb, 0, va, 0x1000, false),
+            status::INVALID_STATE
+        );
+        let recover_win = mock.with(|m| m.win);
+        assert!(crate::gpu::pramin_recover_window(
+            mock.pci(),
+            &mut (),
+            recover_win,
+            |(), w| pci_write32_checked(mock.pci(), PRAMIN_WIN_REG, w).is_ok(),
+            |()| pci_read32_checked(mock.pci(), PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(mock.pci()));
 
         assert_eq!(
             eng.unmap_space_checked(0, pdb, 0, va, 0x1000, false),
@@ -30929,5 +31101,140 @@ mod tests {
         assert!(writes.contains(&(0x0041_9c30, 0xc000_0003)));
         assert!(!writes.iter().any(|&(r, _)| r == 0x0041_be38));
         assert!(writes.contains(&(0x0041_8420, 0xc000_0002)));
+    }
+
+    #[test]
+    fn failed_pramin_restore_latches_dirty_across_reopen_until_verified_write() {
+        let gpu_a = 0x2000 as *mut c_void;
+        let gpu_b = 0x3000 as *mut c_void;
+        crate::gpu::pramin_set_dirty(gpu_a, false);
+        crate::gpu::pramin_set_dirty(gpu_b, false);
+
+        let mock = MockPraminGuard::install_for(gpu_a);
+        let mut eng = LiveEngine::new();
+        eng.pci = gpu_a;
+
+        // Corrupt the 0x1700 restore readback during a PRAMIN write.
+        mock.with(|m| {
+            m.win = 0x10;
+            m.pramin_win_read_mismatch = Some(0x99);
+            m.pramin_win_writes = 0;
+        });
+        assert_eq!(
+            eng.pramin_write32_checked(0x2_0000, 0xdead_beef),
+            Err(status::INVALID_STATE)
+        );
+        assert!(crate::gpu::pramin_is_dirty(gpu_a));
+        assert!(
+            !crate::gpu::pramin_is_dirty(gpu_b),
+            "dirty PRAMIN latch must stay scoped per GPU"
+        );
+
+        // Simulate close and reopen on the same GPU PCI device object.
+        drop(eng);
+        let mut reopened = LiveEngine::new();
+        reopened.pci = gpu_a;
+        let writes_before = mock.with(|m| m.pramin_win_writes);
+        assert_eq!(
+            reopened.pramin_write32_checked(0x2_0000, 0x1111_2222),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            reopened.pramin_zero_checked(0x2_0000, 4),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            reopened.pramin_copy_checked(0x3_0000, 0x2_0000, 4),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            reopened.pramin_table_first_nonzero_checked(0x2_0000, 4),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(reopened.pramin_read32(0x2_0000), u32::MAX);
+        assert_eq!(reopened.pramin_read32_checked(0x2_0000), None);
+        assert_eq!(reopened.pramin_zero_pascal_checked(0x2_0000, 4), Err(-5));
+        assert_eq!(
+            pramin_read64_checked_pci(gpu_a, 0x2_0000),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            pramin_write_pair_checked_pci(gpu_a, (0x2_0000, 1), (0x2_0004, 2)),
+            Err((status::INVALID_STATE, false))
+        );
+        assert_eq!(
+            reopened.instance_begin(
+                0,
+                Instance {
+                    address: 0x2_0000,
+                    aperture: nv_rs_core::mmu::ramin::Aperture::Video,
+                },
+                Phase::Directory,
+            ),
+            status::INVALID_STATE
+        );
+        assert!(crate::gpu::pramin_try_lock(gpu_a).is_none());
+        assert_eq!(
+            mock.with(|m| m.pramin_win_writes),
+            writes_before,
+            "refused PRAMIN operations must not touch 0x1700"
+        );
+
+        // Unverified recovery write (mismatched readback) keeps dirty latched.
+        assert!(!crate::gpu::pramin_recover_window(
+            gpu_a,
+            &mut (),
+            0x10,
+            |(), w| pci_write32_checked(gpu_a, PRAMIN_WIN_REG, w).is_ok(),
+            |()| pci_read32_checked(gpu_a, PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(crate::gpu::pramin_is_dirty(gpu_a));
+
+        // Verified recovery write clears dirty and re-enables PRAMIN use.
+        mock.with(|m| m.pramin_win_read_mismatch = None);
+        assert!(crate::gpu::pramin_recover_window(
+            gpu_a,
+            &mut (),
+            0x10,
+            |(), w| pci_write32_checked(gpu_a, PRAMIN_WIN_REG, w).is_ok(),
+            |()| pci_read32_checked(gpu_a, PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(gpu_a));
+        assert_eq!(reopened.pramin_write32_checked(0x2_0000, 0x5566_7788), Ok(()));
+        assert_eq!(reopened.pramin_read32(0x2_0000), 0x5566_7788);
+
+        crate::gpu::pramin_set_dirty(gpu_a, false);
+        crate::gpu::pramin_set_dirty(gpu_b, false);
+    }
+
+    #[test]
+    fn deactivate_preempts_maxwell_copy_runlists_4_and_5() {
+        let mock = MockPraminGuard::install_for(0x4000 as *mut c_void);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 77;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200);
+        eng.ptop_copy = Some([Some(0), Some(4), Some(5), None, None, None, None, None, None]);
+        eng.record_tsg(10, 0);
+        eng.record_tsg(11, 1);
+        eng.record_tsg(14, 4);
+        eng.record_tsg(15, 5);
+
+        let _ = eng.deactivate();
+        let writes = mock.with(|m| m.tsg_preempt_writes.clone());
+        assert!(writes.contains(&(0x0100_0000 | 10)), "GR0 runlist 0 must preempt");
+        assert!(
+            !writes.contains(&(0x0100_0000 | 11)),
+            "NVDEC runlist 1 must skip TSG preempt"
+        );
+        assert!(
+            writes.contains(&(0x0100_0000 | 14)),
+            "Maxwell copy runlist 4 must preempt at teardown"
+        );
+        assert!(
+            writes.contains(&(0x0100_0000 | 15)),
+            "Maxwell copy runlist 5 must preempt at teardown"
+        );
     }
 }

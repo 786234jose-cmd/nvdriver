@@ -2060,6 +2060,22 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 }
 
+fn pramin_read32_checked_pci(pci: *mut c_void, phys: u64) -> Result<u32, NvStatus> {
+    let _pramin = PraminLockGuard::acquire(pci);
+    let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
+    if saved == u32::MAX {
+        return Err(status::INVALID_STATE);
+    }
+    let res = (|| {
+        pci_write32_checked(pci, PRAMIN_WIN_REG, (phys >> 16) as u32)?;
+        pci_read32_checked(pci, PRAMIN_BASE + (phys & 0xffff))
+    })();
+    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    let val = res?;
+    restore?;
+    Ok(val)
+}
+
 fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatus> {
     let _pramin = PraminLockGuard::acquire(pci);
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
@@ -12031,8 +12047,13 @@ impl LiveEngine {
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
                 let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
-                let cur = self.rd32(reg);
-                self.wr32(reg, cur | 0x800);
+                let Ok(cur) = self.pci_read32_checked(reg) else {
+                    break;
+                };
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(cur) {
+                    break;
+                }
+                let _ = self.pci_write32_checked(reg, cur | 0x800);
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
@@ -12042,8 +12063,10 @@ impl LiveEngine {
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
                 for _ in 0..50_000 {
-                    let v = self.rd32(TSG_PREEMPT_REG);
-                    if v == u32::MAX || v & (1 << 20) == 0 {
+                    let Ok(v) = self.pci_read32_checked(TSG_PREEMPT_REG) else {
+                        break;
+                    };
+                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || v & (1 << 20) == 0 {
                         break;
                     }
                     unsafe { nv_rs_os_busy_us(1) };
@@ -12127,8 +12150,12 @@ impl LiveEngine {
                 if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
                     recovery_ran = true;
                     for _ in 0..10_000 {
-                        let v = self.rd32(0x10_0c80);
-                        if v == u32::MAX || (v & 0x00ff_0000) != 0 {
+                        let Ok(v) = self.pci_read32_checked(0x10_0c80) else {
+                            break;
+                        };
+                        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v)
+                            || (v & 0x00ff_0000) != 0
+                        {
                             break;
                         }
                     }
@@ -12137,8 +12164,10 @@ impl LiveEngine {
                     // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
                     self.wr32(0x10_0cbc, 0x8000_00e3);
                     for _ in 0..10_000 {
-                        let v = self.rd32(0x10_0c80);
-                        if v == u32::MAX || (v & 0x8000) != 0 {
+                        let Ok(v) = self.pci_read32_checked(0x10_0c80) else {
+                            break;
+                        };
+                        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || (v & 0x8000) != 0 {
                             break;
                         }
                     }
@@ -13868,8 +13897,10 @@ impl LiveEngine {
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
         self.wr32(eng_reg, 0x100);
         for _ in 0..10_000 {
-            let fault_id = self.rd32(0x259c);
-            if fault_id == u32::MAX {
+            let Ok(fault_id) = self.pci_read32_checked(0x259c) else {
+                break;
+            };
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fault_id) {
                 break;
             }
             if fault_id != 0 {
@@ -15588,9 +15619,14 @@ impl Engine for LiveEngine {
         set: u32,
     ) -> NvStatus {
         let addr = instance.address + u64::from(offset);
-        let cur = self.pramin_read32(addr);
-        self.pramin_write32(addr, (cur & !clear) | set);
-        status::OK
+        let cur = match pramin_read32_checked_pci(self.pci, addr) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        match self.pramin_write32_checked(addr, (cur & !clear) | set) {
+            Ok(()) => status::OK,
+            Err(st) => st,
+        }
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {

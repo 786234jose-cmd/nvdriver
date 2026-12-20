@@ -26,6 +26,8 @@ void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+void nv_rs_pci_set_hang_quarantine(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_hang_quarantined(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address.

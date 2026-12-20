@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
+#include <linux/ratelimit.h>
 #include <linux/interrupt.h>
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
@@ -1985,8 +1986,8 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
              * until it retires and join via kthread_stop() before returning. */
             while (!wait_for_completion_timeout(&owner->runtime_stopped,
                                                 msecs_to_jiffies(10000))) {
-                dev_warn(nv_rs_pci_device(owner->pci),
-                         "nvidia_rs: runtime stop still waiting for worker exit\n");
+                dev_warn_ratelimited(nv_rs_pci_device(owner->pci),
+                                     "nvidia_rs: runtime stop still waiting for worker exit\n");
             }
         } else {
             unsigned long rem = time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
@@ -2050,9 +2051,16 @@ void nv_rs_stage_mark(struct nv_rs_pci *pci, u32 stage, u32 detail)
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
+    static DEFINE_RATELIMIT_STATE(note_rl, 5 * HZ, 512);
+
     if (!pci)
         return;
-    dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+    if (nv_rs_pci_is_removed(pci)) {
+        dev_info_ratelimited(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+        return;
+    }
+    if (__ratelimit(&note_rl))
+        dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
 {

@@ -419,6 +419,7 @@ unsafe extern "C" {
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     fn nv_rs_hwmon_invalidate_power(gpu_id: u32);
+    fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
@@ -3353,11 +3354,28 @@ pub(crate) unsafe fn update_live_telemetry(
         let Some(f) = node.gpus.facts_mut(gpu_id) else {
             return;
         };
-        refresh_live_pcie_link_caps(f, pci);
+        if nv_rs_pci_is_removed(pci) || nv_rs_pci_is_hang_quarantined(pci) {
+            f.temp_celsius = 0;
+            f.live_power_mw = 0;
+            f.live_fan_pwm_fxp16 = None;
+            f.live_mclk_khz = 0;
+            f.live_mclk_observed = false;
+            #[cfg(not(test))]
+            {
+                nv_rs_hwmon_invalidate_mem_clk(gpu_id);
+                nv_rs_hwmon_invalidate_power(gpu_id);
+            }
+            return;
+        }
+        let bar0_rd_err = core::cell::Cell::new(false);
         let rd = |off: u64| -> u32 {
             let mut v = 0u32;
-            let _ = nv_rs_pci_read32(pci, off, &mut v);
-            v
+            if nv_rs_pci_read32(pci, off, &mut v) != 0 {
+                bar0_rd_err.set(true);
+                u32::MAX
+            } else {
+                v
+            }
         };
         // Fail-safe (#141): no usable reading clears a stale temperature.
         let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
@@ -3365,8 +3383,16 @@ pub(crate) unsafe fn update_live_telemetry(
             nv_rs_core::gpu::thermal_power::die_temperature_celsius(sensor, |reg| {
                 rd(u64::from(reg))
             });
-        let bar0_ok = temp_reading.is_some();
+        let bar0_ok = temp_reading.is_some() && !bar0_rd_err.get();
         f.temp_celsius = temp_reading.unwrap_or(0);
+        if !bar0_ok {
+            f.live_power_mw = 0;
+            f.live_fan_pwm_fxp16 = None;
+            #[cfg(not(test))]
+            nv_rs_hwmon_invalidate_power(gpu_id);
+            return;
+        }
+        refresh_live_pcie_link_caps(f, pci);
         let mut pwm0 = 0u32;
         let mut pwm1 = 0u32;
         f.live_fan_pwm_fxp16 = if nv_rs_pci_read32(
@@ -3563,9 +3589,6 @@ pub(crate) unsafe fn update_live_telemetry(
         let _ = invalidate_hwmon_mem_clk;
         #[cfg(not(test))]
         {
-            unsafe extern "C" {
-                fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
-            }
             if invalidate_hwmon_mem_clk {
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
             }
@@ -3656,6 +3679,8 @@ pub(crate) fn legacy_uvm_pt_free(gpu_id: u32, pa: u64, bytes: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
+    fn nv_rs_pci_is_hang_quarantined(pci: *mut core::ffi::c_void) -> bool;
 }
 
 /// Runs `pmu_control_tick()` for the single live engine matching `pci`.
@@ -3668,7 +3693,11 @@ pub(crate) unsafe fn pmu_control_tick_for_pci(pci: *mut core::ffi::c_void) {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
-    if pci.is_null() {
+    // SAFETY: Caller holds RM API + node locks while probing live engines;
+    // `nv_rs_pci_is_removed` and `nv_rs_pci_is_hang_quarantined` accept any valid leased PCI pointer.
+    if pci.is_null()
+        || unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_hang_quarantined(pci) }
+    {
         return;
     }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };

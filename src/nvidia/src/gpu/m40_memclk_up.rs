@@ -85,9 +85,9 @@ impl M40MemclkTarget {
 }
 
 /// Number of steps in [`build_up_steps`].
-pub const UP_STEP_COUNT: usize = 152;
+pub const UP_STEP_COUNT: usize = 153;
 /// Number of steps in [`DOWN_STEPS`].
-pub const DOWN_STEP_COUNT: usize = 131;
+pub const DOWN_STEP_COUNT: usize = 132;
 
 /// `405 -> 3004` or `405 -> 3505` MHz step list (matches live stock `580.196.07` values).
 pub const fn build_up_steps(target: M40MemclkTarget) -> [Step; UP_STEP_COUNT] {
@@ -118,6 +118,10 @@ pub const fn build_up_steps(target: M40MemclkTarget) -> [Step; UP_STEP_COUNT] {
         Delay(1000),
         Write(0x10_f698, 0x0000_0000),
         Write(0x10_f69c, 0x0000_0000),
+        // Match stock 580 `_nv020816rm` (`0x22e402..0x22e422` / `0x22fd90`): set bit 5
+        // (`0x20`) of `0x10fd40` before the clock switch; missing it caused `hub11`
+        // (`980.53 MHz` LTC x `3505 MHz` MCLK) to hang/corrupt at >=57 C.
+        Mask(0x10_fd40, 0x0000_0020, 0x0000_0020),
         Write(0x10_f824, 0x806f_ff84),
         Write(0x10_f200, 0x1bcf_9000),
         Write(0x10_f800, 0x0000_0000),
@@ -279,6 +283,8 @@ pub static DOWN_STEPS: [Step; DOWN_STEP_COUNT] = {
         Delay(1000),
         Write(0x10_f698, 0x0000_0000),
         Write(0x10_f69c, 0x0000_0000),
+        // Match stock 580 `_nv020816rm` (`0x230060`): clear bit 5 (`0x20`) on switch-down.
+        Mask(0x10_fd40, 0x0000_0020, 0x0000_0000),
         Write(0x10_f824, 0x0067_ffe4),
         Write(0x10_f808, 0x7aa0_0050),
         Write(0x10_f200, 0x02cf_9000),
@@ -756,8 +762,11 @@ mod tests {
         assert!(UP_STEPS_3004.contains(&Step::Write(0x10_f978, 0x88fe_1e4f)));
         assert!(UP_STEPS_3004.contains(&Step::Write(0x10_f910, 0xa40e_0000)));
         assert!(UP_STEPS_3505.contains(&Step::Write(0x13_73f4, 0x0001_0011)));
+        assert!(UP_STEPS_3004.contains(&Step::Mask(0x10_fd40, 0x0000_0020, 0x0000_0020)));
+        assert!(UP_STEPS_3505.contains(&Step::Mask(0x10_fd40, 0x0000_0020, 0x0000_0020)));
+        assert!(DOWN_STEPS.contains(&Step::Mask(0x10_fd40, 0x0000_0020, 0x0000_0000)));
         let up3004 = encode_up(M40MemclkTarget::Stock3004, &mut |_| Some(0), &mut words).unwrap();
-        assert_eq!(up3004.len(), 371);
+        assert_eq!(up3004.len(), 373);
     }
 
     #[test]
@@ -839,5 +848,148 @@ mod tests {
         assert_eq!(writes[12], (0x10_f918, 0xffff_ffff));
         assert_eq!(writes[13], (0x10_f920, 0x1ff));
         assert_eq!(writes[14], (0x10_f918, 0xffff_ffff));
+    }
+
+    #[test]
+    fn fd40_bit5_placement_ordering_preservation_and_downclock_restore() {
+        extern crate std;
+        let mut words = [0u32; MAX_WORDS];
+        let assert_step_order =
+            |label: &str, steps: &[Step], expected_val: u32, expected_after: Step| {
+                let hold_idx = steps.iter().position(|s| matches!(s, Step::Hold)).unwrap();
+                let rel_idx = steps
+                    .iter()
+                    .position(|s| matches!(s, Step::Release))
+                    .unwrap();
+                let fd40_positions: std::vec::Vec<usize> = steps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| match *s {
+                        Step::Write(0x10_fd40, _) | Step::Mask(0x10_fd40, _, _) => Some(i),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    fd40_positions.len(),
+                    1,
+                    "{label}: expected exactly one 0x10fd40 step"
+                );
+                let idx = fd40_positions[0];
+                assert_eq!(
+                    steps[idx],
+                    Step::Mask(0x10_fd40, 0x0000_0020, expected_val),
+                    "{label}: unexpected 0x10fd40 mask/value"
+                );
+                assert!(
+                    hold_idx < idx && idx < rel_idx,
+                    "{label}: 0x10fd40 must execute inside Hold..Release"
+                );
+                assert_eq!(
+                    steps[idx - 1],
+                    Step::Write(0x10_f69c, 0x0000_0000),
+                    "{label}: 0x10fd40 must immediately follow 0x10f69c=0"
+                );
+                assert_eq!(
+                    steps[idx + 1],
+                    expected_after,
+                    "{label}: 0x10fd40 must immediately precede 0x10f824"
+                );
+                let pll_idx = steps
+                    .iter()
+                    .position(|s| matches!(s, Step::Write(0x13_2000 | 0x13_2024, _)))
+                    .unwrap();
+                assert!(idx < pll_idx, "{label}: 0x10fd40 must precede PLL switch");
+            };
+
+        assert_step_order(
+            "up3004",
+            &UP_STEPS_3004,
+            0x0000_0020,
+            Step::Write(0x10_f824, 0x806f_ff84),
+        );
+        assert_step_order(
+            "up3505",
+            &UP_STEPS_3505,
+            0x0000_0020,
+            Step::Write(0x10_f824, 0x806f_ff84),
+        );
+        assert_step_order(
+            "down",
+            &DOWN_STEPS,
+            0x0000_0000,
+            Step::Write(0x10_f824, 0x0067_ffe4),
+        );
+
+        let sentinels = [
+            0x0000_0000u32,
+            0x0000_0020,
+            0x5aa5_c31c,
+            0x5aa5_c33c,
+            0xffff_ffdf,
+            0xbadf_3000,
+        ];
+        for sentinel in sentinels {
+            let expected_up = sentinel | 0x0000_0020;
+            let expected_down = sentinel & !0x0000_0020;
+            for m in [
+                3004u32, 3505, 3525, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650,
+            ] {
+                let target = M40MemclkTarget::from_mhz(m).unwrap();
+                let enc = encode_up(
+                    target,
+                    &mut |r| Some(if r == 0x10_fd40 { sentinel } else { 0 }),
+                    &mut words,
+                )
+                .unwrap();
+                validate_script(enc).unwrap();
+                let hits: std::vec::Vec<usize> = enc
+                    .windows(2)
+                    .enumerate()
+                    .filter_map(|(i, w)| (w[0] == 0x10_fd40).then_some(i))
+                    .collect();
+                assert_eq!(hits.len(), 1, "up {m}: expected single encoded 0x10fd40");
+                let p = hits[0];
+                assert_eq!(enc[p + 1], expected_up, "up {m}: sentinel {sentinel:#010x}");
+                assert_eq!(enc[p - 2], 0x10_f69c);
+                assert_eq!(enc[p - 1], 0x0000_0000);
+                assert_eq!(enc[p + 2], 0x10_f824);
+                assert_eq!(enc[p + 3], 0x806f_ff84);
+            }
+            let enc_dn = encode_down(
+                &mut |r| Some(if r == 0x10_fd40 { sentinel } else { 0 }),
+                &mut words,
+            )
+            .unwrap();
+            validate_script(enc_dn).unwrap();
+            let hits: std::vec::Vec<usize> = enc_dn
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| (w[0] == 0x10_fd40).then_some(i))
+                .collect();
+            assert_eq!(hits.len(), 1, "down: expected single encoded 0x10fd40");
+            let p = hits[0];
+            assert_eq!(
+                enc_dn[p + 1],
+                expected_down,
+                "down: sentinel {sentinel:#010x}"
+            );
+            assert_eq!(enc_dn[p - 2], 0x10_f69c);
+            assert_eq!(enc_dn[p - 1], 0x0000_0000);
+            assert_eq!(enc_dn[p + 2], 0x10_f824);
+            assert_eq!(enc_dn[p + 3], 0x0067_ffe4);
+        }
+
+        // Fail closed if reading 0x10fd40 fails (never overwrite unrelated bits with 0).
+        assert!(encode_up(
+            M40MemclkTarget::Oc3505,
+            &mut |r| if r == 0x10_fd40 { None } else { Some(0) },
+            &mut words
+        )
+        .is_err());
+        assert!(encode_down(
+            &mut |r| if r == 0x10_fd40 { None } else { Some(0) },
+            &mut words
+        )
+        .is_err());
     }
 }

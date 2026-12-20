@@ -7,6 +7,7 @@ integer dot-product instruction (`dp4a`) the stock kernels rely on. It works on 
 | File | What it is |
 |---|---|
 | `llama.cpp-m40-v19.patch` | The v19 engine, 48 files, on top of `llama.cpp` commit `2ed8d0971bdc7b488dd58d21fd6ce1a0dc2b5737` |
+| [`src/`](src/README.md) | The same v19 code as readable source files, with an index of the kernels |
 | `mtp_head_48k.txt` | Token ids for the small draft head |
 | `serve.sh` | Starts the server with the published settings |
 | `bench/m40_bench.py` | Benchmark client, Python standard library only |

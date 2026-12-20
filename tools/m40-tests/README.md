@@ -1,11 +1,9 @@
 # Tesla M40 (`sm_52`) Test Tools
 
-Standalone test programs and a fail-fast repeat-cycle script intended to be run **later on the tower** (with owner approval).
+Standalone test programs and a fail-fast repeat-cycle script.
 
-> **Not compiled or run on this Mac:** This Mac has no `nvcc`, no CUDA headers, and no GPU.
-> - The `.cu` files were carefully reviewed and syntax-checked only against a local host stub (never committed), NOT compiled with `nvcc` for `sm_52` or executed on hardware.
-> - `m40_repeat_test.sh` was checked with `bash -n` and `--dry-run` only; it has NOT been run against `nvidia_rs.ko` or the M40.
-> - Use a CUDA toolkit / `nvcc` release on the tower that still supports `sm_52` (Maxwell).
+Built with CUDA 12.4 for `sm_52` and run on a Tesla M40 under both NVIDIA 580 and `nvidia_rs`
+([results](../../docs/m40/BENCHMARKS.md)). `m40_repeat_test.sh` itself has only been checked with `--dry-run`.
 
 ## Safety Rules
 
@@ -83,7 +81,7 @@ bash tools/m40-tests/m40_repeat_test.sh --dry-run
 # Tower run (ONLY with owner approval, after stock 580 and model are already stopped):
 sudo bash tools/m40-tests/m40_repeat_test.sh \
   --run-on-tower --owner-approved \
-  --ko /home/zayzay/nvdriver-int/kernel-open/nvidia_rs.ko \
+  --ko kernel-open/nvidia_rs.ko \
   --bdf 0000:01:00.0 \
   --cycles 5 \
   --mod-params "runtime_engines=1 maxwell_devinit=2 live_pci_irq=0"
@@ -95,6 +93,7 @@ Note: `timeout` cannot interrupt a process stuck in kernel `D` state (e.g. `wait
 
 Also note: the CUDA binaries require working CUDA/UVM userspace support. Run them on stock 580 first as a baseline if desired, and on `nvidia_rs` only once CUDA bring-up is ready.
 
-## Related Review
+## More programs
 
-See [`../../docs/card-test1-review.md`](../../docs/card-test1-review.md) for the line-by-line review of `/Users/jose/nvdriver-dev/card_test1.sh`.
+- `fma_diag` measures the real core clock with a fixed amount of math work, before and after allocating memory.
+- `cuda_alu_check` runs six fixed integer, float and matrix tests on all 24 shader units and prints a checksum for each.

@@ -1,0 +1,112 @@
+# Tesla M40 benchmarks
+
+All measured on 2026-12-19 on one Tesla M40 24 GB. Model: Qwen4-35B-A3B, `UD-IQ4_XS` GGUF with its vision file loaded, 1M-token
+context setting, KV cache (q8_0) in host RAM, greedy sampling. `tok/s` is writing speed unless it says reading.
+**Text identical** means the output hash matches the same engine on NVIDIA's driver, or the v19 reference text.
+
+## Same engine, Rust driver against NVIDIA 580.196.07
+
+Engine v19 on both. Clocks: 1113.75 / 3505 MHz on the Rust driver, 1113 / 3505 MHz on NVIDIA.
+
+| Test | nvidia_rs | NVIDIA 580 | Difference | Text |
+|---|---:|---:|---:|---|
+| Five texts, 3 drafts | **77.3 tok/s** | 74.7 | +3.5% | identical |
+| Five texts, 2 drafts | **73.0** | 71.0 | +2.8% | identical |
+| 2,926-token prompt | **56.6** | 55.6 | +1.8% | identical |
+| 8,652-token prompt | 52.4 | **53.3** | -1.7% | identical |
+
+The long-prompt rows are single runs on the Rust driver and the better of two runs on NVIDIA, so differences of 1-2%
+are within the noise. **These Rust clocks are not stable on longer prompts**
+([details](README.md#known-problem-with-the-fast-profile)).
+
+Per text, in tok/s:
+
+| | code | prose | json | math | edit |
+|---|---:|---:|---:|---:|---:|
+| nvidia_rs, 3 drafts | 81.6 | 59.8 | 82.4 | 75.8 | 86.7 |
+| NVIDIA 580, 3 drafts | 79.7 | 58.0 | 80.7 | 70.6 | 84.7 |
+| nvidia_rs, 2 drafts | 78.0 | 63.7 | 70.8 | 73.4 | 79.2 |
+| NVIDIA 580, 2 drafts | 74.4 | 60.9 | 72.3 | 70.2 | 77.2 |
+
+Raw: [Rust short suite](results/fast-1113-3505-short-suite.log), [Rust 8k](results/fast-1113-3505-8k.log),
+[NVIDIA](results/nvidia-580-v18-vs-v19.log).
+
+## Stable profile: 1012.5 / 3004 MHz on this branch's driver
+
+| Engine | Five texts, 2 drafts | Five texts, 3 drafts | 2,901-token prompt | 8,627-token prompt | Text |
+|---|---:|---:|---:|---:|---|
+| v19, full draft head | 63.5 | 66.9 | 58.9 | 57.6 | identical |
+| v20-exp, full draft head | 64.7 | - | 58.9 | 58.4 | identical |
+| v21-exp, full draft head | 65.6 | 68.6 | 59.7 | 58.8 | identical |
+| **v21-exp, 48k draft head** | **68.5** | **73.0** | **62.8** | **61.6** | identical |
+
+- The first three rows ran **without** the 48k draft head that the NVIDIA comparison above used, so v19 is understated here.
+- These prompts write 160 tokens and the 2,926 / 8,652 tests write 350, so do not compare them with each other.
+- v20-exp and v21-exp are still in testing and are not in this repository. The published engine is v19.
+- NVIDIA's driver was not run with this engine at 1012.5 / 3004 MHz, so there is no direct comparison.
+- Tried in v21-exp and **not** better: the shared-read expert kernels. They gave 58.8-65.0 tok/s and changed the text. Four and five
+  drafts gave 62.7 and 62.4 tok/s and also changed the text.
+
+Reading speed, v19:
+
+| Prompt | Batch 512 | Batch 1024, image encoder on the CPU |
+|---|---:|---:|
+| 3,933 tokens | 359.4 tok/s | **389.1** |
+| 15,670 tokens | 309.5 | **337.4** |
+
+Video memory check: 24,130 MiB, 0 errors. Highest readings: 64 °C and 227.8 W. The board alarm never fired. A clock slowdown
+flag did show in 21-34% of samples under load; its effect on speed was not measured.
+
+Raw: [v19 and v20-exp](results/stable-1012-3004-v19-v20exp.log), [v21-exp](results/stable-1012-3004-v21exp.log),
+[v21-exp with the 48k head](results/stable-1012-3004-v21exp-48k-head.log).
+
+## Clock steps tried (short suites, memory at 3505 MHz)
+
+| Core | Five texts, 2 / 3 drafts | Result |
+|---:|---:|---|
+| 1012.5 MHz | 70.8 / 72.8 | passed, text identical |
+| 1113.75 | 73.0 / 77.3 | passed, later stalled on longer prompts |
+| 1139.1 | 74.6 / 78.1 | passed the short suite only |
+| 1164.3 | 75.2 / 79.0 | a repeat run changed the text, and a GPU error was seen |
+| 1189.7 | - | text changed |
+
+Memory above 3505 MHz: 3548 and 3557 MHz passed one prompt, 3580 gave a GPU error and 3591 froze the host.
+
+## Driver-level tests
+
+Median values. The Rust core clock was lower in this run (1063 against 1113 MHz), memory 3505 MHz on both.
+
+| | nvidia_rs | NVIDIA 580 |
+|---|---:|---:|
+| Video memory write | 296.7 GB/s | 298.3 |
+| Video memory read | 305.8 | 310.7 |
+| Video memory copy | 272.5 | 276.9 |
+| Host to GPU | **12.43** | 12.28 |
+| GPU to host | **12.55** | 12.14 |
+| Launch one empty kernel and wait | **4.65 µs** | 4.95 |
+
+Raw: [Rust](results/rust-synthetic-1063-3505.log), [NVIDIA 3505](results/nvidia-580-synthetic-offset1000.log),
+[NVIDIA 3004](results/nvidia-580-synthetic-stock3004.log).
+
+## Engine progress (NVIDIA driver, 2 drafts)
+
+| Engine | ms per step, 2.9k prompt | ms per step, 8.7k prompt | Five texts |
+|---|---:|---:|---:|
+| v13 | 45.0 | 48.4 | 60.2 tok/s |
+| v14 | 43.5 | 46.2 | |
+| v15 | 42.2 | 44.6 | 63.6 |
+| v16 | 41.9 | 43.2 | |
+| v17 | 41.7 | 42.0 | |
+| v18 | 38.9 | 39.5 | 70.9 |
+| **v19** | **38.4** | **39.2** | **71.0** |
+
+A step writes about 2 to 3 tokens. v13-v18 figures are from the project notes; v18 and v19 were also measured side by side
+([raw](results/nvidia-580-v18-vs-v19.log)).
+
+Long context on NVIDIA's driver with v19: 10 of 10 facts found in a 98,374-token prompt with an image, read at
+201 tok/s, written at 63.2 tok/s. **This has not been run on the Rust driver.** The context setting is 1M tokens, but no
+prompt longer than about 118k has been tested.
+
+## Run it yourself
+
+See [`contrib/m40-llm`](../../contrib/m40-llm/README.md#benchmark).

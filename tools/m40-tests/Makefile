@@ -1,13 +1,12 @@
 # Makefile for Tesla M40 (GM200, sm_52) standalone test programs.
 #
-# NOTE: These CUDA programs CANNOT be compiled or run on this Mac (no nvcc / no GPU).
-# Build on the Linux tower with a CUDA toolkit that still supports sm_52 (Maxwell).
+# Needs a CUDA toolkit that still supports sm_52 (Maxwell), for example 12.4.
 
 NVCC      ?= nvcc
 ARCH      ?= sm_52
 NVCCFLAGS ?= -O2 -std=c++17 -arch=$(ARCH) -Xcompiler "-Wall -Wextra -Wshadow"
 
-BINS := cuda_memcheck cuda_bw_bench cuda_launch_latency cuda_graph_latency
+BINS := cuda_memcheck cuda_bw_bench cuda_launch_latency cuda_graph_latency fma_diag cuda_alu_check
 
 .PHONY: all clean check-shell
 
@@ -23,6 +22,12 @@ cuda_launch_latency: cuda_launch_latency.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 
 cuda_graph_latency: cuda_graph_latency.cu
+	$(NVCC) $(NVCCFLAGS) -o $@ $<
+
+fma_diag: fma_diag.cu
+	$(NVCC) $(NVCCFLAGS) -o $@ $<
+
+cuda_alu_check: cuda_alu_check.cu
 	$(NVCC) $(NVCCFLAGS) -o $@ $<
 
 check-shell:

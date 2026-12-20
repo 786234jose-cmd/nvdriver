@@ -1,0 +1,27 @@
+=== BENCH phase_d clock=1012_3004 r=80 sha=1c11aba6319f6c5d ===
+RESULT PASS total_errors=0 checked_mib=24130.00
+1_baseline               ev=  2.789 ms uniq_sms=24 max_b=1 cyc=[2813557..2813589] gt_us=[2778..2779] eff_mhz=1012.4
+10_after_free16G         ev=  2.790 ms uniq_sms=24 max_b=1 cyc=[2813422..2813446] gt_us=[2779..2779] eff_mhz=1012.3
+=== PHASE D: v21-exp ===
+--- START_SRV bin=v21-exp ub=512 d=2 mm_off=0 env=[GGML_CUDA_RP=79 GGML_CUDA_MX_SHARED=0] ---
+REP ptok=2901 n=3 decode=[59.7, 59.8, 59.5] ms_step=[42.54, 42.47, 42.68] prefill=[374.1, 373.4, 374.3] h=['fe7d414a', 'fe7d414a', 'fe7d414a'] peak=24023
+REP ptok=8627 n=1 decode=[58.8] ms_step=[43.89] prefill=[351.9] h=['e8f52794'] peak=24024
+WIDTHS v21_base_d2 | code 67.9 tok/s 2.86/s 42.1ms (dr=182 acc=167) | prose 57.5 tok/s 2.40/s 41.7ms (dr=217 acc=149) | json 68.4 tok/s 2.83/s 41.3ms (dr=184 acc=167) | math 64.3 tok/s 2.65/s 41.3ms (dr=196 acc=161) | edit 69.8 tok/s 2.95/s 42.3ms (dr=176 acc=171) | mean 65.6 tok/s, 41.7 ms | peak=24024 | h=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49']
+--- START_SRV bin=v21-exp ub=512 d=3 mm_off=0 env=[GGML_CUDA_RP=79 LLAMA_MTP_WIDTH_GRAPHS=0 GGML_CUDA_MX_SHARED=2] ---
+WIDTHS v21_xs2_d3 | code 69.1 tok/s 3.51/s 50.8ms (dr=222 acc=184) | prose 48.6 tok/s 2.51/s 51.6ms (dr=311 acc=154) | json 66.5 tok/s 3.38/s 50.8ms (dr=231 acc=182) | math 65.3 tok/s 3.32/s 50.8ms (dr=235 acc=180) | edit 75.4 tok/s 3.88/s 51.5ms (dr=201 acc=192) | mean 65.0 tok/s, 51.1 ms | peak=23968 | h=['b865d18c', '033f2413', '31533cc0', '7ec126e5', 'afc02a49']
+--- START_SRV bin=v21-exp ub=512 d=5 mm_off=0 env=[GGML_CUDA_RP=79 LLAMA_MTP_WIDTH_GRAPHS=0 GGML_CUDA_MX_SHARED=2] ---
+WIDTHS v21_xs2_d5 | code 61.6 tok/s 4.61/s 74.8ms (dr=282 acc=202) | prose 41.0 tok/s 2.91/s 71.1ms (dr=446 acc=168) | json 65.9 tok/s 4.69/s 71.2ms (dr=277 acc=202) | math 58.9 tok/s 4.32/s 73.3ms (dr=301 acc=198) | edit 80.6 tok/s 5.78/s 71.7ms (dr=225 acc=214) | mean 61.6 tok/s, 72.4 ms | peak=23973 | h=['4ade0960', '26e23abb', '191f16b7', '7ec126e5', 'afc02a49']
+--- START_SRV bin=v21-exp ub=512 d=3 mm_off=0 env=[GGML_CUDA_RP=79 LLAMA_MTP_WIDTH_GRAPHS=0 GGML_CUDA_MX_SHARED=3] ---
+WIDTHS v21_xs3_d3 | code 62.3 tok/s 3.36/s 54.0ms (dr=232 acc=181) | prose 47.0 tok/s 2.48/s 52.7ms (dr=315 acc=153) | json 65.4 tok/s 3.38/s 51.6ms (dr=231 acc=182) | math 63.0 tok/s 3.31/s 52.5ms (dr=236 acc=180) | edit 72.6 tok/s 3.88/s 53.5ms (dr=201 acc=192) | mean 62.1 tok/s, 52.8 ms | peak=23967 | h=['76876662', 'ce55166d', '38efa9cc', '51504bd7', '1a5ca5cb']
+--- START_SRV bin=v21-exp ub=512 d=5 mm_off=0 env=[GGML_CUDA_RP=79 LLAMA_MTP_WIDTH_GRAPHS=0 GGML_CUDA_MX_SHARED=3] ---
+WIDTHS v21_xs3_d5 | code 64.0 tok/s 4.64/s 72.5ms (dr=280 acc=203) | prose 39.9 tok/s 2.90/s 72.6ms (dr=449 acc=168) | json 54.7 tok/s 3.96/s 72.5ms (dr=328 acc=193) | math 58.2 tok/s 4.21/s 72.3ms (dr=309 acc=197) | edit 77.0 tok/s 5.75/s 74.7ms (dr=226 acc=213) | mean 58.8 tok/s, 72.9 ms | peak=23972 | h=['76876662', 'c71ccde3', '5ab5cc29', '51504bd7', '1a5ca5cb']
+--- START_SRV bin=v21-exp ub=512 d=3 mm_off=0 env=[GGML_CUDA_RP=79 LLAMA_MTP_WIDTH_GRAPHS=0 GGML_CUDA_MX_SHARED=11] ---
+WIDTHS v21_xs11_d3 | code 62.4 tok/s 3.24/s 51.9ms (dr=241 acc=178) | prose 46.4 tok/s 2.48/s 53.4ms (dr=315 acc=152) | json 66.4 tok/s 3.38/s 50.9ms (dr=231 acc=182) | math 63.7 tok/s 3.26/s 51.2ms (dr=239 acc=179) | edit 73.8 tok/s 3.88/s 52.6ms (dr=201 acc=192) | mean 62.5 tok/s, 52.0 ms | peak=23967 | h=['1ab0fe13', '747b6b5d', '5ab5cc29', '7de19dae', '1a5ca5cb']
+--- START_SRV bin=v21-exp ub=512 d=5 mm_off=0 env=[GGML_CUDA_RP=79 LLAMA_MTP_WIDTH_GRAPHS=0 GGML_CUDA_MX_SHARED=11] ---
+WIDTHS v21_xs11_d5 | code 60.3 tok/s 4.33/s 71.9ms (dr=300 acc=198) | prose 38.3 tok/s 2.79/s 72.8ms (dr=466 acc=163) | json 56.6 tok/s 4.02/s 71.1ms (dr=323 acc=194) | math 59.2 tok/s 4.21/s 71.1ms (dr=309 acc=197) | edit 79.5 tok/s 5.78/s 72.7ms (dr=225 acc=214) | mean 58.8 tok/s, 71.9 ms | peak=23972 | h=['61faf2bb', '747b6b5d', '38efa9cc', '51504bd7', '1a5ca5cb']
+TELEM[phase_d] n=1324 pwr_na=1 max_T=61.0C pwr_avg=136.6W pwr_max=227.8W g9_lo=0/1324 slo0=393/1324
+[  871.494890] nvidia_rs: ga10x: UVM v1 pt residency (vid_bytes, vid_cnt, sys_bytes, sys_cnt) 9296000 de1 0 0
+[  909.938817] nvidia_rs: ga10x: UVM v1 pt residency (vid_bytes, vid_cnt, sys_bytes, sys_cnt) aeac000 1025 0 0
+[  950.489781] nvidia_rs: ga10x: UVM v1 pt residency (vid_bytes, vid_cnt, sys_bytes, sys_cnt) cac4000 126a 0 0
+=== BENCH DONE phase_d ===
+CLEANUP rc=0 lsmod_rs=GONE

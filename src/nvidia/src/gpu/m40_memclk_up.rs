@@ -560,7 +560,9 @@ pub fn init_train_patterns_from_prom(
             break;
         }
     }
-    let mtok = mtok.filter(|&v| v != 0 && v < 0x1_0000).ok_or(TrainInitError::MissingMToken)?;
+    let mtok = mtok
+        .filter(|&v| v != 0 && v < 0x1_0000)
+        .ok_or(TrainInitError::MissingMToken)?;
     let xlat = u32::from(prom_u16(rd32_prom, mtok + 1));
     let ramcfg = if xlat != 0 && xlat + 16 <= 0x1_0000 {
         u32::from(prom_u8(rd32_prom, xlat + (ramcfg_strap & 0x0f)))
@@ -720,10 +722,18 @@ mod tests {
         validate_script(down).unwrap();
         rpc::encode_inline(down, 0, &mut cmd).unwrap();
         assert_eq!(simulated_mclk_mhz(M40MemclkTarget::Off), 405);
-        assert_eq!(M40MemclkTarget::from_mhz(3557), Some(M40MemclkTarget::OcStep(3557)));
-        assert_eq!(M40MemclkTarget::from_mhz(3591), Some(M40MemclkTarget::OcStep(3591)));
+        assert_eq!(
+            M40MemclkTarget::from_mhz(3557),
+            Some(M40MemclkTarget::OcStep(3557))
+        );
+        assert_eq!(
+            M40MemclkTarget::from_mhz(3591),
+            Some(M40MemclkTarget::OcStep(3591))
+        );
         assert_eq!(M40MemclkTarget::from_mhz(3700), None);
-        for m in [3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650] {
+        for m in [
+            3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650,
+        ] {
             let t = M40MemclkTarget::from_mhz(m).unwrap();
             let s = encode_up(t, &mut |_| Some(0), &mut words).unwrap();
             validate_script(s).unwrap();
@@ -798,10 +808,10 @@ mod tests {
     #[test]
     fn init_train_patterns_matches_m40_vbios_if_present() {
         extern crate std;
-        let path = "/Users/jose/nvdriver-dev/inputs/m40_vbios.bin";
-        let Ok(rom) = std::fs::read(path) else {
+        let Some(path) = std::env::var_os("NV_RS_GM200_ROM") else {
             return;
         };
+        let rom = std::fs::read(path).expect("NV_RS_GM200_ROM must be readable");
         let mut writes = std::vec::Vec::new();
         let count = init_train_patterns_from_prom(
             7,

@@ -4879,7 +4879,10 @@ mod tests {
         );
         // Zero power must return NOT_SUPPORTED without leaving 39.5 W (0x9a4c) in params.
         let mut buf = [0u8; 16916];
-        assert_eq!(pmgr_pwr_monitor_status_with_mw(0, &mut buf), status::NOT_SUPPORTED);
+        assert_eq!(
+            pmgr_pwr_monitor_status_with_mw(0, &mut buf),
+            status::NOT_SUPPORTED
+        );
         assert_eq!(&buf[0x008..0x00c], &[0; 4]);
         assert_eq!(&buf[0x010..0x014], &[0; 4]);
         assert_eq!(&buf[0x024..0x028], &[0; 4]);

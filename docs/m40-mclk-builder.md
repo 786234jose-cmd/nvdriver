@@ -1,6 +1,6 @@
 # GM200 Memory Clock Switch Script Builder (`_nv020816rm`, 580.196.07)
 
-Source: local read-only disassembly of `/Users/jose/nvdriver-dev/inputs/nv-kernel.o_binary` (driver 580.196.07, ELF64 x86-64 relocatable, unstripped), cross-checked against 580.178.04 references already in `src/nvidia/src/gpu/`. No binary blobs are copied into this repository.
+Source: local read-only disassembly of `nv-kernel.o_binary` (driver 580.196.07, ELF64 x86-64 relocatable, unstripped), cross-checked against 580.178.04 references already in `src/nvidia/src/gpu/`. No binary blobs are copied into this repository.
 
 All register values below are **stock disassembly** unless explicitly marked otherwise (`recording` or `unproven`).
 

@@ -1,0 +1,28 @@
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 warmup=200 batches=5 iters=2000 nodes=16 sync_iters=1000
+ordinary_batch_enqueue         n=5 min=1.196 p50=1.232 mean=1.238 p95=1.294 p99=1.294 max=1.294 us
+ordinary_batch_e2e             n=5 min=1.833 p50=1.848 mean=1.862 p95=1.925 p99=1.925 max=1.925 us
+ordinary_sync_roundtrip        n=1000 min=4.770 p50=5.045 mean=5.208 p95=5.440 p99=10.898 max=18.507 us
+graph1_batch_enqueue           n=5 min=0.832 p50=0.880 mean=0.865 p95=0.894 p99=0.894 max=0.894 us
+graph1_batch_e2e               n=5 min=1.653 p50=1.695 mean=1.694 p95=1.749 p99=1.749 max=1.749 us
+graph1_sync_roundtrip          n=1000 min=4.084 p50=4.322 mean=4.459 p95=4.679 p99=8.722 max=21.206 us
+g16_cpu_submit_per_rep         n=5 min=1.044 p50=1.083 mean=1.107 p95=1.174 p99=1.174 max=1.174 us
+g16_sync_wait_per_rep          n=5 min=18.045 p50=18.135 mean=18.115 p95=18.183 p99=18.183 max=18.183 us
+g16_e2e_per_node               n=5 min=1.201 p50=1.201 mean=1.201 p95=1.202 p99=1.202 max=1.202 us
+g16_gpu_exec_per_node          n=5 min=1.201 p50=1.201 mean=1.201 p95=1.201 p99=1.201 max=1.201 us
+g64_cpu_submit_per_rep         n=5 min=1.969 p50=2.051 mean=2.067 p95=2.163 p99=2.163 max=2.163 us
+g64_sync_wait_per_rep          n=5 min=74.042 p50=74.153 mean=74.137 p95=74.231 p99=74.231 max=74.231 us
+g64_e2e_per_node               n=5 min=1.191 p50=1.191 mean=1.191 p95=1.191 p99=1.191 max=1.191 us
+g64_gpu_exec_per_node          n=5 min=1.190 p50=1.190 mean=1.190 p95=1.191 p99=1.191 max=1.191 us
+g256_cpu_submit_per_rep        n=5 min=8.009 p50=8.669 mean=8.802 p95=9.729 p99=9.729 max=9.729 us
+g256_sync_wait_per_rep         n=5 min=324.014 p50=325.112 mean=324.962 p95=325.744 p99=325.744 max=325.744 us
+g256_e2e_per_node              n=5 min=1.304 p50=1.304 mean=1.304 p95=1.304 p99=1.304 max=1.304 us
+g256_gpu_exec_per_node         n=5 min=1.303 p50=1.304 mean=1.304 p95=1.304 p99=1.304 max=1.304 us
+g1024_cpu_submit_per_rep       n=5 min=33.848 p50=41.219 mean=40.902 p95=47.815 p99=47.815 max=47.815 us
+g1024_sync_wait_per_rep        n=5 min=1298.679 p50=1304.875 mean=1304.654 p95=1311.694 p99=1311.694 max=1311.694 us
+g1024_e2e_per_node             n=5 min=1.313 p50=1.314 mean=1.314 p95=1.315 p99=1.315 max=1.315 us
+g1024_gpu_exec_per_node        n=5 min=1.313 p50=1.314 mean=1.314 p95=1.315 p99=1.315 max=1.315 us
+g2740_cpu_submit_per_rep       n=5 min=160.643 p50=202.154 mean=203.338 p95=254.149 p99=254.149 max=254.149 us
+g2740_sync_wait_per_rep        n=5 min=3351.184 p50=3403.473 mean=3402.083 p95=3443.945 p99=3443.945 max=3443.945 us
+g2740_e2e_per_node             n=5 min=1.316 p50=1.316 mean=1.316 p95=1.316 p99=1.316 max=1.316 us
+g2740_gpu_exec_per_node        n=5 min=1.315 p50=1.316 mean=1.316 p95=1.316 p99=1.316 max=1.316 us
+RESULT PASS

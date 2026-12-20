@@ -76,7 +76,7 @@ Each bug got a failing unit test first (confirmed failing in `cargo test` before
   - `vbios_memclk::sort_entries` (`last < n`), `deposit` (`rest &= !rest.isolate_lowest_one()` <= 32 iterations).
   - `adapter_start.rs:4858`: `nv_rs_runtime_park_wait` loop is the intentional driver runtime wait loop (exits on `0` or negative `rc`).
 - **Real M40 VBIOS read-only check**:
-  - `NV_RS_GM200_ROM=/Users/jose/nvdriver-dev/inputs/m40_vbios.bin cargo test --locked -p nv-rs-core --lib gm200_devinit::tests::real_rom_plan_if_available` passed: `extent=0x33400`, `image0=0xf200`, `imaged=0x20c00`, `bit=0x1e0`, `devinit` app at `0x18eec` (remapped), `preos` app at `0x155c8`, `tables=(0x46b4, 0x525)`, `scripts=(0x927e, 0x40c9)`.
+  - `NV_RS_GM200_ROM=m40_vbios.bin cargo test --locked -p nv-rs-core --lib gm200_devinit::tests::real_rom_plan_if_available` passed: `extent=0x33400`, `image0=0xf200`, `imaged=0x20c00`, `bit=0x1e0`, `devinit` app at `0x18eec` (remapped), `preos` app at `0x155c8`, `tables=(0x46b4, 0x525)`, `scripts=(0x927e, 0x40c9)`.
 - **Kernel undefined symbols (`nm -u target/mac-kernel/libnv_rs_kernel.a`)**:
   - Only `__compilerrt_abort_impl`; no `memset`, `memcpy`, `memmove`, `memcmp`, `panic`, or `__rust_alloc`.
 

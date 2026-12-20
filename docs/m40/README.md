@@ -1,0 +1,107 @@
+# Tesla M40 24 GB on nvdriver: CUDA and a 35B local LLM
+
+This branch runs stock CUDA and a patched `llama.cpp` on a Tesla M40 (GM200, Maxwell, 2015) with the open-source
+`nvidia_rs` kernel module. Qwen4-35B-A3B runs entirely on the card, with the KV cache in host RAM.
+
+- [Benchmarks](BENCHMARKS.md), with the raw result lines in [`results/`](results/)
+- [What was wrong and how it was fixed](FINDINGS.md)
+- [The LLM engine: patch, settings and benchmark client](../../contrib/m40-llm/README.md)
+
+## Status
+
+**Experimental. One card, one machine, short runs.** Every M40 feature is off by default.
+
+| | Stable profile | Fast profile |
+|---|---|---|
+| Core / memory clock | 1012.5 / 3004 MHz | 1113.75 / 3505 MHz (memory is a +1000 overclock) |
+| Best five-text speed, text unchanged | 73.0 tok/s (engine v21-exp, still in testing) | **77.3 tok/s** (engine v19; NVIDIA 580: 74.7) |
+| Longest prompt passed | 15,670 tokens | 8,652 tokens |
+| Video memory check | 0 errors | 0 errors |
+| Unload after the run | clean | clean after the short suites |
+| Known failures | none in these runs | **stalls on longer prompts, see below** |
+
+### Known problem with the fast profile
+
+At 1113.75 / 3505 MHz the card beat NVIDIA's driver in the short suites, but it is **not stable**:
+
+- Older build: an 8,652-token prompt stalled after 4,109 tokens, and the host froze when the server was stopped.
+- Hardened build (this branch): the 8.6k prompt passed, one of three 2.9k runs was slower and gave different text, and a
+  16k prompt stalled after 4,109 tokens with a PCIe completion timeout. The host stayed up, but the VM needed a reboot.
+
+The same 16k prompt passed at 1012.5 / 3004 MHz. The cause is not proven. Use the stable profile, and use a machine you
+can power-cycle.
+
+Not working or not verified: adaptive clocking (`gm200_napll`), clocks above 1114 MHz (changed output or GPU errors),
+memory above 3505 MHz (froze the host), the software power cap (`gm200_pwr_cap`), display output, and any other M40.
+
+Offline tests: 396 kernel unit tests and 3,540 core tests pass. One core test fails,
+`gv100_display_rm_objects_and_ctxdma_bind_gated_by_display_fuse`. It covers the Tesla V100, so **do not use this branch for a
+V100**. The measured module was built from commit `be630d4b`; later commits here change only formatting, one test, tools and documents.
+
+## Hardware used
+
+Tesla M40 24 GB (`10de:17fd`, VBIOS `84.00.56.00.03`), ECC off, PCIe 3.0 x16, passed through to an Ubuntu VM with
+40 GB RAM and 4 older CPU cores. Kernel 7.0, NVIDIA userspace 580.196.07, CUDA 12.4. The card needs forced airflow.
+
+## Build
+
+```bash
+make modules
+python3 tools/check_kernel_module.py
+sudo python3 tools/extract_gv100_firmware.py --family gm20x \
+  --rm-object /path/to/580.178.04/nv-kernel.o_binary \
+  --out /lib/firmware/nvidia-rs/580.178.04/gm20x.fw
+```
+
+NVIDIA's firmware is not in this repository. You extract it from your own copy of the 580.178.04 driver.
+
+## Load
+
+Stop everything that uses the card and unload NVIDIA's modules first. Replace the PCI address with yours.
+
+Stable profile:
+
+```bash
+sudo insmod kernel-open/nvidia_rs.ko runtime_engines=1 maxwell_devinit=2 live_pci_irq=0 \
+  pci_target=0000:01:00.0 driver_version=580.196.07 legacy_internal_vram_mb=80 force_pcie_gen=3 \
+  gm200_gpio6=2 gm200_core_clock=2 gm200_gpc_khz=1012500 gm200_p0_hub=1 gm200_p0_vid=1 \
+  gm200_memclk_mhz=3004 gm200_cg=4 gm200_elcg=1 gm200_hub2=1
+```
+
+Fast profile (unstable): the same line with `gm200_gpc_khz=1113750 gm200_memclk_mhz=3505 gm200_gpc_allow_vf_max=1`.
+
+| Parameter | Why it matters |
+|---|---|
+| `gm200_gpio6=2` | Without it the board alarm halves the core clock under load |
+| `gm200_p0_hub=1 gm200_hub2=1` | Turns on the crossbar, L2 and system clocks; without it memory bandwidth is capped |
+| `gm200_p0_vid=1` | NVIDIA's own full-speed voltage (1.0996 V), needed for the clocks above |
+| `gm200_memclk_mhz` | 3004 is the stock memory clock, 3505 is an overclock |
+| `legacy_internal_vram_mb=80` | Keeps all page tables in video memory; 48 spilled about 20 MiB to system RAM |
+| `gm200_cg=4 gm200_elcg=1` | Clock gating, lowers idle power |
+
+Then check the card before running a model:
+
+```bash
+make -C tools/m40-tests
+sudo python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0=0000:01:00.0 -- \
+  tools/m40-tests/cuda_memcheck --passes 1
+```
+
+The launcher shows the Rust driver's device nodes under the names NVIDIA's libraries expect. To run the model, see
+[`contrib/m40-llm`](../../contrib/m40-llm/README.md).
+
+## Credits
+
+This branch stands on other people's work:
+
+- [nvdriver](https://github.com/nvdriver/nvdriver) by Eric Hartford and contributors
+- Thomas Glanzmann (`sithglan`): GM200 bring-up and Maxwell CUDA support,
+  [#1493](https://github.com/nvdriver/nvdriver/pull/1493) and [#1623](https://github.com/nvdriver/nvdriver/pull/1623)
+- `Tom-Neverwinter`, who also works on the M40: PMU script encoder, memory clock tables and PLL search,
+  [#1753](https://github.com/nvdriver/nvdriver/pull/1753)
+- Maxwell coordination in [#1337](https://github.com/nvdriver/nvdriver/issues/1337); the M40 memory clock problem is
+  [#859](https://github.com/nvdriver/nvdriver/issues/859) and clock gating is
+  [#1750](https://github.com/nvdriver/nvdriver/issues/1750)
+
+The M40 code and these documents were written largely by AI agents (Claude and Gemini) directed by the repository owner,
+and tested on the owner's card.

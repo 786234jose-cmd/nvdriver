@@ -1,6 +1,6 @@
 # Tesla M40 VBIOS and PLL Cross-Check (405 MHz and 3004 MHz)
 
-Cross-check run on 2026-12-19 against `/Users/jose/nvdriver-dev/inputs/m40_vbios.bin` (524,288 bytes, VBIOS `84.00.56.00.03`, raw image starting with `55 aa`, no `NVGI` header) using the real Rust code in:
+Cross-check run on 2026-12-19 against `m40_vbios.bin` (524,288 bytes, VBIOS `84.00.56.00.03`, raw image starting with `55 aa`, no `NVGI` header) using the real Rust code in:
 
 - `src/nvidia/src/gpu/vbios_memclk.rs`
 - `src/nvidia/src/gpu/pll_limits.rs`
@@ -10,11 +10,11 @@ Cross-check run on 2026-12-19 against `/Users/jose/nvdriver-dev/inputs/m40_vbios
 Compared against:
 
 - `RECORDED` in `src/nvidia/src/gpu/m40_memclk_script_tests.rs:12-115`
-- `/Users/jose/nvdriver-dev/m40-recordings/mclk.py`
-- `/Users/jose/nvdriver-dev/m40-recordings/mclk_down.log` (3004 -> 405 MHz, step 1 and step 2)
-- `/Users/jose/nvdriver-dev/m40-recordings/mclk_run.log` (405 MHz step 1, 3004 MHz step 2, `--p0fix`)
-- `/Users/jose/nvdriver-dev/m40-recordings/mclk_hold.log` (405 MHz and 3004 MHz with training + GPIO + `--p0fix`)
-- `/Users/jose/nvdriver-dev/m40-recordings/mclk_run1.log`, `mclk_nt.log`, `mclk_sk.log`, `mclk_trace.log`
+- `m40-recordings/mclk.py`
+- `m40-recordings/mclk_down.log` (3004 -> 405 MHz, step 1 and step 2)
+- `m40-recordings/mclk_run.log` (405 MHz step 1, 3004 MHz step 2, `--p0fix`)
+- `m40-recordings/mclk_hold.log` (405 MHz and 3004 MHz with training + GPIO + `--p0fix`)
+- `m40-recordings/mclk_run1.log`, `mclk_nt.log`, `mclk_sk.log`, `mclk_trace.log`
 
 No VBIOS image or raw ROM dump is committed to this repository. The live-image test `vbios_memclk::tests::tesla_m40_vbios_memclk_crosscheck` is `#[ignore]` and reads `NV_RS_GM200_VBIOS`. Non-ignored tests pin the extracted numeric expectations without needing the VBIOS file.
 

@@ -1,6 +1,6 @@
 # GM200 PMU `op::GATE` (`0x20`) Polarity — Independent Firmware Decode (Agent A)
 
-Source: local read-only unpack of `/Users/jose/nvdriver-dev/inputs/gm20x.fw`
+Source: local read-only unpack of `gm20x.fw`
 (`180080` bytes, SHA-256 `fde099f3a0591eb66db492933842defd285021fd9d9d0ce1b0ec0506c3e89c9a`),
 container magic `NVRSFW01` v1, `GM200_PMU_LS_BUNDLE = 0x0114_3790`:
 - Record 14 (`desc=0x114f650`, `tag=0x12`, loader): `decoded=0x29c`, `stored=0x1e3`, `flags=0xb` (raw DEFLATE).

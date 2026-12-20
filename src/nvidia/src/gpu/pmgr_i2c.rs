@@ -895,8 +895,7 @@ pub fn ina3221_read_board_power_hw_fxp8_8<R: RegisterIo, D: FnMut(u32)>(
         }
         let shunt =
             i2c_hw_read_reg16_be_gm200(regs, port, addr_7bit, regs_pair[i].0, &mut delay_us)?;
-        let bus =
-            i2c_hw_read_reg16_be_gm200(regs, port, addr_7bit, regs_pair[i].1, &mut delay_us)?;
+        let bus = i2c_hw_read_reg16_be_gm200(regs, port, addr_7bit, regs_pair[i].1, &mut delay_us)?;
         let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
         ch_mw[i] = mw;
         total_mw = total_mw.saturating_add(mw);
@@ -1029,7 +1028,10 @@ mod tests {
         assert_eq!(ina3221_sum_ma_fxp8_8(t.sum_raw, 0x0500), 952);
         assert_eq!(ina3221_sum_ma_fxp8_8(t.sumlim_raw, 0x0500), 25_000);
         assert_eq!(t.mask_enable & (INA3221_MASK_CF1 | INA3221_MASK_SF), 0);
-        assert_eq!(t.mask_enable & (INA3221_MASK_PVF | INA3221_MASK_TCF | INA3221_MASK_CVRF), 7);
+        assert_eq!(
+            t.mask_enable & (INA3221_MASK_PVF | INA3221_MASK_TCF | INA3221_MASK_CVRF),
+            7
+        );
     }
 
     #[test]
@@ -1532,8 +1534,8 @@ mod tests {
         // 2. Bad MFG ID or DIE ID returns zeros with ZERO reads to shunt/bus regs 0x01..=0x06.
         for (mfg, die) in [(0x1234, INA3221_DIE_ID_3221), (INA3221_MFG_ID_TI, 0x9999)] {
             let mut bad = MockIna3221Bus::new(2, 0x40, mfg, die);
-            let r = ina3221_read_board_power_fxp8_8(&mut bad, 2, 0x40, [0x0500; 3], |_| {})
-                .unwrap();
+            let r =
+                ina3221_read_board_power_fxp8_8(&mut bad, 2, 0x40, [0x0500; 3], |_| {}).unwrap();
             assert_eq!(r.ch_mw, [0; 3]);
             assert_eq!(r.total_mw, 0);
             assert_eq!(bad.reads, std::vec![0xfe, 0xff]);
@@ -1629,7 +1631,10 @@ mod tests {
         assert_eq!((r.mfg_id, r.die_id), (0x5449, 0x3220));
         assert_eq!(r.ch_mw, [10_902, 1_178, 6_479]);
         assert_eq!(r.total_mw, 18_559);
-        assert_eq!(hw.reads, std::vec![0xfe, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+        assert_eq!(
+            hw.reads,
+            std::vec![0xfe, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]
+        );
 
         // Locked OVERRIDE bit 2 (0x37 post-580) returns BusBusy immediately.
         hw.ovr = 0x37;

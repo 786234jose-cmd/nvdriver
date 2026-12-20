@@ -1,6 +1,6 @@
 # GM200 PMU `op::GATE` (`0x20`) Polarity — Independent Decode (`b-vbios-crosscheck`)
 
-Decoded **independently** from `/Users/jose/nvdriver-dev/inputs/gm20x.fw` (NVIDIA 580.178.04 signed GM200 PMU LS bundle `0x0114_3790`, tag `0x12` descriptor `0x29c` bytes, tag `0x23` image `0x25b00` bytes). `gm20x.fw` and extracted firmware images were kept strictly outside the repo and are not committed.
+Decoded **independently** from `gm20x.fw` (NVIDIA 580.178.04 signed GM200 PMU LS bundle `0x0114_3790`, tag `0x12` descriptor `0x29c` bytes, tag `0x23` image `0x25b00` bytes). `gm20x.fw` and extracted firmware images were kept strictly outside the repo and are not committed.
 
 - **Blindness:** Written before reading `agent/a-script-builder` or any other `GATE` polarity output.
 - **Scope:** Read-only firmware analysis. `pmu_seq_script.rs` and `m40_memclk_script.rs` are **not** edited here (left for comparison after both independent decodes complete).
@@ -149,7 +149,7 @@ fdbe: 3e ee fe 00      bra 0xfcee                     ; continue next command
 1022a: f8 00            ret
 ```
 
-Cross-check with `/Users/jose/nvdriver-dev/m40-recordings/mclk.py:744-770`: `fb_block()` clears `0x1620` mask/bit 0 and `0x26f0` bit 0, writes `0x10a7e0 = 4`, and waits for bit 2 to assert; `fb_unblock()` writes `0x10a7e4 = 4`, waits for bit 2 to clear, and sets `0x26f0` bit 0, `0x1620` bit 0, and `0x1620` mask — matching `imm0 != 0` = pause and `imm0 == 0` = unpause step-for-step.
+Cross-check with `m40-recordings/mclk.py:744-770`: `fb_block()` clears `0x1620` mask/bit 0 and `0x26f0` bit 0, writes `0x10a7e0 = 4`, and waits for bit 2 to assert; `fb_unblock()` writes `0x10a7e4 = 4`, waits for bit 2 to clear, and sets `0x26f0` bit 0, `0x1620` bit 0, and `0x1620` mask — matching `imm0 != 0` = pause and `imm0 == 0` = unpause step-for-step.
 
 ## What Happens If a Script Ends or Times Out While Memory Is Paused
 

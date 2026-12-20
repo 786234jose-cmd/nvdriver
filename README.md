@@ -1,5 +1,10 @@
 # nvdriver
 
+> **Tesla M40 fork.** This branch runs CUDA and Qwen4-35B-A3B on a Tesla M40 24 GB: 77.3 tok/s at 1113.75/3505 MHz against 74.7 on
+> NVIDIA 580 (fast but not stable on long prompts), and up to 73.0 tok/s at the stable 1012.5/3004 MHz.
+> Start with **[docs/m40](docs/m40/README.md)**, the **[benchmarks](docs/m40/BENCHMARKS.md)** and the
+> **[LLM engine](contrib/m40-llm/README.md)**. Everything below is the upstream README.
+
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
 > **Platform:** This is the **Linux** driver repository. For Windows, see **[`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows)**.

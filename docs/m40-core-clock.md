@@ -9,7 +9,7 @@ is off by default (`gm200_core_clock=0`).
 
 ## 1. What happened on 2026-12-06 (the `0x137000` / `0x137100` wedge)
 
-Source: owner notes in `/Users/jose/Desktop/What I told Colab - Qwen4 on the M40.md`
+Source: owner notes in `owner's private notes`
 (lines 3420-3422 and 3605-3617).
 
 - Stable divider result first: stepping `GPC_ALT_DIV` (`0x1371d0`) from

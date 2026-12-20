@@ -1,0 +1,13 @@
+=== SUITE 1113_3505_8k (sha=1dc309b882545fc9) ===
+OPTS: runtime_engines=1 maxwell_devinit=2 live_pci_irq=0 pci_target=0000:01:00.0 driver_version=580.196.07 legacy_internal_vram_mb=48 force_pcie_gen=3 gm200_gpio6=2 gm200_core_clock=2 gm200_gpc_khz=1113750 gm200_p0_hub=1 gm200_p0_vid=1 gm200_memclk_mhz=3505 gm200_cg=4 gm200_elcg=1 gm200_hub2=1 gm200_gpc_allow_vf_max=1
+RESULT PASS total_errors=0 checked_mib=24162.00
+1_baseline               ev=  2.538 ms uniq_sms=24 max_b=1 cyc=[2813585..2813616] gt_us=[2526..2526] eff_mhz=1113.8
+10_after_free16G         ev=  2.535 ms uniq_sms=24 max_b=1 cyc=[2813431..2813458] gt_us=[2526..2526] eff_mhz=1113.7
+=== SUB rep8652 (drafts=2 mode=len lens=9000) ===
+ptok=8652 decode=[52.4] ms_step=[39.91] prefill=[368.0] h=['6bb75675'] peak=24106
+ALARM_rep8652 span=0.0ms lo=0.0ms (0.00%)
+PWR_rep8652 n=94 gl=0 TOT_avg=154.8W TOT_max=222.4W CH1_max=5.30A CH2_max=4.39A CH3_max=8.89A
+MAX_TEMP_rep8652_C=57.5
+HASH_rep8652=['6bb75675'] EXP=['6bb75675']
+=== SUITE 1113_3505_8k COMPLETE ===
+CLEANUP driver=unbound

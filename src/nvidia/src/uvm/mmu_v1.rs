@@ -326,7 +326,10 @@ mod tests {
         assert_eq!(va_indices_4k(va, false), (0x3c00, 0x1006));
         assert_eq!(va_indices_4k(va, true), (0x1e00, 0x1006));
         assert_eq!(va_indices_big(va, false), (0x3c00, 0x0100));
-        assert_eq!(va_indices_big(0x0000_00f0_03ff_0000, false), (0x3c00, 0x03ff));
+        assert_eq!(
+            va_indices_big(0x0000_00f0_03ff_0000, false),
+            (0x3c00, 0x03ff)
+        );
         assert_eq!(va_indices_big(va, true), (0x1e00, 0x0080));
 
         let big_vid = make_pte_kind(
@@ -349,12 +352,7 @@ mod tests {
         let big_peer = make_pte(Aperture::Peer(5), 0x0_8000_0000, Protection::ReadOnly, true);
         assert_eq!(
             split_64k_pte(big_peer, 15),
-            make_pte(
-                Aperture::Peer(5),
-                0x0_8000_f000,
-                Protection::ReadOnly,
-                true,
-            )
+            make_pte(Aperture::Peer(5), 0x0_8000_f000, Protection::ReadOnly, true,)
         );
 
         let kind_pte = make_pte_kind(

@@ -20,12 +20,12 @@ MODE="dry-run"
 FLAG_RUN_ON_TOWER=0
 FLAG_OWNER_APPROVED=0
 
-KO="/home/zayzay/nvdriver-int/kernel-open/nvidia_rs.ko"
+KO="kernel-open/nvidia_rs.ko"
 BDF="0000:01:00.0"
 FW="/lib/firmware/nvidia-rs/580.178.04/gm20x.fw"
 DEVNODE="/dev/nvidia-rs-rmapi-gpu0"
 LOCK_FILE="/tmp/m40.lock"
-LOG_FILE="/home/zayzay/m40-repeat-test.log"
+LOG_FILE="/var/log/m40-repeat-test.log"
 CYCLES=5
 DELAY_S=2
 WAIT_DEV_S=10
@@ -54,11 +54,11 @@ Options:
   --dry-run                  Print plan and exit 0 without touching hardware (default)
   --run-on-tower             Enable execution mode (requires --owner-approved and root)
   --owner-approved           Confirm owner explicitly approved loading nvidia_rs.ko
-  --ko PATH                  Path to nvidia_rs.ko (default: /home/zayzay/nvdriver-int/kernel-open/nvidia_rs.ko)
+  --ko PATH                  Path to nvidia_rs.ko (default: kernel-open/nvidia_rs.ko)
   --bdf BDF                  PCI BDF of the M40 (default: 0000:01:00.0)
   --fw PATH                  Expected GM20x firmware file (default: /lib/firmware/nvidia-rs/580.178.04/gm20x.fw)
   --devnode PATH             Device node to open/close (default: /dev/nvidia-rs-rmapi-gpu0)
-  --log PATH                 Log file path (default: /home/zayzay/m40-repeat-test.log)
+  --log PATH                 Log file path (default: /var/log/m40-repeat-test.log)
   --lock PATH                Lock file path (default: /tmp/m40.lock)
   --cycles N                 Number of start/check/unload cycles (default: 5)
   --delay-s S                Seconds to sleep between cycles (default: 2)

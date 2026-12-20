@@ -803,10 +803,7 @@ pub fn read_prom_gpc_vf_min_volt_uv_checked(
     };
     let mut vdt_idx: Option<u8> = None;
     for s in first_sub..=last_sub {
-        let Some(off) = s
-            .checked_mul(vf_ssz)
-            .and_then(|d| sub_base.checked_add(d))
-        else {
+        let Some(off) = s.checked_mul(vf_ssz).and_then(|d| sub_base.checked_add(d)) else {
             return VfMinLookup::MalformedOrFault;
         };
         if off.checked_add(vf_ssz).is_none_or(|e| e > PROM_BYTES) {
@@ -1471,9 +1468,8 @@ fn clear_napll_active(io: &mut impl RegisterIo) -> bool {
     };
     let cleared = cur & GPC_DVFS1_NON_ADAPTIVE_MASK;
     wr(io, GPC_DVFS1, cleared)
-        && rd(io, GPC_DVFS1).is_some_and(|v| {
-            (v & !GPC_DVFS1_DFS_CAL_DONE) == (cleared & !GPC_DVFS1_DFS_CAL_DONE)
-        })
+        && rd(io, GPC_DVFS1)
+            .is_some_and(|v| (v & !GPC_DVFS1_DFS_CAL_DONE) == (cleared & !GPC_DVFS1_DFS_CAL_DONE))
 }
 
 fn restore_gpc_inactive_regs(
@@ -1539,8 +1535,7 @@ fn enable_gm200_napll_dfs(
         return Err((0xdead_0001, false));
     };
     note(0x4c47_07c0, cur);
-    let cleared = (cur
-        & !(GPC_DVFS1_FIELD_B_BIT9 | GPC_DVFS1_EN_DFS | GPC_DVFS1_DFS_COEFF_MASK))
+    let cleared = (cur & !(GPC_DVFS1_FIELD_B_BIT9 | GPC_DVFS1_EN_DFS | GPC_DVFS1_DFS_COEFF_MASK))
         | GPC_DVFS1_DFS_COEFF_STOCK;
     if !wr(io, GPC_DVFS1, cleared) {
         return Err((0xdead_0002, false));
@@ -1623,7 +1618,16 @@ pub fn boost_gm200_clocks_mode(
     vbios_limits: Option<&GpcVbiosLimits>,
     delay_us: impl FnMut(u32),
 ) -> Option<SavedGm200Clocks> {
-    boost_gm200_clocks_mode_ext(io, pci_device, mode, vbios_limits, None, 0, &mut |_, _| {}, delay_us)
+    boost_gm200_clocks_mode_ext(
+        io,
+        pci_device,
+        mode,
+        vbios_limits,
+        None,
+        0,
+        &mut |_, _| {},
+        delay_us,
+    )
 }
 
 /// Extended GM200 clock transition supporting opt-in `NAPLL/DFS` (`napll_n = Some(0)` selects
@@ -2309,7 +2313,9 @@ pub fn restore_gm200_clocks(
                     saved.orig_gpc_coeff,
                     saved.orig_gpc_dvfs1,
                     saved.napll_cfg2_touched.then_some(saved.orig_gpc_cfg2),
-                    saved.napll_cal_sel_touched.then_some(saved.orig_napll_cal_sel),
+                    saved
+                        .napll_cal_sel_touched
+                        .then_some(saved.orig_napll_cal_sel),
                 );
                 if gpc_ok {
                     saved.napll_cfg2_touched = false;

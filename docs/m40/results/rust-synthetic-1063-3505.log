@@ -1,0 +1,17 @@
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 driver_api=13000 runtime_api=12040 stream=non-blocking
+batch_host_enqueue           n=3 min=1.222 p50=1.231 mean=1.231 p95=1.239 p99=1.239 max=1.239 us
+batch_amortized_e2e          n=3 min=1.792 p50=1.809 mean=1.825 p95=1.875 p99=1.875 max=1.875 us
+batch_gpu_event_per_launch   n=3 min=1.793 p50=1.833 mean=1.832 p95=1.869 p99=1.869 max=1.869 us
+sync_host_roundtrip          n=500 min=4.488 p50=4.651 mean=4.911 p95=4.950 p99=16.248 max=18.392 us
+sync_gpu_event_single        n=500 min=2.944 p50=3.136 mean=3.307 p95=3.488 p99=7.072 max=21.152 us
+RESULT PASS
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 sms=24 driver_api=13000 runtime_api=12040
+write    bytes=536870912 median_ms=1.810 mean_ms=1.816 GB/s(min/med/mean/max)=287.98/296.65/295.71/301.14 GiB/s(med)=276.28
+read     bytes=536870912 median_ms=1.756 mean_ms=1.764 GB/s(min/med/mean/max)=297.23/305.81/304.38/308.70 GiB/s(med)=284.81
+copy     bytes=1073741824 median_ms=3.941 mean_ms=3.948 GB/s(min/med/mean/max)=267.52/272.48/272.00/275.80 GiB/s(med)=253.77
+h2d      bytes=536870912 median_ms=43.180 mean_ms=43.125 GB/s(min/med/mean/max)=12.33/12.43/12.45/12.61 GiB/s(med)=11.58
+d2h      bytes=536870912 median_ms=42.765 mean_ms=42.872 GB/s(min/med/mean/max)=12.41/12.55/12.52/12.64 GiB/s(med)=11.69
+RESULT PASS
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 sms=24 driver_api=13000 runtime_api=12040
+RESULT PASS total_errors=0 checked_mib=24098.00
+2026-12-19 13:13:13 RESULT 0: fast_run_isolated(cuda) done

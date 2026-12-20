@@ -275,7 +275,15 @@ pub fn run(
     command: &mut [u8; rpc::SIZE],
     frame: &mut [u8; MAX_FRAME],
 ) -> Result<rpc::Reply, Error> {
-    run_paced(registers, route, script, &mut || {}, expired, command, frame)
+    run_paced(
+        registers,
+        route,
+        script,
+        &mut || {},
+        expired,
+        command,
+        frame,
+    )
 }
 
 /// Normalizes a GM200 read of `NV_PPWR_FALCON_DMEM_BOUNDARY` (`0x10_a268`) for `pmu_dmem`.

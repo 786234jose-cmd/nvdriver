@@ -1,0 +1,17 @@
+=== BENCH phase_d2 clock=1012_3004 r=80 sha=1c11aba6319f6c5d ===
+RESULT PASS total_errors=0 checked_mib=24130.00
+1_baseline               ev=  2.788 ms uniq_sms=24 max_b=1 cyc=[2813557..2813590] gt_us=[2779..2779] eff_mhz=1012.4
+10_after_free16G         ev=  2.789 ms uniq_sms=24 max_b=1 cyc=[2813437..2813449] gt_us=[2778..2778] eff_mhz=1012.7
+=== PHASE D2: v21-exp clean baselines + MTPSUB + policy=product ===
+--- START_SRV bin=v21-exp ub=512 d=2 mm_off=0 env=[GGML_CUDA_RP=79 GGML_CUDA_MX_SHARED=0 LLAMA_MTP_HEAD_IDS=llama-deploy/v21-exp/mtp_head_48k.txt GGML_CUDA_MTP_SUBSAMPLE=1] ---
+REP ptok=2901 n=3 decode=[62.8, 62.2, 62.8] ms_step=[39.81, 40.19, 39.81] prefill=[374.4, 367.4, 372.8] h=['fe7d414a', 'fe7d414a', 'fe7d414a'] peak=24102
+REP ptok=8627 n=1 decode=[61.6] ms_step=[41.23] prefill=[350.3] h=['e8f52794'] peak=24103
+WIDTHS v21_mtpsub_d2 | code 73.1 tok/s 2.86/s 39.1ms (dr=182 acc=167) | prose 59.6 tok/s 2.33/s 39.1ms (dr=223 acc=146) | json 67.4 tok/s 2.72/s 40.4ms (dr=191 acc=163) | math 68.6 tok/s 2.65/s 38.7ms (dr=196 acc=161) | edit 73.9 tok/s 2.92/s 39.5ms (dr=178 acc=170) | mean 68.5 tok/s, 39.4 ms | peak=24104 | h=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49']
+--- START_SRV bin=v21-exp ub=512 d=3 mm_off=0 env=[GGML_CUDA_RP=79 GGML_CUDA_MX_SHARED=0] ---
+WIDTHS v21_base_d3 | code 70.9 tok/s 3.47/s 48.9ms (dr=225 acc=184) | prose 54.6 tok/s 2.68/s 49.1ms (dr=291 acc=161) | json 74.8 tok/s 3.68/s 49.2ms (dr=212 acc=188) | math 66.4 tok/s 3.26/s 49.2ms (dr=239 acc=179) | edit 76.4 tok/s 3.82/s 50.0ms (dr=204 acc=191) | mean 68.6 tok/s, 49.3 ms | peak=23968 | h=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49']
+--- START_SRV bin=v21-exp ub=512 d=3 mm_off=0 env=[GGML_CUDA_RP=79 GGML_CUDA_MX_SHARED=0 LLAMA_MTP_HEAD_IDS=llama-deploy/v21-exp/mtp_head_48k.txt GGML_CUDA_MTP_SUBSAMPLE=1] ---
+WIDTHS v21_mtpsub_d3 | code 77.0 tok/s 3.47/s 45.0ms (dr=225 acc=184) | prose 56.2 tok/s 2.55/s 45.4ms (dr=306 acc=156) | json 78.0 tok/s 3.51/s 45.0ms (dr=222 acc=185) | math 72.0 tok/s 3.26/s 45.3ms (dr=239 acc=179) | edit 81.7 tok/s 3.77/s 46.1ms (dr=207 acc=190) | mean 73.0 tok/s, 45.4 ms | peak=24047 | h=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49']
+--- START_SRV bin=v21-exp ub=512 d=4 mm_off=0 env=[GGML_CUDA_RP=79 GGML_CUDA_MX_SHARED=0] ---
+WIDTHS v21_base_d4 | code 67.6 tok/s 4.18/s 61.8ms (dr=249 acc=196) | prose 44.2 tok/s 2.68/s 60.6ms (dr=388 acc=161) | json 61.7 tok/s 3.71/s 60.2ms (dr=280 acc=188) | math 60.5 tok/s 3.65/s 60.3ms (dr=285 acc=187) | edit 79.7 tok/s 4.91/s 61.6ms (dr=212 acc=205) | mean 62.7 tok/s, 60.9 ms | peak=23971 | h=['8f811774', 'e0f5040c', '31533cc0', 'cfdb34a4', 'afc02a49']
+--- START_SRV bin=v21-exp ub=512 d=5 mm_off=0 env=[GGML_CUDA_RP=79 GGML_CUDA_MX_SHARED=0] ---
+WIDTHS v21_base_d5 | code 68.7 tok/s 4.66/s 67.8ms (dr=279 acc=203) | prose 40.8 tok/s 2.84/s 69.6ms (dr=458 acc=166) | json 60.3 tok/s 4.09/s 67.8ms (dr=318 acc=195) | math 59.3 tok/s 4.08/s 68.7ms (dr=319 acc=194) | edit 82.7 tok/s 5.75/s 69.6ms (dr=226 acc=213) | mean 62.4 tok/s, 68.7 ms | peak=23973 | h=['8f811774', 'e0f5040c', '31533cc0', 'cfdb34a4', 'afc02a49']

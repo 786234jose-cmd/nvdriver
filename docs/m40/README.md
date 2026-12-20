@@ -36,7 +36,9 @@ memory above 3505 MHz (froze the host), the software power cap (`gm200_pwr_cap`)
 
 Offline tests: 396 kernel unit tests and 3,540 core tests pass. One core test fails,
 `gv100_display_rm_objects_and_ctxdma_bind_gated_by_display_fuse`. It covers the Tesla V100, so **do not use this branch for a
-V100**. The measured module was built from commit `be630d4b`; later commits here change only formatting, one test, tools and documents.
+V100**. The stable-profile runs used a module built from
+`be630d4b`; the 77.3 tok/s suite used the one before it, `56a7d214`. Later commits here change only formatting, one test, tools and
+documents, and have not been rebuilt and run on the card.
 
 ## Hardware used
 

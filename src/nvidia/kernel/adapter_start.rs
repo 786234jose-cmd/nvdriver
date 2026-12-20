@@ -6061,19 +6061,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 None
             };
             #[cfg(not(nv_rs_edu_guest))]
-            let mut gm200_cg_applied: u32 = if profile.id == ChipId::Gm200 {
-                unsafe extern "C" {
-                    fn nv_rs_gm200_cg() -> u32;
-                }
-                let cg_mode = unsafe { nv_rs_gm200_cg() };
-                if cg_mode != 0 {
-                    apply_gm200_clock_gating(pci, lease, cg_mode)
+            let mut gm200_cg_saved: Option<crate::ga10x_gsp::Heap<Gm200CgSaved>> =
+                if profile.id == ChipId::Gm200 {
+                    unsafe extern "C" {
+                        fn nv_rs_gm200_cg() -> u32;
+                    }
+                    let cg_mode = unsafe { nv_rs_gm200_cg() };
+                    if cg_mode != 0 {
+                        apply_gm200_clock_gating(pci, lease, cg_mode)
+                    } else {
+                        None
+                    }
                 } else {
-                    0
-                }
-            } else {
-                0
-            };
+                    None
+                };
             #[cfg(not(nv_rs_edu_guest))]
             if profile.id == ChipId::Gm200 {
                 gm200_apply_gating_params(pci, lease, gm200_saved_hub_plls.is_some());
@@ -6320,9 +6321,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 gm200_restore_gating_params(pci, lease);
             }
             #[cfg(not(nv_rs_edu_guest))]
-            if retired.is_ok() && gm200_cg_applied != 0 && !gm200_gate_uncertain {
-                let _ = restore_gm200_clock_gating(pci, lease, gm200_cg_applied);
-                gm200_cg_applied = 0;
+            if retired.is_ok() && !gm200_gate_uncertain {
+                if let Some(saved) = gm200_cg_saved.take() {
+                    let _ = restore_gm200_clock_gating(pci, lease, saved.as_ref());
+                }
             }
             // Unlock GM200 WPR1 on teardown via ACR unload ONLY once runtime engine retirement is
             // confirmed; resetting PMU while runlists/channels remain unretired is unsafe.
@@ -6544,12 +6546,33 @@ const GM200_ALL_POWERED_CG_TABLES: &[u32] = &[
 ];
 
 #[cfg(not(nv_rs_edu_guest))]
+const GM200_BLCG_MAX_SAVED: usize = 96;
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm200CgSaved {
+    mode: u32,
+    count: usize,
+    regs: [u32; GM200_BLCG_MAX_SAVED],
+    orig: [u32; GM200_BLCG_MAX_SAVED],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn apply_gm200_clock_gating(pci: *mut core::ffi::c_void, lease: &GpuLease, mode: u32) -> u32 {
+fn apply_gm200_clock_gating(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    mode: u32,
+) -> Option<crate::ga10x_gsp::Heap<Gm200CgSaved>> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
     use nv_rs_core::gpu::clock_gating_gm200_tables::{BLCG, SLCG};
     let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
-        return 0;
+        return None;
     };
+    // Allocate the save buffer before touching any CG register so OOM leaves hardware unchanged
+    // and teardown never skips restoration after writes occurred.
+    // SAFETY: `Gm200CgSaved` holds only integers and integer arrays, so all-zero is a valid value.
+    let mut saved = unsafe { crate::ga10x_gsp::Heap::<Gm200CgSaved>::zeroed() }?;
+    saved.get().mode = mode;
     let do_blcg = mode == 1 || mode == 2 || mode == 4;
     let do_slcg = mode == 1 || mode == 3 || mode == 4;
     let tables: &[u32] = if mode == 4 {
@@ -6562,6 +6585,18 @@ fn apply_gm200_clock_gating(pci: *mut core::ffi::c_void, lease: &GpuLease, mode:
         if do_blcg {
             if let Some((_, entries)) = BLCG.iter().find(|e| e.0 == tbl) {
                 for &(reg, val) in *entries {
+                    // Save original BLCG value before overwriting; skip saving if PRI faulted so
+                    // teardown never zeroes or replays a bogus value.
+                    let s = saved.get();
+                    if s.count < GM200_BLCG_MAX_SAVED {
+                        if let Ok(orig) = g.read(reg) {
+                            if !is_pri_fault_word(orig) {
+                                s.regs[s.count] = reg;
+                                s.orig[s.count] = orig;
+                                s.count += 1;
+                            }
+                        }
+                    }
                     if g.write(reg, val).is_ok() {
                         writes = writes.saturating_add(1);
                     }
@@ -6579,7 +6614,11 @@ fn apply_gm200_clock_gating(pci: *mut core::ffi::c_void, lease: &GpuLease, mode:
         }
     }
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0710, ((mode & 0xff) << 16) | (writes & 0xffff)) };
-    mode
+    if writes == 0 {
+        None
+    } else {
+        Some(saved)
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6587,11 +6626,11 @@ fn apply_gm200_clock_gating(pci: *mut core::ffi::c_void, lease: &GpuLease, mode:
 fn restore_gm200_clock_gating(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
-    mode: u32,
+    saved: &Gm200CgSaved,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::clock_gating_gm200_tables::{BLCG, SLCG};
+    use nv_rs_core::gpu::clock_gating_gm200_tables::SLCG;
     let mut g = unsafe { lease.lock_register_io() }?;
-    let do_blcg = mode == 1 || mode == 2 || mode == 4;
+    let mode = saved.mode;
     let do_slcg = mode == 1 || mode == 3 || mode == 4;
     let tables: &[u32] = if mode == 4 {
         GM200_ALL_POWERED_CG_TABLES
@@ -6609,14 +6648,12 @@ fn restore_gm200_clock_gating(
                 }
             }
         }
-        if do_blcg {
-            if let Some((_, entries)) = BLCG.iter().find(|e| e.0 == tbl) {
-                for &(reg, _) in *entries {
-                    if g.write(reg, 0).is_ok() {
-                        writes = writes.saturating_add(1);
-                    }
-                }
-            }
+    }
+    // Restore saved original BLCG values in reverse order (never unconditionally zero).
+    let n = saved.count.min(GM200_BLCG_MAX_SAVED);
+    for i in (0..n).rev() {
+        if g.write(saved.regs[i], saved.orig[i]).is_ok() {
+            writes = writes.saturating_add(1);
         }
     }
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0711, ((mode & 0xff) << 16) | (writes & 0xffff)) };

@@ -464,6 +464,22 @@ impl PowerPolicyState {
         }
     }
 
+    /// Tesla M40 24GB (GM200 PG600 SKU 0200: 250W TDP, 180W..250W cap range).
+    /// Matches `GM200_TESLA_M40_PWR_LIMITS` in `rmapi::nvml_ctrl`.
+    pub const fn gm200_default() -> Self {
+        Self {
+            disabled: false,
+            policy_mask: 0x0000_0001,
+            limit_words: [250_000, 250_000, 180_000, 250_000, 0, 0, 0, 0, 0, 0],
+            policy_type: 1,
+            target_flag: 0,
+            limit_mw: 250_000,
+            min_limit_mw: 180_000,
+            default_limit_mw: 250_000,
+            max_limit_mw: 250_000,
+        }
+    }
+
     /// Serializes the exact 0x38-byte `NV2080_CTRL_PMGR_PWR_POLICY_STATUS` payload
     /// matching `_nv058605rm` (`0x20802609`).
     pub fn serialize_status_0x38(&self, out: &mut [u8; 0x38]) -> Result<(), u32> {
@@ -1008,6 +1024,13 @@ mod tests {
         assert_eq!(gm200.slowdown_temp, NvTemp::from_celsius(89));
         assert_eq!(gm200.shutdown_temp, NvTemp::from_celsius(92));
         assert_eq!(gm200.acoustic_limit_temp, NvTemp::from_celsius(85));
+
+        let gm200_pwr = PowerPolicyState::gm200_default();
+        assert_eq!(gm200_pwr.min_limit_mw, 180_000);
+        assert_eq!(gm200_pwr.default_limit_mw, 250_000);
+        assert_eq!(gm200_pwr.max_limit_mw, 250_000);
+        assert_eq!(gm200_pwr.limit_mw, 250_000);
+        assert_eq!(gm200_pwr.limit_words[..4], [250_000, 250_000, 180_000, 250_000]);
         assert_eq!(
             gm200.evaluate(NvTemp::from_celsius(84)),
             ThermalThrottleLevel::Nominal

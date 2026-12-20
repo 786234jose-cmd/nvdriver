@@ -3653,6 +3653,11 @@ pub(crate) fn legacy_uvm_pt_free(gpu_id: u32, pa: u64, bytes: u32) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+}
+
 /// Runs `pmu_control_tick()` for the single live engine matching `pci`.
 ///
 /// Caller MUST hold `nv_rs_rm_api_lock` and `nv_rs_rmapi_node_lock` in that order.
@@ -3662,7 +3667,6 @@ pub(crate) fn legacy_uvm_pt_free(gpu_id: u32, pa: u64, bytes: u32) {
 pub(crate) unsafe fn pmu_control_tick_for_pci(pci: *mut core::ffi::c_void) {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-        fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     }
     if pci.is_null() {
         return;
@@ -4139,7 +4143,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 return Err(err);
             }
             if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-                let _ = engine.init_maxwell_uvm_pt_window();
+                if let Err(err) = engine.init_maxwell_uvm_pt_window() {
+                    nv_rs_bringup_note(pci, 0x4c47_0512, err as u32);
+                }
+            } else {
+                nv_rs_bringup_note(pci, 0x4c47_0512, (-19i32) as u32);
             }
         }
         let legacy_family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(legacy_arch)

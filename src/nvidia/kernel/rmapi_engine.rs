@@ -793,6 +793,9 @@ impl LiveIrqContext {
                         }
                         if ack_intr != 0 {
                             wr(&mut io, 0x40_0100, ack_intr);
+                        } else if (gr_intr & 0x0020_0000) != 0 {
+                            // Unhandled/sticky PGRAPH exception bit(s) left unacked; stop spinning.
+                            batch_full = true;
                         }
                         let fifo_en_ok = match io.read32(0x40_0500) {
                             Ok(ctl) if !is_pri_fault_word(ctl) => {
@@ -5717,7 +5720,12 @@ impl LiveEngine {
                     break;
                 }
             };
-            if phys >= (1u64 << 40) {
+            let fits = if is_video {
+                nv_rs_core::uvm::mmu_v1::phys_fits(nv_rs_core::uvm::mmu_v1::Aperture::Video, phys)
+            } else {
+                nv_rs_core::uvm::mmu_v1::sys_non_coherent_phys_fits(phys)
+            };
+            if (phys & 0xfff) != 0 || !fits {
                 err_st = status::INVALID_ARGUMENT;
                 break;
             }
@@ -10483,13 +10491,13 @@ impl LiveEngine {
                     return Err(-5);
                 }
             };
-            if self.bar1_identity_bytes > va_base {
-                self.bar1_identity_bytes = va_base;
-            }
             let rc = unsafe { nv_rs_pci_bar1_wc_map(self.pci, va_base, slice_bytes) };
             if rc != 0 {
                 crate::ga10x_gsp::free(bitmap.cast());
                 return Err(rc);
+            }
+            if self.bar1_identity_bytes > va_base {
+                self.bar1_identity_bytes = va_base;
             }
             static NEXT_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
             let mut generation = NEXT_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -12740,6 +12748,10 @@ impl LiveEngine {
         for c in self.clock_perf.perf_counters.iter_mut() {
             unsafe { core::ptr::write_volatile(c, 0) };
         }
+        self.power_policy = match self.arch_mode {
+            EngineArchMode::Maxwell(ChipId::Gm200) => PowerPolicyState::gm200_default(),
+            _ => self.power_policy,
+        };
         self.power_policy.disabled = false;
         self.power_policy.policy_type = 1;
         self.power_policy.limit_mw = self.power_policy.default_limit_mw;
@@ -16937,11 +16949,16 @@ where
         _ => esr_ok = false,
     }
     // Selectively W1C bits matching 580.196.07 `_nv032291rm` (`0x1 | 0x4 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000`).
+    // If an unhandled sticky bit (e.g. bit 5 `0x20`, handled separately by `_nv032718rm`) remains set,
+    // return `esr_ok = false` so callers stop re-acking `0x0020_0000` and spamming `0x4c47_0801`.
     match read32(ctx, 0x41_9e50) {
         Ok(v) if !is_pri_fault_word(v) => {
             note(0x4c47_0801, v);
             let clear = v & GM200_SM_GLOBAL_ESR_W1C_MASK;
             if clear != 0 && write32(ctx, 0x41_9e50, clear).is_err() {
+                esr_ok = false;
+            }
+            if (v & !GM200_SM_GLOBAL_ESR_W1C_MASK) != 0 {
                 esr_ok = false;
             }
         }
@@ -30914,7 +30931,7 @@ mod tests {
             },
             |_, _| {},
         );
-        assert!(res.is_ok());
+        assert!(matches!(res, Err(PgraphClearPhaseError::CleanupFailed(_))));
         assert_eq!(summary.exception, 1 << 24);
         assert_eq!(summary.current_ctx, 0x8000_1234);
         // Never touch Volta SM_HWW_GLOBAL_ESR_REPORT_MASK (0x419e4c) or Volta SM/ECC regs.
@@ -30923,11 +30940,48 @@ mod tests {
             assert!(!writes.iter().any(|&(r, _)| r == forbidden), "wrote forbidden reg {forbidden:#x}");
         }
         assert!(!reads.iter().any(|&r| r >= 0x0050_4000 && r < 0x0053_8000));
-        // 0x419e48 was 0 -> skipped; 0x419e50 selectively W1C; 0x419c30 preserves EN bit 31; 0x41be38 untouched.
+        // 0x419e48 was 0 -> skipped; 0x419e50 selectively W1C (bit 4 stays unhandled -> CleanupFailed); 0x419c30 preserves EN bit 31; 0x41be38 untouched.
         assert!(!writes.iter().any(|&(r, _)| r == 0x0041_9e48));
         assert!(writes.contains(&(0x0041_9e50, 0x2000_0005)));
         assert!(writes.contains(&(0x0041_9c30, 0xc000_0003)));
         assert!(!writes.iter().any(|&(r, _)| r == 0x0041_be38));
         assert!(writes.contains(&(0x0041_8420, 0xc000_0002)));
+    }
+
+    #[test]
+    fn maxwell_clear_pgraph_exceptions_flags_unhandled_sm_esr_bit_5() {
+        let mut regs: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        regs.insert(0x0040_0108, 1 << 24);
+        regs.insert(0x0041_9e50, 0x0000_0020); // sticky unhandled bit 5 (seen as 4c470801=0x20)
+        let regs = core::cell::RefCell::new(regs);
+        let mut writes = std::vec::Vec::new();
+        let mut summary = PgraphExceptionSummary::default();
+        let mut ctx = ();
+        let res = clear_maxwell_pgraph_exceptions(
+            &mut ctx,
+            false,
+            true,
+            &mut summary,
+            |_, r| Ok(*regs.borrow().get(&r).unwrap_or(&0)),
+            |_, r, v| {
+                writes.push((r, v));
+                regs.borrow_mut().insert(r, v);
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert!(matches!(res, Err(PgraphClearPhaseError::CleanupFailed(_))));
+        assert!(!writes.iter().any(|&(r, _)| r == 0x0041_9e50));
+    }
+
+    #[test]
+    fn maxwell_gm200_reset_sets_250w_power_policy() {
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+        eng.reset_mig_and_pmu_defaults(false);
+        assert_eq!(eng.power_policy.limit_mw, 250_000);
+        assert_eq!(eng.power_policy.min_limit_mw, 180_000);
+        assert_eq!(eng.power_policy.default_limit_mw, 250_000);
+        assert_eq!(eng.power_policy.max_limit_mw, 250_000);
     }
 }

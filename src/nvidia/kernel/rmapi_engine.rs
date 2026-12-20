@@ -9887,8 +9887,66 @@ impl LiveEngine {
     /// (`NV_UFLUSH_L2_SYSMEM_INVALIDATE` `0x70004`) using checked PCI I/O, returning an
     /// error on transport failure, invalid PRI readback, or timeout.
     #[inline(never)]
+    fn flush_gm200_l2_cmgmt_checked(&self) -> Result<(), NvStatus> {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        let num_ltcs = self.pci_read32_checked(0x12_006c)?;
+        if is_pri_fault_word(num_ltcs) || num_ltcs == 0 || num_ltcs > 16 {
+            return Err(status::INVALID_STATE);
+        }
+        for (cmd_reg, val, poll_base) in [
+            (0x17_e2a4u64, 0x7001_0301u32, 0x14_02a4u64),
+            (0x17_e2a0u64, 0x7000_0301u32, 0x14_02a0u64),
+        ] {
+            self.pci_write32_checked(cmd_reg, val)?;
+            for i in 0..num_ltcs {
+                let poll_reg = poll_base + u64::from(i) * 0x2000;
+                let mut done = false;
+                for _ in 0..100_000 {
+                    let v = self.pci_read32_checked(poll_reg)?;
+                    if is_pri_fault_word(v) {
+                        return Err(status::INVALID_STATE);
+                    }
+                    if (v & 1) == 0 {
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    return Err(status::TIMEOUT);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn flush_l2_and_bus_checked(&self) -> Result<(), NvStatus> {
-        for reg in [0x7_0000u64, 0x7_0010, 0x7_0004] {
+        let l2_mode = {
+            #[cfg(not(any(nv_rs_edu_guest, test)))]
+            {
+                unsafe extern "C" {
+                    fn nv_rs_gm200_l2_flush() -> u32;
+                }
+                if self.arch_mode.is_maxwell() {
+                    unsafe { nv_rs_gm200_l2_flush() }
+                } else {
+                    0
+                }
+            }
+            #[cfg(any(nv_rs_edu_guest, test))]
+            {
+                0u32
+            }
+        };
+        if l2_mode != 0 {
+            self.flush_gm200_l2_cmgmt_checked()?;
+        }
+        let regs: &[u64] = if l2_mode == 2 {
+            &[0x7_0000]
+        } else {
+            &[0x7_0000, 0x7_0010, 0x7_0004]
+        };
+        for &reg in regs {
             self.pci_write32_checked(reg, 1)?;
             let mut done = false;
             for _ in 0..100_000 {
@@ -13651,8 +13709,23 @@ impl LiveEngine {
         };
         #[cfg(any(nv_rs_edu_guest, test))]
         let legacy_reserve_mb = 512u32;
-        let (cursor, floor, _video_last) =
+        let (mut cursor, floor, _video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(vram_bytes, legacy_reserve_mb);
+        #[cfg(not(any(nv_rs_edu_guest, test)))]
+        {
+            unsafe extern "C" {
+                fn nv_rs_gm200_cbc_base() -> u32;
+            }
+            if self.arch_mode.is_maxwell()
+                && vram_bytes >= 512 * 1024 * 1024
+                && (unsafe { nv_rs_gm200_cbc_base() } & 1) != 0
+            {
+                let cbc_safe_top = vram_bytes.saturating_sub(16 * 1024 * 1024);
+                if cbc_safe_top > floor {
+                    cursor = cursor.min(cbc_safe_top);
+                }
+            }
+        }
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
@@ -14285,10 +14358,6 @@ impl LiveEngine {
         //    invalidate MMU TLB. Keep Linux IRQ quiesced until recovery finishes.
         self.wr32(eng_reg, 0);
         self.wr32(0x262c, rl_bit);
-        self.wr32(MMU_INVALIDATE_PDB_REG, 0);
-        if !self.arch_mode.is_maxwell() {
-            self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
-        }
         if cancel_mmu_faults {
             if self.arch_mode.is_maxwell() {
                 let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
@@ -14301,12 +14370,15 @@ impl LiveEngine {
                     ack_type: 0,
                 });
                 if self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space).is_ok() {
+                    self.wr32(MMU_INVALIDATE_PDB_REG, 0);
                     for op in ops {
                         let _ = self.exec_legacy_mmio_checked(op);
                     }
                     let _ = self.flush_bus_checked();
                 }
             } else {
+                self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+                self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
                 let fstat = self.rd32(0x10_0e60);
                 if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fstat) && fstat != 0 {
                     self.wr32(0x10_0e60, 0x8000_0000);
@@ -14316,17 +14388,21 @@ impl LiveEngine {
                 self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
                 for _ in 0..10_000 {
                     let v = self.rd32(MMU_INVALIDATE_REG);
-                    if v == u32::MAX || v & 0x8000_0000 == 0 {
+                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || v & 0x8000_0000 == 0 {
                         break;
                     }
                 }
             }
         }
         if !self.arch_mode.is_maxwell() {
+            if !cancel_mmu_faults {
+                self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+                self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+            }
             self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
             for _ in 0..10_000 {
                 let v = self.rd32(MMU_INVALIDATE_REG);
-                if v == u32::MAX || v & 0x8000_0000 == 0 {
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || v & 0x8000_0000 == 0 {
                     break;
                 }
             }
@@ -14341,6 +14417,7 @@ impl LiveEngine {
                 ack_type: 0,
             });
             if self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space).is_ok() {
+                self.wr32(MMU_INVALIDATE_PDB_REG, 0);
                 for op in ops {
                     let _ = self.exec_legacy_mmio_checked(op);
                 }

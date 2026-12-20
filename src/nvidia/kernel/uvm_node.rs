@@ -5076,8 +5076,12 @@ impl Backend for KernelUvmBackend {
         size: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            for i in 0..(size / PAGE_4K) {
+            let pages = size / PAGE_4K;
+            for i in 0..pages {
                 tree.unmap_page_4k(va + i * PAGE_4K);
+            }
+            if pages > 0 {
+                let _ = tree.flush_tlb_checked();
             }
         }
         Ok(())

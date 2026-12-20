@@ -694,7 +694,7 @@ MODULE_PARM_DESC(gm200_cg, "Opt-in GM200 active-engine BLCG/SLCG from clock_gati
 u32 nv_rs_gm200_cg(void) { return gm200_cg; }
 static unsigned int gm200_elcg = 0;
 module_param(gm200_elcg, uint, 0444);
-MODULE_PARM_DESC(gm200_elcg, "Opt-in GM200 ELCG (0x20200..0x2025c + 0x20288/8c) per 580 _nv019188rm/_nv019186rm (0=off default, 1=init+enable bit0, 2=dump-only + speedo/NAPLL, 3=init only bit4)");
+MODULE_PARM_DESC(gm200_elcg, "Opt-in GM200 ELCG (0x20200..0x2025c + 0x20288/8c) per 580 _nv019188rm/_nv019186rm (0=off default, 1=init+enable all 24 slots, 2=dump-only + speedo/NAPLL, 3=init only bit4, 4=stock 580 match: enable 0..7 + init-only 8..23)");
 u32 nv_rs_gm200_elcg(void) { return gm200_elcg; }
 static unsigned int gm200_hub2 = 0;
 module_param(gm200_hub2, uint, 0444);
@@ -704,6 +704,18 @@ static unsigned int gm200_ltc244 = 0;
 module_param(gm200_ltc244, uint, 0444);
 MODULE_PARM_DESC(gm200_ltc244, "Opt-in GM200 LTC 0x17e244 |= 0x180000 per 580 _nv045438rm (0=off default, 1=apply + restore on teardown, 2=0x100c80/0x418880 bit12, 3=both)");
 u32 nv_rs_gm200_ltc244(void) { return gm200_ltc244; }
+static unsigned int gm200_l2_flush = 0;
+module_param(gm200_l2_flush, uint, 0444);
+MODULE_PARM_DESC(gm200_l2_flush, "Opt-in GM200 L2 CMGMT_0/1 flush/invalidate 0x17e2a4=0x70010301 + 0x17e2a0=0x70000301 per 580 _nv045424rm(0x31) (0=off default, 1=init+augment flush_l2_and_bus_checked, 2=init+replace 0x70010/0x70004)");
+u32 nv_rs_gm200_l2_flush(void) { return gm200_l2_flush; }
+static unsigned int gm200_fbpa_fix = 0;
+module_param(gm200_fbpa_fix, uint, 0444);
+MODULE_PARM_DESC(gm200_fbpa_fix, "Opt-in GM200 missing 580 RM writes bitmask (0=off default, 1=0x10f584 _nv045894rm, 2=0x10f160 _nv050388rm, 4=0x1371c8/cc _nv020161rm; restored on teardown)");
+u32 nv_rs_gm200_fbpa_fix(void) { return gm200_fbpa_fix; }
+static unsigned int gm200_cbc_base = 0;
+module_param(gm200_cbc_base, uint, 0444);
+MODULE_PARM_DESC(gm200_cbc_base, "Opt-in GM200 LTC CBC backing-store base & ZBC clear table (0=off default, 1=reserve top 16 MiB + 0x17e278=0x000ffe20 per _nv045718rm, 2=zero ZBC 0x17e33c..34c & set 0x17e338=0xf, 3=both; restored on teardown)");
+u32 nv_rs_gm200_cbc_base(void) { return gm200_cbc_base; }
 static unsigned int gm200_dbg_buf = 1;
 module_param(gm200_dbg_buf, uint, 0444);
 MODULE_PARM_DESC(gm200_dbg_buf, "Maxwell MMU debug WR/RD buffer sizing (1=default: two separate 128 KiB-aligned VRAM buffers matching 580 0x100cc4=0x40000, 0=legacy shared 4 KiB dummy_page at 0x20000 for A/B attribution)");
@@ -726,7 +738,7 @@ MODULE_PARM_DESC(gm200_park_ms, "Opt-in runtime park poll interval in ms (0=defa
 u32 nv_rs_gm200_park_ms(void) { return gm200_park_ms; }
 static unsigned int gm200_napll = 0;
 module_param(gm200_napll, uint, 0444);
-MODULE_PARM_DESC(gm200_napll, "Opt-in M40 580-faithful NAPLL/DFS adaptive clocking on GPCPLL (0=off default, 1=enable CFG2=0x02000909 + _nv021014rm cal + _nv021001rm check + DVFS1=0xf6001e00 w/ reverse teardown; independent of gm200_pwr_cap)");
+MODULE_PARM_DESC(gm200_napll, "Opt-in M40 580-faithful NAPLL/DFS adaptive clocking on GPCPLL (0=off default, 1=legacy cal+DVFS1 without DVFS0, 2=mode1 + strobed 0x137010=0x40001321 per _nv012776rm/_nv020806rm at VID0=0x50 N=36, 3=mode2 + _nv020810rm 0x13701c/0x1328a0 commit)");
 u32 nv_rs_gm200_napll(void) { return gm200_napll; }
 static unsigned int gm200_napll_n = 0;
 module_param(gm200_napll_n, uint, 0444);

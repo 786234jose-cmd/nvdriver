@@ -78,16 +78,23 @@ const GPC_COEFF: u32 = 0x13_7004;
 const GPC_CFG2: u32 = 0x13_700c;
 const GPC_CFG2_STOCK_P0: u32 = 0x0200_0909;
 /// `NV_PTRIM_SYS_GPCPLL_DVFS1` (`maxwell_clock.rs`, 580.178.04 `_nv021016rm`, bit 29 = `EN_SDM`).
+const GPC_DVFS0: u32 = 0x13_7010;
+const GPC_DVFS0_FIELD_MASK: u32 = 0x7f;
+const GPC_DVFS0_DFS_COEFF_STOCK_P0: u32 = 0x21;
+const GPC_DVFS0_DFS_DET_MAX_STOCK_P0: u32 = 0x13;
 const GPC_DVFS1: u32 = 0x13_7014;
 /// Clears `EN_SDM` (bit 29) and NAPLL/DFS fields `[30:16]` for non-adaptive integer mode
 /// (`_nv021100rm` non-NAPLL path: `0x137014 &= 0x8000_ffff`).
 const GPC_DVFS1_NON_ADAPTIVE_MASK: u32 = 0x8000_ffff;
+const GPC_DVFS1_STROBE_BIT7: u32 = 1 << 7;
 const GPC_DVFS1_EN_SDM: u32 = 1 << 29;
 const GPC_DVFS1_EN_DFS: u32 = 1 << 30;
 const GPC_DVFS1_DFS_CAL_DONE: u32 = 1 << 31;
 const GPC_DVFS1_FIELD_B_BIT9: u32 = 1 << 25;
 const GPC_DVFS1_DFS_COEFF_MASK: u32 = 0x7f00;
 const GPC_DVFS1_DFS_COEFF_STOCK: u32 = 0x1e00;
+const GPC_NDIV_SLOWDOWN: u32 = 0x13_701c;
+const GPC_WAIT_REG: u32 = 0x13_28a0;
 /// `NAPLL` calibration selector/data (`580.196.07` `_nv021001rm`, GM107/GM108 only).
 const NAPLL_CAL_SEL: u32 = 0x13_7400;
 const NAPLL_MIN_N: u32 = 36;
@@ -988,6 +995,8 @@ pub struct SavedGm200Clocks {
     pub napll_cfg2_touched: bool,
     /// True if `NAPLL_CAL_SEL` (`0x137400`) was written by `_nv021001rm` and must be restored.
     pub napll_cal_sel_touched: bool,
+    /// True if `GPC_DVFS0` (`0x137010`) `[14:8]`/`[6:0]` was programmed and must be restored.
+    pub napll_dvfs0_touched: bool,
     pub mclk_boosted: bool,
     /// True when `MCLK` was moved off boot `REFMPLL` (either boosted, left on `OneSrc`
     /// fallback, or left after an unconfirmed handoff/restore) and still requires restoration.
@@ -1009,6 +1018,7 @@ pub struct SavedGm200Clocks {
     orig_gpc_coeff: u32,
     orig_gpc_cfg2: u32,
     orig_gpc_dvfs1: u32,
+    orig_gpc_dvfs0: u32,
     orig_napll_cal_sel: u32,
     orig_7300: u32,
     orig_7310: u32,
@@ -1041,6 +1051,7 @@ impl SavedGm200Clocks {
             || self.napll_active
             || self.napll_cfg2_touched
             || self.napll_cal_sel_touched
+            || self.napll_dvfs0_touched
             || self.mclk_restore_needed
     }
 }
@@ -1609,6 +1620,112 @@ fn enable_gm200_napll_dfs(
     Ok((cal_data, false))
 }
 
+fn write_dvfs0_field_strobed(io: &mut impl RegisterIo, shift: u32, val: u32) -> bool {
+    // Exact 580 `_nv012776rm` / `_nv020806rm` sequence: pulse `0x137014[7]` 1 -> RMW DVFS0 -> 0.
+    let Some(dvfs1) = rd(io, GPC_DVFS1) else {
+        return false;
+    };
+    if !wr(io, GPC_DVFS1, dvfs1 | GPC_DVFS1_STROBE_BIT7) {
+        return false;
+    }
+    let write_ok = if let Some(dvfs0) = rd(io, GPC_DVFS0) {
+        let mask = GPC_DVFS0_FIELD_MASK << shift;
+        wr(
+            io,
+            GPC_DVFS0,
+            (dvfs0 & !mask) | ((val & GPC_DVFS0_FIELD_MASK) << shift),
+        )
+    } else {
+        false
+    };
+    let clear_ok = if let Some(cur1) = rd(io, GPC_DVFS1) {
+        wr(io, GPC_DVFS1, cur1 & !GPC_DVFS1_STROBE_BIT7)
+    } else {
+        false
+    };
+    write_ok && clear_ok
+}
+
+fn apply_gm200_dvfs0_stock_p0(io: &mut impl RegisterIo, note: &mut impl FnMut(u32, u32)) -> bool {
+    if let Some(pre) = rd(io, GPC_DVFS0) {
+        note(0x4c47_07c9, pre);
+    }
+    if let Some(sd) = rd(io, GPC_NDIV_SLOWDOWN) {
+        note(0x4c47_07cb, sd);
+    }
+    if let Some(wait) = rd(io, GPC_WAIT_REG) {
+        note(0x4c47_07cc, wait);
+    }
+    if !write_dvfs0_field_strobed(io, 0, GPC_DVFS0_DFS_COEFF_STOCK_P0)
+        || !write_dvfs0_field_strobed(io, 8, GPC_DVFS0_DFS_DET_MAX_STOCK_P0)
+    {
+        return false;
+    }
+    let post = rd(io, GPC_DVFS0);
+    if let Some(v) = post {
+        note(0x4c47_07ca, v);
+    }
+    post.is_some_and(|v| {
+        (v & 0x7f7f) == ((GPC_DVFS0_DFS_DET_MAX_STOCK_P0 << 8) | GPC_DVFS0_DFS_COEFF_STOCK_P0)
+    })
+}
+
+fn restore_gm200_dvfs0(io: &mut impl RegisterIo, orig_dvfs0: u32) -> bool {
+    let orig_det_max = (orig_dvfs0 >> 8) & GPC_DVFS0_FIELD_MASK;
+    let orig_coeff = orig_dvfs0 & GPC_DVFS0_FIELD_MASK;
+    write_dvfs0_field_strobed(io, 8, orig_det_max)
+        && write_dvfs0_field_strobed(io, 0, orig_coeff)
+        && rd(io, GPC_DVFS0).is_some_and(|v| (v & 0x7f7f) == (orig_dvfs0 & 0x7f7f))
+}
+
+fn commit_gm200_ndiv_slowdown(
+    io: &mut impl RegisterIo,
+    target_ndiv: u32,
+    target_cfg2_hi: u32,
+    delay_us: &mut impl FnMut(u32),
+    note: &mut impl FnMut(u32, u32),
+) -> bool {
+    // Exact 580 `_nv020810rm` commit handshake (`0x13701c[22]`/`[31]` + `0x1328a0[24]`).
+    let Some(sd0) = rd(io, GPC_NDIV_SLOWDOWN) else {
+        return false;
+    };
+    if !wr(io, GPC_NDIV_SLOWDOWN, sd0 | (1 << 22)) {
+        return false;
+    }
+    let ok_cfg2_hi = rd(io, GPC_CFG2)
+        .is_some_and(|c| wr(io, GPC_CFG2, (c & !0xff00) | ((target_cfg2_hi & 0xff) << 8)));
+    let ok_coeff = ok_cfg2_hi
+        && rd(io, GPC_COEFF)
+            .is_some_and(|c| wr(io, GPC_COEFF, (c & !0xff00) | ((target_ndiv & 0xff) << 8)));
+    let ok_trig = ok_coeff
+        && rd(io, GPC_NDIV_SLOWDOWN).is_some_and(|s| wr(io, GPC_NDIV_SLOWDOWN, s | (1 << 31)));
+    let mut locked = false;
+    let mut last_wait = 0u32;
+    if ok_trig {
+        for _ in 0..PLL_LOCK_TIMEOUT_US {
+            if let Some(w) = rd(io, GPC_WAIT_REG) {
+                last_wait = w;
+                if (w & (1 << 24)) != 0 {
+                    locked = true;
+                    break;
+                }
+            }
+            delay_us(1);
+        }
+    }
+    let ok_cfg2_lo =
+        rd(io, GPC_CFG2).is_some_and(|c| wr(io, GPC_CFG2, (c & !0x00ff) | (target_cfg2_hi & 0xff)));
+    let ok_clr31 =
+        rd(io, GPC_NDIV_SLOWDOWN).is_some_and(|s| wr(io, GPC_NDIV_SLOWDOWN, s & !(1 << 31)));
+    let ok_clr22 =
+        rd(io, GPC_NDIV_SLOWDOWN).is_some_and(|s| wr(io, GPC_NDIV_SLOWDOWN, s & !(1 << 22)));
+    note(
+        0x4c47_07cd,
+        (u32::from(locked) << 31) | (last_wait & 0x7fff_ffff),
+    );
+    ok_trig && locked && ok_cfg2_lo && ok_clr31 && ok_clr22
+}
+
 /// Safe, mode-gated GM200 clock transition with preflight VBIOS limit enforcement.
 /// Wrapper disabling `NAPLL/DFS`; see [`boost_gm200_clocks_mode_ext`].
 pub fn boost_gm200_clocks_mode(
@@ -1641,6 +1758,36 @@ pub fn boost_gm200_clocks_mode_ext(
     napll_n: Option<u32>,
     oc_n: u32,
     note: &mut impl FnMut(u32, u32),
+    delay_us: impl FnMut(u32),
+) -> Option<SavedGm200Clocks> {
+    boost_gm200_clocks_mode_napll(
+        io,
+        pci_device,
+        mode,
+        vbios_limits,
+        napll_n,
+        0,
+        oc_n,
+        note,
+        delay_us,
+    )
+}
+
+/// Same as [`boost_gm200_clocks_mode_ext`], with opt-in `dvfs0_mode`:
+/// - `0` / `1`: legacy (leaves `0x137010` untouched).
+/// - `2`: writes stock `580` M40 P0 `0x137010` (`DFS_COEFF=0x21`, `DFS_DET_MAX=0x13`) via
+///   `0x137014[7]` strobe (requires M40, `VID0 == 0x50`, `napll_n == Some(0)`).
+/// - `3`: mode `2` plus `_nv020810rm` `0x13701c[22]`/`[31]` + `0x1328a0[24]` commit handshake.
+#[allow(clippy::too_many_arguments)]
+pub fn boost_gm200_clocks_mode_napll(
+    io: &mut impl RegisterIo,
+    pci_device: u16,
+    mode: Gm200ClockMode,
+    vbios_limits: Option<&GpcVbiosLimits>,
+    napll_n: Option<u32>,
+    dvfs0_mode: u32,
+    oc_n: u32,
+    note: &mut impl FnMut(u32, u32),
     mut delay_us: impl FnMut(u32),
 ) -> Option<SavedGm200Clocks> {
     if mode == Gm200ClockMode::Off {
@@ -1669,6 +1816,7 @@ pub fn boost_gm200_clocks_mode_ext(
     let orig_gpc_coeff = rd(io, GPC_COEFF)?;
     let orig_gpc_cfg2 = rd(io, GPC_CFG2)?;
     let orig_gpc_dvfs1 = rd(io, GPC_DVFS1)?;
+    let orig_gpc_dvfs0 = rd(io, GPC_DVFS0)?;
     // GM200 uses `0x137018[30:24]` (`_nv021002rm`), never GM107/108's `0x137400` (`_nv021001rm`).
     let orig_napll_cal_sel = 0u32;
     let ref_src = rd(io, GPC_REF_SRC)?;
@@ -1719,6 +1867,15 @@ pub fn boost_gm200_clocks_mode_ext(
         (Gm200ClockMode::GpcPllNoMclk { .. }, Some(n_req)) => Some(gm200_napll_coeff(n_req)?),
         _ => None,
     };
+    if dvfs0_mode >= 2
+        && (dvfs0_mode > 3
+            || pci_device != PCI_DEVICE_TESLA_M40
+            || napll_n != Some(0)
+            || napll_coeff.is_none()
+            || rd(io, 0x02_0344) != Some(0x50))
+    {
+        return None;
+    }
     let oc_coeff = match (mode, napll_coeff, oc_n) {
         (Gm200ClockMode::GpcPllNoMclk { .. }, None, n) if n != 0 => {
             if pci_device != PCI_DEVICE_TESLA_M40 || rd(io, 0x02_0344) != Some(0x50) {
@@ -1833,6 +1990,7 @@ pub fn boost_gm200_clocks_mode_ext(
     let mut napll_active = false;
     let mut napll_cfg2_touched = false;
     let mut napll_cal_sel_touched = false;
+    let mut napll_dvfs0_touched = false;
     let mut mclk_boosted = false;
     let mut mclk_restore_needed = false;
     let mut mclk_refmpll_touched = false;
@@ -1908,6 +2066,7 @@ pub fn boost_gm200_clocks_mode_ext(
             napll_active,
             napll_cfg2_touched,
             napll_cal_sel_touched,
+            napll_dvfs0_touched,
             mclk_boosted,
             mclk_restore_needed,
             mclk_refmpll_touched,
@@ -1922,6 +2081,7 @@ pub fn boost_gm200_clocks_mode_ext(
             orig_gpc_coeff,
             orig_gpc_cfg2,
             orig_gpc_dvfs1,
+            orig_gpc_dvfs0,
             orig_napll_cal_sel,
             orig_7300,
             orig_7310,
@@ -2025,6 +2185,18 @@ pub fn boost_gm200_clocks_mode_ext(
                         napll_cal_sel_touched = sel_touched;
                         napll_active = true;
                         note(0x4c47_07ab, cal_data);
+                        if dvfs0_mode >= 2 {
+                            napll_dvfs0_touched = true;
+                            if !apply_gm200_dvfs0_stock_p0(io, note) {
+                                napll_cal_ok = false;
+                                note(0x4c47_07ab, 0xdead_00d0);
+                                if restore_gm200_dvfs0(io, orig_gpc_dvfs0) {
+                                    napll_dvfs0_touched = false;
+                                }
+                                let _ = clear_napll_active(io);
+                                napll_active = false;
+                            }
+                        }
                     }
                     Err((err_code, sel_touched)) => {
                         napll_cal_sel_touched = sel_touched;
@@ -2063,9 +2235,19 @@ pub fn boost_gm200_clocks_mode_ext(
                     gpc_pll_active = true;
                     gpc_sync_clear_needed = true;
                     gpc_restore_needed = true;
+                    if dvfs0_mode == 3 && napll_dvfs0_touched {
+                        let ndiv = (target_coeff >> 8) & 0xff;
+                        let cfg2_hi = GPC_CFG2_STOCK_P0 & 0xff;
+                        let _ = commit_gm200_ndiv_slowdown(io, ndiv, cfg2_hi, &mut delay_us, note);
+                    }
                 }
             }
             if !gpc_pll_active {
+                if napll_dvfs0_touched {
+                    if restore_gm200_dvfs0(io, orig_gpc_dvfs0) {
+                        napll_dvfs0_touched = false;
+                    }
+                }
                 if napll_active {
                     let _ = clear_napll_active(io);
                     napll_active = false;
@@ -2181,6 +2363,7 @@ pub fn boost_gm200_clocks_mode_ext(
         napll_active,
         napll_cfg2_touched,
         napll_cal_sel_touched,
+        napll_dvfs0_touched,
         mclk_boosted,
         mclk_restore_needed,
         mclk_refmpll_touched,
@@ -2195,6 +2378,7 @@ pub fn boost_gm200_clocks_mode_ext(
         orig_gpc_coeff,
         orig_gpc_cfg2,
         orig_gpc_dvfs1,
+        orig_gpc_dvfs0,
         orig_napll_cal_sel,
         orig_7300,
         orig_7310,
@@ -2276,11 +2460,20 @@ pub fn restore_gm200_clocks(
         || saved.napll_active
         || saved.napll_cfg2_touched
         || saved.napll_cal_sel_touched
+        || saved.napll_dvfs0_touched
     {
         let mut gpc_ok = true;
+        // Restore DVFS0 before clearing EN_DFS/EN_SDM (`_nv020795rm`/`_nv020810rm` ramp-down).
+        if saved.napll_dvfs0_touched {
+            if restore_gm200_dvfs0(io, saved.orig_gpc_dvfs0) {
+                saved.napll_dvfs0_touched = false;
+            } else {
+                gpc_ok = false;
+            }
+        }
         // Exact `_nv021100rm` reverse teardown: clear EN_DFS/EN_SDM/field_0xb while still locked,
         // before returning GPC2CLK to OneSrc.
-        if saved.napll_active {
+        if gpc_ok && saved.napll_active {
             if clear_napll_active(io) {
                 saved.napll_active = false;
             } else {

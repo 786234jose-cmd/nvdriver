@@ -6813,10 +6813,12 @@ fn apply_gm200_elcg_locked(
             continue;
         }
         saved.orig[i] = v;
-        if mode == 1 || mode == 3 {
-            // Exact 580 _nv019188rm init followed (for mode==1) by _nv019186rm(enable=true).
+        if mode == 1 || mode == 3 || mode == 4 {
+            // mode=1: init + enable all 24 slots (legacy).
+            // mode=3: init-only (bit 4) on all 24 slots.
+            // mode=4: stock 580 M40 capture match — enable slots 0..8, init-only 8..24.
             let init_v = (v & 0xff00_00cc) | 0x0000_2210;
-            let final_v = if mode == 1 {
+            let final_v = if mode == 1 || (mode == 4 && i < 8) {
                 (init_v & !0x33) | 0x01
             } else {
                 init_v
@@ -6839,7 +6841,7 @@ fn apply_gm200_elcg_locked(
         nv_rs_bringup_note(pci, 0x4c47_073e, g.read(0x13_7014).unwrap_or(u32::MAX));
         nv_rs_bringup_note(pci, 0x4c47_073f, g.read(0x13_7018).unwrap_or(u32::MAX));
     }
-    if mode == 1 || mode == 3 {
+    if mode == 1 || mode == 3 || mode == 4 {
         if !is_bad(r288) && g.write(0x02_0288, 0).is_ok() {
             saved.r288 = r288;
             saved.r288_ok = true;
@@ -6856,7 +6858,7 @@ fn apply_gm200_elcg_locked(
         nv_rs_bringup_note(pci, 0x4c47_0740, ((mode & 0xff) << 16) | (writes & 0xffff));
         nv_rs_bringup_note(pci, 0x4c47_0741, rb0);
     }
-    if (mode == 1 || mode == 3) && writes > 0 {
+    if (mode == 1 || mode == 3 || mode == 4) && writes > 0 {
         Some(saved)
     } else {
         None
@@ -7011,7 +7013,7 @@ impl<'a> Gm200ParkCtx<'a> {
                 (
                     nv_rs_gm200_pwr_cap() == 1,
                     nv_rs_gm200_park_ms() != 0,
-                    nv_rs_gm200_napll() == 1,
+                    nv_rs_gm200_napll() != 0,
                 )
             }
         } else {
@@ -7542,6 +7544,11 @@ struct Gm200SavedGating {
     hub2: Option<Gm200Hub2Saved>,
     ltc244: Option<u32>,
     mmu_c80: Option<(u32, u32)>,
+    fbpa_10f584: Option<u32>,
+    fbpa_10f160: Option<u32>,
+    ptrim_1371c8: Option<u32>,
+    ptrim_1371cc: Option<u32>,
+    cbc_17e278: Option<u32>,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -7565,6 +7572,11 @@ fn ensure_gm200_gating_slot(g: &mut crate::gpu::LockedGpuRegisters) -> *mut Gm20
                     hub2: None,
                     ltc244: None,
                     mmu_c80: None,
+                    fbpa_10f584: None,
+                    fbpa_10f160: None,
+                    ptrim_1371c8: None,
+                    ptrim_1371cc: None,
+                    cbc_17e278: None,
                 },
             );
         }
@@ -7643,17 +7655,110 @@ fn gm200_log_fbhub_snap(pci: *mut core::ffi::c_void, lease: &GpuLease) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn apply_gm200_rmw_saved(
+    pci: *mut core::ffi::c_void,
+    g: &mut crate::gpu::LockedGpuRegisters,
+    reg: u32,
+    clear_mask: u32,
+    set_mask: u32,
+    note_pre: u32,
+    note_post: u32,
+) -> Option<u32> {
+    let orig = g.read(reg).unwrap_or(u32::MAX);
+    unsafe { nv_rs_bringup_note(pci, note_pre, orig) };
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(orig) {
+        return None;
+    }
+    let target = (orig & !clear_mask) | set_mask;
+    if target == orig {
+        unsafe { nv_rs_bringup_note(pci, note_post, orig) };
+        return None;
+    }
+    if g.write(reg, target).is_err() {
+        return None;
+    }
+    let post = g.read(reg).unwrap_or(u32::MAX);
+    unsafe { nv_rs_bringup_note(pci, note_post, post) };
+    Some(orig)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm200_l2_flush_locked(
+    pci: *mut core::ffi::c_void,
+    g: &mut crate::gpu::LockedGpuRegisters,
+) -> bool {
+    let num_ltcs = g.read(0x12_006c).unwrap_or(u32::MAX);
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_07dc, num_ltcs) };
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(num_ltcs) || num_ltcs == 0 || num_ltcs > 16 {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_07dd, 0xdead_0001) };
+        return false;
+    }
+    let mut run_cmd = |cmd_reg: u32, val: u32, poll_base: u32, step: u32| -> (bool, u32) {
+        if g.write(cmd_reg, val).is_err() {
+            return (false, (step << 16) | 0x0f00);
+        }
+        for i in 0..num_ltcs {
+            let poll_reg = poll_base + i * 0x2000;
+            let mut done = false;
+            for _ in 0..100_000u32 {
+                let v = g.read(poll_reg).unwrap_or(u32::MAX);
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
+                    return (false, (step << 16) | ((i & 0xff) << 8) | 0xee);
+                }
+                if (v & 1) == 0 {
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                return (false, (step << 16) | ((i & 0xff) << 8) | 0x77);
+            }
+        }
+        (true, 0)
+    };
+    let (ok_2a4, err_2a4) = run_cmd(0x17_e2a4, 0x7001_0301, 0x14_02a4, 1);
+    let (ok_2a0, err_2a0) = if ok_2a4 {
+        run_cmd(0x17_e2a0, 0x7000_0301, 0x14_02a0, 2)
+    } else {
+        (false, 0)
+    };
+    let status = u32::from(ok_2a0) | (u32::from(ok_2a4) << 1) | err_2a4 | err_2a0;
+    let post_2a4 = g.read(0x17_e2a4).unwrap_or(u32::MAX);
+    let post_2a0 = g.read(0x17_e2a0).unwrap_or(u32::MAX);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_07dd, status);
+        nv_rs_bringup_note(pci, 0x4c47_07de, post_2a4);
+        nv_rs_bringup_note(pci, 0x4c47_07df, post_2a0);
+    }
+    ok_2a4 && ok_2a0
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn gm200_apply_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease, hub_ok: bool) {
     unsafe extern "C" {
         fn nv_rs_gm200_elcg() -> u32;
         fn nv_rs_gm200_hub2() -> u32;
         fn nv_rs_gm200_ltc244() -> u32;
+        fn nv_rs_gm200_l2_flush() -> u32;
+        fn nv_rs_gm200_fbpa_fix() -> u32;
+        fn nv_rs_gm200_cbc_base() -> u32;
     }
     let elcg_mode = unsafe { nv_rs_gm200_elcg() };
     let hub2_mode = unsafe { nv_rs_gm200_hub2() };
     let ltc244_mode = unsafe { nv_rs_gm200_ltc244() };
+    let l2_flush_mode = unsafe { nv_rs_gm200_l2_flush() };
+    let fbpa_fix = unsafe { nv_rs_gm200_fbpa_fix() };
+    let cbc_mode = unsafe { nv_rs_gm200_cbc_base() };
     let mut act_flags = u32::from(hub_ok);
-    if elcg_mode == 0 && hub2_mode == 0 && ltc244_mode == 0 {
+    if elcg_mode == 0
+        && hub2_mode == 0
+        && ltc244_mode == 0
+        && l2_flush_mode == 0
+        && fbpa_fix == 0
+        && cbc_mode == 0
+    {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0770, act_flags) };
         return;
     }
@@ -7743,15 +7848,177 @@ fn gm200_apply_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease, hub_
             }
         }
     }
+    if (fbpa_fix & 1) != 0 {
+        let already = !slot.is_null() && unsafe { (*slot).fbpa_10f584.is_some() };
+        if !already {
+            if let Some(orig) = apply_gm200_rmw_saved(
+                pci,
+                &mut g,
+                0x10_f584,
+                0x1100_0000,
+                0x0400_0000,
+                0x4c47_07d0,
+                0x4c47_07d1,
+            ) {
+                if slot.is_null() {
+                    slot = ensure_gm200_gating_slot(&mut g);
+                }
+                if !slot.is_null() {
+                    unsafe { (*slot).fbpa_10f584 = Some(orig) };
+                    act_flags |= 1 << 5;
+                } else {
+                    let _ = g.write(0x10_f584, orig);
+                }
+            }
+        }
+    }
+    if (fbpa_fix & 2) != 0 {
+        let already = !slot.is_null() && unsafe { (*slot).fbpa_10f160.is_some() };
+        if !already {
+            if let Some(orig) = apply_gm200_rmw_saved(
+                pci,
+                &mut g,
+                0x10_f160,
+                0,
+                0x10,
+                0x4c47_07d2,
+                0x4c47_07d3,
+            ) {
+                if slot.is_null() {
+                    slot = ensure_gm200_gating_slot(&mut g);
+                }
+                if !slot.is_null() {
+                    unsafe { (*slot).fbpa_10f160 = Some(orig) };
+                    act_flags |= 1 << 6;
+                } else {
+                    let _ = g.write(0x10_f160, orig);
+                }
+            }
+        }
+    }
+    if (fbpa_fix & 4) != 0 {
+        let mut any_ok = false;
+        let already_c8 = !slot.is_null() && unsafe { (*slot).ptrim_1371c8.is_some() };
+        if !already_c8 {
+            let v = g.read(0x13_71c8).unwrap_or(u32::MAX);
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_07d4, v) };
+            if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 0x1003_0003) != 0 {
+                if let Some(orig) = apply_gm200_rmw_saved(
+                    pci,
+                    &mut g,
+                    0x13_71c8,
+                    0x1003_0003,
+                    0,
+                    0x4c47_07d4,
+                    0x4c47_07d5,
+                ) {
+                    if slot.is_null() {
+                        slot = ensure_gm200_gating_slot(&mut g);
+                    }
+                    if !slot.is_null() {
+                        unsafe { (*slot).ptrim_1371c8 = Some(orig) };
+                        any_ok = true;
+                    } else {
+                        let _ = g.write(0x13_71c8, orig);
+                    }
+                }
+            }
+        }
+        let already_cc = !slot.is_null() && unsafe { (*slot).ptrim_1371cc.is_some() };
+        if !already_cc {
+            let v = g.read(0x13_71cc).unwrap_or(u32::MAX);
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_07d6, v) };
+            if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 0x1003_0003) != 0 {
+                if let Some(orig) = apply_gm200_rmw_saved(
+                    pci,
+                    &mut g,
+                    0x13_71cc,
+                    0x1003_0003,
+                    0,
+                    0x4c47_07d6,
+                    0x4c47_07d7,
+                ) {
+                    if slot.is_null() {
+                        slot = ensure_gm200_gating_slot(&mut g);
+                    }
+                    if !slot.is_null() {
+                        unsafe { (*slot).ptrim_1371cc = Some(orig) };
+                        any_ok = true;
+                    } else {
+                        let _ = g.write(0x13_71cc, orig);
+                    }
+                }
+            }
+        }
+        if any_ok {
+            act_flags |= 1 << 7;
+        }
+    }
+    if l2_flush_mode != 0 && apply_gm200_l2_flush_locked(pci, &mut g) {
+        act_flags |= 1 << 8;
+    }
+    if (cbc_mode & 1) != 0 {
+        let already = !slot.is_null() && unsafe { (*slot).cbc_17e278.is_some() };
+        if !already {
+            let orig = g.read(0x17_e278).unwrap_or(u32::MAX);
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_07e0, orig) };
+            if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(orig) {
+                let target = 0x000f_fe20u32;
+                if g.write(0x17_e278, target).is_ok() {
+                    let post = g.read(0x17_e278).unwrap_or(u32::MAX);
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_07e1, post) };
+                    if post == target {
+                        if slot.is_null() {
+                            slot = ensure_gm200_gating_slot(&mut g);
+                        }
+                        if !slot.is_null() {
+                            unsafe { (*slot).cbc_17e278 = Some(orig) };
+                            act_flags |= 1 << 9;
+                        } else {
+                            let _ = g.write(0x17_e278, orig);
+                        }
+                    } else {
+                        let _ = g.write(0x17_e278, orig);
+                    }
+                }
+            }
+        }
+    }
+    if (cbc_mode & 2) != 0 {
+        let mut zbc_ok = true;
+        for idx in 0..16u32 {
+            zbc_ok &= g.write(0x17_e338, idx).is_ok();
+            for off in [0x17_e33cu32, 0x17_e340, 0x17_e344, 0x17_e348, 0x17_e34c] {
+                zbc_ok &= g.write(off, 0).is_ok();
+            }
+        }
+        let idx_post = g.read(0x17_e338).unwrap_or(u32::MAX);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_07e2, idx_post) };
+        if zbc_ok && idx_post == 0xf {
+            act_flags |= 1 << 10;
+        }
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_07d8, g.read(0x17_e324).unwrap_or(u32::MAX));
+        nv_rs_bringup_note(pci, 0x4c47_07d9, g.read(0x17_e368).unwrap_or(u32::MAX));
+        nv_rs_bringup_note(pci, 0x4c47_07da, g.read(0x10_0cac).unwrap_or(u32::MAX));
+        nv_rs_bringup_note(pci, 0x4c47_07db, g.read(0x10_0cb4).unwrap_or(u32::MAX));
+    }
     let req_flags = unsafe {
         unsafe extern "C" {
             fn nv_rs_gm200_p0_hub() -> u32;
         }
         u32::from((1..=13).contains(&nv_rs_gm200_p0_hub()))
-    } | (u32::from(elcg_mode == 1 || elcg_mode == 3) << 1)
+    } | (u32::from(elcg_mode == 1 || elcg_mode == 3 || elcg_mode == 4) << 1)
         | (u32::from(hub2_mode == 1) << 2)
         | (u32::from((ltc244_mode & 1) != 0) << 3)
-        | (u32::from((ltc244_mode & 2) != 0) << 4);
+        | (u32::from((ltc244_mode & 2) != 0) << 4)
+        | (u32::from((fbpa_fix & 1) != 0) << 5)
+        | (u32::from((fbpa_fix & 2) != 0) << 6)
+        | (u32::from((fbpa_fix & 4) != 0) << 7)
+        | (u32::from(l2_flush_mode != 0) << 8)
+        | (u32::from((cbc_mode & 1) != 0) << 9)
+        | (u32::from((cbc_mode & 2) != 0) << 10);
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0770, (req_flags << 16) | act_flags) };
 }
 
@@ -7837,7 +8104,46 @@ fn gm200_restore_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0743, 0x0001_0005) };
         }
     }
-    if st.mmu_c80.is_none() && st.ltc244.is_none() && st.hub2.is_none() && st.elcg.is_none() {
+    if let Some(orig) = st.ptrim_1371cc {
+        if g.write(0x13_71cc, orig).is_ok() {
+            st.ptrim_1371cc = None;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_07d7, orig) };
+        }
+    }
+    if let Some(orig) = st.ptrim_1371c8 {
+        if g.write(0x13_71c8, orig).is_ok() {
+            st.ptrim_1371c8 = None;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_07d5, orig) };
+        }
+    }
+    if let Some(orig) = st.fbpa_10f160 {
+        if g.write(0x10_f160, orig).is_ok() {
+            st.fbpa_10f160 = None;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_07d3, orig) };
+        }
+    }
+    if let Some(orig) = st.fbpa_10f584 {
+        if g.write(0x10_f584, orig).is_ok() {
+            st.fbpa_10f584 = None;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_07d1, orig) };
+        }
+    }
+    if let Some(orig) = st.cbc_17e278 {
+        if g.write(0x17_e278, orig).is_ok() {
+            st.cbc_17e278 = None;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_07e1, orig) };
+        }
+    }
+    if st.mmu_c80.is_none()
+        && st.ltc244.is_none()
+        && st.hub2.is_none()
+        && st.elcg.is_none()
+        && st.fbpa_10f584.is_none()
+        && st.fbpa_10f160.is_none()
+        && st.ptrim_1371c8.is_none()
+        && st.ptrim_1371cc.is_none()
+        && st.cbc_17e278.is_none()
+    {
         g.set_gm200_gating_ptr(core::ptr::null_mut());
         let _ = unsafe { nv_rs_clock_store_free(slot.cast()) };
     }
@@ -8098,7 +8404,8 @@ fn gm200_clock_boot_or_retry(lease: &GpuLease, pci_device: u16) -> (bool, bool) 
     let raw_mode = unsafe { nv_rs_gm200_core_clock() };
     let req_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
     let allow_vf_max = unsafe { nv_rs_gm200_gpc_allow_vf_max() } != 0;
-    let napll_n = if unsafe { nv_rs_gm200_napll() } == 1 {
+    let napll_mode = unsafe { nv_rs_gm200_napll() };
+    let napll_n = if (1..=3).contains(&napll_mode) {
         Some(unsafe { nv_rs_gm200_napll_n() })
     } else {
         None
@@ -8185,12 +8492,13 @@ fn gm200_clock_boot_or_retry(lease: &GpuLease, pci_device: u16) -> (bool, bool) 
             if napll_n.is_some() {
                 gm200_log_napll_regs(pci, &mut g, 0x4c47_07a0);
             }
-            if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode_ext(
+            if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode_napll(
                 &mut g,
                 pci_device,
                 clock_mode,
                 vbios_limits.as_ref(),
                 napll_n,
+                napll_mode,
                 oc_n,
                 &mut |code, val| unsafe { nv_rs_bringup_note(pci, code, val) },
                 |us| unsafe {

@@ -20,22 +20,28 @@ This branch runs stock CUDA and a patched `llama.cpp` on a Tesla M40 (GM200, Max
 | Video memory check | 0 errors | 0 errors |
 | Unload after the run | clean | clean |
 
-### Do not use 980 MHz L2 with 3505 MHz memory
+### NVIDIA's own 980 MHz L2 clock also works now
 
-`gm200_p0_hub=1` or `11` together with 3505 MHz memory stalls on long prompts and has frozen the host. Use `gm200_p0_hub=5`. NVIDIA's
-driver does run 980 MHz here without trouble (12 of 12 prompts), so something in this driver still differs. See
-[what has been ruled out](FINDINGS.md#open).
+With 3505 MHz memory it used to stall on long prompts and could freeze the host. The cause was one missing bit in the memory clock switch
+([details](FINDINGS.md#confirmed-fixes)). With the fix and adaptive clocking, 21 of 21 long prompts passed with identical text.
+
+To use it, change four options in the full-clock line below: `gm200_p0_hub=11 gm200_napll=2 gm200_elcg=4 gm200_ltc244=3`. Both parts
+are needed: with the fix but without `gm200_napll=2`, a run still produced a wrong number.
+
+**The 864 MHz setting stays the recommendation.** It has passed far more prompts (60), and it was slightly faster in the long-prompt
+tests (25.9 against 26.5 s, and 47.3 against 48.6 s), because adaptive clocking runs the core at about 1088 MHz instead of 1114.
 
 ### What exactly was tested
 
-The 60-prompt run used a build made just before the current commits: the same clock, page table and debug buffer code, plus the first
-version of the hang detection. **The code on this branch has not been run on the card as a whole.** The later hang watch only had a short
-run, and the five review fixes in `ca03761f` have passed offline tests only.
+- **60-prompt run (864 MHz L2):** a build from shortly before the current commits. It did not have the memory clock fix yet.
+- **21-prompt runs (980 MHz L2):** 13 with the missing bit set by hand, then 8 on a build with the fix included.
+- **Not yet run on the card as a whole:** the code on this branch. It also contains the five review fixes from `ca03761f`, which have passed
+  offline tests only.
 
-Not working or not verified: adaptive clocking (`gm200_napll`), core clocks above 1114 MHz (changed output or GPU errors, tested only with
-the 980 MHz L2 clock), memory above 3505 MHz (froze the host), the software power cap (`gm200_pwr_cap`), display output, and any other M40.
+Not working or not verified: adaptive clocking modes 1 and 3 (`gm200_napll`), core clocks above 1114 MHz and memory above 3505 MHz (both
+failed, but only tested before the memory clock fix), the software power cap (`gm200_pwr_cap`), display output, and any other M40.
 
-Offline tests: 412 kernel unit tests, 256 C fixture checks and 3,540 core tests pass. One core test fails,
+Offline tests: 412 kernel unit tests, 262 C fixture checks and 3,541 core tests pass. One core test fails,
 `gv100_display_rm_objects_and_ctxdma_bind_gated_by_display_fuse`. It covers the Tesla V100, so **do not use this branch for a
 V100**.
 

@@ -26,7 +26,24 @@ Five texts at the same settings, one run: **76.0 tok/s** (code 81.9, prose 56.7,
 Raw: [60-prompt run](results/full-clock-864-soak-60of60.log), [NVIDIA control](results/nvidia-580-control-12of12.log),
 [five texts](results/full-clock-864-five-texts.log).
 
-## Engine v19 with the 980 MHz L2 clock (2026-12-19)
+## NVIDIA's L2 clock with the memory clock fix (2026-12-20)
+
+980.5 MHz L2, 3505 MHz memory, adaptive clocking (`gm200_p0_hub=11 gm200_napll=2 gm200_elcg=4`), same engine and prompts as above.
+
+| | Prompts passed | 8,290 tokens, best run | 15,024 tokens, best run | Highest temperature | Highest power |
+|---|---:|---:|---:|---:|---:|
+| Missing bit set by hand | 13 of 13 | 26.4 s | 48.4 s | 64 °C | 224 W |
+| Build with the fix | 8 of 8 | 26.5 s | 48.9 s | 63 °C | 222 W |
+| Same setup, bit cleared again | card lost on the 3rd prompt | 26.7 s | 48.7 s | 58 °C | |
+| NVIDIA 580, medians | 12 of 12 | 26.3 s | 48.2 s | 64 °C | 222 W |
+
+Five texts with engine v19 on this build: 69.8 tok/s with 2 drafts and 71.2 with 3, text identical. That run was made without the small
+draft head, so it cannot be compared with the v19 table below.
+
+Raw: [build with the fix](results/l2-980-fixed-build-8of8.log), [bit set by hand](results/l2-980-bit-set-by-hand-13of13.log),
+[control runs](results/l2-980-controls-FAILED.log).
+
+## Engine v19 with the 980 MHz L2 clock, before the fix (2026-12-19)
 
 Engine v19 on both. Clocks: 1113.75 / 3505 MHz on the Rust driver, 1113 / 3505 MHz on NVIDIA.
 
@@ -92,7 +109,7 @@ Raw: [v19 and v20-exp](results/stable-1012-3004-v19-v20exp.log), [v21-exp](resul
 | 1164.3 | 75.2 / 79.0 | a repeat run changed the text, and a GPU error was seen |
 | 1189.7 | - | text changed |
 
-These steps have not been repeated with the 864 MHz L2 clock.
+All of these were measured before the memory clock fix and have not been repeated yet.
 
 Memory above 3505 MHz: 3548 and 3557 MHz passed one prompt, 3580 gave a GPU error and 3591 froze the host.
 

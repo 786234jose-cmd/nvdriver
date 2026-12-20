@@ -313,7 +313,23 @@ int main(void){
   CHECK(mmio_reads==reads&&mmio_writes==writes);
   CHECK(!nv_rs_pci_bus_master(lease,false)&&!p.master);
  }
- nv_rs_pci_put(lease);clean(&p);
+ nv_rs_pci_put(lease);
+ CHECK(p.references==1&&p.enables==1&&p.region==0&&p.mappings==0&&allocations==0);
+ /* Quarantined GPU removal/drain/release must skip pending-transaction wait and pci_disable_device. */
+ p=initial();CHECK(!nv_rs_pci_open(&p,&lease));
+ {
+  nv_rs_pci_retain_removed_dma(lease);
+  nv_rs_pci_put(lease);
+  nv_rs_pci_set_hang_quarantine(lease);
+  unsigned int clears_before=p.master_clears,waits_before=p.pending_waits;
+  CHECK(nv_rs_pci_quiesce_retained_dma(lease)==-EBUSY);
+  nv_rs_pci_mark_removed(lease);
+  CHECK(nv_rs_pci_drain_removed_dma(lease)==-EBUSY);
+  CHECK(p.master_clears==clears_before&&p.pending_waits==waits_before);
+  nv_rs_pci_put(lease);
+  CHECK(p.references==1&&p.enables==1&&p.region==0&&p.mappings==0&&allocations==0);
+  CHECK(p.master_clears==clears_before&&p.pending_waits==waits_before);
+ }
  /* Quarantining an already-removed device must not call pci_clear_master. */
  p=initial();CHECK(!nv_rs_pci_open(&p,&lease));
  {
@@ -322,6 +338,7 @@ int main(void){
   nv_rs_pci_set_hang_quarantine(lease);
   CHECK(nv_rs_pci_is_hang_quarantined(lease)&&p.master_clears==clears_before);
  }
- nv_rs_pci_put(lease);clean(&p);
+ nv_rs_pci_put(lease);
+ CHECK(p.references==1&&p.enables==1&&p.region==0&&p.mappings==0&&allocations==0);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

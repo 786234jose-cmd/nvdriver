@@ -106,7 +106,7 @@ u32 saved_config_space[16];
 unsigned int saves;
 int command_read_error, device_status_read_error;
 bool ignore_set_master;
-unsigned int master_clears;
+unsigned int master_clears,pending_waits;
 u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
@@ -281,6 +281,7 @@ static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 #endif
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {
+    p->pending_waits++;
     return !p->pending_timeout;
 }
 static void udelay(unsigned long us) { (void)us; }

@@ -614,19 +614,40 @@ static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
     mutex_unlock(&retained_lock);
 }
 
+/* After a hang quarantine, bus loss, or offline PCI channel, skip config-space
+ * teardown operations (pci_clear_master, pci_wait_for_pending_transaction,
+ * pci_disable_device) so removal/release cannot stall against a wedged GPU. */
+static bool nv_rs_pci_skip_config_teardown(struct nv_rs_pci *p)
+{
+    return !p || READ_ONCE(p->hang_quarantined) || READ_ONCE(p->bar0_lost)
+#ifndef NV_RS_PCI_HOST_FIXTURE
+           || pci_channel_offline(p->pdev)
+#endif
+           ;
+}
+
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     bool pinned = p->dma_module_pin;
+    bool skip_cfg = nv_rs_pci_skip_config_teardown(p);
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
-    if (!p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
+    if (!p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev) && !skip_cfg)
         pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
-    nv_rs_pci_restore_relaxed_ordering(p);
-    pci_disable_device(p->pdev);
+    if (!skip_cfg) {
+        nv_rs_pci_restore_relaxed_ordering(p);
+        pci_disable_device(p->pdev);
+    }
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    else
+        dev_err(&p->pdev->dev,
+                "skipping pci_clear_master/pci_disable_device during release (quarantined=%d bar0_lost=%d)\n",
+                READ_ONCE(p->hang_quarantined), READ_ONCE(p->bar0_lost));
+#endif
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {
         struct nv_rs_pci **link;
@@ -638,8 +659,16 @@ static void nv_rs_pci_release(struct kref *ref)
             }
         }
         mutex_unlock(&retained_lock);
-        dev_info(&p->pdev->dev, "%s DMA cleanup complete; BAR0 released\n",
-                 p->devinit_dma_retained ? "Devinit" : "Retained");
+        if (READ_ONCE(p->hang_quarantined) && !p->removed_dma_drained &&
+            !pci_dev_is_disconnected(p->pdev)) {
+#ifndef NV_RS_PCI_HOST_FIXTURE
+            dev_err(&p->pdev->dev,
+                    "%s quarantined DMA remains un-drained; BAR0 released without config teardown\n",
+                    p->devinit_dma_retained ? "Devinit" : "Retained");
+#endif
+        } else
+            dev_info(&p->pdev->dev, "%s DMA cleanup complete; BAR0 released\n",
+                     p->devinit_dma_retained ? "Devinit" : "Retained");
     }
     pci_dev_put(p->pdev);
     kfree(p);
@@ -1030,10 +1059,18 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     WRITE_ONCE(p->removed, true);
     /* Record quiescence while this binding still owns the function. */
     if (p->retained_dma && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev)) {
-        int error = nv_rs_pci_quiesce_dma_locked(p);
-        WRITE_ONCE(p->removed_dma_drained, !error);
-        if (error)
-            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d)\n", error);
+        if (nv_rs_pci_skip_config_teardown(p)) {
+#ifndef NV_RS_PCI_HOST_FIXTURE
+            dev_err(&p->pdev->dev,
+                    "skipping retained DMA drain/TRPND wait during removal (quarantined=%d bar0_lost=%d)\n",
+                    READ_ONCE(p->hang_quarantined), READ_ONCE(p->bar0_lost));
+#endif
+        } else {
+            int error = nv_rs_pci_quiesce_dma_locked(p);
+            WRITE_ONCE(p->removed_dma_drained, !error);
+            if (error)
+                dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d)\n", error);
+        }
     }
     mutex_unlock(&p->access);
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -1066,9 +1103,13 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
     if (!old->removed)
         error = -EBUSY;
     else if (!old->removed_dma_drained && !pci_dev_is_disconnected(pdev)) {
-        error = nv_rs_pci_quiesce_dma_locked(old);
-        if (!error)
-            WRITE_ONCE(old->removed_dma_drained, true);
+        if (nv_rs_pci_skip_config_teardown(old)) {
+            error = -EBUSY;
+        } else {
+            error = nv_rs_pci_quiesce_dma_locked(old);
+            if (!error)
+                WRITE_ONCE(old->removed_dma_drained, true);
+        }
     }
     mutex_unlock(&old->access);
     nv_rs_pci_put(old);
@@ -1743,7 +1784,11 @@ static int nv_rs_pci_quiesce_dma_context(struct nv_rs_pci *p, bool retained)
     mutex_lock(&p->access);
     if (pci_dev_is_disconnected(p->pdev))
         error = 0;
-    else if (p->removed) {
+    else if (nv_rs_pci_skip_config_teardown(p)) {
+        if (retained)
+            nv_rs_pci_track_retained_dma_locked(p);
+        error = retained ? -EBUSY : -ENODEV;
+    } else if (p->removed) {
         mutex_unlock(&p->access);
         return retained ? nv_rs_pci_drain_removed_dma(p) : -ENODEV;
     } else {
@@ -1797,15 +1842,19 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
         return -EBUSY;
     if (READ_ONCE(p->removed_dma_drained) || pci_dev_is_disconnected(p->pdev))
         return 0;
+    if (nv_rs_pci_skip_config_teardown(p))
+        return -EBUSY;
 
     /* remove() can run under the device lock. Never wait for it here.
      * Retry only on the unbound function, excluding probe and removal. */
     if (device_trylock(&p->pdev->dev)) {
         if (!p->pdev->driver) {
             mutex_lock(&p->access);
-            error = nv_rs_pci_quiesce_dma_locked(p);
-            if (!error)
-                WRITE_ONCE(p->removed_dma_drained, true);
+            if (!nv_rs_pci_skip_config_teardown(p)) {
+                error = nv_rs_pci_quiesce_dma_locked(p);
+                if (!error)
+                    WRITE_ONCE(p->removed_dma_drained, true);
+            }
             mutex_unlock(&p->access);
         }
         device_unlock(&p->pdev->dev);

@@ -6245,7 +6245,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                         if nv_rs_rm_api_trylock() {
                             if nv_rs_rmapi_node_trylock() != 0 {
-                                crate::rmapi_node::pmu_control_tick_for_pci(pci);
+                                crate::rmapi_node::pmu_control_tick_for_pci(pci, hw_power_mw);
                                 nv_rs_rmapi_node_unlock();
                             }
                             nv_rs_rm_api_unlock();

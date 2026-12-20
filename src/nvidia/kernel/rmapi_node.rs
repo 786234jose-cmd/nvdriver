@@ -3689,7 +3689,10 @@ unsafe extern "C" {
 /// Logs note `0x4c47_0500` only when the software throttle level changes.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn pmu_control_tick_for_pci(pci: *mut core::ffi::c_void) {
+pub(crate) unsafe fn pmu_control_tick_for_pci(
+    pci: *mut core::ffi::c_void,
+    power_mw: Option<u32>,
+) {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
@@ -3706,6 +3709,9 @@ pub(crate) unsafe fn pmu_control_tick_for_pci(pci: *mut core::ffi::c_void) {
     }
     if let Some(eng) = unsafe { (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
         if eng.active && eng.pci == pci {
+            if eng.hang_watch_tick(crate::clock::LinuxClock.monotonic_ns(), power_mw) {
+                return;
+            }
             let prev = eng.last_throttle;
             if let Some((temp, level, pct)) = eng.pmu_control_tick() {
                 if level != prev {
@@ -9088,6 +9094,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
     }
 }
 
+/// Quarantines a Maxwell GPU whose PGRAPH is wedged before a closing file tears down its
+/// channels or address spaces. Process exit runs long before `LiveEngine::deactivate`.
+///
+/// # Safety
+/// The caller holds the node mutex and may sleep.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_quarantine_hung_engines() {
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).quarantine_hung_engines() }
+}
+
 /// The file identified by `owner` was released: its clients are freed.
 ///
 /// # Safety
@@ -9121,6 +9138,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             // Invalidate the hardirq fast-post snapshot before `gsp_route::close` begins mutating
             // client routing or non-stall action masks, keeping IRQ-thread fallback active until
             // Rust teardown and snapshot rebuild complete under the caller's node mutex.
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).quarantine_hung_engines();
             let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_route::unpublish_fast_semsurf_client(client);

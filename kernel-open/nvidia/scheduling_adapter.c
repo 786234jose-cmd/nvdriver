@@ -13,6 +13,7 @@ u32 nv_rs_os_context(void)
 }
 void nv_rs_os_busy_ms(u32 ms) { mdelay(ms); }
 void nv_rs_os_busy_us(u32 us) { udelay(us); }
+void nv_rs_os_sleep_ms(u32 ms) { if (ms) msleep(ms); }
 void nv_rs_os_schedule_tick(void)
 {
     set_current_state(TASK_INTERRUPTIBLE);

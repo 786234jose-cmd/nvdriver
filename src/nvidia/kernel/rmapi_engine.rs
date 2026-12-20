@@ -66,10 +66,16 @@ unsafe extern "C" {
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    fn nv_rs_os_sleep_ms(milliseconds: u32);
     #[cfg(test)]
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    fn nv_rs_pci_set_hang_quarantine(pci: *mut c_void);
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    fn nv_rs_pci_is_hang_quarantined(pci: *mut c_void) -> bool;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_prepare(
@@ -2229,6 +2235,7 @@ pub struct LiveEngine {
     /// and `0x4188b4`/`0x4188b8`, matching stock 580 `0x100cc4 = 0x40000`).
     pub debug_wr_page: u64,
     pub debug_rd_page: u64,
+    hang_watch: MaxwellHangWatch,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
@@ -2569,6 +2576,7 @@ impl LiveEngine {
             dummy_page: 0,
             debug_wr_page: 0,
             debug_rd_page: 0,
+            hang_watch: MaxwellHangWatch::IDLE,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
@@ -2805,6 +2813,7 @@ impl LiveEngine {
         self.pending_promote_rollbacks.clear_and_free();
         self.pending_gr0_sched_restore = None;
         self.pending_zcull_rollback = None;
+        self.hang_watch = MaxwellHangWatch::IDLE;
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -10087,6 +10096,7 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -10138,6 +10148,7 @@ impl LiveEngine {
         self.disarm_pgraph_irq();
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -12020,6 +12031,132 @@ impl LiveEngine {
         self.deactivate()
     }
 
+    /// Checks whether Maxwell PGRAPH is stuck across two snapshots taken 100 ms apart
+    /// (reading LTC registers last) before teardown touches `CCSR` (`0x80003c`), preempt,
+    /// runlists, or clock/gating restore registers. Healthy idle teardown (`0x400700 == 0`)
+    /// takes one MMIO read with zero delay.
+    #[inline(never)]
+    fn check_and_quarantine_maxwell_hang(&self) -> bool {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        #[cfg(not(any(nv_rs_edu_guest, test)))]
+        if unsafe { nv_rs_pci_is_hang_quarantined(self.pci) } {
+            return true;
+        }
+        // A long but healthy kernel also holds PGRAPH busy with no PBDMA movement for 100 ms,
+        // so require the whole window without progress before the snapshots may latch.
+        if !maxwell_stalled_for_window(
+            |reg| self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX),
+            || {
+                #[cfg(not(any(nv_rs_edu_guest, test)))]
+                unsafe {
+                    nv_rs_os_sleep_ms(MAXWELL_STALL_STEP_MS);
+                }
+            },
+        ) {
+            return false;
+        }
+        let pgraph_st = match self.pci_read32_checked(0x40_0700) {
+            Ok(0) => return false,
+            Ok(v) => v,
+            Err(_) => u32::MAX,
+        };
+        let mut s1 = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
+        let s1 = capture_maxwell_hang_snapshot_into(&mut s1, |reg| {
+            if reg == 0x40_0700 {
+                pgraph_st
+            } else {
+                self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX)
+            }
+        });
+        emit_maxwell_hang_snapshot(self.pci, 1, s1);
+        if is_pri_fault_word(pgraph_st) {
+            #[cfg(not(any(nv_rs_edu_guest, test)))]
+            unsafe {
+                nv_rs_pci_set_hang_quarantine(self.pci);
+            }
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_08bf, pgraph_st) };
+            return true;
+        }
+        #[cfg(not(any(nv_rs_edu_guest, test)))]
+        unsafe {
+            nv_rs_os_sleep_ms(100);
+        }
+        let mut s2 = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
+        let s2 = capture_maxwell_hang_snapshot_into(&mut s2, |reg| {
+            self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX)
+        });
+        emit_maxwell_hang_snapshot(self.pci, 2, s2);
+        if maxwell_hang_confirmed(s1, s2) {
+            #[cfg(not(any(nv_rs_edu_guest, test)))]
+            unsafe {
+                nv_rs_pci_set_hang_quarantine(self.pci);
+            }
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_08bf, s2.values[0]) };
+            return true;
+        }
+        false
+    }
+
+    /// Frees an owned IRQ with host-side calls only (no mask write), for a lost or quarantined GPU.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn close_owned_irq_lost(&mut self) -> bool {
+        if !self.irq_owned || self.irq_handle.is_null() {
+            return true;
+        }
+        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
+        if unsafe { nv_rs_irq_close_lost(self.irq_handle) } != 0 {
+            return false;
+        }
+        self.irq_handle = core::ptr::null_mut();
+        self.irq_owned = false;
+        if let Some(irq_ctx) = self.live_irq_ctx() {
+            irq_ctx.armed.store(false, Ordering::Release);
+            irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+        }
+        self.irq_armed = false;
+        true
+    }
+
+    #[cfg(nv_rs_edu_guest)]
+    fn close_owned_irq_lost(&mut self) -> bool {
+        true
+    }
+
+    /// Runtime-thread stall watch. A client that is told to exit frees channels and mappings by
+    /// ioctl before any file closes, so a wedge has to be latched while the client still waits.
+    /// Uses fresh board power < 90 W to fire at `gm200_hang_watch_s` (10 s default), while
+    /// retaining detection of high-power / invalid-power hangs at `6 * gm200_hang_watch_s` (60 s).
+    /// Returns true once the GPU is quarantined. Caller holds the RM API and node locks.
+    #[inline(never)]
+    pub(crate) fn hang_watch_tick(&mut self, now_ns: u64, power_mw: Option<u32>) -> bool {
+        let base_limit_ns = u64::from(gm200_hang_watch_s()) * 1_000_000_000;
+        let limit_ns = maxwell_hang_limit_ns(base_limit_ns, power_mw);
+        if limit_ns == 0 || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+            return false;
+        }
+        let sample =
+            maxwell_stall_sample(|reg| self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX));
+        if matches!(sample, MaxwellStallSample::Unknown(reg, val) if {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_08be, (reg & 0xffff_0000) | (val & 0xffff)) };
+            true
+        }) {
+            self.hang_watch = MaxwellHangWatch::IDLE;
+            return false;
+        }
+        if !self.hang_watch.stalled(sample, now_ns, limit_ns) {
+            return false;
+        }
+        self.hang_watch = MaxwellHangWatch::IDLE;
+        self.check_and_quarantine_maxwell_hang()
+    }
+
+    /// Runs the hang check for a closing file; see `nv_rs_rmapi_quarantine_hung_engines`.
+    fn quarantine_if_hung(&self) {
+        if self.active && !self.pci.is_null() && self.arch_mode.is_maxwell() {
+            let _ = self.check_and_quarantine_maxwell_hang();
+        }
+    }
+
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
         if self.active {
@@ -12028,9 +12165,21 @@ impl LiveEngine {
         register_golden_scratch(self.pci, 0);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
+        if self.active && !self.pci.is_null() && self.arch_mode.is_maxwell() {
+            if self.check_and_quarantine_maxwell_hang() {
+                register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
+                clear_gr_reset_deferred(self.gpu_id);
+                // `disarm_pgraph_irq` masks through MMIO, which is now blocked.
+                let _ = self.close_owned_irq_lost();
+                self.pt_quiescence_unconfirmed = true;
+                self.active = false;
+                return false;
+            }
+        }
         let dyn_bar1_clean = self.restore_dynamic_bar1().is_ok();
         let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
@@ -13313,6 +13462,7 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -13362,6 +13512,7 @@ impl LiveEngine {
         self.reset_mig_and_pmu_defaults(true);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -17439,6 +17590,14 @@ impl LiveEnginePool {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn quarantine_hung_engines(&mut self) {
+        for engine in self.engines.iter() {
+            engine.quarantine_if_hung();
+        }
+    }
+
     #[inline(never)]
     pub fn deactivate_gpu(&mut self, gpu_id: u32) -> bool {
         let mut all_clean = true;
@@ -17583,19 +17742,9 @@ impl LiveEnginePool {
             if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
                 continue;
             }
-            if engine.irq_owned && !engine.irq_handle.is_null() {
-                register_live_irq_handle(engine.gpu_id, core::ptr::null_mut());
-                if unsafe { nv_rs_irq_close_lost(engine.irq_handle) } != 0 {
-                    drained = false;
-                    continue;
-                }
-                engine.irq_handle = core::ptr::null_mut();
-                engine.irq_owned = false;
-                if let Some(irq_ctx) = engine.live_irq_ctx() {
-                    irq_ctx.armed.store(false, Ordering::Release);
-                    irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
-                }
-                engine.irq_armed = false;
+            if !engine.close_owned_irq_lost() {
+                drained = false;
+                continue;
             }
             if !drain_dma(engine.removing_pci) {
                 drained = false;
@@ -31164,6 +31313,152 @@ mod tests {
             encode_mmu_debug_config(0x0004_0001, 0, 0, 0x5_ff3f_f000, false).expect("legacy");
         assert_eq!((leg_ctrl, leg_wr, leg_rd), (0x0002_0001, 0x05ff_3ff0, 0x05ff_3ff0));
     }
+
+    #[test]
+    fn maxwell_stall_window_needs_two_seconds_without_progress() {
+        let run = |f: &dyn Fn(u32, u32) -> u32| {
+            let steps = core::cell::Cell::new(0u32);
+            let hung = maxwell_stalled_for_window(
+                |reg| f(reg, steps.get()),
+                || steps.set(steps.get() + 1),
+            );
+            (hung, steps.get())
+        };
+        let busy = |reg: u32| match reg {
+            0x40_0700 => 0x0124_2001,
+            0x40_9b00 => 0x805f_c376,
+            _ => reg,
+        };
+        // Idle: one read, no delay.
+        assert_eq!(run(&|_, _| 0), (false, 0));
+        // The captured wedge: busy with valid FECS ctx, nothing moves for the whole window.
+        let (hung, steps) = run(&|reg, _| busy(reg));
+        assert!(hung);
+        assert!(steps * MAXWELL_STALL_STEP_MS >= 2_000);
+        // A 1.5 s kernel that then finishes or moves on is not a hang.
+        assert!(!run(&|reg, n| if n >= 150 && reg == 0x40_0700 { 0 } else { busy(reg) }).0);
+        assert!(!run(&|reg, n| if n >= 150 && reg == 0x04_0018 { 4 } else { busy(reg) }).0);
+        // A dead bus on 0x40_0700 is reported at once.
+        assert_eq!(run(&|_, _| u32::MAX), (true, 0));
+        // A2: stale 0x40_0700 with no resident GR ctx (0x40_9b00 bit 31 clear) or bit 0 clear is Idle.
+        assert_eq!(run(&|reg, _| if reg == 0x40_0700 { 0x0040_0081 } else { 0 }), (false, 0));
+        assert_eq!(run(&|reg, _| if reg == 0x40_0700 { 0x0124_2000 } else { busy(reg) }), (false, 0));
+        // A3: invalid PRI read on regs[1..9] is Unknown (not Fault, not hang).
+        assert_eq!(
+            run(&|reg, _| if reg == 0x50_0700 { 0xbadf_5040 } else { busy(reg) }),
+            (false, 0)
+        );
+    }
+
+    #[test]
+    fn maxwell_hang_watch_needs_the_whole_limit_without_progress() {
+        use MaxwellStallSample::{Busy, Fault, Idle, Unknown};
+        const S: u64 = 1_000_000_000;
+        let limit = 10 * S;
+        let mut watch = MaxwellHangWatch::IDLE;
+        assert!(!watch.stalled(Busy(7), 100 * S, limit));
+        assert!(!watch.stalled(Busy(7), 110 * S - 1, limit));
+        assert!(watch.stalled(Busy(7), 110 * S, limit));
+        // limit == 0 disables the watch even if called directly.
+        assert!(!watch.stalled(Busy(7), 200 * S, 0));
+        // Progress, idle, unknown, and a faulting read each restart the count.
+        for other in [Busy(8), Idle, Unknown(0x50_0700, 0xbadf_5040), Fault] {
+            let mut watch = MaxwellHangWatch::IDLE;
+            assert!(!watch.stalled(Busy(7), 100 * S, limit));
+            assert!(!watch.stalled(other, 109 * S, limit));
+            assert!(!watch.stalled(Busy(7), 111 * S, limit));
+            assert!(!watch.stalled(Busy(7), 120 * S, limit));
+            assert!(watch.stalled(Busy(7), 121 * S, limit));
+        }
+        // Backwards now_ns re-anchors without firing early.
+        let mut watch = MaxwellHangWatch::IDLE;
+        assert!(!watch.stalled(Busy(7), 100 * S, limit));
+        assert!(!watch.stalled(Busy(7), 50 * S, limit));
+        assert!(!watch.stalled(Busy(7), 59 * S, limit));
+        assert!(watch.stalled(Busy(7), 60 * S, limit));
+        // Every watched register counts as progress when 0x40_0700 bit 0 and 0x40_9b00 bit 31 are set.
+        let base = |reg: u32| match reg {
+            0x40_0700 => 0x0124_2001,
+            0x40_9b00 => 0x805f_c376,
+            _ => reg,
+        };
+        for &moved in MAXWELL_STALL_REGS.iter() {
+            assert_ne!(
+                maxwell_stall_sample(base),
+                maxwell_stall_sample(|reg| if reg == moved { base(reg) ^ 4 } else { base(reg) })
+            );
+        }
+        assert_eq!(maxwell_stall_sample(|_| 0), Idle);
+        assert_eq!(maxwell_stall_sample(|_| u32::MAX), Fault);
+        assert_eq!(
+            maxwell_stall_sample(|reg| if reg == 0x40_0700 { 0x0040_0081 } else { 0 }),
+            Idle
+        );
+        assert_eq!(
+            maxwell_stall_sample(|reg| if reg == 0x40_9b00 { 0xbadf_5040 } else { base(reg) }),
+            Unknown(0x40_9b00, 0xbadf_5040)
+        );
+        assert_eq!(
+            maxwell_stall_sample(|reg| if reg == 0x50_4600 { u32::MAX } else { base(reg) }),
+            Unknown(0x50_4600, u32::MAX)
+        );
+        // A4 + high-power retention: <90 W uses 10 s; >=90 W or invalid uses 60 s (still detected).
+        assert_eq!(maxwell_hang_limit_ns(limit, Some(75_200)), 10 * S);
+        assert_eq!(maxwell_hang_limit_ns(limit, Some(89_999)), 10 * S);
+        assert_eq!(maxwell_hang_limit_ns(limit, Some(90_000)), 60 * S);
+        assert_eq!(maxwell_hang_limit_ns(limit, Some(183_000)), 60 * S);
+        assert_eq!(maxwell_hang_limit_ns(limit, None), 60 * S);
+        assert_eq!(maxwell_hang_limit_ns(0, Some(75_200)), 0);
+        let mut hi = MaxwellHangWatch::IDLE;
+        let hi_lim = maxwell_hang_limit_ns(limit, Some(183_000));
+        assert!(!hi.stalled(Busy(9), 100 * S, hi_lim));
+        assert!(!hi.stalled(Busy(9), 159 * S, hi_lim));
+        assert!(hi.stalled(Busy(9), 160 * S, hi_lim));
+    }
+
+    #[test]
+    fn maxwell_hang_snapshot_orders_ltc_last_and_detects_progress() {
+        let mut order = std::vec::Vec::new();
+        let mut s1_buf = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
+        let s1 = *capture_maxwell_hang_snapshot_into(&mut s1_buf, |reg| {
+            order.push(reg);
+            if reg == 0x40_0700 { 0x0124_2001 } else { reg }
+        });
+        assert_eq!(&order[order.len() - 3..], &[0x17_e244, 0x17_e264, 0x12_006c]);
+        assert!(order.contains(&0x41_8880));
+        assert!(maxwell_hang_confirmed(&s1, &s1));
+
+        // PBDMA0 progress clears hang confirmation.
+        let mut s_prog = s1;
+        s_prog.values[11] = s1.values[11].wrapping_add(4);
+        assert!(!maxwell_hang_confirmed(&s1, &s_prog));
+
+        // PGRAPH draining to 0 clears hang confirmation.
+        let mut s_idle = s1;
+        s_idle.values[0] = 0;
+        assert!(!maxwell_hang_confirmed(&s1, &s_idle));
+
+        // PRI fault on second snapshot confirms hang/loss.
+        let mut s_lost = s1;
+        s_lost.values[0] = u32::MAX;
+        assert!(maxwell_hang_confirmed(&s1, &s_lost));
+    }
+}
+
+
+#[inline]
+fn gm200_hang_watch_s() -> u32 {
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_gm200_hang_watch_s() -> u32;
+        }
+        unsafe { nv_rs_gm200_hang_watch_s() }
+    }
+    #[cfg(any(nv_rs_edu_guest, test))]
+    {
+        10
+    }
 }
 
 #[inline]
@@ -31218,4 +31513,186 @@ fn encode_mmu_debug_config(
         let val = ((dummy_page >> 12) as u32) << 4;
         Ok(((old_ctrl & 0xfff9_ffff) | 0x0002_0000, val, val))
     }
+}
+
+/// Safe Maxwell hang-diagnostic register capture order: PGRAPH/MMU/PBDMA0/PFIFO/FECS/GPCCS/GPC
+/// first, and LTC registers strictly last so a wedged LTC read cannot mask earlier state.
+const MAXWELL_HANG_REGS: [u32; 33] = [
+    // PGRAPH / MMU (0..9)
+    0x40_0700, 0x40_0704, 0x40_0708, 0x40_0100, 0x40_0108, 0x40_0110, 0x10_0c90, 0x10_0c80,
+    0x41_8880,
+    // PBDMA0 progress (9..17)
+    0x04_0014, 0x04_0018, 0x04_001c, 0x04_005c, 0x04_0060, 0x04_0084, 0x04_00c0, 0x04_00c4,
+    // PFIFO / fences (17..21)
+    0x00_2630, 0x00_2634, 0x00_2638, 0x00_2640,
+    // FECS / GPCCS (21..26)
+    0x40_9b00, 0x40_9614, 0x40_9c24, 0x41_a048, 0x41_a88c,
+    // Active GPCs (26..30)
+    0x50_0700, 0x50_0704, 0x50_4600, 0x50_4610,
+    // LTC registers strictly last (30..33)
+    0x17_e244, 0x17_e264, 0x12_006c,
+];
+
+const MAXWELL_STALL_STEP_MS: u32 = 10;
+/// 2 s without any progress; a healthy busy GPU leaves at its first change.
+const MAXWELL_STALL_STEPS: u32 = 200;
+const MAXWELL_STALL_REGS: [u32; 9] = [
+    0x40_0700, 0x40_0704, 0x40_0708, 0x04_0014, 0x04_0018, 0x04_005c, 0x40_9b00, 0x50_0700,
+    0x50_4600,
+];
+
+const MAXWELL_HANG_LOW_PWR_MW: u32 = 90_000;
+const MAXWELL_HANG_HIGH_PWR_MULT: u64 = 6;
+
+fn maxwell_hang_limit_ns(base_limit_ns: u64, power_mw: Option<u32>) -> u64 {
+    if base_limit_ns == 0 {
+        return 0;
+    }
+    match power_mw {
+        Some(mw) if mw < MAXWELL_HANG_LOW_PWR_MW => base_limit_ns,
+        _ => base_limit_ns.saturating_mul(MAXWELL_HANG_HIGH_PWR_MULT),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaxwellStallSample {
+    Idle,
+    /// One of the secondary diagnostic registers returned a PRI fault / invalid word.
+    /// Never treated as a confirmed hang or dead bus; restarts the stall count.
+    Unknown(u32, u32),
+    /// Only `0x40_0700` (NV_PGRAPH_STATUS) faulted — treated as a dead bus / PGRAPH fault.
+    Fault,
+    /// PGRAPH busy (`0x40_0700` bit 0 and `0x40_9b00` bit 31 both set); changes when any watched reg moves.
+    Busy(u64),
+}
+
+fn maxwell_stall_sample(mut read_reg: impl FnMut(u32) -> u32) -> MaxwellStallSample {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let status = read_reg(MAXWELL_STALL_REGS[0]);
+    if status == 0 {
+        return MaxwellStallSample::Idle;
+    }
+    if is_pri_fault_word(status) {
+        return MaxwellStallSample::Fault;
+    }
+    if (status & 1) == 0 {
+        return MaxwellStallSample::Idle;
+    }
+    let fecs_ctx = read_reg(0x40_9b00);
+    if is_pri_fault_word(fecs_ctx) {
+        return MaxwellStallSample::Unknown(0x40_9b00, fecs_ctx);
+    }
+    if (fecs_ctx & 0x8000_0000) == 0 {
+        return MaxwellStallSample::Idle;
+    }
+    // Order-sensitive mix instead of a stack buffer the kernel build would memset.
+    let mut mix = u64::from(status);
+    for &reg in MAXWELL_STALL_REGS.iter().skip(1) {
+        let val = if reg == 0x40_9b00 { fecs_ctx } else { read_reg(reg) };
+        if is_pri_fault_word(val) {
+            return MaxwellStallSample::Unknown(reg, val);
+        }
+        mix = mix.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(val);
+    }
+    MaxwellStallSample::Busy(mix)
+}
+
+/// Returns true only when PGRAPH is busy with a valid GR context and none of `MAXWELL_STALL_REGS`
+/// changes for the whole window, or when `0x40_0700` itself faults. Idle or Unknown returns false.
+fn maxwell_stalled_for_window(mut read_reg: impl FnMut(u32) -> u32, mut step: impl FnMut()) -> bool {
+    let mut first: Option<u64> = None;
+    for _ in 0..=MAXWELL_STALL_STEPS {
+        match (maxwell_stall_sample(&mut read_reg), first) {
+            (MaxwellStallSample::Idle | MaxwellStallSample::Unknown(_, _), _) => return false,
+            (MaxwellStallSample::Fault, _) => return true,
+            (MaxwellStallSample::Busy(mix), None) => first = Some(mix),
+            (MaxwellStallSample::Busy(mix), Some(seen)) if seen != mix => return false,
+            (MaxwellStallSample::Busy(_), Some(_)) => {}
+        }
+        step();
+    }
+    true
+}
+
+/// How long PGRAPH has been busy with an unchanged sample, across runtime-thread ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaxwellHangWatch {
+    busy: bool,
+    mix: u64,
+    since_ns: u64,
+}
+
+impl MaxwellHangWatch {
+    const IDLE: Self = Self { busy: false, mix: 0, since_ns: 0 };
+
+    /// Idle, Unknown, or Fault restarts the count; `limit_ns == 0` disables detection.
+    fn stalled(&mut self, sample: MaxwellStallSample, now_ns: u64, limit_ns: u64) -> bool {
+        if limit_ns == 0 {
+            *self = Self::IDLE;
+            return false;
+        }
+        let MaxwellStallSample::Busy(mix) = sample else {
+            *self = Self::IDLE;
+            return false;
+        };
+        if !self.busy || self.mix != mix || now_ns < self.since_ns {
+            *self = Self { busy: true, mix, since_ns: now_ns };
+            return false;
+        }
+        now_ns.saturating_sub(self.since_ns) >= limit_ns
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaxwellHangSnapshot {
+    values: [u32; MAXWELL_HANG_REGS.len()],
+}
+
+#[inline(never)]
+fn capture_maxwell_hang_snapshot_into<R: FnMut(u32) -> u32>(
+    out: &mut core::mem::MaybeUninit<MaxwellHangSnapshot>,
+    mut read_reg: R,
+) -> &MaxwellHangSnapshot {
+    let base = out.as_mut_ptr().cast::<u32>();
+    let mut i = 0usize;
+    while i < MAXWELL_HANG_REGS.len() {
+        let val = read_reg(MAXWELL_HANG_REGS[i]);
+        // SAFETY: `MaxwellHangSnapshot` contains only `[u32; MAXWELL_HANG_REGS.len()]` at offset 0
+        // and `i < MAXWELL_HANG_REGS.len()`; volatile write prevents `memset`/`memcpy` lowering.
+        unsafe { core::ptr::write_volatile(base.add(i), val) };
+        i += 1;
+    }
+    // SAFETY: Every element `0..MAXWELL_HANG_REGS.len()` was initialized above.
+    unsafe { out.assume_init_ref() }
+}
+
+fn emit_maxwell_hang_snapshot(pci: *mut c_void, pass: u32, snap: &MaxwellHangSnapshot) {
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0880, pass) };
+    for (idx, &val) in snap.values.iter().enumerate() {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0881 + idx as u32, val) };
+    }
+}
+
+/// Returns true when PGRAPH remains busy across both snapshots with no progress in PBDMA,
+/// FECS context, PGRAPH trap/status, or active GPC state (or if snapshot 2 hit a PRI fault).
+fn maxwell_hang_confirmed(s1: &MaxwellHangSnapshot, s2: &MaxwellHangSnapshot) -> bool {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let st1 = s1.values[0];
+    let st2 = s2.values[0];
+    if is_pri_fault_word(st2) {
+        return true;
+    }
+    if is_pri_fault_word(st1) || st1 == 0 || st2 == 0 {
+        return false;
+    }
+    const PROGRESS_IDXS: [usize; 15] = [
+        0, 1, 2, // 0x400700/704/708
+        9, 10, 11, 12, 13, 14, 15, 16, // PBDMA0 0x40014..0x400c4
+        21, // FECS current ctx 0x409b00
+        26, 28, 29, // GPC 0x500700/0x504600/0x504610
+    ];
+    PROGRESS_IDXS
+        .iter()
+        .all(|&idx| s1.values[idx] == s2.values[idx])
 }

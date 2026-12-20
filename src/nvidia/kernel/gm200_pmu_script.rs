@@ -755,6 +755,19 @@ fn unit_i2c_read_reg16(
     Ok(u16::from_be_bytes(buf2))
 }
 
+/// Records a `UNIT_I2C` read failure and returns `true` when polling must be disabled.
+///
+/// Only transient submit backpressure (`tag == 2`, `st == 1` QueueFull or `st == 2` MemoryBusy)
+/// retries up to `I2C_CONSEC_FAIL_LIMIT`. Fatal transport errors (`tag == 2` with
+/// `st & 0x80 != 0`, `st == 0x7f`, or any other non-1/2 code) disable immediately in both
+/// initial-ID and steady-state phases. During steady-state polling (`ids_ok == true`), `tag == 6`
+/// (`flcn_status`) and `tag == 7` (`surface_read`) still retry up to `I2C_CONSEC_FAIL_LIMIT`.
+fn unit_i2c_should_disable(ids_ok: bool, tag: u8, st: u8, consec_fails: &mut u8) -> bool {
+    *consec_fails = consec_fails.saturating_add(1);
+    let retryable = (tag == 2 && (st == 1 || st == 2)) || (ids_ok && matches!(tag, 6 | 7));
+    !retryable || *consec_fails >= I2C_CONSEC_FAIL_LIMIT
+}
+
 /// Polls Tesla M40 INA3221 strictly read-only via `RM_PMU_UNIT_I2C` (`0x01`, `LPQ`, super-surface
 /// `+0x1b8f0`) after ACR/PMU LS has locked CPU I2C2 writes. Zero writes to sensor config/limits.
 ///
@@ -779,12 +792,14 @@ pub(crate) fn poll_m40_ina3221_via_unit_i2c(
     if store.0.is_null() {
         return None;
     }
-    let _ = drain_cancelled_replies(guard, store);
     let store_ref = unsafe { &mut *store.0 };
     if !store_ref.valid || !store_ref.running || store_ref.pmu_surface == 0 || store_ref.i2c_disabled
     {
         return None;
     }
+    let _ = drain_cancelled_replies(guard, store);
+    // SAFETY: `store.0` was checked non-null and `drain_cancelled_replies` does not free or null it.
+    let store_ref = unsafe { &mut *store.0 };
     let publisher = unsafe { store_ref.publisher.assume_init_ref() };
     let replies = unsafe { store_ref.replies.assume_init_ref() };
     if store_ref.sequences.has_in_flight()
@@ -845,13 +860,8 @@ pub(crate) fn poll_m40_ina3221_via_unit_i2c(
                             | u32::from(st),
                     );
                 }
-                if tag != 2 {
+                if unit_i2c_should_disable(false, tag, st, &mut store_ref.i2c_consec_fails) {
                     store_ref.i2c_disabled = true;
-                } else {
-                    store_ref.i2c_consec_fails = store_ref.i2c_consec_fails.saturating_add(1);
-                    if store_ref.i2c_consec_fails >= I2C_CONSEC_FAIL_LIMIT {
-                        store_ref.i2c_disabled = true;
-                    }
                 }
                 return None;
             }
@@ -869,13 +879,8 @@ pub(crate) fn poll_m40_ina3221_via_unit_i2c(
                             | u32::from(st),
                     );
                 }
-                if tag != 2 {
+                if unit_i2c_should_disable(false, tag, st, &mut store_ref.i2c_consec_fails) {
                     store_ref.i2c_disabled = true;
-                } else {
-                    store_ref.i2c_consec_fails = store_ref.i2c_consec_fails.saturating_add(1);
-                    if store_ref.i2c_consec_fails >= I2C_CONSEC_FAIL_LIMIT {
-                        store_ref.i2c_disabled = true;
-                    }
                 }
                 return None;
             }
@@ -948,12 +953,7 @@ pub(crate) fn poll_m40_ina3221_via_unit_i2c(
                             | u32::from(st),
                     );
                 }
-                store_ref.i2c_consec_fails = store_ref.i2c_consec_fails.saturating_add(1);
-                if tag == 3
-                    || tag == 4
-                    || tag == 5
-                    || store_ref.i2c_consec_fails >= I2C_CONSEC_FAIL_LIMIT
-                {
+                if unit_i2c_should_disable(true, tag, st, &mut store_ref.i2c_consec_fails) {
                     store_ref.i2c_disabled = true;
                 }
                 return None;
@@ -1429,5 +1429,45 @@ mod tests {
         )));
         assert!(!session_error_gate_uncertain(SessionError::NotRunning));
         assert!(!session_error_gate_uncertain(SessionError::CommandInFlight));
+    }
+
+    #[test]
+    fn unit_i2c_fatal_submit_errors_disable_immediately() {
+        // Fatal transport codes (e.g. `Rejected(0xffff)` -> 0xff from BAR0 0xffffffff)
+        // must disable on the very first failure in both ID-probe and steady-state modes.
+        for ids_ok in [false, true] {
+            for fatal_st in [0x00, 0x03, 0x7f, 0x80, 0x81, 0xff] {
+                let mut fails = 0u8;
+                assert!(
+                    unit_i2c_should_disable(ids_ok, 2, fatal_st, &mut fails),
+                    "expected immediate disable for ids_ok={ids_ok} tag=2 st={fatal_st:#x}"
+                );
+                assert_eq!(fails, 1);
+            }
+            for fatal_tag in [1u8, 3, 4, 5] {
+                let mut fails = 0u8;
+                assert!(unit_i2c_should_disable(ids_ok, fatal_tag, 0, &mut fails));
+                assert_eq!(fails, 1);
+            }
+            // Transient QueueFull (1) and MemoryBusy (2) retry up to I2C_CONSEC_FAIL_LIMIT.
+            for retry_st in [1u8, 2] {
+                let mut fails = 0u8;
+                assert!(!unit_i2c_should_disable(ids_ok, 2, retry_st, &mut fails));
+                assert!(!unit_i2c_should_disable(ids_ok, 2, retry_st, &mut fails));
+                assert!(unit_i2c_should_disable(ids_ok, 2, retry_st, &mut fails));
+                assert_eq!(fails, I2C_CONSEC_FAIL_LIMIT);
+            }
+        }
+        // Steady-state tag 6 (flcn_status) and tag 7 (surface_read) keep 3-strike tolerance
+        // for benign transient reads (e.g. single 01000700 seen during passing 3505 MHz run),
+        // while initial ID-probe disables immediately.
+        for tag in [6u8, 7] {
+            let mut fails = 0u8;
+            assert!(unit_i2c_should_disable(false, tag, 0, &mut fails));
+            let mut fails = 0u8;
+            assert!(!unit_i2c_should_disable(true, tag, 0, &mut fails));
+            assert!(!unit_i2c_should_disable(true, tag, 0, &mut fails));
+            assert!(unit_i2c_should_disable(true, tag, 0, &mut fails));
+        }
     }
 }

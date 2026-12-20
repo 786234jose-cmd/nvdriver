@@ -3274,6 +3274,10 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
+    /// Maxwell (`GM10x` `0x110`, `GM20x` `0x120`).
+    pub fn is_maxwell(&self) -> bool {
+        matches!(self.arch()[0], 0x110 | 0x120)
+    }
     /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
     /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
     pub fn gp100_pcie_16gb_inforom(
@@ -13370,7 +13374,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_INFO | CMD_THERMAL_POLICY_GET_CONTROL if gpu.is_gp100() => {
                 status::NOT_SUPPORTED
             }
-            CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
+            CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() || gpu.is_maxwell() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
             }
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),

@@ -47,7 +47,9 @@ enum PllSdmRegs {
 
 #[derive(Clone, Copy)]
 struct TwoXDomainRegs {
-    sel_vco_bit: u32,
+    sel_vco_reg: u32,
+    sel_vco_mask: u32,
+    sel_vco_val: u32,
     alt_src: u32,
     alt_ldiv: u32,
     ref_src: u32,
@@ -58,7 +60,9 @@ struct TwoXDomainRegs {
 }
 
 const GPC2CLK: TwoXDomainRegs = TwoXDomainRegs {
-    sel_vco_bit: 1 << 0,
+    sel_vco_reg: SEL_VCO,
+    sel_vco_mask: 1 << 0,
+    sel_vco_val: 1 << 0,
     alt_src: 0x13_7160,
     alt_ldiv: 0x13_71d0,
     ref_src: 0x13_7120,
@@ -72,7 +76,9 @@ const GPC2CLK: TwoXDomainRegs = TwoXDomainRegs {
 };
 
 const XBAR2CLK: TwoXDomainRegs = TwoXDomainRegs {
-    sel_vco_bit: 1 << 2,
+    sel_vco_reg: SEL_VCO,
+    sel_vco_mask: 1 << 2,
+    sel_vco_val: 1 << 2,
     alt_src: 0x13_7168,
     alt_ldiv: 0x13_71d8,
     ref_src: 0x13_7128,
@@ -85,8 +91,12 @@ const XBAR2CLK: TwoXDomainRegs = TwoXDomainRegs {
     },
 };
 
+// Per 580.196.07 `_nv020561rm`: SYS2CLK selects SYSPLL via `0x13717c` (`0x4000_0103`),
+// not `SEL_VCO` (`0x137100`) bit 7.
 const SYS2CLK: TwoXDomainRegs = TwoXDomainRegs {
-    sel_vco_bit: 1 << 7,
+    sel_vco_reg: 0x13_717c,
+    sel_vco_mask: 0x4000_0103,
+    sel_vco_val: 0x4000_0103,
     alt_src: 0x13_717c,
     alt_ldiv: 0x13_726c,
     ref_src: 0x13_713c,
@@ -208,8 +218,8 @@ fn read_2x_domain_khz(
     sppll1_khz: Option<u32>,
     dom: TwoXDomainRegs,
 ) -> Option<u32> {
-    let sel_vco = rd(SEL_VCO)?;
-    let use_vco = (sel_vco & dom.sel_vco_bit) != 0;
+    let sel_vco = rd(dom.sel_vco_reg)?;
+    let use_vco = (sel_vco & dom.sel_vco_mask) == dom.sel_vco_val;
     let out_2x_khz = if !use_vco {
         read_onesrc_khz(
             rd,
@@ -276,7 +286,7 @@ fn read_2x_domain_khz(
     if khz == 0 {
         return None;
     }
-    ((rd(SEL_VCO)? & dom.sel_vco_bit != 0) == use_vco).then_some(khz)
+    ((rd(dom.sel_vco_reg)? & dom.sel_vco_mask == dom.sel_vco_val) == use_vco).then_some(khz)
 }
 
 #[cfg(test)]
@@ -331,7 +341,7 @@ mod tests {
         // NVDCLK on XTAL4X (108 MHz).
         let regs = [
             (CRYSTAL_STRAP, 0x8040_008a),
-            (SEL_VCO, GPC2CLK.sel_vco_bit | XBAR2CLK.sel_vco_bit),
+            (SEL_VCO, GPC2CLK.sel_vco_val | XBAR2CLK.sel_vco_val),
             (SPPLL0_CFG, 0x0103_0005),
             (SPPLL0_COEFF, 0x0506_3c01),
             (SPPLL1_CFG, 0x0103_0005),
@@ -368,7 +378,7 @@ mod tests {
         // 405_000 * 36.75 / 8 = 1_860_468 kHz (2x) -> 930_234 kHz (1x).
         let regs = [
             (CRYSTAL_STRAP, 0x8040_008a),
-            (SEL_VCO, GPC2CLK.sel_vco_bit),
+            (SEL_VCO, GPC2CLK.sel_vco_val),
             (SPPLL0_CFG, 0x0103_0005),
             (SPPLL0_COEFF, 0x0506_3c01),
             (GPC2CLK.ref_src, 0x0000_0003),
@@ -401,6 +411,27 @@ mod tests {
         assert_eq!(
             live_core_clocks_khz(|reg| lookup(&state_b, reg)).gpc_khz,
             Some(1_040_976)
+        );
+
+        // GM200 Tesla M40 P0: SEL_VCO (0x137100) bit 7 is 0 while SYS_ALT_SRC (0x13717c)
+        // has 0x4000_0103, selecting SYSPLL per 580.196.07 `_nv020561rm`.
+        let m40_sys_pll = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (SEL_VCO, 0x0000_0007),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (SYS2CLK.alt_src, 0x4000_0103),
+            (SYS2CLK.alt_ldiv, 0x8710_0002),
+            (SYS2CLK.ref_src, 0x0000_0003),
+            (SYS2CLK.ref_ldiv, 0x8710_0606),
+            (SYS2CLK.pll_cfg, 0x0003_0005),
+            (SYS2CLK.pll_coeff, 0x0001_2808), // 405 * 40 / 8 = 2025 MHz 2x -> 1012.5 MHz 1x
+            (0x13_70ec, 0x0000_0000),
+            (0x13_70f0, 0x0000_0000),
+        ];
+        assert_eq!(
+            live_core_clocks_khz(|reg| lookup(&m40_sys_pll, reg)).sys_khz,
+            Some(1_012_500)
         );
     }
 

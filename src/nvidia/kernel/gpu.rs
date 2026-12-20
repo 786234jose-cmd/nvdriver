@@ -19,6 +19,10 @@ unsafe extern "C" {
     fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    #[cfg(not(test))]
+    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
+    #[cfg(not(test))]
+    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -789,7 +793,38 @@ impl Drop for PowerReference {
     }
 }
 
+pub struct PraminLockGuard {
+    #[cfg(not(test))]
+    pci: *mut c_void,
+}
+
+impl Drop for PraminLockGuard {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        if !self.pci.is_null() {
+            unsafe { nv_rs_pci_pramin_unlock(self.pci) };
+        }
+    }
+}
+
 impl LockedGpuRegisters {
+    /// Serializes BAR0 PRAMIN window (`0x1700`) save/select/access/restore against
+    /// concurrent `rmapi_engine` and `evo_display` callers.
+    pub fn lock_pramin(&self) -> PraminLockGuard {
+        #[cfg(not(test))]
+        {
+            let pci = unsafe { (*self.registers.gpu.raw.as_ptr()).pci.as_ptr() };
+            if !pci.is_null() {
+                unsafe { nv_rs_pci_pramin_lock(pci) };
+            }
+            PraminLockGuard { pci }
+        }
+        #[cfg(test)]
+        {
+            PraminLockGuard {}
+        }
+    }
+
     /// Execute a sleepable adapter operation under a temporary PCI runtime
     /// power reference. The reference is always released before unlocking.
     /// # Safety

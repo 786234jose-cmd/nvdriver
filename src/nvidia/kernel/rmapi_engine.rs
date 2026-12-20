@@ -50,6 +50,10 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    #[cfg(not(test))]
+    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
+    #[cfg(not(test))]
+    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
@@ -761,17 +765,21 @@ impl LiveIrqContext {
                                 }
                             } else {
                                 let mut summary = PgraphExceptionSummary::default();
-                                let mut captured_ok = false;
-                                match clear_pgraph_exceptions_capturing(&mut io, false, &mut summary)
-                                {
+                                match clear_maxwell_pgraph_exceptions(
+                                    &mut io,
+                                    false,
+                                    true,
+                                    &mut summary,
+                                    |io, reg| io.read32(reg).map_err(|_| ()),
+                                    |io, reg, val| io.write32(reg, val).map_err(|_| ()),
+                                    |code, val| unsafe { nv_rs_bringup_note(pci, code, val) },
+                                ) {
                                     Ok(()) => {
-                                        captured_ok = true;
                                         if summary.fatal_xid_code().is_some() {
                                             batch.record_distinct(summary, 0);
                                         }
                                     }
                                     Err(PgraphClearPhaseError::CleanupFailed(_)) => {
-                                        captured_ok = true;
                                         if summary.fatal_xid_code().is_some() {
                                             batch.record_distinct(summary, 0);
                                         }
@@ -780,16 +788,6 @@ impl LiveIrqContext {
                                     Err(PgraphClearPhaseError::CaptureFailed(_)) => {
                                         ack_intr &= !0x0020_0000;
                                     }
-                                }
-                                if captured_ok
-                                    && (summary.exception & 0x0100_0000) != 0
-                                    && !clear_maxwell_pgraph_gpc_esr(
-                                        &mut io,
-                                        |io, reg| io.read32(reg).map_err(|_| ()),
-                                        |io, reg, val| io.write32(reg, val).map_err(|_| ()),
-                                    )
-                                {
-                                    ack_intr &= !0x0020_0000;
                                 }
                             }
                         }
@@ -1967,6 +1965,7 @@ struct MaxwellUvmPtPool {
     bytes: u64,
     generation: u32,
     bitmap: *mut u64,
+    bitmap_words: usize,
     pt_wc: bool,
     used_pages: usize,
 }
@@ -2059,6 +2058,7 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
 }
 
 fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatus> {
+    let _pramin = PraminLockGuard::acquire(pci);
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
     if saved == u32::MAX {
         return Err(status::INVALID_STATE);
@@ -2085,6 +2085,7 @@ fn pramin_write_pair_checked_pci(
     first: (u64, u32),
     second: (u64, u32),
 ) -> Result<(), (NvStatus, bool)> {
+    let _pramin = PraminLockGuard::acquire(pci);
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG).map_err(|st| (st, false))?;
     if saved == u32::MAX {
         return Err((status::INVALID_STATE, false));
@@ -3389,6 +3390,7 @@ impl LiveEngine {
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -3424,6 +3426,7 @@ impl LiveEngine {
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
@@ -3431,6 +3434,7 @@ impl LiveEngine {
     }
 
     fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -3442,6 +3446,7 @@ impl LiveEngine {
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         let val = self.rd32(PRAMIN_BASE + (phys & 0xffff));
@@ -3450,6 +3455,7 @@ impl LiveEngine {
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
@@ -3479,6 +3485,7 @@ impl LiveEngine {
         if (bytes & 3) != 0 || (dst & 3) != 0 || (src & 3) != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX || (saved >> 20) == 0xbad {
             return Err(status::INVALID_STATE);
@@ -3545,6 +3552,7 @@ impl LiveEngine {
         if (bytes & 3) != 0 || (dst & 3) != 0 || (src & 3) != 0 {
             return;
         }
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
         let mut off = 0u64;
@@ -5123,6 +5131,7 @@ impl LiveEngine {
         phys: u64,
         bytes: u64,
     ) -> Result<Option<u64>, NvStatus> {
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -5861,7 +5870,10 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pdb == 0 {
             return status::INVALID_STATE;
         }
-        if pdb >= (1u64 << 40) || vram_phys >= (1u64 << 40) {
+        if pdb >= (1u64 << 37) || vram_phys >= (1u64 << 37) {
+            return status::INVALID_ARGUMENT;
+        }
+        if (va_base & 0xffff) != 0 || (vram_phys & 0xffff) != 0 {
             return status::INVALID_ARGUMENT;
         }
         if !self.uses_mmu_v1_per_vas_big_page(0) {
@@ -5873,7 +5885,7 @@ impl LiveEngine {
         let Some(span) = big_page_count.checked_mul(0x1_0000) else {
             return status::INVALID_ARGUMENT;
         };
-        if vram_phys.checked_add(span).is_none_or(|end| end > (1u64 << 40)) {
+        if vram_phys.checked_add(span).is_none_or(|end| end > (1u64 << 37)) {
             return status::INVALID_ARGUMENT;
         }
         let Some(va_end) = va_base.checked_add(span) else {
@@ -10434,16 +10446,22 @@ impl LiveEngine {
                 return Ok(());
             }
             let avail = self.vram_cursor.saturating_sub(self.vram_floor);
-            let slice_bytes: u64 = if avail >= 32 * 1024 * 1024 {
+            let slice_bytes: u64 = if avail >= 64 * 1024 * 1024 {
+                48 * 1024 * 1024
+            } else if avail >= 48 * 1024 * 1024 {
+                32 * 1024 * 1024
+            } else if avail >= 32 * 1024 * 1024 {
                 16 * 1024 * 1024
             } else if avail >= 24 * 1024 * 1024 {
                 8 * 1024 * 1024
             } else {
                 return Err(-12);
             };
+            let total_pages = (slice_bytes / 4096) as usize;
+            let bitmap_words = total_pages.div_ceil(64);
             let prev_cursor = self.vram_cursor;
             let base = self.alloc_vram(slice_bytes, 0x2_0000).ok_or(-12)?;
-            let bitmap = crate::ga10x_gsp::alloc_zeroed(512).cast::<u64>();
+            let bitmap = crate::ga10x_gsp::alloc_zeroed(bitmap_words * 8).cast::<u64>();
             if bitmap.is_null() {
                 if self.vram_cursor == base {
                     self.vram_cursor = prev_cursor;
@@ -10483,6 +10501,7 @@ impl LiveEngine {
                 bytes: slice_bytes,
                 generation,
                 bitmap,
+                bitmap_words,
                 pt_wc: true,
                 used_pages: 0,
             });
@@ -10534,7 +10553,7 @@ impl LiveEngine {
         if need == 0 || need > total_pages {
             return None;
         }
-        let words = unsafe { core::slice::from_raw_parts_mut(pool.bitmap, 64) };
+        let words = unsafe { core::slice::from_raw_parts_mut(pool.bitmap, pool.bitmap_words) };
         let mut run = 0usize;
         let mut start = 0usize;
         let mut found = None;
@@ -10602,7 +10621,7 @@ impl LiveEngine {
         }
         let start_pg = (rel / 4096) as usize;
         let count = (bytes / 4096) as usize;
-        let words = unsafe { core::slice::from_raw_parts_mut(pool.bitmap, 64) };
+        let words = unsafe { core::slice::from_raw_parts_mut(pool.bitmap, pool.bitmap_words) };
         for pg in start_pg..(start_pg + count) {
             words[pg / 64] &= !(1u64 << (pg % 64));
         }
@@ -10735,12 +10754,15 @@ impl LiveEngine {
         // (`0x4188b0/b4/b8`), clearing any stale sysmem dummy address left by a previous driver.
         if self.dummy_page != 0 {
             let old_ctrl = self.read_pri_register(0x10_0cc4).ok_or(-5)?;
+            let new_ctrl = (old_ctrl & 0xfff9_ffff) | 0x0002_0000;
             let dbg_val = ((self.dummy_page >> 12) as u32) << 4;
+            self.pci_write32_checked(0x10_0cc4, new_ctrl)
+                .map_err(|_| -5)?;
             self.pci_write32_checked(0x10_0cc8, dbg_val)
                 .map_err(|_| -5)?;
             self.pci_write32_checked(0x10_0ccc, dbg_val)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b0, (old_ctrl & 0xfff9_ffff) | 0x0002_0000)
+            self.pci_write32_checked(0x41_88b0, new_ctrl)
                 .map_err(|_| -5)?;
             self.pci_write32_checked(0x41_88b4, dbg_val)
                 .map_err(|_| -5)?;
@@ -12109,11 +12131,11 @@ impl LiveEngine {
             }
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
             let rl_evt = self.rd32(0x2a00);
-            if rl_evt != 0 {
+            if rl_evt != 0 && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(rl_evt) {
                 self.wr32(0x2a00, rl_evt);
             }
             let gr_intr = self.rd32(0x40_0100);
-            if gr_intr != 0 {
+            if gr_intr != 0 && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(gr_intr) {
                 self.wr32(0x40_0100, gr_intr);
             }
             let _ = self.rd32(0x2100);
@@ -12830,6 +12852,7 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
@@ -12841,6 +12864,7 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        let _pramin = PraminLockGuard::acquire(self.pci);
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
             let mut selected = None;
@@ -13480,15 +13504,43 @@ impl LiveEngine {
         }
         let mut ok = true;
         let mut capture_refused = false;
+        let is_maxwell = self.arch_mode.is_maxwell();
+        let self_pci = self.pci;
         if follow_up.is_none() {
             let mut summary = PgraphExceptionSummary::default();
-            ok = clear_pgraph_exceptions_into(self, force_all, &mut summary).is_ok();
+            ok = if is_maxwell {
+                clear_maxwell_pgraph_exceptions(
+                    self,
+                    force_all,
+                    !force_all,
+                    &mut summary,
+                    |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                    |e, reg, val| e.pci_write32_checked(u64::from(reg), val).map_err(|_| ()),
+                    |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                )
+                .is_ok()
+            } else {
+                clear_pgraph_exceptions_into(self, force_all, &mut summary).is_ok()
+            };
         } else if follow_up.as_deref_mut().is_some_and(|b| b.can_accept()) {
             // Strict-capture PGRAPH exception sweep: separate capture failures
             // (incomplete snapshot -> refuse destructive reset) from cleanup write
             // failures (snapshot complete -> keep GR0 reset gate available).
             let mut summary = PgraphExceptionSummary::default();
-            match clear_pgraph_exceptions_capturing(self, force_all, &mut summary) {
+            let res = if is_maxwell {
+                clear_maxwell_pgraph_exceptions(
+                    self,
+                    force_all,
+                    true,
+                    &mut summary,
+                    |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                    |e, reg, val| e.pci_write32_checked(u64::from(reg), val).map_err(|_| ()),
+                    |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                )
+            } else {
+                clear_pgraph_exceptions_capturing(self, force_all, &mut summary)
+            };
+            match res {
                 Ok(()) => {
                     if let Some(batch) = follow_up.as_deref_mut() {
                         batch.record_distinct(summary, skip_inst_ptr);
@@ -13532,7 +13584,22 @@ impl LiveEngine {
                     ok = false;
                 } else if follow_up.is_some() {
                     let mut iter_summary = PgraphExceptionSummary::default();
-                    match clear_pgraph_exceptions_capturing(self, false, &mut iter_summary) {
+                    let iter_res = if is_maxwell {
+                        clear_maxwell_pgraph_exceptions(
+                            self,
+                            false,
+                            true,
+                            &mut iter_summary,
+                            |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                            |e, reg, val| {
+                                e.pci_write32_checked(u64::from(reg), val).map_err(|_| ())
+                            },
+                            |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                        )
+                    } else {
+                        clear_pgraph_exceptions_capturing(self, false, &mut iter_summary)
+                    };
+                    match iter_res {
                         Ok(()) => {
                             if let Some(batch) = follow_up.as_deref_mut() {
                                 batch.record_distinct(iter_summary, skip_inst_ptr);
@@ -13553,7 +13620,23 @@ impl LiveEngine {
                     }
                 } else {
                     let mut iter_summary = PgraphExceptionSummary::default();
-                    if clear_pgraph_exceptions_into(self, false, &mut iter_summary).is_err() {
+                    let iter_ok = if is_maxwell {
+                        clear_maxwell_pgraph_exceptions(
+                            self,
+                            false,
+                            true,
+                            &mut iter_summary,
+                            |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                            |e, reg, val| {
+                                e.pci_write32_checked(u64::from(reg), val).map_err(|_| ())
+                            },
+                            |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                        )
+                        .is_ok()
+                    } else {
+                        clear_pgraph_exceptions_into(self, false, &mut iter_summary).is_ok()
+                    };
+                    if !iter_ok {
                         ack_mask &= !0x0020_0000;
                         ok = false;
                     }
@@ -13634,7 +13717,7 @@ impl LiveEngine {
         //    workloads' pending replayable MMU faults are not cancelled.
         if cancel_mmu_faults {
             let pmc0 = self.rd32(0x100);
-            if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+            if !self.arch_mode.is_maxwell() && pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
                 for _ in 0..10_000 {
                     let v = self.rd32(0x10_0c80);
                     if v == u32::MAX || (v & 0x00ff_0000) != 0 {
@@ -13642,15 +13725,13 @@ impl LiveEngine {
                     }
                 }
                 self.wr32(0x10_0cb8, 0);
-                if !self.arch_mode.is_maxwell() {
-                    self.wr32(0x10_0cec, 0);
-                    // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
-                    self.wr32(0x10_0cbc, 0x8000_00e3);
-                    for _ in 0..10_000 {
-                        let v = self.rd32(0x10_0c80);
-                        if v == u32::MAX || (v & 0x8000) != 0 {
-                            break;
-                        }
+                self.wr32(0x10_0cec, 0);
+                // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
+                self.wr32(0x10_0cbc, 0x8000_00e3);
+                for _ in 0..10_000 {
+                    let v = self.rd32(0x10_0c80);
+                    if v == u32::MAX || (v & 0x8000) != 0 {
+                        break;
                     }
                 }
             }
@@ -13796,11 +13877,28 @@ impl LiveEngine {
                 }
             }
         }
-        self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
-        for _ in 0..10_000 {
-            let v = self.rd32(MMU_INVALIDATE_REG);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                break;
+        if !self.arch_mode.is_maxwell() {
+            self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
+            for _ in 0..10_000 {
+                let v = self.rd32(MMU_INVALIDATE_REG);
+                if v == u32::MAX || v & 0x8000_0000 == 0 {
+                    break;
+                }
+            }
+        } else if !cancel_mmu_faults {
+            let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+                pdb_phys: 0,
+                pdb_is_sysmem: false,
+                all_va: true,
+                all_pdb: true,
+                hubtlb_only: false,
+                sys_membar: false,
+                ack_type: 0,
+            });
+            if self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space).is_ok() {
+                for op in ops {
+                    let _ = self.exec_legacy_mmio_checked(op);
+                }
             }
         }
         self.flush_bus();
@@ -13953,8 +14051,19 @@ impl LiveEngine {
                     ack_mask &= !0x0020_0000;
                 } else {
                     let mut summary = PgraphExceptionSummary::default();
+                    let self_pci = self.pci;
                     let (capture_ok, cleanup_ok) = if self.arch_mode.is_maxwell() {
-                        match clear_pgraph_exceptions_capturing(self, false, &mut summary) {
+                        match clear_maxwell_pgraph_exceptions(
+                            self,
+                            false,
+                            true,
+                            &mut summary,
+                            |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                            |e, reg, val| {
+                                e.pci_write32_checked(u64::from(reg), val).map_err(|_| ())
+                            },
+                            |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                        ) {
                             Ok(()) => (true, true),
                             Err(PgraphClearPhaseError::CleanupFailed(_)) => (true, false),
                             Err(PgraphClearPhaseError::CaptureFailed(_)) => (false, false),
@@ -13979,18 +14088,7 @@ impl LiveEngine {
                     } else if res_epoch != 0 {
                         unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, res_epoch, 1) };
                     }
-                    if !capture_ok
-                        || !cleanup_ok
-                        || (self.arch_mode.is_maxwell()
-                            && (summary.exception & 0x0100_0000) != 0
-                            && !clear_maxwell_pgraph_gpc_esr(
-                                self,
-                                |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
-                                |e, reg, val| {
-                                    e.pci_write32_checked(u64::from(reg), val).map_err(|_| ())
-                                },
-                            ))
-                    {
+                    if !capture_ok || !cleanup_ok {
                         ack_mask &= !0x0020_0000;
                     }
                 }
@@ -16681,36 +16779,222 @@ where
 /// Clears Maxwell (`GM200`) TPC SM/TEX/PE and GCC/PROP/SETUP HWW ESRs when a captured
 /// PGRAPH exception has GPC bit 24 (`0x0100_0000`) set, shared between the threaded IRQ
 /// handler and the polled `LiveEngine::service_interrupts` path.
-pub(crate) fn clear_maxwell_pgraph_gpc_esr<C, R, W>(
+struct PraminLockGuard {
+    #[cfg(not(test))]
+    pci: *mut c_void,
+}
+
+impl PraminLockGuard {
+    #[inline]
+    fn acquire(pci: *mut c_void) -> Self {
+        #[cfg(not(test))]
+        if !pci.is_null() {
+            unsafe { nv_rs_pci_pramin_lock(pci) };
+        }
+        Self {
+            #[cfg(not(test))]
+            pci,
+        }
+    }
+}
+
+impl Drop for PraminLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        if !self.pci.is_null() {
+            unsafe { nv_rs_pci_pramin_unlock(self.pci) };
+        }
+    }
+}
+
+/// Maxwell-native PGRAPH exception capture & clear. Avoids Volta `gv100_irq_service`
+/// offsets (`0x419e4c` is `SM_HWW_GLOBAL_ESR_REPORT_MASK` on GM200, `+0x730/+0x7b0`
+/// are not Maxwell warp ESRs, and Volta overwrites `0x419c30 = 0x403f_0000`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clear_maxwell_pgraph_exceptions<C, R, W, N>(
+    ctx: &mut C,
+    force_all: bool,
+    strict_capture: bool,
+    out: &mut PgraphExceptionSummary,
+    mut read32: R,
+    mut write32: W,
+    mut note: N,
+) -> Result<(), PgraphClearPhaseError>
+where
+    R: FnMut(&mut C, u32) -> Result<u32, ()>,
+    W: FnMut(&mut C, u32, u32) -> Result<(), ()>,
+    N: FnMut(u32, u32),
+{
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    const IO_ERR: NvStatus = NvStatus(0x0000_0065);
+
+    *out = PgraphExceptionSummary::default();
+    let ex = match read32(ctx, 0x0040_0108) {
+        Ok(v) => v,
+        Err(()) if strict_capture => return Err(PgraphClearPhaseError::CaptureFailed(IO_ERR)),
+        Err(()) => 0,
+    };
+    let ex_fault = is_pri_fault_word(ex);
+    if strict_capture && ex_fault {
+        out.exception = ex;
+        return Err(PgraphClearPhaseError::CaptureFailed(IO_ERR));
+    }
+    out.exception = if ex_fault { 0 } else { ex };
+    if out.exception != 0 {
+        match read32(ctx, FECS_CURRENT_CTX) {
+            Ok(v) if !is_pri_fault_word(v) => out.current_ctx = v,
+            Ok(_) if strict_capture => return Err(PgraphClearPhaseError::CaptureFailed(IO_ERR)),
+            Err(()) if strict_capture => return Err(PgraphClearPhaseError::CaptureFailed(IO_ERR)),
+            _ => {}
+        }
+    }
+    let eff = if force_all { u32::MAX } else { out.exception };
+    let mut ok = true;
+
+    const MAXWELL_UNIT_ESRS: [(u32, u32); 7] = [
+        (1 << 0, 0x0040_4000), // FE
+        (1 << 1, 0x0040_4600), // MEMFMT
+        (1 << 2, 0x0040_6018), // PD
+        (1 << 3, 0x0040_8030), // SCC
+        (1 << 4, 0x0040_5840), // DS
+        (1 << 7, 0x0040_4490), // MME
+        (1 << 8, 0x0040_7020), // SKED
+    ];
+    for (bit, reg) in MAXWELL_UNIT_ESRS {
+        if (eff & bit) != 0 {
+            match read32(ctx, reg) {
+                Ok(v) if !is_pri_fault_word(v) => {
+                    if (v & 0x3fff_ffff) != 0 && write32(ctx, reg, v | 0x4000_0000).is_err() {
+                        ok = false;
+                    }
+                }
+                _ => ok = false,
+            }
+        }
+    }
+
+    if (eff & (1 << 24)) != 0
+        && !clear_maxwell_pgraph_gpc_esr(ctx, &mut read32, &mut write32, &mut note)
+    {
+        ok = false;
+    }
+
+    if (eff & (1 << 25)) != 0 {
+        for reg in [0x0040_8944u32, 0x0040_8870] {
+            match read32(ctx, reg) {
+                Ok(v) if !is_pri_fault_word(v) => {
+                    if (v & 0x3fff_ffff) != 0 && write32(ctx, reg, v | 0x4000_0000).is_err() {
+                        ok = false;
+                    }
+                }
+                _ => ok = false,
+            }
+        }
+    }
+
+    if ok {
+        Ok(())
+    } else {
+        Err(PgraphClearPhaseError::CleanupFailed(IO_ERR))
+    }
+}
+
+pub(crate) fn clear_maxwell_pgraph_gpc_esr<C, R, W, N>(
     ctx: &mut C,
     mut read32: R,
     mut write32: W,
+    mut note: N,
 ) -> bool
 where
     R: FnMut(&mut C, u32) -> Result<u32, ()>,
     W: FnMut(&mut C, u32, u32) -> Result<(), ()>,
+    N: FnMut(u32, u32),
 {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    const GM200_SM_GLOBAL_ESR_W1C_MASK: u32 = 0xe000_0005;
 
-    let mut esr_ok = write32(ctx, 0x41_9e48, 0).is_ok() && write32(ctx, 0x41_9e50, u32::MAX).is_ok();
-    for &r in &[
-        0x41_9038u32,
+    // Exact 580.196.07 GM200 PGRAPH GPC/PPC/TPC exception status & HWW ESRs
+    // (avoids prior bug that wrote |= 0x4000_0000 to CG/config regs 0x419038, 0x418800,
+    // 0x418a00, 0x418c00, 0x41be00). Capture all before clearing.
+    for (idx, &r) in [0x40_0118u32, 0x41_ac90, 0x41_9d08].iter().enumerate() {
+        if let Ok(v) = read32(ctx, r) {
+            note(0x4c47_0810 + idx as u32, v);
+        }
+    }
+    let mut esr_ok = true;
+    match read32(ctx, 0x41_9e48) {
+        Ok(v) if !is_pri_fault_word(v) => {
+            note(0x4c47_0800, v);
+            if v != 0 && write32(ctx, 0x41_9e48, 0).is_err() {
+                esr_ok = false;
+            }
+        }
+        Ok(v) => {
+            note(0x4c47_0800, v);
+            esr_ok = false;
+        }
+        _ => esr_ok = false,
+    }
+    // Selectively W1C bits matching 580.196.07 `_nv032291rm` (`0x1 | 0x4 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000`).
+    match read32(ctx, 0x41_9e50) {
+        Ok(v) if !is_pri_fault_word(v) => {
+            note(0x4c47_0801, v);
+            let clear = v & GM200_SM_GLOBAL_ESR_W1C_MASK;
+            if clear != 0 && write32(ctx, 0x41_9e50, clear).is_err() {
+                esr_ok = false;
+            }
+        }
+        Ok(v) => {
+            note(0x4c47_0801, v);
+            esr_ok = false;
+        }
+        _ => esr_ok = false,
+    }
+    for (idx, &r) in [
+        0x41_8420u32,
+        0x41_8900,
+        0x41_8824,
+        0x41_9028,
+        0x41_9884,
         0x41_9a24,
+        0x41_9c30,
         0x41_9c8c,
-        0x41_8800,
-        0x41_8a00,
-        0x41_8c00,
-        0x41_be00,
-    ] {
+    ]
+    .iter()
+    .enumerate()
+    {
         match read32(ctx, r) {
             Ok(v) if !is_pri_fault_word(v) => {
-                if write32(ctx, r, v | 0x4000_0000).is_err() {
+                note(0x4c47_0802 + idx as u32, v);
+                if (v & 0x3fff_ffff) != 0 && write32(ctx, r, v | 0x4000_0000).is_err() {
                     esr_ok = false;
                 }
+            }
+            Ok(v) => {
+                note(0x4c47_0802 + idx as u32, v);
+                esr_ok = false;
             }
             _ => {
                 esr_ok = false;
             }
+        }
+    }
+    // PPCS_PES_HWW_ESR (0x41be38): RMW `v | 0x4000_0000` only when error bits `[29:0]` are set,
+    // preserving bit 31 EN per 580.196.07 `_nv032515rm` / `_nv032399rm`.
+    match read32(ctx, 0x41_be38) {
+        Ok(v) if !is_pri_fault_word(v) => {
+            note(0x4c47_080a, v);
+            if (v & 0x3fff_ffff) != 0 && write32(ctx, 0x41_be38, v | 0x4000_0000).is_err() {
+                esr_ok = false;
+            }
+        }
+        Ok(v) => {
+            note(0x4c47_080a, v);
+            esr_ok = false;
+        }
+        _ => {
+            esr_ok = false;
         }
     }
     esr_ok
@@ -30596,5 +30880,54 @@ mod tests {
         );
         mock.with(|m| m.fail_bus_flush_after = None);
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
+    }
+
+    #[test]
+    fn maxwell_clear_pgraph_exceptions_never_touches_volta_regs() {
+        let mut regs: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        regs.insert(0x0040_0108, 1 << 24); // PGRAPH_EX_GPC
+        regs.insert(FECS_CURRENT_CTX, 0x8000_1234);
+        regs.insert(0x0041_9e48, 0);
+        regs.insert(0x0041_9e50, 0x2000_0015); // bits 29, 4, 2, 0 -> mask 0xe000_0005 selects 0x2000_0005
+        regs.insert(0x0041_9c30, 0x8000_0003); // EN bit 31 + error bits
+        regs.insert(0x0041_be38, 0x8000_0000); // EN bit 31 only -> must NOT be rewritten
+        regs.insert(0x0041_8420, 0x8000_0002); // EN bit 31 + error bit -> RMW |= 0x4000_0000
+
+        let regs = core::cell::RefCell::new(regs);
+        let mut reads = std::vec::Vec::new();
+        let mut writes = std::vec::Vec::new();
+        let mut summary = PgraphExceptionSummary::default();
+        let mut ctx = ();
+        let res = clear_maxwell_pgraph_exceptions(
+            &mut ctx,
+            false,
+            true,
+            &mut summary,
+            |_, r| {
+                reads.push(r);
+                Ok(*regs.borrow().get(&r).unwrap_or(&0))
+            },
+            |_, r, v| {
+                writes.push((r, v));
+                regs.borrow_mut().insert(r, v);
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert!(res.is_ok());
+        assert_eq!(summary.exception, 1 << 24);
+        assert_eq!(summary.current_ctx, 0x8000_1234);
+        // Never touch Volta SM_HWW_GLOBAL_ESR_REPORT_MASK (0x419e4c) or Volta SM/ECC regs.
+        for forbidden in [0x0041_9e4cu32, 0x0041_9f30, 0x0041_9fb0, 0x0041_9b58, 0x0040_9678] {
+            assert!(!reads.contains(&forbidden), "read forbidden reg {forbidden:#x}");
+            assert!(!writes.iter().any(|&(r, _)| r == forbidden), "wrote forbidden reg {forbidden:#x}");
+        }
+        assert!(!reads.iter().any(|&r| r >= 0x0050_4000 && r < 0x0053_8000));
+        // 0x419e48 was 0 -> skipped; 0x419e50 selectively W1C; 0x419c30 preserves EN bit 31; 0x41be38 untouched.
+        assert!(!writes.iter().any(|&(r, _)| r == 0x0041_9e48));
+        assert!(writes.contains(&(0x0041_9e50, 0x2000_0005)));
+        assert!(writes.contains(&(0x0041_9c30, 0xc000_0003)));
+        assert!(!writes.iter().any(|&(r, _)| r == 0x0041_be38));
+        assert!(writes.contains(&(0x0041_8420, 0xc000_0002)));
     }
 }

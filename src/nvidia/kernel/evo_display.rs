@@ -39,6 +39,41 @@ unsafe extern "C" {
     fn nv_rs_pci_get(pci: *mut c_void) -> bool;
     fn nv_rs_pci_put(pci: *mut c_void);
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    #[cfg(not(test))]
+    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
+    #[cfg(not(test))]
+    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
+}
+
+struct PraminLockGuard {
+    #[cfg(not(test))]
+    pci: *mut c_void,
+}
+
+impl PraminLockGuard {
+    #[inline]
+    fn acquire(pci: *mut c_void) -> Self {
+        #[cfg(not(test))]
+        if !pci.is_null() {
+            unsafe { nv_rs_pci_pramin_lock(pci) };
+        }
+        #[cfg(test)]
+        let _ = pci;
+        Self {
+            #[cfg(not(test))]
+            pci,
+        }
+    }
+}
+
+impl Drop for PraminLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        if !self.pci.is_null() {
+            unsafe { nv_rs_pci_pramin_unlock(self.pci) };
+        }
+    }
 }
 
 static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
@@ -320,6 +355,7 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
         if words.is_empty() {
             return Ok(());
         }
+        let _pramin = PraminLockGuard::acquire(pci);
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
         let mut cur_win = u32::MAX;
         let mut result = Ok(());
@@ -328,9 +364,10 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
             let addr = vram_addr + (i as u64) * 4;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win)
-                    .and_then(|()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()))
-                {
+                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).and_then(|()| {
+                    let rb = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
+                    if rb == win { Ok(()) } else { Err(rb) }
+                }) {
                     result = Err(e);
                     break;
                 }
@@ -343,8 +380,10 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
             }
             i += 1;
         }
-        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win)
-            .and_then(|()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()));
+        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).and_then(|()| {
+            let rb = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
+            if rb == saved_win { Ok(()) } else { Err(rb) }
+        });
         result.and(restore_res)
     }
 }
@@ -353,6 +392,7 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
 #[inline(never)]
 unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> Result<(), u32> {
     unsafe {
+        let _pramin = PraminLockGuard::acquire(pci);
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
         let mut cur_win = u32::MAX;
         let mut result = Ok(());
@@ -361,9 +401,10 @@ unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> R
             let addr = vram_addr + off_bytes;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win)
-                    .and_then(|()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()))
-                {
+                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).and_then(|()| {
+                    let rb = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
+                    if rb == win { Ok(()) } else { Err(rb) }
+                }) {
                     result = Err(e);
                     break;
                 }
@@ -376,8 +417,10 @@ unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> R
             }
             off_bytes += 4;
         }
-        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win)
-            .and_then(|()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()));
+        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).and_then(|()| {
+            let rb = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
+            if rb == saved_win { Ok(()) } else { Err(rb) }
+        });
         result.and(restore_res)
     }
 }
@@ -442,6 +485,7 @@ unsafe fn setup_maxwell_bar1(
         }
 
         // Populate big-page PTs and PDEs using checked MMIO so any BAR0 fault aborts before bind.
+        let pramin = PraminLockGuard::acquire(pci);
         let Ok(saved_win) = rd32_valid(pci, REG_PBUS_BAR0_WINDOW) else {
             return;
         };
@@ -458,7 +502,7 @@ unsafe fn setup_maxwell_bar1(
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
                     if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
-                        || rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                        || rd32_valid(pci, REG_PBUS_BAR0_WINDOW) != Ok(win)
                     {
                         pt_ok = false;
                         break;
@@ -482,7 +526,7 @@ unsafe fn setup_maxwell_bar1(
             let win = (pde_addr >> 16) as u32;
             if win != cur_win {
                 if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
-                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW) != Ok(win)
                 {
                     pt_ok = false;
                     break;
@@ -499,7 +543,8 @@ unsafe fn setup_maxwell_bar1(
             pde_idx += 1;
         }
         let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
-            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_ok();
+            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW) == Ok(saved_win);
+        drop(pramin);
         if !pt_ok || !restore_ok {
             return;
         }
@@ -551,14 +596,28 @@ unsafe fn setup_maxwell_bar1(
             return;
         }
 
-        // Flush Maxwell MMU TLB for BAR1 PDB and require valid readback confirming DONE.
+        // Flush Maxwell MMU TLB for BAR1 PDB: wait for `PRI_FIFO_SPACE` (`0x100c80[23:16] != 0`,
+        // `_nv040645rm`) first, then require valid readback confirming `PRI_FIFO_EMPTY`.
+        let mut space_ok = false;
+        tries = 0;
+        while tries < 1000 {
+            if rd32_valid(pci, REG_PFB_PRI_MMU_CTRL)
+                .is_ok_and(|st| (st & 0x00ff_0000) != 0)
+            {
+                space_ok = true;
+                break;
+            }
+            delay_us(10);
+            tries += 1;
+        }
         let mut inv_ok = false;
-        if wr32_checked(
-            pci,
-            REG_PFB_PRI_MMU_INVALIDATE_PDB,
-            mmu_invalidate_pdb_vidmem(pdb_phys),
-        )
-        .is_ok()
+        if space_ok
+            && wr32_checked(
+                pci,
+                REG_PFB_PRI_MMU_INVALIDATE_PDB,
+                mmu_invalidate_pdb_vidmem(pdb_phys),
+            )
+            .is_ok()
             && wr32_checked(pci, REG_PFB_PRI_MMU_INVALIDATE, MMU_INVALIDATE_BAR1).is_ok()
         {
             tries = 0;
@@ -598,14 +657,16 @@ unsafe fn setup_maxwell_bar1(
 #[inline]
 fn maxwell_userd_bar1_va(bar1_identity_bytes: u64, bytes: u64, pde_span: u64) -> Option<u64> {
     const WINDOW_ALIGN: u64 = 0x0100_0000; // 16 MiB
+    const MAX_WINDOW_BYTES: u64 = 0x0300_0000; // 48 MiB (fits within one 64 MiB V1 PDE on 256 MiB BAR1)
     if bytes == 0
-        || bytes > WINDOW_ALIGN
+        || bytes > MAX_WINDOW_BYTES
         || pde_span < WINDOW_ALIGN
-        || bar1_identity_bytes < 2 * WINDOW_ALIGN
+        || bar1_identity_bytes < bytes.checked_add(WINDOW_ALIGN)?
     {
         return None;
     }
-    let va_base = bar1_identity_bytes.checked_sub(WINDOW_ALIGN)? & !(WINDOW_ALIGN - 1);
+    let span = bytes.next_multiple_of(WINDOW_ALIGN);
+    let va_base = bar1_identity_bytes.checked_sub(span)? & !(WINDOW_ALIGN - 1);
     let end_va = va_base.checked_add(bytes)?;
     if va_base < WINDOW_ALIGN || end_va > bar1_identity_bytes {
         return None;
@@ -616,7 +677,7 @@ fn maxwell_userd_bar1_va(bar1_identity_bytes: u64, bytes: u64, pde_span: u64) ->
     Some(va_base)
 }
 
-/// Remaps a contiguous `<= 16 MiB` slot at the top 16 MiB boundary of the active Maxwell BAR1
+/// Remaps a contiguous `<= 48 MiB` slot at a 16 MiB-aligned top boundary of the active Maxwell BAR1
 /// identity page tables (`setup_maxwell_bar1`) to `vram_phys`, verifies FB flush and BAR1 TLB
 /// invalidation complete, and shrinks `bar1_identity_bytes` to `va_base` so user VRAM
 /// allocations cannot alias the remapped window.
@@ -627,7 +688,7 @@ pub(crate) fn map_maxwell_bar1_slice(
     vram_phys: u64,
     bytes: u64,
 ) -> Result<u64, Option<u64>> {
-    if pci.is_null() || bytes == 0 || bytes > 0x0100_0000 {
+    if pci.is_null() || bytes == 0 || bytes > 0x0300_0000 {
         return Err(None);
     }
     unsafe {
@@ -650,6 +711,7 @@ pub(crate) fn map_maxwell_bar1_slice(
         let count = bytes / page_bytes;
         let pt_phys = pt_base + pde_idx * 0x4000;
 
+        let pramin = PraminLockGuard::acquire(pci);
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map_err(|_| None)?;
         let mut cur_win = u32::MAX;
         let mut wrote_any_pte = false;
@@ -662,7 +724,7 @@ pub(crate) fn map_maxwell_bar1_slice(
             let win = (addr >> 16) as u32;
             if win != cur_win {
                 if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
-                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW) != Ok(win)
                 {
                     write_ok = false;
                     break;
@@ -686,7 +748,8 @@ pub(crate) fn map_maxwell_bar1_slice(
             i += 1;
         }
         let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
-            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_ok();
+            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW) == Ok(saved_win);
+        drop(pramin);
         if !write_ok || !restore_ok {
             return Err(wrote_any_pte.then_some(va_base));
         }
@@ -701,6 +764,17 @@ pub(crate) fn map_maxwell_bar1_slice(
             }
         }
         if !flushed {
+            return Err(Some(va_base));
+        }
+        // Wait for `PRI_FIFO_SPACE` (`_nv040645rm`) before invalidating BAR1 PDB TLB.
+        let mut space_ok = false;
+        for _ in 0..10_000 {
+            if (rd32_valid(pci, REG_PFB_PRI_MMU_CTRL).map_err(|_| Some(va_base))? & 0x00ff_0000) != 0 {
+                space_ok = true;
+                break;
+            }
+        }
+        if !space_ok {
             return Err(Some(va_base));
         }
         wr32_checked(

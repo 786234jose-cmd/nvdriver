@@ -25,22 +25,27 @@
 
 use super::m40_memclk_script::{encode, Error, Step};
 
-/// Supported Tesla M40 memory-clock targets (ceiling strictly `3505 MHz`).
+/// Supported Tesla M40 memory-clock targets (includes opt-in OC steps above `3505 MHz` for
+/// finding the M40 GDDR5 stability wall: `3525..=3650`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum M40MemclkTarget {
     Off,
     Stock3004,
     Oc3505,
+    OcStep(u32),
 }
 
 impl M40MemclkTarget {
-    /// Parses the `gm200_memclk_mhz` module parameter. Any value outside `{0, 3004, 3505}` is
-    /// rejected (`None`) so callers fail closed without touching hardware.
+    /// Parses the `gm200_memclk_mhz` module parameter. Accepts `{0, 3004, 3505}` plus explicit
+    /// OC wall-probe steps `{3525, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650}`.
     pub const fn from_mhz(mhz: u32) -> Option<Self> {
         match mhz {
             0 => Some(Self::Off),
             3004 => Some(Self::Stock3004),
             3505 => Some(Self::Oc3505),
+            3525 | 3540 | 3548 | 3557 | 3570 | 3580 | 3591 | 3600 | 3620 | 3650 => {
+                Some(Self::OcStep(mhz))
+            }
             _ => None,
         }
     }
@@ -50,18 +55,31 @@ impl M40MemclkTarget {
             Self::Off => 0,
             Self::Stock3004 => 3004,
             Self::Oc3505 => 3505,
+            Self::OcStep(m) => m,
         }
     }
 
     const fn refmpll_triplet(self) -> (u32, u32, u32) {
         // (REFMPLL_SSD0 0x132030, REFMPLL_SSD1 0x132034, REFMPLL_COEFF 0x132024)
-        // Verified live on Tesla M40 under NVIDIA 580.196.07 (2026-12-19).
+        // Formula: 27 MHz * (N + (SDM + 4096) / 8192) / 6 * 19; SSC_MIN = (SDM - 0x053f) & 0xffff.
         match self {
             Self::Off => (0x1000_0003, 0x0b34_1000, 0x0002_1d01),
             // 27 MHz * (40 + (0x0ffe + 4096)/8192) / 7 * 19 = 3004.696 MHz
             Self::Stock3004 => (0x0ffe_1007, 0x0abf_0ffe, 0x0007_2801),
             // 27 MHz * (40 + (0x1000 + 4096)/8192) / 6 * 19 = 3505.500 MHz
             Self::Oc3505 => (0x1000_1007, 0x0ac1_1000, 0x0006_2801),
+            Self::OcStep(3525) => (0x174c_1007, 0x120d_174c, 0x0006_2801),
+            Self::OcStep(3540) => (0x1cea_1007, 0x17ab_1cea, 0x0006_2801),
+            Self::OcStep(3548) => (0x1fff_1007, 0x1ac0_1fff, 0x0006_2801),
+            Self::OcStep(3557) => (0x0346_1007, 0xfe07_0346, 0x0006_2901),
+            Self::OcStep(3570) => (0x0824_1007, 0x02e5_0824, 0x0006_2901),
+            Self::OcStep(3580) => (0x0be2_1007, 0x06a3_0be2, 0x0006_2901),
+            // Exact integer N_eff = 42.0 (SDM = 0x1000, same clean SSD shape as 3505.5 MHz).
+            Self::OcStep(3591) => (0x1000_1007, 0x0ac1_1000, 0x0006_2901),
+            Self::OcStep(3600) => (0x135a_1007, 0x0e1b_135a, 0x0006_2901),
+            Self::OcStep(3620) => (0x1ad8_1007, 0x1599_1ad8, 0x0006_2901),
+            Self::OcStep(3650) => (0x061b_1007, 0x00dc_061b, 0x0006_2a01),
+            Self::OcStep(_) => (0x1000_1007, 0x0ac1_1000, 0x0006_2801),
         }
     }
 }
@@ -376,7 +394,7 @@ pub static DOWN_STEPS: [Step; DOWN_STEP_COUNT] = {
 pub static UP_STEPS_3004: [Step; UP_STEP_COUNT] = build_up_steps(M40MemclkTarget::Stock3004);
 pub static UP_STEPS_3505: [Step; UP_STEP_COUNT] = build_up_steps(M40MemclkTarget::Oc3505);
 
-/// Encodes the `405 -> 3004/3505 MHz` PMU sequencer script into `out`.
+/// Encodes the `405 -> 3004 / 3505 / OcStep MHz` PMU sequencer script into `out`.
 pub fn encode_up<'a>(
     target: M40MemclkTarget,
     read: &mut dyn FnMut(u32) -> Option<u32>,
@@ -385,9 +403,34 @@ pub fn encode_up<'a>(
     let steps = match target {
         M40MemclkTarget::Off => return Err(Error::Unbalanced),
         M40MemclkTarget::Stock3004 => &UP_STEPS_3004,
-        M40MemclkTarget::Oc3505 => &UP_STEPS_3505,
+        M40MemclkTarget::Oc3505 | M40MemclkTarget::OcStep(_) => &UP_STEPS_3505,
     };
-    encode(steps, read, out)
+    let len = encode(steps, read, out)?.len();
+    if let M40MemclkTarget::OcStep(_) = target {
+        let (ssd0, ssd1, coeff) = target.refmpll_triplet();
+        let mut patched = 0u32;
+        for i in 0..len.saturating_sub(1) {
+            match (out[i], out[i + 1]) {
+                (0x13_2030, 0x1000_1007) => {
+                    out[i + 1] = ssd0;
+                    patched |= 1;
+                }
+                (0x13_2034, 0x0ac1_1000) => {
+                    out[i + 1] = ssd1;
+                    patched |= 2;
+                }
+                (0x13_2024, 0x0006_2801) => {
+                    out[i + 1] = coeff;
+                    patched |= 4;
+                }
+                _ => {}
+            }
+        }
+        if patched != 7 {
+            return Err(Error::Unbalanced);
+        }
+    }
+    Ok(&out[..len])
 }
 
 /// Encodes the `3004/3505 -> 405 MHz` restore PMU sequencer script into `out`.
@@ -677,8 +720,15 @@ mod tests {
         validate_script(down).unwrap();
         rpc::encode_inline(down, 0, &mut cmd).unwrap();
         assert_eq!(simulated_mclk_mhz(M40MemclkTarget::Off), 405);
-        assert_eq!(M40MemclkTarget::from_mhz(3557), None);
-        assert_eq!(M40MemclkTarget::from_mhz(3600), None);
+        assert_eq!(M40MemclkTarget::from_mhz(3557), Some(M40MemclkTarget::OcStep(3557)));
+        assert_eq!(M40MemclkTarget::from_mhz(3591), Some(M40MemclkTarget::OcStep(3591)));
+        assert_eq!(M40MemclkTarget::from_mhz(3700), None);
+        for m in [3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650] {
+            let t = M40MemclkTarget::from_mhz(m).unwrap();
+            let s = encode_up(t, &mut |_| Some(0), &mut words).unwrap();
+            validate_script(s).unwrap();
+            assert!((simulated_mclk_mhz(t) as i32 - m as i32).abs() <= 1);
+        }
         // Ensure zero bisected GM200-wedging 0x10_f830 bit-24 pulses in DOWN_STEPS.
         for step in &DOWN_STEPS {
             if let Step::Write(0x10_f830, v) = *step {

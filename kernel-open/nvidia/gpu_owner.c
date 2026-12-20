@@ -673,7 +673,7 @@ MODULE_PARM_DESC(gm200_pmu_script_test, "Opt-in GM200 PMU sequencer smoke test a
 u32 nv_rs_gm200_pmu_script_test(void) { return gm200_pmu_script_test; }
 static unsigned int gm200_memclk_mhz = 0;
 module_param(gm200_memclk_mhz, uint, 0444);
-MODULE_PARM_DESC(gm200_memclk_mhz, "Opt-in Tesla M40 PMU sequencer memory clock switch (0=off default, 3004=stock P0, 3505=+1000 ceiling; all other values refused)");
+MODULE_PARM_DESC(gm200_memclk_mhz, "Opt-in Tesla M40 PMU sequencer memory clock switch (0=off default, 3004=stock P0, 3505=+1000, or wall steps 3525/3540/3548/3557/3570/3580/3591/3600/3620/3650; all other values refused)");
 u32 nv_rs_gm200_memclk_mhz(void) { return gm200_memclk_mhz; }
 static unsigned int gm200_memclk_probe = 0;
 module_param(gm200_memclk_probe, uint, 0444);
@@ -707,6 +707,26 @@ static unsigned int gm200_gpio6 = 0;
 module_param(gm200_gpio6, uint, 0444);
 MODULE_PARM_DESC(gm200_gpio6, "Opt-in M40 GPIO 6/10 boot-time test (0=off default, 1=control: 0x00d638=0x2000 + 0x00d604=1, 2=test: 0x00d638=0x2000 + 0x00d628=0x3000 + 0x00d604=1; verifies all 32 pins, 20us settle, restores GPIO 6 w/ GPIO 10 low then stages 0x3000 unlatched)");
 u32 nv_rs_gm200_gpio6(void) { return gm200_gpio6; }
+static unsigned int gm200_pwr_cap = 0;
+module_param(gm200_pwr_cap, uint, 0444);
+MODULE_PARM_DESC(gm200_pwr_cap, "Opt-in M40 complementary SW PWR_POLICY cap via glitchless GPC mux flip to OneSrc (0=off default, 1=enforce CH1<=66W, CH2<=87W, CH3<=113W, TOT<=240W SW headroom below 250W VBIOS board policy w/ 90% hysteresis; INA3221 AVG=16 nominal 13.44ms window; HW alarms untouched; independent of gm200_napll)");
+u32 nv_rs_gm200_pwr_cap(void) { return gm200_pwr_cap; }
+static unsigned int gm200_park_ms = 0;
+module_param(gm200_park_ms, uint, 0444);
+MODULE_PARM_DESC(gm200_park_ms, "Opt-in runtime park poll interval in ms (0=default 200ms, clamped 50..500ms; also polls GM200 INA3221 every tick with 6-reg fast reads)");
+u32 nv_rs_gm200_park_ms(void) { return gm200_park_ms; }
+static unsigned int gm200_napll = 0;
+module_param(gm200_napll, uint, 0444);
+MODULE_PARM_DESC(gm200_napll, "Opt-in M40 580-faithful NAPLL/DFS adaptive clocking on GPCPLL (0=off default, 1=enable CFG2=0x02000909 + _nv021014rm cal + _nv021001rm check + DVFS1=0xf6001e00 w/ reverse teardown; independent of gm200_pwr_cap)");
+u32 nv_rs_gm200_napll(void) { return gm200_napll; }
+static unsigned int gm200_napll_n = 0;
+module_param(gm200_napll_n, uint, 0444);
+MODULE_PARM_DESC(gm200_napll_n, "Opt-in integer NDIV override when gm200_napll=1 (0=stock 580 P0 N=36 0x00012408; valid range 36..44; HW alarms and 0x50 cap untouched)");
+u32 nv_rs_gm200_napll_n(void) { return gm200_napll_n; }
+static unsigned int gm200_oc_n = 0;
+module_param(gm200_oc_n, uint, 0444);
+MODULE_PARM_DESC(gm200_oc_n, "Opt-in non-NAPLL integer NDIV step above 1114 MHz for M40 at 0x50 (0=off default; valid range 45..52 = 1139..1316 MHz, VCO<=2632.5<=2800 MHz; requires VID0=0x50, HW alarms untouched)");
+u32 nv_rs_gm200_oc_n(void) { return gm200_oc_n; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
@@ -1563,14 +1583,18 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
     }
-    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
-     * live power-cap enforcement (#853) converges within <= 2 s while idle
-     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
-    wait_event_idle_timeout(owner->runtime_wq,
-                            READ_ONCE(owner->runtime_stop_req) ||
-                                atomic_read(&owner->runtime_gr_reset_state) == 1 ||
-                                READ_ONCE(owner->runtime_hshub_req),
-                            msecs_to_jiffies(200));
+    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) by default
+     * (or gm200_park_ms clamped 50..500 ms when set) so live power-cap enforcement (#853)
+     * converges quickly while idle nvidia_rs_rtN workers do not inflate load average. */
+    {
+        unsigned int pms = gm200_park_ms;
+        unsigned int eff_ms = (pms >= 50 && pms <= 500) ? pms : 200;
+        wait_event_idle_timeout(owner->runtime_wq,
+                                READ_ONCE(owner->runtime_stop_req) ||
+                                    atomic_read(&owner->runtime_gr_reset_state) == 1 ||
+                                    READ_ONCE(owner->runtime_hshub_req),
+                                msecs_to_jiffies(eff_ms));
+    }
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;

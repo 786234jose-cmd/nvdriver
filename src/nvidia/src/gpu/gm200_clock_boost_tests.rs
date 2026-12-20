@@ -1349,3 +1349,197 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
     );
     assert_eq!(fail.regs, fail_snap);
 }
+
+#[test]
+fn m40_napll_dfs_sequence_and_fail_closed() {
+    struct MockNapllRegs {
+        regs: std::collections::BTreeMap<u32, u32>,
+        writes: Vec<(u32, u32)>,
+        fail_cal_done: bool,
+        zero_cal_data: bool,
+    }
+    impl MockNapllRegs {
+        fn new(vid: u32) -> Self {
+            let mut r = std::collections::BTreeMap::new();
+            r.insert(CRYSTAL_STRAP, 0x8040_008a);
+            r.insert(SPPLL0_CFG, SPPLL0_LOCKED_VAL);
+            r.insert(SPPLL0_COEFF, SPPLL0_1620_COEFF);
+            r.insert(SEL_VCO, 0);
+            r.insert(GPC_PLL, 0x0001_0020);
+            r.insert(GPC_COEFF, 0x0001_4201);
+            r.insert(GPC_CFG2, 0x0200_f0f0);
+            r.insert(GPC_DVFS1, 0xe600_1e00);
+            r.insert(NAPLL_CAL_SEL, 0x1234_0000);
+            r.insert(0x13_7018, 0x1e03_0038);
+            r.insert(GPC_REF_SRC, 0x1000_0003);
+            r.insert(GPC_REF_DIV, GPC_REF_DIV_405);
+            r.insert(GPC_ALT_SRC, 3);
+            r.insert(LTC_ALT_SRC, 3);
+            r.insert(XBAR_ALT_SRC, 3);
+            r.insert(SYS_ALT_SRC, 0x4000_0003);
+            r.insert(GPC_ALT_DIV, ONESRC_DIV_324);
+            r.insert(LTC_ALT_DIV, ONESRC_DIV_405);
+            r.insert(XBAR_ALT_DIV, ONESRC_DIV_405);
+            r.insert(SYS_ALT_DIV, ONESRC_DIV_405);
+            r.insert(PWM_PERIOD, 0x84);
+            r.insert(PWM_DUTY, vid);
+            Self {
+                regs: r,
+                writes: Vec::new(),
+                fail_cal_done: false,
+                zero_cal_data: false,
+            }
+        }
+    }
+    impl RegisterIo for MockNapllRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if (0x0030_0000..0x0032_0000).contains(&offset) {
+                return Ok(synthetic_m40_vf_prom_word(offset - 0x0030_0000));
+            }
+            if offset == 0x13_7018 && self.zero_cal_data {
+                return Ok(0);
+            }
+            Ok(*self.regs.get(&offset).unwrap_or(&0))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes.push((offset, value));
+            let mut v = value;
+            if offset == GPC_PLL && (value & PLL_ENABLE) != 0 {
+                v |= PLL_LOCKED;
+            }
+            if offset == GPC_DVFS1 {
+                if (value & GPC_DVFS1_EN_DFS) != 0 && !self.fail_cal_done {
+                    v |= GPC_DVFS1_DFS_CAL_DONE;
+                } else {
+                    v &= !GPC_DVFS1_DFS_CAL_DONE;
+                }
+            }
+            self.regs.insert(offset, v);
+            Ok(())
+        }
+    }
+
+    // 1. Bounds check on N override (never allow preset 0x42=66 or below 36).
+    assert_eq!(gm200_napll_coeff(0), Some(0x0001_2408));
+    assert_eq!(gm200_napll_coeff(36), Some(0x0001_2408));
+    assert_eq!(gm200_napll_coeff(44), Some(0x0001_2c08));
+    assert_eq!(gm200_napll_coeff(35), None);
+    assert_eq!(gm200_napll_coeff(45), None);
+    assert_eq!(gm200_napll_coeff(66), None);
+    assert_eq!(gm200_oc_coeff(44), None);
+    assert_eq!(gm200_oc_coeff(45), Some(0x0001_2d08));
+    assert_eq!(gm200_oc_coeff(52), Some(0x0001_3408));
+    assert_eq!(gm200_oc_coeff(53), None);
+
+    // 2. Refuse boot voltage (0x3c) for NAPLL/DFS with zero writes.
+    let mut low_v = MockNapllRegs::new(0x3c);
+    let limits = m40_vbios_limits();
+    assert!(boost_gm200_clocks_mode_ext(
+        &mut low_v,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        Some(0),
+        0,
+        &mut |_, _| {},
+        |_| {},
+    )
+    .is_none());
+    assert!(low_v.writes.is_empty());
+
+    // 3. Happy path reaches exact stock 580 P0 tuple & restores identically in reverse order.
+    let mut io = MockNapllRegs::new(0x50);
+    let snap = io.regs.clone();
+    let mut notes = Vec::new();
+    let mut saved = boost_gm200_clocks_mode_ext(
+        &mut io,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        Some(0),
+        0,
+        &mut |k, v| notes.push((k, v)),
+        |_| {},
+    )
+    .expect("NAPLL/DFS must succeed at VID0=0x50");
+    assert!(saved.napll_active);
+    assert_eq!(io.regs.get(&GPC_COEFF), Some(&0x0001_2408));
+    assert_eq!(io.regs.get(&GPC_CFG2), Some(&0x0200_0909));
+    // Bit 28 (0x1000_0000) is preserved from hardware/init (0xe600_1e00 cold, 0xf600_1e00 when set).
+    assert_eq!(io.regs.get(&GPC_DVFS1), Some(&0xe600_1e00));
+    assert_eq!(io.regs.get(&NAPLL_CAL_SEL), Some(&0x1234_0000));
+    assert!(notes.contains(&(0x4c47_07ab, 0x1e)));
+    assert!(notes.contains(&(0x4c47_07c5, 0x1e03_0038)));
+    // Reverse teardown clears EN_DFS/EN_SDM/bit25 before returning mux to OneSrc.
+    let w_before = io.writes.len();
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+    assert_eq!(io.regs, snap);
+    let td_writes = &io.writes[w_before..];
+    let pos_dvfs_clear = td_writes
+        .iter()
+        .position(|&(r, v)| r == GPC_DVFS1 && v == 0x8000_1e00)
+        .expect("must clear NAPLL via 0x8000_ffff first");
+    let pos_onesrc = td_writes
+        .iter()
+        .position(|&(r, _)| r == GPC_ALT_SRC)
+        .expect("must return GPC_ALT_SRC to OneSrc");
+    assert!(pos_dvfs_clear < pos_onesrc);
+
+    // 4. Calibration timeout rolls back cleanly.
+    let mut to = MockNapllRegs::new(0x50);
+    to.fail_cal_done = true;
+    let to_snap = to.regs.clone();
+    let mut to_notes = Vec::new();
+    let to_saved = boost_gm200_clocks_mode_ext(
+        &mut to,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        Some(0),
+        0,
+        &mut |k, v| to_notes.push((k, v)),
+        |_| {},
+    )
+    .expect("cal timeout returns saved onesrc state");
+    assert!(!to_saved.napll_active);
+    assert!(!to_saved.gpc_pll_active);
+    assert!(to_notes.contains(&(0x4c47_07ab, 0xdead_0004)));
+    let mut to_saved = to_saved;
+    assert_eq!(restore_gm200_clocks(&mut to, &mut to_saved, |_| {}), Ok(()));
+    to.fail_cal_done = false;
+    assert_eq!(
+        to.regs.get(&GPC_DVFS1).copied().unwrap() & !GPC_DVFS1_DFS_CAL_DONE,
+        to_snap.get(&GPC_DVFS1).copied().unwrap() & !GPC_DVFS1_DFS_CAL_DONE
+    );
+    to.regs.insert(GPC_DVFS1, *to_snap.get(&GPC_DVFS1).unwrap());
+    assert_eq!(to.regs, to_snap);
+
+    // 5. Zero cal_data rolls back cleanly including NAPLL_CAL_SEL.
+    let mut zc = MockNapllRegs::new(0x50);
+    zc.zero_cal_data = true;
+    let zc_snap = zc.regs.clone();
+    let mut zc_notes = Vec::new();
+    let mut zc_saved = boost_gm200_clocks_mode_ext(
+        &mut zc,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits),
+        Some(0),
+        0,
+        &mut |k, v| zc_notes.push((k, v)),
+        |_| {},
+    )
+    .expect("zero cal_data rolls back cleanly");
+    assert!(!zc_saved.napll_active);
+    assert!(zc_notes.contains(&(0x4c47_07ab, 0xdead_0007)));
+    assert_eq!(restore_gm200_clocks(&mut zc, &mut zc_saved, |_| {}), Ok(()));
+    assert_eq!(zc.regs, zc_snap);
+}

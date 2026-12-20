@@ -224,6 +224,10 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    /* Leaf sleepable lock serializing BAR0 PRAMIN window register 0x1700 across
+     * rmapi_engine, evo_display, and adapter_start. Ordered strictly inside
+     * owner->operation / nv_rs_rmapi_lock / nv_rs_rm_api_lock and outside access. */
+    struct mutex pramin_lock;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -1381,6 +1385,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
+    mutex_init(&p->pramin_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -2473,4 +2478,16 @@ unsigned long nv_rs_pci_pmu_dmem_lock(struct nv_rs_pci *p)
 void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *p, unsigned long flags)
 {
     raw_spin_unlock_irqrestore(&p->pmu_dmem_irq, flags);
+}
+
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_lock(&p->pramin_lock);
+}
+
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_unlock(&p->pramin_lock);
 }

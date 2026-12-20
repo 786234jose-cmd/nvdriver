@@ -1818,7 +1818,7 @@ pub mod fifo {
     pub const NV_PFIFO_RUNLIST: u32 = 0x0000_2274;
     pub const NV_PFIFO_ENG_RUNLIST_STATUS_BASE: u32 = 0x0000_2284;
     pub const NV_PFIFO_ENG_RUNLIST_PENDING_BIT: u32 = 0x0010_0000;
-    pub const NV_PFIFO_SCHED_DISABLE: u32 = 0x0000_262c;
+    pub const NV_PFIFO_SCHED_DISABLE: u32 = 0x0000_2630;
     pub const NV_PFIFO_PREEMPT_RUNLIST_BASE: u32 = 0x0000_2a30;
 
     pub const NV_PCCSR_CHANNEL_INST_BASE: u32 = 0x0080_0000;
@@ -2920,7 +2920,8 @@ mod tests {
     fn maxwell_flush_tlb_waits_for_space_before_the_invalidate() {
         let engine = include_str!("../../kernel/rmapi_engine.rs");
         let arm = engine
-            .split_once("EngineArchMode::Maxwell(_) => {\n                let ops = mmu_v1::encode_tlb_invalidate_mmio")
+            .split_once("pub fn flush_tlb_checked(&mut self, pdb_phys: u64)")
+            .and_then(|(_, rest)| rest.split_once("EngineArchMode::Maxwell(_) => {"))
             .and_then(|(_, rest)| rest.split_once("EngineArchMode::Pascal(_) => {"))
             .map(|(arm, _)| arm)
             .expect("Maxwell arm of flush_tlb_checked");

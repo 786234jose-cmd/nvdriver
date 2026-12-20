@@ -862,11 +862,12 @@ pub fn ina3221_read_board_power_hw_fxp8_8<R: RegisterIo, D: FnMut(u32)>(
         return Err(I2cError::BusError);
     }
     if timing != GM200_I2C_TIMING_100KHZ {
-        regs.write32(timing_reg, GM200_I2C_TIMING_100KHZ)
-            .map_err(|_| I2cError::BusError)?;
+        // Reset controller to idle before re-programming TIMING.
         regs.write32(cntl_reg, CNTL_CMD_RESET)
             .map_err(|_| I2cError::BusError)?;
         wait_gm200_hw_idle(regs, cntl_reg, &mut delay_us)?;
+        regs.write32(timing_reg, GM200_I2C_TIMING_100KHZ)
+            .map_err(|_| I2cError::BusError)?;
     }
 
     let mfg_id =

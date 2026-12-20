@@ -424,6 +424,12 @@ pub fn plan(rom: &Rom<'_>) -> Result<Plan, Error> {
 
 fn mask<I: RegisterIo>(io: &mut I, reg: u32, clear: u32, set: u32) -> Result<(), Error> {
     let v = io.read32(reg)?;
+    if super::bar0_poll::is_pri_fault_word(v) {
+        if clear == 0 && set == 0 {
+            return Ok(());
+        }
+        return Err(Error::Io(NvStatus(0xffff)));
+    }
     io.write32(reg, (v & !clear) | set)?;
     Ok(())
 }
@@ -475,13 +481,14 @@ fn pmu_code<I: RegisterIo>(
     )?;
     let mut i = 0u32;
     while i < len {
-        if i & 0xff == 0 {
-            io.write32(PMU + 0x188, pmu.wrapping_add(i) >> 8)?;
+        let addr = pmu.wrapping_add(i);
+        if i == 0 || (addr & 0xff) == 0 {
+            io.write32(PMU + 0x188, addr >> 8)?;
         }
         io.write32(PMU + 0x184, rom.rd32(img + i)?)?;
         i += 4;
     }
-    while i & 0xff != 0 {
+    while (pmu.wrapping_add(i) & 0xff) != 0 {
         io.write32(PMU + 0x184, 0)?;
         i += 4;
     }

@@ -2209,6 +2209,10 @@ pub struct LiveEngine {
     pub vram_floor: u64,
     pub vram_arena_top: u64,
     pub dummy_page: u64,
+    /// Separate 128 KiB-aligned VRAM MMU debug write/read sink buffers (GM200 `0x100cc8`/`0x100ccc`
+    /// and `0x4188b4`/`0x4188b8`, matching stock 580 `0x100cc4 = 0x40000`).
+    pub debug_wr_page: u64,
+    pub debug_rd_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
@@ -2547,6 +2551,8 @@ impl LiveEngine {
             vram_floor: 0x7_e000_0000,
             vram_arena_top: 0,
             dummy_page: 0,
+            debug_wr_page: 0,
+            debug_rd_page: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
@@ -3416,6 +3422,50 @@ impl LiveEngine {
         let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
         res?;
         restore
+    }
+
+    fn alloc_mmu_debug_pages(&mut self, alloc_128k_pair: bool) -> Result<(), i32> {
+        self.dummy_page = 0;
+        self.debug_wr_page = 0;
+        self.debug_rd_page = 0;
+        let saved_cursor = self.vram_cursor;
+        if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
+            if alloc_128k_pair {
+                if self.pramin_zero_checked(dummy, 0x1000).is_err() {
+                    self.vram_cursor = saved_cursor;
+                    return Err(-5);
+                }
+            } else {
+                self.pramin_zero(dummy, 0x1000);
+            }
+            self.dummy_page = dummy;
+        } else if alloc_128k_pair {
+            return Err(-12);
+        }
+        if !alloc_128k_pair {
+            return Ok(());
+        }
+        const DBG_BYTES: u64 = 0x2_0000;
+        let Some(wr) = self.alloc_vram(DBG_BYTES, DBG_BYTES) else {
+            self.dummy_page = 0;
+            self.vram_cursor = saved_cursor;
+            return Err(-12);
+        };
+        let Some(rd) = self.alloc_vram(DBG_BYTES, DBG_BYTES) else {
+            self.dummy_page = 0;
+            self.vram_cursor = saved_cursor;
+            return Err(-12);
+        };
+        if self.pramin_zero_checked(wr, DBG_BYTES).is_err()
+            || self.pramin_zero_checked(rd, DBG_BYTES).is_err()
+        {
+            self.dummy_page = 0;
+            self.vram_cursor = saved_cursor;
+            return Err(-5);
+        }
+        self.debug_wr_page = wr;
+        self.debug_rd_page = rd;
+        Ok(())
     }
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
@@ -10102,6 +10152,8 @@ impl LiveEngine {
         };
         self.active = false;
         self.dummy_page = 0;
+        self.debug_wr_page = 0;
+        self.debug_rd_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
@@ -10757,26 +10809,37 @@ impl LiveEngine {
         {
             return Err(-5);
         }
-        // Program Maxwell MMU debug dummy read/write pages (`0x100cc8`/`0x100ccc`, `_nv045270rm`)
-        // to our zeroed VRAM `dummy_page` (VID_MEM aperture=0) and mirror to `GPCS_MMU_DEBUG_*`
-        // (`0x4188b0/b4/b8`), clearing any stale sysmem dummy address left by a previous driver.
-        if self.dummy_page != 0 {
+        // Program Maxwell MMU debug dummy read/write pages (`0x100cc8`/`0x100ccc`, `_nv045794rm`)
+        // and mirror `GPCS_MMU_DEBUG_*` (`0x4188b0/b4/b8`, `gr_load_sequence::gpc_buffers`).
+        // By default (`gm200_dbg_buf=1`), use two separate zeroed 128 KiB-aligned VRAM buffers
+        // (`0x0004_0000`), matching stock 580; `gm200_dbg_buf=0` retains the legacy shared 4 KiB
+        // `dummy_page` at `0x0002_0000` solely for A/B attribution.
+        let use_128k_dbg = gm200_dbg_buf_enabled();
+        if use_128k_dbg || self.dummy_page != 0 {
             let old_ctrl = self.read_pri_register(0x10_0cc4).ok_or(-5)?;
-            let new_ctrl = (old_ctrl & 0xfff9_ffff) | 0x0002_0000;
-            let dbg_val = ((self.dummy_page >> 12) as u32) << 4;
+            let old_gpc_ctrl = self.read_pri_register(0x41_88b0).ok_or(-5)?;
+            let (new_ctrl, dbg_wr, dbg_rd) = encode_mmu_debug_config(
+                old_ctrl,
+                self.debug_wr_page,
+                self.debug_rd_page,
+                self.dummy_page,
+                use_128k_dbg,
+            )?;
+            let new_gpc_ctrl = (old_gpc_ctrl & 0xfff9_ffff) | (new_ctrl & 0x0006_0000);
             self.pci_write32_checked(0x10_0cc4, new_ctrl)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x10_0cc8, dbg_val)
+            self.pci_write32_checked(0x10_0cc8, dbg_wr)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x10_0ccc, dbg_val)
+            self.pci_write32_checked(0x10_0ccc, dbg_rd)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b0, new_ctrl)
+            self.pci_write32_checked(0x41_88b0, new_gpc_ctrl)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b4, dbg_val)
+            self.pci_write32_checked(0x41_88b4, dbg_wr)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b8, dbg_val)
+            self.pci_write32_checked(0x41_88b8, dbg_rd)
                 .map_err(|_| -5)?;
             self.flush_bus_checked().map_err(|_| -5)?;
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0514, new_ctrl) };
         }
         // Program persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR`
         // (`0x100c10`, `kmemsysProgramSysmemFlushBuffer_GM107`) so GPU `SYS_MEMBAR` flushes
@@ -13290,10 +13353,17 @@ impl LiveEngine {
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
         self.active = false;
-        self.dummy_page = 0;
-        if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            self.pramin_zero(dummy, 0x1000);
-            self.dummy_page = dummy;
+        if let Err(err) =
+            self.alloc_mmu_debug_pages(profile.id.is_maxwell() && gm200_dbg_buf_enabled())
+        {
+            if self.has_pascal_userd_bar1() {
+                let _ = self.restore_pascal_userd_bar1();
+            }
+            self.pci = core::ptr::null_mut();
+            if self.pascal_userd_bar1.is_none() {
+                self.gpu_id = 0;
+            }
+            return Err(err);
         }
         let runlist_saved_cursor = self.vram_cursor;
         for rl in 0..MAX_RUNLISTS {
@@ -31001,5 +31071,115 @@ mod tests {
         assert_eq!(eng.power_policy.min_limit_mw, 180_000);
         assert_eq!(eng.power_policy.default_limit_mw, 250_000);
         assert_eq!(eng.power_policy.max_limit_mw, 250_000);
+    }
+
+    #[test]
+    fn maxwell_mmu_debug_config_enforces_distinct_128k_buffers() {
+        // Stock 580 layout: two distinct 128 KiB-aligned buffers disjoint from dummy_page.
+        let (ctrl, wr, rd) = encode_mmu_debug_config(
+            0x0000_0000,
+            0x5_ff3c_0000,
+            0x5_ff3a_0000,
+            0x5_ff3f_f000,
+            true,
+        )
+        .expect("valid 128 KiB pair");
+        assert_eq!(ctrl, 0x0004_0000);
+        assert_eq!(wr, 0x05ff_3c00);
+        assert_eq!(rd, 0x05ff_3a00);
+        assert_ne!(wr, rd);
+
+        // Old buggy config (4 KiB shared dummy_page, unaligned, aliased WR==RD) must be rejected.
+        assert_eq!(
+            encode_mmu_debug_config(
+                0x0002_0000,
+                0x5_ff3f_f000,
+                0x5_ff3f_f000,
+                0x5_ff3f_f000,
+                true,
+            ),
+            Err(-22)
+        );
+        assert_eq!(
+            encode_mmu_debug_config(0, 0x5_ff3c_0000, 0x5_ff3c_0000, 0x5_ff3f_f000, true),
+            Err(-22)
+        );
+        assert_eq!(
+            encode_mmu_debug_config(0, 0, 0x5_ff3a_0000, 0x5_ff3f_f000, true),
+            Err(-22)
+        );
+        // Overlapping dummy_page inside WR/RD 128 KiB span must be rejected.
+        assert_eq!(
+            encode_mmu_debug_config(0, 0x5_ff3c_0000, 0x5_ff3a_0000, 0x5_ff3c_f000, true),
+            Err(-22)
+        );
+        // Preserves unrelated bits in 0x100cc4.
+        let (ctrl2, _, _) = encode_mmu_debug_config(
+            0x0010_0005,
+            0x5_ff3c_0000,
+            0x5_ff3a_0000,
+            0x5_ff3f_f000,
+            true,
+        )
+        .expect("preserve bits");
+        assert_eq!(ctrl2, 0x0014_0005);
+        // Opt-out legacy A/B mode (`gm200_dbg_buf=0`) stays explicitly selectable.
+        let (leg_ctrl, leg_wr, leg_rd) =
+            encode_mmu_debug_config(0x0004_0001, 0, 0, 0x5_ff3f_f000, false).expect("legacy");
+        assert_eq!((leg_ctrl, leg_wr, leg_rd), (0x0002_0001, 0x05ff_3ff0, 0x05ff_3ff0));
+    }
+}
+
+#[inline]
+fn gm200_dbg_buf_enabled() -> bool {
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_gm200_dbg_buf() -> u32;
+        }
+        unsafe { nv_rs_gm200_dbg_buf() != 0 }
+    }
+    #[cfg(any(nv_rs_edu_guest, test))]
+    {
+        true
+    }
+}
+
+/// Encodes `(0x100cc4, 0x100cc8, 0x100ccc)` for Maxwell MMU debug write/read sink buffers.
+/// When `use_128k` is true, enforces distinct 128 KiB-aligned VRAM ranges (`0x2_0000`) disjoint
+/// from `dummy_page` and programs `bits[18:17] = 2` (`0x0004_0000`, matching stock 580).
+fn encode_mmu_debug_config(
+    old_ctrl: u32,
+    wr_page: u64,
+    rd_page: u64,
+    dummy_page: u64,
+    use_128k: bool,
+) -> Result<(u32, u32, u32), i32> {
+    const DBG_128K_BYTES: u64 = 0x2_0000;
+    if use_128k {
+        if wr_page == 0
+            || rd_page == 0
+            || (wr_page & (DBG_128K_BYTES - 1)) != 0
+            || (rd_page & (DBG_128K_BYTES - 1)) != 0
+            || (wr_page >> 12) > 0x0fff_ffff
+            || (rd_page >> 12) > 0x0fff_ffff
+            || wr_page == rd_page
+            || (dummy_page != 0
+                && ((dummy_page >= wr_page && dummy_page < wr_page + DBG_128K_BYTES)
+                    || (dummy_page >= rd_page && dummy_page < rd_page + DBG_128K_BYTES)))
+        {
+            return Err(-22);
+        }
+        Ok((
+            (old_ctrl & 0xfff9_ffff) | 0x0004_0000,
+            ((wr_page >> 12) as u32) << 4,
+            ((rd_page >> 12) as u32) << 4,
+        ))
+    } else {
+        if dummy_page == 0 || (dummy_page >> 12) > 0x0fff_ffff {
+            return Err(-22);
+        }
+        let val = ((dummy_page >> 12) as u32) << 4;
+        Ok(((old_ctrl & 0xfff9_ffff) | 0x0002_0000, val, val))
     }
 }

@@ -3795,10 +3795,14 @@ fn gm200_boot_acr_and_fecs(
     gm200_replay_sw_nonctx(guard, scratch)?;
     let fb_cfg0 = read_checked(guard, 0x10_0800)?;
     guard.write(0x41_88ac, fb_cfg0)?;
-    // `_nv033559rm` (`OBJGR+0xe88` in `grStateLoad`): program 64 KiB big-page size (`bits 18:17 = 1`)
-    // in `NV_PGRAPH_PRI_GPCS_MMU_CTRL` (`0x4188b0`) to match Maxwell v1 PDB `BIG_PAGE_SIZE_64KB`.
-    let gpc_mmu_bs = read_checked(guard, 0x41_88b0)?;
-    guard.write(0x41_88b0, (gpc_mmu_bs & 0xfff9_ffff) | 0x0002_0000)?;
+    // `_nv033559rm` (`OBJGR+0xe88` in `grStateLoad`): mirror `NV_PFB_PRI_MMU_DEBUG_CTRL`
+    // (`0x100cc4[18:17]`) into `NV_PGRAPH_PRI_GPCS_MMU_DEBUG_CTRL` (`0x4188b0[18:17]`), which
+    // encodes the MMU debug buffer size (0=4K, 1=64K, 2=128K), NOT the big-page size.
+    // `LiveEngine::init_maxwell_userd_bar1` later programs both `0x100cc4` and `0x4188b0`
+    // together with the allocated debug buffer addresses.
+    let fb_dbg_ctrl = read_checked(guard, 0x10_0cc4)?;
+    let gpc_dbg_ctrl = read_checked(guard, 0x41_88b0)?;
+    guard.write(0x41_88b0, (gpc_dbg_ctrl & 0xfff9_ffff) | (fb_dbg_ctrl & 0x0006_0000))?;
     let fb_cfg1 = read_checked(guard, 0x10_0804)?;
     guard.write(0x41_833c, fb_cfg1)?;
     let raw_ltc = read_checked(guard, 0x12_006c)?;
@@ -7373,6 +7377,7 @@ struct Gm200SavedGating {
     elcg: Option<Gm200ElcgSaved>,
     hub2: Option<Gm200Hub2Saved>,
     ltc244: Option<u32>,
+    mmu_c80: Option<(u32, u32)>,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -7395,6 +7400,7 @@ fn ensure_gm200_gating_slot(g: &mut crate::gpu::LockedGpuRegisters) -> *mut Gm20
                     elcg: None,
                     hub2: None,
                     ltc244: None,
+                    mmu_c80: None,
                 },
             );
         }
@@ -7503,7 +7509,7 @@ fn gm200_apply_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease, hub_
             }
         }
     }
-    if ltc244_mode == 1 {
+    if (ltc244_mode & 1) != 0 {
         let already = !slot.is_null() && unsafe { (*slot).ltc244.is_some() };
         if already {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_076f, 0x0003_0001) };
@@ -7519,6 +7525,35 @@ fn gm200_apply_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease, hub_
             }
         }
     }
+    if (ltc244_mode & 2) != 0 {
+        let already = !slot.is_null() && unsafe { (*slot).mmu_c80.is_some() };
+        if already {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_076f, 0x0004_0001) };
+        } else if let Some(saved_pair) = gm200_apply_mmu_c80_bit12(
+            &mut g,
+            |g, reg| g.read(reg).map_err(|_| ()),
+            |g, reg, val| g.write(reg, val).map_err(|_| ()),
+            |code, val| unsafe { nv_rs_bringup_note(pci, code, val) },
+        ) {
+            if slot.is_null() {
+                slot = ensure_gm200_gating_slot(&mut g);
+            }
+            if !slot.is_null() {
+                unsafe { (*slot).mmu_c80 = Some(saved_pair) };
+                act_flags |= 1 << 4;
+            } else {
+                // Roll back so an untracked mutation never persists across teardown.
+                let _ = gm200_restore_mmu_c80_bit12(
+                    saved_pair,
+                    &mut g,
+                    |g, reg| g.read(reg).map_err(|_| ()),
+                    |g, reg, val| g.write(reg, val).map_err(|_| ()),
+                    |code, val| unsafe { nv_rs_bringup_note(pci, code, val) },
+                );
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_076f, 0x0004_000c) };
+            }
+        }
+    }
     let req_flags = unsafe {
         unsafe extern "C" {
             fn nv_rs_gm200_p0_hub() -> u32;
@@ -7526,7 +7561,8 @@ fn gm200_apply_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease, hub_
         u32::from((1..=13).contains(&nv_rs_gm200_p0_hub()))
     } | (u32::from(elcg_mode == 1 || elcg_mode == 3) << 1)
         | (u32::from(hub2_mode == 1) << 2)
-        | (u32::from(ltc244_mode == 1) << 3);
+        | (u32::from((ltc244_mode & 1) != 0) << 3)
+        | (u32::from((ltc244_mode & 2) != 0) << 4);
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0770, (req_flags << 16) | act_flags) };
 }
 
@@ -7545,6 +7581,17 @@ fn gm200_restore_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease) {
         return;
     }
     let st = unsafe { &mut *slot };
+    if let Some(saved_pair) = st.mmu_c80 {
+        if gm200_restore_mmu_c80_bit12(
+            saved_pair,
+            &mut g,
+            |g, reg| g.read(reg).map_err(|_| ()),
+            |g, reg, val| g.write(reg, val).map_err(|_| ()),
+            |code, val| unsafe { nv_rs_bringup_note(pci, code, val) },
+        ) {
+            st.mmu_c80 = None;
+        }
+    }
     if let Some(orig244) = st.ltc244 {
         if g.write(0x17_e244, orig244).is_ok() {
             st.ltc244 = None;
@@ -7601,7 +7648,7 @@ fn gm200_restore_gating_params(pci: *mut core::ffi::c_void, lease: &GpuLease) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0743, 0x0001_0005) };
         }
     }
-    if st.ltc244.is_none() && st.hub2.is_none() && st.elcg.is_none() {
+    if st.mmu_c80.is_none() && st.ltc244.is_none() && st.hub2.is_none() && st.elcg.is_none() {
         g.set_gm200_gating_ptr(core::ptr::null_mut());
         let _ = unsafe { nv_rs_clock_store_free(slot.cast()) };
     }
@@ -8626,6 +8673,99 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
     }
 }
 
+/// Applies `0x100c80[12]` (`_nv045789rm`) and mirrors the masked result (`0xf300_187f`)
+/// into `GPCS_MMU_CTRL` (`0x418880`, matching `_nv033207rm` / `gr_load_sequence::gpc_mmu`)
+/// so the HUB and GPC MMUs never diverge on bit 12. Returns `Some((orig_c80, orig_gpc))`
+/// only when both registers latched cleanly; otherwise best-effort rolls back `0x100c80`.
+#[cfg(any(not(nv_rs_edu_guest), test))]
+fn gm200_apply_mmu_c80_bit12<C, R, W, N>(
+    ctx: &mut C,
+    mut read: R,
+    mut write: W,
+    mut note: N,
+) -> Option<(u32, u32)>
+where
+    R: FnMut(&mut C, u32) -> Result<u32, ()>,
+    W: FnMut(&mut C, u32, u32) -> Result<(), ()>,
+    N: FnMut(u32, u32),
+{
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    const FB_MMU_CTRL: u32 = 0x10_0c80;
+    const GPC_MMU_CTRL: u32 = 0x41_8880;
+    const GPC_MMU_MASK: u32 = 0xf300_187f;
+
+    let orig_c80 = read(ctx, FB_MMU_CTRL).unwrap_or(u32::MAX);
+    note(0x4c47_076b, orig_c80);
+    if is_pri_fault_word(orig_c80) {
+        note(0x4c47_076f, 0x0004_0002);
+        return None;
+    }
+    let orig_gpc = read(ctx, GPC_MMU_CTRL).unwrap_or(u32::MAX);
+    note(0x4c47_0765, orig_gpc);
+    if is_pri_fault_word(orig_gpc) {
+        note(0x4c47_076f, 0x0004_0002);
+        return None;
+    }
+    if write(ctx, FB_MMU_CTRL, orig_c80 | 0x1000).is_err() {
+        note(0x4c47_076f, 0x0004_0002);
+        return None;
+    }
+    let post_c80 = read(ctx, FB_MMU_CTRL).unwrap_or(u32::MAX);
+    note(0x4c47_0767, post_c80);
+    if is_pri_fault_word(post_c80) || (post_c80 & 0x1000) == 0 {
+        if !is_pri_fault_word(post_c80) {
+            let _ = write(ctx, FB_MMU_CTRL, (post_c80 & !0x1000) | (orig_c80 & 0x1000));
+        }
+        note(0x4c47_076f, 0x0004_0002);
+        return None;
+    }
+    let target_gpc = GPC_MMU_MASK & post_c80;
+    if write(ctx, GPC_MMU_CTRL, target_gpc).is_err() {
+        let _ = write(ctx, FB_MMU_CTRL, (post_c80 & !0x1000) | (orig_c80 & 0x1000));
+        note(0x4c47_076f, 0x0004_0003);
+        return None;
+    }
+    let post_gpc = read(ctx, GPC_MMU_CTRL).unwrap_or(u32::MAX);
+    note(0x4c47_0766, post_gpc);
+    if is_pri_fault_word(post_gpc) || (post_gpc & 0x1000) == 0 {
+        let _ = write(ctx, FB_MMU_CTRL, (post_c80 & !0x1000) | (orig_c80 & 0x1000));
+        if !is_pri_fault_word(post_gpc) {
+            let _ = write(ctx, GPC_MMU_CTRL, (post_gpc & !0x1000) | (orig_gpc & 0x1000));
+        }
+        note(0x4c47_076f, 0x0004_0003);
+        return None;
+    }
+    Some((orig_c80, orig_gpc))
+}
+
+#[cfg(any(not(nv_rs_edu_guest), test))]
+fn gm200_restore_mmu_c80_bit12<C, R, W, N>(
+    saved: (u32, u32),
+    ctx: &mut C,
+    mut read: R,
+    mut write: W,
+    mut note: N,
+) -> bool
+where
+    R: FnMut(&mut C, u32) -> Result<u32, ()>,
+    W: FnMut(&mut C, u32, u32) -> Result<(), ()>,
+    N: FnMut(u32, u32),
+{
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let (orig_c80, orig_gpc) = saved;
+    let cur_gpc = read(ctx, 0x41_8880).unwrap_or(u32::MAX);
+    let gpc_ok = !is_pri_fault_word(cur_gpc)
+        && write(ctx, 0x41_8880, (cur_gpc & !0x1000) | (orig_gpc & 0x1000)).is_ok();
+    let cur_c80 = read(ctx, 0x10_0c80).unwrap_or(u32::MAX);
+    let c80_ok = !is_pri_fault_word(cur_c80)
+        && write(ctx, 0x10_0c80, (cur_c80 & !0x1000) | (orig_c80 & 0x1000)).is_ok();
+    if !(gpc_ok && c80_ok) {
+        note(0x4c47_076f, 0x0004_0005);
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod pm_verify_tests {
     use super::verify_boot0_alive;
@@ -8673,5 +8813,81 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    #[test]
+    fn gm200_mmu_c80_bit12_syncs_and_restores_gpc_418880() {
+        use super::{gm200_apply_mmu_c80_bit12, gm200_restore_mmu_c80_bit12};
+        use std::collections::BTreeMap;
+
+        let mut regs = BTreeMap::from([
+            (0x10_0c80u32, 0x0020_8801u32),
+            (0x41_8880u32, 0x0000_0801u32),
+        ]);
+        let saved = gm200_apply_mmu_c80_bit12(
+            &mut regs,
+            |m, r| Ok(*m.get(&r).unwrap()),
+            |m, r, v| {
+                m.insert(r, v);
+                Ok(())
+            },
+            |_, _| {},
+        )
+        .expect("apply should succeed");
+        assert_eq!(saved, (0x0020_8801, 0x0000_0801));
+        assert_eq!(regs[&0x10_0c80], 0x0020_9801);
+        assert_eq!(regs[&0x41_8880], 0x0000_1801);
+
+        assert!(gm200_restore_mmu_c80_bit12(
+            saved,
+            &mut regs,
+            |m, r| Ok(*m.get(&r).unwrap()),
+            |m, r, v| {
+                m.insert(r, v);
+                Ok(())
+            },
+            |_, _| {},
+        ));
+        assert_eq!(regs[&0x10_0c80], 0x0020_8801);
+        assert_eq!(regs[&0x41_8880], 0x0000_0801);
+    }
+
+    #[test]
+    fn gm200_mmu_c80_bit12_rolls_back_when_gpc_418880_fails() {
+        use super::gm200_apply_mmu_c80_bit12;
+        use std::collections::BTreeMap;
+
+        let mut regs = BTreeMap::from([
+            (0x10_0c80u32, 0x0020_8801u32),
+            (0x41_8880u32, 0x0000_0801u32),
+        ]);
+        let res = gm200_apply_mmu_c80_bit12(
+            &mut regs,
+            |m, r| Ok(*m.get(&r).unwrap()),
+            |m, r, v| {
+                if r == 0x41_8880 {
+                    return Err(());
+                }
+                m.insert(r, v);
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert_eq!(res, None);
+        assert_eq!(regs[&0x10_0c80], 0x0020_8801);
+        assert_eq!(regs[&0x41_8880], 0x0000_0801);
+
+        // Faulty 0x418880 read aborts before touching 0x100c80.
+        let res2 = gm200_apply_mmu_c80_bit12(
+            &mut regs,
+            |_, r| Ok(if r == 0x41_8880 { u32::MAX } else { 0x0020_8801 }),
+            |m, r, v| {
+                m.insert(r, v);
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert_eq!(res2, None);
+        assert_eq!(regs[&0x10_0c80], 0x0020_8801);
     }
 }

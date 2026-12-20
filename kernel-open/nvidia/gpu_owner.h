@@ -125,6 +125,7 @@ u32 nv_rs_gm200_cg(void);
 u32 nv_rs_gm200_elcg(void);
 u32 nv_rs_gm200_hub2(void);
 u32 nv_rs_gm200_ltc244(void);
+u32 nv_rs_gm200_dbg_buf(void);
 u32 nv_rs_gm200_gpio6(void);
 u32 nv_rs_gm200_pwr_cap(void);
 u32 nv_rs_gm200_park_ms(void);

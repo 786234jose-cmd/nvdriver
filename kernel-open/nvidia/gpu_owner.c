@@ -701,8 +701,12 @@ MODULE_PARM_DESC(gm200_hub2, "Opt-in GM200 HUB2CLK (0x137270) + HW freq counter 
 u32 nv_rs_gm200_hub2(void) { return gm200_hub2; }
 static unsigned int gm200_ltc244 = 0;
 module_param(gm200_ltc244, uint, 0444);
-MODULE_PARM_DESC(gm200_ltc244, "Opt-in GM200 LTC 0x17e244 |= 0x180000 per 580 _nv045438rm (0=off default, 1=apply + restore on teardown)");
+MODULE_PARM_DESC(gm200_ltc244, "Opt-in GM200 LTC 0x17e244 |= 0x180000 per 580 _nv045438rm (0=off default, 1=apply + restore on teardown, 2=0x100c80/0x418880 bit12, 3=both)");
 u32 nv_rs_gm200_ltc244(void) { return gm200_ltc244; }
+static unsigned int gm200_dbg_buf = 1;
+module_param(gm200_dbg_buf, uint, 0444);
+MODULE_PARM_DESC(gm200_dbg_buf, "Maxwell MMU debug WR/RD buffer sizing (1=default: two separate 128 KiB-aligned VRAM buffers matching 580 0x100cc4=0x40000, 0=legacy shared 4 KiB dummy_page at 0x20000 for A/B attribution)");
+u32 nv_rs_gm200_dbg_buf(void) { return gm200_dbg_buf; }
 static unsigned int gm200_gpio6 = 0;
 module_param(gm200_gpio6, uint, 0444);
 MODULE_PARM_DESC(gm200_gpio6, "Opt-in M40 GPIO 6/10 boot-time test (0=off default, 1=control: 0x00d638=0x2000 + 0x00d604=1, 2=test: 0x00d638=0x2000 + 0x00d628=0x3000 + 0x00d604=1; verifies all 32 pins, 20us settle, restores GPIO 6 w/ GPIO 10 low then stages 0x3000 unlatched)");

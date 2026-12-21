@@ -10,6 +10,8 @@
 // expert are processed together as NC columns.
 #pragma once
 #include "common.cuh"
+#include "xlist_kernels.cuh"
+#include "mx_q4k_dn.cuh"
 
 namespace mx {
 
@@ -243,12 +245,29 @@ template <ggml_type type> constexpr int max_nc(int K) {
     return n;
 }
 
+// Wide tier (widthq5): activations only; ysum run-sum table recomputed in-loop (bit-identical).
+template <ggml_type type> __host__ __device__ constexpr int smem_floats_ys(int nc, int K) { return nc * K; }
+template <ggml_type type> constexpr int max_nc_wide(int K) {
+    int n = 0;
+    while (n < MAX_NC && smem_floats_ys<type>(n + 1, K) <= MAX_SMEM_FLOATS) { ++n; }
+    return n;
+}
+#ifndef MX_WIDE_FIRST
+#define MX_WIDE_FIRST 0
+#endif
+#ifndef MX_BALANCED
+#define MX_BALANCED 0
+#endif
+#ifndef MX_WIDE_MINB2
+#define MX_WIDE_MINB2 0
+#endif
+
 // Launch geometry:
 //   plain (IDS = false): blockIdx.y = 0, NC columns of src1/dst (stride scy/scd floats).
 //   ids   (IDS = true, NC = 1): blockIdx.y = pair p = slot + n_used * token; expert = ids[slot + ids_s1 * token];
 //           src1 column = (ncols_y == 1 ? 0 : slot) * scy + token * sty; dst = slot * scd + token * std_.
-template <ggml_type type, int NSB, int RPW, int NC, bool IDS>
-static __global__ void __launch_bounds__(256) mul_mat_vec(
+template <ggml_type type, int NSB, int RPW, int NC, bool IDS, bool YSR, int SB_LO, int SBN, bool ADD>
+static __device__ __forceinline__ void mul_mat_vec_impl(float * sm,
         const char * __restrict__ x, const float * __restrict__ yv, const int32_t * __restrict__ ids, float * __restrict__ dst,
         const int nrows, const int64_t nb01, const int64_t nb02, const int64_t scy, const int64_t scd,
         const int ncols_y, const int n_used, const int64_t ids_s1, const int64_t sty, const int64_t std_) {
@@ -259,10 +278,13 @@ static __global__ void __launch_bounds__(256) mul_mat_vec(
     constexpr int SBI = LPR / 8;                        // superblocks per row per lane-iteration
     constexpr int ROWS_PER_BLOCK = 8 * RPP * RPW;
     constexpr int RL = 32 / D::RUNS;                    // run length
+    constexpr int CWF = SBN * (QK_K / 4);
+    constexpr int RWN = SBN * (QK_K / 16);
+    constexpr int LO  = SB_LO * (QK_K / 4);
+    constexpr bool STAGE_YSUM = D::HAS_MIN && !YSR;
 
-    __shared__ __align__(16) float sm[smem_floats<type>(NC, K)];
-    float4 * ys = (float4 *) sm;                        // [NC][K/4], swizzled
-    float * ysum = sm + NC * K;                         // [NC][K/16] (HAS_MIN): sum of each 16-run
+    float4 * ys = (float4 *) sm;                        // [NC][CWF], swizzled, window-local
+    float * ysum = sm + NC * CWF * 4;                   // [NC][RWN] (STAGE_YSUM)
 
     const char * xe = x;
     const float * yp = yv;
@@ -275,23 +297,23 @@ static __global__ void __launch_bounds__(256) mul_mat_vec(
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
-        for (int f = threadIdx.x; f < K / 4; f += 256) {
+        for (int f = LO + (int) threadIdx.x; f < LO + CWF; f += 256) {
             const int sb = f / 64, j = (f % 64) / 8, l = f % 8;
             const float * s = yp + c * scy + sb * QK_K + 4 * D::src4(l, j);
-            ys[c * (K / 4) + f] = make_float4(s[0], s[1], s[2], s[3]);
+            ys[c * CWF + (f - LO)] = make_float4(s[0], s[1], s[2], s[3]);
         }
     }
-    if (D::HAS_MIN) {
+    if (STAGE_YSUM) {
         __syncthreads();
-        for (int e = threadIdx.x; e < NC * K / 16; e += 256) {
-            const int c = e / (K / 16), r = e % (K / 16), sb = r / 16, l = (r % 16) / 2, u = r % 2;
+        for (int e = threadIdx.x; e < NC * RWN; e += 256) {
+            const int c = e / RWN, r = e % RWN, sb = SB_LO + r / 16, l = (r % 16) / 2, u = r % 2;
             float s = 0.0f;
 #pragma unroll
             for (int j = 4 * u; j < 4 * u + 4; ++j) {
-                const float4 v = ys[c * (K / 4) + 64 * sb + 8 * j + l];
+                const float4 v = ys[c * CWF + 64 * (sb - SB_LO) + 8 * j + l];
                 s += v.x; s += v.y; s += v.z; s += v.w;
             }
-            ysum[e] = s;
+            ysum[c * RWN + r] = s;
         }
     }
     __syncthreads();
@@ -305,7 +327,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec(
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
             row[r] = rb * ROWS_PER_BLOCK + (warp * RPW + r) * RPP + sub;
-            xr[r]  = xe + (int64_t) (row[r] < nrows ? row[r] : nrows - 1) * nb01;   // clamp: loads stay in bounds
+            xr[r]  = xe + (int64_t) (row[r] < nrows ? row[r] : nrows - 1) * nb01;
         }
         float acc[RPW][NC];
 #pragma unroll
@@ -313,7 +335,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec(
 #pragma unroll
             for (int c = 0; c < NC; ++c) { acc[r][c] = 0.0f; }
 #pragma unroll
-        for (int sb = sb0; sb < NSB; sb += SBI) {
+        for (int sb = sb0 + SB_LO; sb < SB_LO + SBN; sb += SBI) {
             typename D::hdr h[RPW];
 #pragma unroll
             for (int r = 0; r < RPW; ++r) {
@@ -332,21 +354,25 @@ static __global__ void __launch_bounds__(256) mul_mat_vec(
                     float s[RPW][2];
 #pragma unroll
                     for (int r = 0; r < RPW; ++r) { s[r][0] = 0.0f; s[r][1] = 0.0f; }
+                    float ysr = 0.0f;
 #pragma unroll
                     for (int j = 0; j < RL / 4; ++j) {
-                        const float4 v = ys[c * (K / 4) + 64 * sb + 8 * (u * (RL / 4) + j) + l];
+                        const float4 v = ys[c * CWF + 64 * (sb - SB_LO) + 8 * (u * (RL / 4) + j) + l];
 #pragma unroll
                         for (int r = 0; r < RPW; ++r) {
                             float & sp = s[r][j % 2];
                             sp = fmaf(v.x, q[r][4 * j + 0], sp); sp = fmaf(v.y, q[r][4 * j + 1], sp);
                             sp = fmaf(v.z, q[r][4 * j + 2], sp); sp = fmaf(v.w, q[r][4 * j + 3], sp);
                         }
+                        // FIXED: widthq5_kernels.cuh:182 had inverted `!YSR`; recompute iff YSR && HAS_MIN!
+                        if constexpr (YSR && D::HAS_MIN) { ysr += v.x; ysr += v.y; ysr += v.z; ysr += v.w; }
                     }
 #pragma unroll
                     for (int r = 0; r < RPW; ++r) {
                         const float st = s[r][0] + s[r][1];
+                        const float yv_r = STAGE_YSUM ? ysum[c * RWN + 16 * (sb - SB_LO) + 2 * l + u] : ysr;
                         if (D::HAS_MIN) {
-                            acc[r][c] = fmaf(d[r], st, fmaf(-m[r], ysum[c * (K / 16) + 16 * sb + 2 * l + u], acc[r][c]));
+                            acc[r][c] = fmaf(d[r], st, fmaf(-m[r], yv_r, acc[r][c]));
                         } else {
                             acc[r][c] = fmaf(d[r], st, acc[r][c]);
                         }
@@ -366,12 +392,39 @@ static __global__ void __launch_bounds__(256) mul_mat_vec(
             if (li == 0 && row[r] < nrows) {
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
-                    dp[c * scd + row[r]] = acc[r][c];
+                    const float v = acc[r][c];
+                    dp[c * scd + row[r]] = ADD ? dp[c * scd + row[r]] + v : v;
                 }
             }
         }
     }
 }
+
+template <ggml_type type, int NSB, int RPW, int NC, bool IDS, bool YSR = false, int SB_LO = 0, int SB_N = -1, bool ADD = false>
+static __global__ void __launch_bounds__(256) mul_mat_vec(
+        const char * __restrict__ x, const float * __restrict__ yv, const int32_t * __restrict__ ids, float * __restrict__ dst,
+        const int nrows, const int64_t nb01, const int64_t nb02, const int64_t scy, const int64_t scd,
+        const int ncols_y, const int n_used, const int64_t ids_s1, const int64_t sty, const int64_t std_) {
+    constexpr int SBN = SB_N < 0 ? NSB : SB_N;
+    constexpr int CWF = SBN * (QK_K / 4);
+    constexpr int RWN = SBN * (QK_K / 16);
+    constexpr bool STAGE_YSUM = dec<type>::HAS_MIN && !YSR;
+    __shared__ __align__(16) float sm[NC * CWF * 4 + (STAGE_YSUM ? NC * RWN : 0)];
+    mul_mat_vec_impl<type, NSB, RPW, NC, IDS, YSR, SB_LO, SBN, ADD>(sm, x, yv, ids, dst, nrows, nb01, nb02,
+        scy, scd, ncols_y, n_used, ids_s1, sty, std_);
+}
+
+#if MX_WIDE_MINB2
+template <ggml_type type, int NSB, int RPW, int NC, bool IDS>
+static __global__ void __launch_bounds__(256, 2) mul_mat_vec_pin(
+        const char * __restrict__ x, const float * __restrict__ yv, const int32_t * __restrict__ ids, float * __restrict__ dst,
+        const int nrows, const int64_t nb01, const int64_t nb02, const int64_t scy, const int64_t scd,
+        const int ncols_y, const int n_used, const int64_t ids_s1, const int64_t sty, const int64_t std_) {
+    __shared__ __align__(16) float sm[NC * NSB * QK_K];
+    mul_mat_vec_impl<type, NSB, RPW, NC, IDS, true, 0, NSB, false>(sm, x, yv, ids, dst, nrows, nb01, nb02,
+        scy, scd, ncols_y, n_used, ids_s1, sty, std_);
+}
+#endif
 
 struct args {
     const char * x; const float * y; const int32_t * ids; float * dst;
@@ -379,43 +432,92 @@ struct args {
     int ncols_y, n_used; int64_t ids_s1, sty, std_;
 };
 
-template <ggml_type type, int NSB, int NC>
-static void launch(const args & a, cudaStream_t stream) {
+template <ggml_type type, int NSB, int NC, bool YSR>
+static void launch_t(const args & a, cudaStream_t stream) {
     constexpr int LPR = 8 * NSB < 32 ? 8 * NSB : 32;
     constexpr int RPP = 32 / LPR;
     constexpr int RPW = NC == 1 ? MX_RPW1 : MX_RPWN;
     constexpr int ROWS_PER_BLOCK = 8 * RPP * RPW;
     const int need = (a.nrows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
     const dim3 grid(need < a.nblocks_x_max ? need : a.nblocks_x_max, a.nblocks_y, 1);
+#if MX_WIDE_MINB2
+    if constexpr (YSR) {
+        if (a.ids) { mul_mat_vec_pin<type, NSB, RPW, NC, true><<<grid, 256, 0, stream>>>(a.x, a.y, a.ids, a.dst, a.nrows, a.nb01, a.nb02, a.scy, a.scd, a.ncols_y, a.n_used, a.ids_s1, a.sty, a.std_); }
+        else       { mul_mat_vec_pin<type, NSB, RPW, NC, false><<<grid, 256, 0, stream>>>(a.x, a.y, a.ids, a.dst, a.nrows, a.nb01, a.nb02, a.scy, a.scd, a.ncols_y, a.n_used, a.ids_s1, a.sty, a.std_); }
+        return;
+    }
+#endif
     if (a.ids) {
-        mul_mat_vec<type, NSB, RPW, NC, true><<<grid, 256, 0, stream>>>(a.x, a.y, a.ids, a.dst, a.nrows, a.nb01, a.nb02,
+        mul_mat_vec<type, NSB, RPW, NC, true, YSR><<<grid, 256, 0, stream>>>(a.x, a.y, a.ids, a.dst, a.nrows, a.nb01, a.nb02,
             a.scy, a.scd, a.ncols_y, a.n_used, a.ids_s1, a.sty, a.std_);
     } else {
-        mul_mat_vec<type, NSB, RPW, NC, false><<<grid, 256, 0, stream>>>(a.x, a.y, a.ids, a.dst, a.nrows, a.nb01, a.nb02,
+        mul_mat_vec<type, NSB, RPW, NC, false, YSR><<<grid, 256, 0, stream>>>(a.x, a.y, a.ids, a.dst, a.nrows, a.nb01, a.nb02,
             a.scy, a.scd, a.ncols_y, a.n_used, a.ids_s1, a.sty, a.std_);
     }
 }
+template <ggml_type type, int NSB, int NC>
+static void launch(const args & a, cudaStream_t stream) { launch_t<type, NSB, NC, false>(a, stream); }
+template <ggml_type type, int NSB, int NC>
+static void launch_wide(const args & a, cudaStream_t stream) { launch_t<type, NSB, NC, true>(a, stream); }
 
 template <ggml_type type, int NSB>
 static bool dispatch_nc(int nc, const args & a, cudaStream_t s) {
-    constexpr int maxnc = max_nc<type>(NSB * QK_K);
+    constexpr int K = NSB * QK_K;
+    constexpr int maxnc  = max_nc<type>(K);
+    constexpr int maxncw = max_nc_wide<type>(K);
     if (maxnc == 0) { return false; }
-    // columns never mix, so several launches give the same result as one
-    for (int c0 = 0; c0 < nc; c0 += maxnc) {
+    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    static const int bps0 = getenv("GGML_CUDA_MX_BPS") ? atoi(getenv("GGML_CUDA_MX_BPS")) : 4;
+    static const int cap2 = getenv("GGML_CUDA_MX_CAP2") ? atoi(getenv("GGML_CUDA_MX_CAP2")) : 1;
+    for (int c0 = 0; c0 < nc; ) {
+        const int rem = nc - c0;
+#if MX_WIDE_FIRST
+        const int step = rem <= maxncw ? rem : maxncw;
+#elif MX_BALANCED
+        const int step = (rem <= maxncw) ? rem
+                       : ((rem + 1) / 2 < maxnc ? (rem + 1) / 2 : maxnc);
+#else
+        const int step = (rem <= maxncw && rem > maxnc) ? rem
+                       : (rem < maxnc ? rem : maxnc);
+#endif
+        const bool ysr = step > maxnc;
         args b = a;
         b.y   += (int64_t) c0 * a.scy;
         b.dst += (int64_t) c0 * a.scd;
-        switch (nc - c0 < maxnc ? nc - c0 : maxnc) {
-            case 1: if constexpr (maxnc >= 1) { launch<type, NSB, 1>(b, s); } break;
-            case 2: if constexpr (maxnc >= 2) { launch<type, NSB, 2>(b, s); } break;
-            case 3: if constexpr (maxnc >= 3) { launch<type, NSB, 3>(b, s); } break;
-            case 4: if constexpr (maxnc >= 4) { launch<type, NSB, 4>(b, s); } break;
-            case 5: if constexpr (maxnc >= 5) { launch<type, NSB, 5>(b, s); } break;
-            case 6: if constexpr (maxnc >= 6) { launch<type, NSB, 6>(b, s); } break;
-            case 7: if constexpr (maxnc >= 7) { launch<type, NSB, 7>(b, s); } break;
-            case 8: if constexpr (maxnc >= 8) { launch<type, NSB, 8>(b, s); } break;
-            default: return false;
+        int bps_eff = bps0;
+        if (cap2 && !a.ids && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+            const int smem_b = (int)((step * K + (ysr ? 0 : step * K / 16)) * sizeof(float));
+            if (step >= 3 && smem_b > 16384)      bps_eff = 2;
+            else if (step == 1 && smem_b <= 16384) bps_eff = 8;
         }
+        const int tgt = nsm * bps_eff / a.nblocks_y;
+        b.nblocks_x_max = tgt > 1 ? tgt : 1;
+        if (ysr) {
+            switch (step) {
+                case 1: if constexpr (maxncw >= 1) { launch_wide<type, NSB, 1>(b, s); } else { return false; } break;
+                case 2: if constexpr (maxncw >= 2) { launch_wide<type, NSB, 2>(b, s); } else { return false; } break;
+                case 3: if constexpr (maxncw >= 3) { launch_wide<type, NSB, 3>(b, s); } else { return false; } break;
+                case 4: if constexpr (maxncw >= 4) { launch_wide<type, NSB, 4>(b, s); } else { return false; } break;
+                case 5: if constexpr (maxncw >= 5) { launch_wide<type, NSB, 5>(b, s); } else { return false; } break;
+                case 6: if constexpr (maxncw >= 6) { launch_wide<type, NSB, 6>(b, s); } else { return false; } break;
+                case 7: if constexpr (maxncw >= 7) { launch_wide<type, NSB, 7>(b, s); } else { return false; } break;
+                case 8: if constexpr (maxncw >= 8) { launch_wide<type, NSB, 8>(b, s); } else { return false; } break;
+                default: return false;
+            }
+        } else {
+            switch (step) {
+                case 1: if constexpr (maxnc >= 1) { launch<type, NSB, 1>(b, s); } else { return false; } break;
+                case 2: if constexpr (maxnc >= 2) { launch<type, NSB, 2>(b, s); } else { return false; } break;
+                case 3: if constexpr (maxnc >= 3) { launch<type, NSB, 3>(b, s); } else { return false; } break;
+                case 4: if constexpr (maxnc >= 4) { launch<type, NSB, 4>(b, s); } else { return false; } break;
+                case 5: if constexpr (maxnc >= 5) { launch<type, NSB, 5>(b, s); } else { return false; } break;
+                case 6: if constexpr (maxnc >= 6) { launch<type, NSB, 6>(b, s); } else { return false; } break;
+                case 7: if constexpr (maxnc >= 7) { launch<type, NSB, 7>(b, s); } else { return false; } break;
+                case 8: if constexpr (maxnc >= 8) { launch<type, NSB, 8>(b, s); } else { return false; } break;
+                default: return false;
+            }
+        }
+        c0 += step;
     }
     return true;
 }
@@ -706,6 +808,279 @@ static bool dispatch_nsb(int nsb, int nc, const args & a, cudaStream_t s) {
 
 } // namespace v7
 
+// Grouped Q4_K (K=512, NSB=2) MoE down kernel consuming xlist::scratch.
+// Reads each distinct expert's weights ONCE and evaluates all assigned (slot, tok) pairs
+// using the exact decode arithmetic and warp-reduction order of mul_mat_vec<Q4_K, 2, RPW, 1, true, false>.
+template <int RPW>
+static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_xlist(
+        const xlist::scratch * __restrict__ scr,
+        const char * __restrict__ x, const float * __restrict__ yv, float * __restrict__ dst,
+        const int nrows, const int64_t nb01, const int64_t nb02, const int64_t scy, const int64_t scd,
+        const int ncols_y, const int n_used, const int64_t sty, const int64_t std_) {
+    using D = dec<GGML_TYPE_Q4_K>;
+    constexpr int NSB = 2;
+    constexpr int LPR = 16;                               // 8 * NSB
+    constexpr int RPP = 2;                                // 32 / LPR
+    constexpr int ROWS_PER_BLOCK = 8 * RPP * RPW;
+    constexpr int CWF = NSB * (QK_K / 4);                 // 128 float4s per pair
+    constexpr int RWN = NSB * (QK_K / 16);                // 32 run-sums per pair
+
+    const int u = (int) blockIdx.y;
+    if (u >= scr->count) { return; }
+    const int cnt    = (int) scr->pcnt[u];
+    const int expert = (int) scr->ids[u];
+    if (cnt <= 0 || expert < 0) { return; }
+
+    __shared__ __align__(16) float4 ys[xlist::XL_TMAX * CWF];
+    __shared__ float ysum[xlist::XL_TMAX * RWN];
+    __shared__ uint8_t s_slot[xlist::XL_TMAX];
+    __shared__ uint8_t s_tok[xlist::XL_TMAX];
+
+    const uint8_t * pairs_u = scr->pairs + u * xlist::XL_TMAX;
+    if ((int) threadIdx.x < cnt) {
+        const int p = (int) pairs_u[threadIdx.x];
+        s_slot[threadIdx.x] = (uint8_t) (p % n_used);
+        s_tok[threadIdx.x]  = (uint8_t) (p / n_used);
+    }
+    for (int e = (int) threadIdx.x; e < cnt * CWF; e += 256) {
+        const int i    = e >> 7;                          // / CWF (128)
+        const int f    = e & 127;                         // % CWF (128)
+        const int p    = (int) pairs_u[i];
+        const int slot = p % n_used;
+        const int tok  = p / n_used;
+        const float * yp = yv + (int64_t) (ncols_y == 1 ? 0 : slot) * scy + (int64_t) tok * sty;
+        const int sb = f >> 6, j = (f & 63) >> 3, l = f & 7;
+        const float * s = yp + sb * QK_K + 4 * D::src4(l, j);
+        ys[e] = make_float4(s[0], s[1], s[2], s[3]);
+    }
+    __syncthreads();
+    for (int e = (int) threadIdx.x; e < cnt * RWN; e += 256) {
+        const int i = e >> 5, r = e & 31, sb = r >> 4, l = (r & 15) >> 1, u_run = r & 1;
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 4 * u_run; j < 4 * u_run + 4; ++j) {
+            const float4 v = ys[i * CWF + 64 * sb + 8 * j + l];
+            s += v.x; s += v.y; s += v.z; s += v.w;
+        }
+        ysum[e] = s;
+    }
+    __syncthreads();
+
+    const char * xe = x + (int64_t) expert * nb02;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub = lane >> 4, li = lane & 15, l = li & 7, sb0 = li >> 3;
+
+    for (int rb = (int) blockIdx.x; rb * ROWS_PER_BLOCK < nrows; rb += (int) gridDim.x) {
+        int row[RPW];
+        typename D::hdr h[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            row[r] = rb * ROWS_PER_BLOCK + (warp * RPW + r) * RPP + sub;
+            const char * xr = xe + (int64_t) (row[r] < nrows ? row[r] : nrows - 1) * nb01;
+            h[r] = D::load(xr + sb0 * D::SB_BYTES, l);
+        }
+        for (int i = 0; i < cnt; ++i) {
+            float acc[RPW];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) { acc[r] = 0.0f; }
+#pragma unroll
+            for (int u_run = 0; u_run < D::RUNS; ++u_run) {
+                float q[RPW][16], d[RPW], m[RPW];
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    D::run(h[r], u_run, l, q[r]);
+                    D::scale(h[r], u_run, l, d[r], m[r]);
+                }
+                float s[RPW][2];
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) { s[r][0] = 0.0f; s[r][1] = 0.0f; }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float4 v = ys[i * CWF + 64 * sb0 + 8 * (u_run * 4 + j) + l];
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        float & sp = s[r][j & 1];
+                        sp = fmaf(v.x, q[r][4 * j + 0], sp);
+                        sp = fmaf(v.y, q[r][4 * j + 1], sp);
+                        sp = fmaf(v.z, q[r][4 * j + 2], sp);
+                        sp = fmaf(v.w, q[r][4 * j + 3], sp);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const float st   = s[r][0] + s[r][1];
+                    const float yv_r = ysum[i * RWN + 16 * sb0 + 2 * l + u_run];
+                    acc[r] = fmaf(d[r], st, fmaf(-m[r], yv_r, acc[r]));
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+                for (int off = LPR / 2; off > 0; off >>= 1) {
+                    acc[r] += __shfl_xor_sync(0xffffffff, acc[r], off, LPR);
+                }
+                if (li == 0 && row[r] < nrows) {
+                    dst[(int64_t) s_slot[i] * scd + (int64_t) s_tok[i] * std_ + row[r]] = acc[r];
+                }
+            }
+        }
+    }
+}
+
+// Wave 10: K-chunked single-weight-pass Q5_K plain matvec for K=4096/8192 (GGML_CUDA_MTP_Q5_FAST=1).
+// Each K-chunk stages SBN=4 superblocks (1024 floats + 64 ysum floats = 4352 B/col):
+//   NC=1: 4352 B, NC=4: 17408 B, NC=8: 34816 B (all < 48 KiB sm_52 static limit).
+// Reads Q5_K weights once per up to 8 columns (vs 2x/4x in dispatch_nc or 12.6x FP32 dequant).
+// NW=4 (128 threads, 4 rows/CTA) handles nrows <= 512 (e.g. [8192,260] -> 65 CTAs on 24 SMs).
+template <int NW, int RPW, int NC>
+static __global__ void __launch_bounds__(32 * NW) mul_mat_vec_q5k_kc(
+        const char * __restrict__ x, const float * __restrict__ yv, float * __restrict__ dst,
+        const int nrows, const int nsb, const int64_t nb01, const int64_t scy, const int64_t scd) {
+    using D = dec<GGML_TYPE_Q5_K>;
+    constexpr int NT  = 32 * NW;
+    constexpr int SBN = 4;
+    constexpr int CWF = SBN * (QK_K / 4);   // 256 float4s / col
+    constexpr int RWN = SBN * (QK_K / 16);  // 64 run sums / col
+    constexpr int ROWS_PER_BLOCK = NW * RPW;
+    constexpr int RL  = 32 / D::RUNS;       // 16 weights / run
+    static_assert((NC * (CWF * 4 + RWN)) <= MAX_SMEM_FLOATS, "q5k_kc smem exceeds 48 KiB");
+
+    __shared__ __align__(16) float sm[NC * (CWF * 4 + RWN)];
+    float4 * ys   = (float4 *) sm;          // [NC][CWF], swizzled
+    float  * ysum = sm + NC * CWF * 4;      // [NC][RWN]
+
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int sb0  = lane / 8;              // 0..3 within chunk
+    const int l    = lane % 8;              // 0..7 within superblock
+
+    int row[RPW];
+    const char * xr[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        row[r] = (int) blockIdx.x * ROWS_PER_BLOCK + warp * RPW + r;
+        xr[r]  = x + (int64_t) (row[r] < nrows ? row[r] : nrows - 1) * nb01;
+    }
+
+    float acc[RPW][NC];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) { acc[r][c] = 0.0f; }
+    }
+
+    for (int sb_lo = 0; sb_lo < nsb; sb_lo += SBN) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            for (int f = (int) threadIdx.x; f < CWF; f += NT) {
+                const int sb_l = f / 64, j = (f % 64) / 8, ll = f % 8;
+                const float * s = yv + (int64_t) c * scy + (int64_t) (sb_lo + sb_l) * QK_K + 4 * D::src4(ll, j);
+                ys[c * CWF + f] = make_float4(s[0], s[1], s[2], s[3]);
+            }
+        }
+        __syncthreads();
+        for (int e = (int) threadIdx.x; e < NC * RWN; e += NT) {
+            const int c = e / RWN, rr = e % RWN, sb_l = rr / 16, ll = (rr % 16) / 2, u = rr % 2;
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 4 * u; j < 4 * u + 4; ++j) {
+                const float4 v = ys[c * CWF + 64 * sb_l + 8 * j + ll];
+                s += v.x; s += v.y; s += v.z; s += v.w;
+            }
+            ysum[e] = s;
+        }
+        __syncthreads();
+
+        const int sb = sb_lo + sb0;
+        typename D::hdr h[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            h[r] = D::load(xr[r] + (int64_t) sb * D::SB_BYTES, l);
+        }
+#pragma unroll
+        for (int u = 0; u < D::RUNS; ++u) {
+            float q[RPW][RL], d[RPW], m[RPW];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                D::run(h[r], u, l, q[r]);
+                D::scale(h[r], u, l, d[r], m[r]);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float s[RPW][2];
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) { s[r][0] = 0.0f; s[r][1] = 0.0f; }
+#pragma unroll
+                for (int j = 0; j < RL / 4; ++j) {
+                    const float4 v = ys[c * CWF + 64 * sb0 + 8 * (u * (RL / 4) + j) + l];
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        float & sp = s[r][j % 2];
+                        sp = fmaf(v.x, q[r][4 * j + 0], sp); sp = fmaf(v.y, q[r][4 * j + 1], sp);
+                        sp = fmaf(v.z, q[r][4 * j + 2], sp); sp = fmaf(v.w, q[r][4 * j + 3], sp);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const float st   = s[r][0] + s[r][1];
+                    const float yv_r = ysum[c * RWN + 16 * sb0 + 2 * l + u];
+                    acc[r][c] = fmaf(d[r], st, fmaf(-m[r], yv_r, acc[r][c]));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc[r][c] += __shfl_xor_sync(0xffffffff, acc[r][c], off, 32);
+            }
+        }
+        if (lane == 0 && row[r] < nrows) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                dst[(int64_t) c * scd + row[r]] = acc[r][c];
+            }
+        }
+    }
+}
+
+template <int NC>
+static void launch_q5k_kc(const args & a, int nsb, cudaStream_t s) {
+    if (a.nrows <= 512) {
+        constexpr int NW = 4, RPW = 1, RPB = NW * RPW;
+        const int gx = (a.nrows + RPB - 1) / RPB;
+        mul_mat_vec_q5k_kc<NW, RPW, NC><<<gx, 32 * NW, 0, s>>>(a.x, a.y, a.dst, a.nrows, nsb, a.nb01, a.scy, a.scd);
+    } else if constexpr (NC <= 4) {
+        constexpr int NW = 8, RPW = 2, RPB = NW * RPW;
+        const int gx = (a.nrows + RPB - 1) / RPB;
+        mul_mat_vec_q5k_kc<NW, RPW, NC><<<gx, 32 * NW, 0, s>>>(a.x, a.y, a.dst, a.nrows, nsb, a.nb01, a.scy, a.scd);
+    } else {
+        constexpr int NW = 8, RPW = 1, RPB = NW * RPW;
+        const int gx = (a.nrows + RPB - 1) / RPB;
+        mul_mat_vec_q5k_kc<NW, RPW, NC><<<gx, 32 * NW, 0, s>>>(a.x, a.y, a.dst, a.nrows, nsb, a.nb01, a.scy, a.scd);
+    }
+}
+
+static bool dispatch_q5k_kc(int nc, int nsb, const args & a, cudaStream_t s) {
+    if (a.nrows <= 0 || nsb <= 0 || (nsb % 4) != 0) { return false; }
+    switch (nc) {
+        case 1: launch_q5k_kc<1>(a, nsb, s); return true;
+        case 2: launch_q5k_kc<2>(a, nsb, s); return true;
+        case 3: launch_q5k_kc<3>(a, nsb, s); return true;
+        case 4: launch_q5k_kc<4>(a, nsb, s); return true;
+        case 5: launch_q5k_kc<5>(a, nsb, s); return true;
+        case 6: launch_q5k_kc<6>(a, nsb, s); return true;
+        case 7: launch_q5k_kc<7>(a, nsb, s); return true;
+        case 8: launch_q5k_kc<8>(a, nsb, s); return true;
+        default: return false;
+    }
+}
+
 // Returns true if it handled the product. Plain MUL_MAT with 1..4 columns, or MUL_MAT_ID with up to
 // MMVQ_MAX_BATCH_SIZE tokens; no fusion. GGML_CUDA_MX_MAXK caps K (default 512 until measured).
 static bool try_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -730,8 +1105,11 @@ static bool try_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tensor *
     if (!(tbit & tmask)) {
         return false;
     }
+    static const bool mtp_q5_fast = getenv("GGML_CUDA_MTP_Q5_FAST") && atoi(getenv("GGML_CUDA_MTP_Q5_FAST")) != 0;
     const int64_t K = src0->ne[0];
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || K % QK_K != 0 || K > maxk || src1->ne[0] != K ||
+    const bool mtp_q5_ok = mtp_q5_fast && !ids && t == GGML_TYPE_Q5_K && (K == 4096 || K == 8192);
+    const int eff_maxk = mtp_q5_ok ? 8192 : maxk;
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || K % QK_K != 0 || K > eff_maxk || src1->ne[0] != K ||
         src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1 || dst->ne[0] != src0->ne[1] ||
         src0->nb[0] != ggml_type_size(t) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
         src1->nb[1] % sizeof(float) || src1->nb[2] % sizeof(float) || dst->nb[1] % sizeof(float) || dst->nb[2] % sizeof(float)) {
@@ -788,7 +1166,42 @@ static bool try_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tensor *
     }
     cudaStream_t s = ctx.stream();
     bool ok = false;
+    static const int q4k_dn_mode = getenv("GGML_CUDA_Q4K_DN") ? atoi(getenv("GGML_CUDA_Q4K_DN")) : 0;
+    if (q4k_dn_mode && ids && t == GGML_TYPE_Q4_K && nsb == 2) {
+        const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+        ok = q4k_dn::try_launch(
+            q4k_dn_mode, a.x, a.y, a.ids, a.dst,
+            a.nrows, a.nb01, a.nb02, a.scy, a.scd,
+            a.ncols_y, a.n_used, a.ids_s1, a.sty, a.std_,
+            a.nblocks_y, nsm, s);
+    }
+    static const int xlist_on = getenv("GGML_CUDA_XLIST") ? atoi(getenv("GGML_CUDA_XLIST")) : 0;
+    static const int xlist_dn = getenv("GGML_CUDA_XLIST_DN") ? atoi(getenv("GGML_CUDA_XLIST_DN")) : 1;
+    if (!ok && xlist_on && xlist_dn && ids && t == GGML_TYPE_Q4_K && nsb == 2) {
+        const int64_t n_used = ids->ne[0], n_tok = ids->ne[1];
+        if (n_tok >= 2 && n_used >= 1 && n_used <= xlist::XL_NUSED_MAX &&
+            n_used * n_tok <= xlist::XL_UMAX && a.ids_s1 >= n_used &&
+            src0->ne[2] <= xlist::XL_NEXP) {
+            ggml_cuda_pool_alloc<xlist::scratch> xlist_scr(ctx.pool(), 1);
+            if (xlist::xlist_group_launch(a.ids, (int) (n_used * n_tok), (int) n_used, a.ids_s1, xlist_scr.get(), s)) {
+                constexpr int RPW = MX_RPW1;
+                constexpr int ROWS_PER_BLOCK = 8 * 2 * RPW;
+                const int need = (a.nrows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
+                const int gx = need < a.nblocks_x_max ? need : a.nblocks_x_max;
+                const dim3 grid(gx, a.nblocks_y, 1);
+                mul_mat_vec_q4k_xlist<RPW><<<grid, 256, 0, s>>>(
+                    xlist_scr.get(), a.x, a.y, a.dst, a.nrows, a.nb01, a.nb02,
+                    a.scy, a.scd, a.ncols_y, a.n_used, a.sty, a.std_);
+                ok = true;
+            }
+        }
+    }
+    if (!ok && mtp_q5_ok) {
+        ok = dispatch_q5k_kc(nc, nsb, a, s);
+        if (!ok) { return false; }
+    }
     static const bool use_v7_all = getenv("GGML_CUDA_MX_V7") != nullptr;
+    if (!ok)
     // v7 covers up to 4 columns of K <= 2048; wider Q8_0 and K = 256 batches use the kernel above
     if ((use_v7_all || t == GGML_TYPE_Q8_0 || nsb == 1) && (ids || nc <= 4)) {
         v7::args b;

@@ -21,8 +21,11 @@ void ggml_cuda_dequantize_q8_0_rp_to_fp32(const void * vx, float * y, const int6
 // rp-inplace permuted Q6_K output weights (mx_rp mode bit 64 family): plane-layout converter over the
 // permuted buffer (pdq6-verified body; k = ggml_nelements(src0) == M*2048).
 void ggml_cuda_dequantize_row_q6_K_rp_to_fp32(const void * vx, float * y, const int64_t k, cudaStream_t stream);
+// rp-inplace permuted Q5_K weights (GGML_CUDA_Q5_RP): plane-layout converter (k = M*2048).
+void ggml_cuda_dequantize_q5_K_rp_to_fp32(const void * vx, float * y, const int64_t k, cudaStream_t stream);
 // True iff this weight buffer was permuted in place by the rp route (registry lives in mx_rp.cu).
 bool ggml_cuda_rp_is_permuted(const void * data);
+bool ggml_cuda_rp_is_permuted_kind(const void * data, int kind);
 
 // TODO more general support for non-contiguous inputs
 

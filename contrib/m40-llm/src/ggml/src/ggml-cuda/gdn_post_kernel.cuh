@@ -9,6 +9,7 @@ static __device__ __forceinline__ float gdn_post_max(float x) {
     return x;
 }
 
+template <bool WRITE_Q8 = true>
 static __global__ void k_gdn_post(const float * x, const float * w, const float * z, const int64_t z1, const int64_t z2, float * out, block_q8_1 * q8,
         const int H, const int nrows, const int ncols, const float eps) {
     const int row = blockIdx.x*blockDim.y + threadIdx.y, lane = threadIdx.x;
@@ -28,15 +29,17 @@ static __global__ void k_gdn_post(const float * x, const float * w, const float 
     r.w = __fmul_rn(r.w, 1.0f / (1.0f + expf(-g.w)));
     ((float4 *) out)[row*32 + lane] = r;
 
-    // = quantize_q8_1
-    const float amax = gdn_post_max<8>(fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
-    const float d    = amax / 127.0f;
-    const int8_t q0 = amax == 0.0f ? 0 : roundf(r.x / d), q1 = amax == 0.0f ? 0 : roundf(r.y / d);
-    const int8_t q2 = amax == 0.0f ? 0 : roundf(r.z / d), q3 = amax == 0.0f ? 0 : roundf(r.w / d);
-    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+    if constexpr (WRITE_Q8) {
+        // = quantize_q8_1
+        const float amax = gdn_post_max<8>(fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
+        const float d    = amax / 127.0f;
+        const int8_t q0 = amax == 0.0f ? 0 : roundf(r.x / d), q1 = amax == 0.0f ? 0 : roundf(r.y / d);
+        const int8_t q2 = amax == 0.0f ? 0 : roundf(r.z / d), q3 = amax == 0.0f ? 0 : roundf(r.w / d);
+        int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, o, 8); }
-    block_q8_1 * b = q8 + row*4 + lane/8;
-    ((uint32_t *) b->qs)[lane%8] = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) | ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
-    if (lane%8 == 0) { b->ds = make_half2(d, d * sum); }
+        for (int o = 4; o > 0; o >>= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, o, 8); }
+        block_q8_1 * b = q8 + row*4 + lane/8;
+        ((uint32_t *) b->qs)[lane%8] = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) | ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
+        if (lane%8 == 0) { b->ds = make_half2(d, d * sum); }
+    }
 }

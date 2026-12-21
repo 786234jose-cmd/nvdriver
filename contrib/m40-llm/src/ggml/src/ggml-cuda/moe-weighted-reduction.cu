@@ -36,7 +36,9 @@ static void launch_moe_weighted_reduction(const float * experts,
     // 8 experts: all loads at once, 4 columns per lane, same result bit for bit (mx_small.cuh). GGML_CUDA_MOE_SUM8=0 = old kernel
     static const bool sum8_on = !getenv("GGML_CUDA_MOE_SUM8") || atoi(getenv("GGML_CUDA_MOE_SUM8")) != 0;
     constexpr int threads8 = 128;
-    if (sum8_on && n_expert_used == 8 && expert_scale == nullptr && n_tokens <= 8 && n_embd % (4*threads8) == 0 &&
+    // PF250_MISC_FUSE_V1: GGML_CUDA_MOE_SUM8_PF=1 removes n_tokens <= 8 cap for prefill
+    static const bool sum8_pf = getenv("GGML_CUDA_MOE_SUM8_PF") && atoi(getenv("GGML_CUDA_MOE_SUM8_PF")) != 0;
+    if (sum8_on && n_expert_used == 8 && expert_scale == nullptr && (sum8_pf || n_tokens <= 8) && n_embd % (4*threads8) == 0 &&
             (uintptr_t) experts % 16 == 0 && (uintptr_t) dst % 16 == 0) {
         mxs::k_moe_sum8<<<(int) (n_tokens*n_embd/(4*threads8)), threads8, 0, stream>>>(experts, weights, dst, (int) n_embd);
         return;

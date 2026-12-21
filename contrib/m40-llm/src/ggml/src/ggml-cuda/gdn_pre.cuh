@@ -8,8 +8,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
 
 // returns the number of nodes to skip after node i, 0 if the pattern does not match exactly
 static int ggml_cuda_try_gdn_pre(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, const int i) {
-    static const bool on  = !getenv("GGML_CUDA_GDN_PRE") || atoi(getenv("GGML_CUDA_GDN_PRE")) != 0;
-    static const bool log = getenv("GGML_CUDA_GDN_PRE_LOG") != nullptr;
+    static const bool on   = !getenv("GGML_CUDA_GDN_PRE") || atoi(getenv("GGML_CUDA_GDN_PRE")) != 0;
+    static const bool fast = getenv("GGML_CUDA_GDN_PRE_FAST") && atoi(getenv("GGML_CUDA_GDN_PRE_FAST")) != 0;
+    static const bool log  = getenv("GGML_CUDA_GDN_PRE_LOG") != nullptr;
     if (!on || cg->nodes[i]->op != GGML_OP_GET_ROWS || !ctx->stream_context().concurrent_events.empty()) { return 0; }
     gdn_pre_match m;
     if (!gdn_pre_match_at(cg, i, m)) {
@@ -32,7 +33,7 @@ static int ggml_cuda_try_gdn_pre(ggml_backend_cuda_context * ctx, ggml_cgraph * 
     p.x_t  = m.x->nb[1]/4; p.al_t = m.alpha->nb[1]/4; p.be_h = m.beta->nb[1]/4; p.be_t = m.beta->nb[2]/4;
     p.C = m.C; p.Hk = m.Hk; p.Hv = m.Hv; p.n_pend = m.n_pend; p.n_dst = m.n_dst; p.ncols = 128;
     p.eps = ggml_get_op_params_f32(m.rq, 0); p.scale = ggml_get_op_params_f32(m.q, 0);
-    gdn_pre_launch(p, m.T, ctx->stream());
+    gdn_pre_launch(p, m.T, ctx->stream(), fast);
     CUDA_CHECK(cudaGetLastError());
     static int told = 0;
     if (log && told++ < 4) { fprintf(stderr, "GDNPRE fused %d nodes at %d, tokens %d, pending %d, stored columns %d, matmuls %d\n", m.end - i + 1, i, m.T, m.n_pend, m.n_dst, m.n_mm); }

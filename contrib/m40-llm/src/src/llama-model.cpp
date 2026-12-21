@@ -2221,6 +2221,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             ggml_backend_tensor_set(mtp_head, all.data(), 0, all.size());
             ggml_backend_tensor_set(mtp_head_ids, ids.data(), 0, ids.size()*sizeof(int32_t));
+            mtp_head_ids_host = ids;
+            {
+                const char * sub = getenv("GGML_CUDA_MTP_SUBSAMPLE");
+                mtp_head_subsample = sub != nullptr && strcmp(sub, "0") != 0; // default OFF
+            }
             std::vector<ggml_backend_buffer_ptr> bv;
             bv.emplace_back(b);
             pimpl->ctxs_bufs.emplace_back(ggml_context_ptr(c), std::move(bv));
@@ -3790,6 +3795,17 @@ int32_t llama_model_n_layer(const llama_model * model) {
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
+}
+
+const int32_t * llama_model_mtp_head_ids(const llama_model * model, size_t * n_out) {
+    if (n_out != nullptr) {
+        *n_out = model->mtp_head_ids_host.size();
+    }
+    return model->mtp_head_ids_host.data();
+}
+
+bool llama_model_mtp_head_subsample(const llama_model * model) {
+    return model->mtp_head != nullptr && model->mtp_head_subsample;
 }
 
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {

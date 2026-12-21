@@ -3203,6 +3203,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * qsa_rows  = nullptr;
         ggml_tensor * qsa_rmask = nullptr;
 
+        // KV-only catch-up (H5): skip QSA rows region when n_outputs == 0 and truncated.
+        bool mtp_kv_only = false;
+
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,

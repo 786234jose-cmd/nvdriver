@@ -1934,6 +1934,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
 
+    // subset draft head (LLAMA_MTP_HEAD_IDS + GGML_CUDA_MTP_SUBSAMPLE)
+    bool                 mtp_subsample = false;
+    std::vector<int32_t> mtp_head_ids;
+
     int32_t n_embd = 0;
 
     // One MTP draft driver, three modes (set once in the ctor):
@@ -1966,6 +1970,68 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+
+    bool mtp_prof     = false;
+    bool dev_h_rows   = false;
+    bool dev_h_b      = false;
+    bool dev_token    = false;
+    bool argmax_only  = false;
+    bool dev_token_s2 = false;
+    std::vector<int32_t> last_row;
+    int64_t prof_steps = 0;
+    double  prof_draft_ms = 0.0, prof_accept_ms = 0.0;
+    double  prof_pass_proc[8] = {}, prof_pass_smp[8] = {}, prof_pass_h[8] = {}, prof_pass_cnd[8] = {};
+    int64_t prof_pass_n[8] = {};
+
+    // BACKLOG-3 product policy (LLAMA_SPEC_MTP_POLICY=product, default off)
+    bool     mtp_policy_on     = false;
+    double   mtp_policy_calib  = 1.0;   // LLAMA_SPEC_MTP_POLICY_CALIB
+    double   mtp_policy_tscl   = 1.0;   // LLAMA_SPEC_MTP_POLICY_TSCALE
+    int      mtp_policy_cells  = 4096;  // LLAMA_SPEC_MTP_POLICY_BUCKET_CELLS
+    int      mtp_policy_nbuck  = 8;     // LLAMA_SPEC_MTP_POLICY_BUCKETS
+    double   mtp_policy_alpha  = 0.15;  // LLAMA_SPEC_MTP_POLICY_ALPHA
+    int      mtp_policy_warmup = 32;    // LLAMA_SPEC_MTP_POLICY_WARMUP
+
+    std::vector<double> mtp_cost_ema;   // [w * nbuck + b] marginal ms of draft token w in bucket b
+    std::vector<int>    mtp_cost_n;     // samples per cell (warm-up gate)
+    double mtp_value_ema = 0.0;         // EMA of whole-step ms per accepted token
+    int    mtp_value_n   = 0;           // samples behind value_ema
+    size_t mtp_pol_upd   = 0;           // trace cadence (every 64 updates)
+    int    mtp_pol_b_last = 0;          // last bucket seen at the gate, for the trace
+
+    std::vector<int64_t> mtp_round_t0;    // [n_seq] draft() entry stamp of the armed round
+    std::vector<uint8_t> mtp_round_armed; // [n_seq] this impl drafted tokens awaiting accept()
+
+    // Wave 9 label-free online adaptive draft depth (LLAMA_MTP_ADAPT=1, default off)
+    // Signal A: estimates E[tok/st(d)] = 1 + sum_{k=1..d} s_ema[k] divided by measured ms_ema[d].
+    // Preserves dev_token_s2 (zero per-draft DtoH) and fast_argmax; pair with LLAMA_MTP_WIDTH_GRAPHS=1.
+    bool   adapt_on          = false;
+    bool   adapt_log         = false;
+    bool   adapt_reset_begin = false;
+    int    adapt_d_lo        = 2;
+    int    adapt_d_hi        = 4;
+    double adapt_alpha_acc   = 0.15;
+    double adapt_alpha_ms    = 0.12;
+    double adapt_hyst        = 0.015;
+    int    adapt_probe_every = 24;
+    double adapt_stepup_thr  = 0.50;
+    int    adapt_cooldown    = 4;
+    int    adapt_ms_skip     = 3;
+    int    adapt_ms_min      = 2;
+
+    int64_t adapt_step       = 0;
+    int     adapt_d_cur      = 3;
+    std::vector<double>  adapt_s_ema;      // [1..d_hi] EMA of 1[n_acc >= k] (updated when d_run >= k)
+    std::vector<int>     adapt_s_n;        // [1..d_hi] sample count
+    std::vector<double>  adapt_ms_ema;     // [0..d_hi] EMA of end-to-end step ms at depth d
+    std::vector<int>     adapt_ms_seen;    // [0..d_hi] total single-stream steps run at depth d
+    std::vector<int>     adapt_ms_n;       // [0..d_hi] clean timing samples accepted into adapt_ms_ema
+    std::vector<int64_t> adapt_last_try;   // [0..d_hi] last adapt_step index where depth d ran
+
+    std::vector<int64_t> adapt_t0;         // [n_seq] draft() entry timestamp (us)
+    std::vector<int32_t> adapt_d_active;   // [n_seq] draft depth actually requested for armed step
+    std::vector<uint8_t> adapt_armed;      // [n_seq] armed awaiting accept()
+    std::vector<uint8_t> adapt_single;     // [n_seq] true iff n_drafting == 1 on draft()
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2001,12 +2067,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
+        mtp_subsample = llama_model_mtp_head_subsample(llama_get_model(ctx_dft));
+        if (mtp_subsample) {
+            size_t n_ids = 0;
+            const int32_t * ids = llama_model_mtp_head_ids(llama_get_model(ctx_dft), &n_ids);
+            GGML_ASSERT(ids != nullptr && n_ids > 0 && "subset draft head without an id table");
+            mtp_head_ids.assign(ids, ids + n_ids);
+        }
+
+        {
+            const auto eon = [](const char * k) { const char * v = getenv(k); return v != nullptr && atoi(v) != 0; };
+            mtp_prof     = eon("LLAMA_MTP_PROF");
+            dev_token_s2 = eon("LLAMA_SPEC_MTP_DEV_TOKEN_S2");
+            argmax_only  = eon("LLAMA_SPEC_MTP_ARGMAX") || dev_token_s2;
+            dev_token    = eon("LLAMA_SPEC_MTP_DEV_TOKEN") || argmax_only;
+            dev_h_b      = eon("LLAMA_SPEC_MTP_DEV_H_B") || dev_token_s2;
+            dev_h_rows   = eon("LLAMA_SPEC_MTP_DEV_H") || dev_h_b;
+        }
+
         // offload draft sampling to the backend
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling) {
+        if (this->params.backend_sampling || mtp_subsample || argmax_only) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                if (argmax_only && !this->params.probabilistic) {
+                    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+                } else {
+                    llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                    if (dev_token) {
+                        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+                    }
+                }
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -2021,7 +2112,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !dev_h_b);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -2054,6 +2145,112 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+        if (!dev_rows) {
+            dev_h_rows = false;
+            dev_h_b = false;
+            dev_token_s2 = false;
+        }
+        if (dev_h_b && !llama_set_embeddings_nextn_dev(ctx_dft, true)) {
+            SPC_WRN("%s", "dev_h_b: failed to allocate ctx_dft h_nextn_dev; disabling\n");
+            dev_h_b = false;
+            dev_token_s2 = false;
+        }
+        if (dev_token_s2 && !llama_set_token_relay_dev(ctx_dft, true)) {
+            SPC_WRN("%s", "dev_token_s2: failed to allocate token_relay_dev; disabling\n");
+            dev_token_s2 = false;
+        }
+        last_row.assign(n_seq, -1);
+        fprintf(stderr, "[MTP_W1] prof=%d dev_h=%d dev_h_b=%d dev_tok=%d argmax=%d tok_s2=%d sub=%d\n",
+                (int) mtp_prof, (int) dev_h_rows, (int) dev_h_b, (int) dev_token, (int) argmax_only, (int) dev_token_s2, (int) mtp_subsample);
+
+        // BACKLOG-3 product policy knobs; default off.
+        {
+            const char * env_pol = getenv("LLAMA_SPEC_MTP_POLICY");
+            mtp_policy_on = env_pol != nullptr && strcmp(env_pol, "product") == 0;
+
+            const auto get = [](const char * name, double def) {
+                const char * s = getenv(name);
+                return s != nullptr ? atof(s) : def;
+            };
+
+            mtp_policy_calib  = get("LLAMA_SPEC_MTP_POLICY_CALIB",       mtp_policy_calib);
+            mtp_policy_tscl   = get("LLAMA_SPEC_MTP_POLICY_TSCALE",      mtp_policy_tscl);
+            mtp_policy_cells  = std::max(1, (int) get("LLAMA_SPEC_MTP_POLICY_BUCKET_CELLS", (double) mtp_policy_cells));
+            mtp_policy_nbuck  = std::max(1, (int) get("LLAMA_SPEC_MTP_POLICY_BUCKETS",      (double) mtp_policy_nbuck));
+            mtp_policy_alpha  = get("LLAMA_SPEC_MTP_POLICY_ALPHA",       mtp_policy_alpha);
+            mtp_policy_warmup = std::max(1, (int) get("LLAMA_SPEC_MTP_POLICY_WARMUP",       (double) mtp_policy_warmup));
+
+            const size_t n_cell  = (size_t) std::max(this->params.n_max, 1) * (size_t) mtp_policy_nbuck;
+            mtp_cost_ema.assign(n_cell, 0.0);
+            mtp_cost_n.assign(n_cell, 0);
+            mtp_round_t0.assign(n_seq, 0);
+            mtp_round_armed.assign(n_seq, 0);
+
+            if (mtp_policy_on) {
+                SPC_TRC("- policy=product: keep draft token w while prod(calib p_k, k<=w) >= TSCALE*cost[w][b]/value; "
+                        "calib=%.2f tscale=%.2f alpha=%.3f buckets=%d cells=%d warmup=%d (n_max=%d)\n",
+                        mtp_policy_calib, mtp_policy_tscl, mtp_policy_alpha, mtp_policy_nbuck,
+                        mtp_policy_cells, mtp_policy_warmup, this->params.n_max);
+            }
+        }
+
+        // Wave 9 label-free adaptive draft depth knobs; default off.
+        {
+            const char * env_ad = getenv("LLAMA_MTP_ADAPT");
+            adapt_on = env_ad != nullptr && atoi(env_ad) != 0;
+
+            const auto get_d = [](const char * name, double def) {
+                const char * s = getenv(name);
+                return s != nullptr ? atof(s) : def;
+            };
+            const auto get_i = [](const char * name, int def) {
+                const char * s = getenv(name);
+                return s != nullptr ? atoi(s) : def;
+            };
+
+            adapt_log         = get_i("LLAMA_MTP_ADAPT_LOG",       0) != 0;
+            adapt_reset_begin = get_i("LLAMA_MTP_ADAPT_RESET",     0) != 0;
+            adapt_d_hi        = std::min(std::max(1, get_i("LLAMA_MTP_ADAPT_MAX", adapt_d_hi)), std::max(1, this->params.n_max));
+            adapt_d_lo        = std::min(std::max(1, get_i("LLAMA_MTP_ADAPT_MIN", adapt_d_lo)), adapt_d_hi);
+            adapt_alpha_acc   = std::min(1.0, std::max(0.01, get_d("LLAMA_MTP_ADAPT_ALPHA_ACC", adapt_alpha_acc)));
+            adapt_alpha_ms    = std::min(1.0, std::max(0.01, get_d("LLAMA_MTP_ADAPT_ALPHA_MS",  adapt_alpha_ms)));
+            adapt_hyst        = std::max(0.0, get_d("LLAMA_MTP_ADAPT_HYST",     adapt_hyst));
+            adapt_probe_every = std::max(1,   get_i("LLAMA_MTP_ADAPT_PROBE",    adapt_probe_every));
+            adapt_stepup_thr  = std::min(1.0, std::max(0.0, get_d("LLAMA_MTP_ADAPT_STEPUP", adapt_stepup_thr)));
+            adapt_cooldown    = std::max(1,   get_i("LLAMA_MTP_ADAPT_COOLDOWN", adapt_cooldown));
+            adapt_ms_skip     = std::max(0,   get_i("LLAMA_MTP_ADAPT_MS_SKIP",  adapt_ms_skip));
+            adapt_ms_min      = std::max(1,   get_i("LLAMA_MTP_ADAPT_MS_MIN",   adapt_ms_min));
+
+            const size_t sz = (size_t) std::max(adapt_d_hi, 1) + 1;
+            adapt_s_ema.assign(sz, 0.5);
+            adapt_s_n.assign(sz, 0);
+            adapt_ms_ema.assign(sz, 0.0);
+            adapt_ms_seen.assign(sz, 0);
+            adapt_ms_n.assign(sz, 0);
+            adapt_last_try.assign(sz, -1000000);
+            adapt_d_cur = std::min(std::max(adapt_d_lo, 3), adapt_d_hi);
+
+            adapt_t0.assign(n_seq, 0);
+            adapt_d_active.assign(n_seq, 0);
+            adapt_armed.assign(n_seq, 0);
+            adapt_single.assign(n_seq, 0);
+
+            if (adapt_on) {
+                if (this->params.n_max < 4 && get_i("LLAMA_MTP_ADAPT_MAX", 4) >= 4) {
+                    fprintf(stderr, "[MTP_ADAPT] WARNING: params.n_max=%d < 4; clamping d_hi=%d (pass --spec-draft-n-max 4)\n",
+                            this->params.n_max, adapt_d_hi);
+                }
+                const char * wg = getenv("LLAMA_MTP_WIDTH_GRAPHS");
+                if (wg == nullptr || atoi(wg) == 0) {
+                    fprintf(stderr, "[MTP_ADAPT] WARNING: LLAMA_MTP_WIDTH_GRAPHS is off; varying T will defeat CUDA graphs!\n");
+                }
+                fprintf(stderr, "[MTP_ADAPT] on d=[%d..%d] alpha_acc=%.2f alpha_ms=%.2f hyst=%.3f probe=%d stepup=%.2f cd=%d skip=%d min=%d reset=%d log=%d\n",
+                        adapt_d_lo, adapt_d_hi, adapt_alpha_acc, adapt_alpha_ms, adapt_hyst,
+                        adapt_probe_every, adapt_stepup_thr, adapt_cooldown, adapt_ms_skip,
+                        adapt_ms_min, (int) adapt_reset_begin, (int) adapt_log);
+                fflush(stderr);
+            }
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2074,9 +2271,119 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    int mtp_policy_bucket(llama_pos pos) const {
+        const int b = pos > 0 ? (int) (pos / mtp_policy_cells) : 0;
+        return std::min(b, mtp_policy_nbuck - 1);
+    }
+
+    void mtp_policy_cost_update(int32_t w, int b, double ms) {
+        const size_t cell = (size_t) w * (size_t) mtp_policy_nbuck + (size_t) b;
+        if (cell >= mtp_cost_ema.size() || !(ms >= 0.0)) {
+            return;
+        }
+        mtp_cost_ema[cell] = mtp_cost_n[cell] == 0
+                ? ms
+                : (1.0 - mtp_policy_alpha) * mtp_cost_ema[cell] + mtp_policy_alpha * ms;
+        ++mtp_cost_n[cell];
+    }
+
+    void mtp_policy_value_update(double ms_per_tok) {
+        if (!(ms_per_tok > 0.0)) {
+            return;
+        }
+        mtp_value_ema = mtp_value_n == 0
+                ? ms_per_tok
+                : (1.0 - mtp_policy_alpha) * mtp_value_ema + mtp_policy_alpha * ms_per_tok;
+        ++mtp_value_n;
+    }
+
+    bool mtp_policy_threshold(int32_t w, int b, double & thr) const {
+        if (!mtp_policy_on || mtp_value_n < mtp_policy_warmup || !(mtp_value_ema > 0.0)) {
+            return false;
+        }
+        const size_t cell = (size_t) w * (size_t) mtp_policy_nbuck + (size_t) b;
+        if (cell >= mtp_cost_n.size() || mtp_cost_n[cell] < mtp_policy_warmup) {
+            return false;
+        }
+        thr = mtp_policy_tscl * mtp_cost_ema[cell] / mtp_value_ema;
+        return true;
+    }
+
+    int adapt_select_depth(int cap, const char * & reason) {
+        const int hi = std::min(adapt_d_hi, cap);
+        const int lo = std::min(adapt_d_lo, hi);
+        if (hi <= lo) {
+            reason = "clamped";
+            return std::max(1, hi);
+        }
+
+        // Startup calibration: collect skip + min consecutive steps per depth in order 3, 4, 2, ...
+        // Consecutive grouping lets each width's CUDA graph warm + capture cleanly under LLAMA_MTP_WIDTH_GRAPHS=1.
+        auto try_order = [&](int d) -> bool {
+            if (d >= lo && d <= hi && adapt_ms_n[d] < adapt_ms_min && adapt_ms_seen[d] < adapt_ms_skip + adapt_ms_min + 2) {
+                return true;
+            }
+            return false;
+        };
+        if (try_order(3)) { reason = "calib"; return 3; }
+        for (int d = hi; d >= lo; --d) {
+            if (d != 3 && try_order(d)) { reason = "calib"; return d; }
+        }
+
+        auto score = [&](int d) -> double {
+            double e_tok = 1.0;
+            for (int k = 1; k <= d; ++k) {
+                e_tok += adapt_s_ema[k];
+            }
+            const double ms = adapt_ms_ema[d];
+            return ms > 0.0 ? (e_tok / ms) : 0.0;
+        };
+
+        // Pick argmax E[tok/st(d)] / ms_ema[d] over calibrated depths, with switch hysteresis around adapt_d_cur.
+        int best_d = std::min(std::max(adapt_d_cur, lo), hi);
+        double best_sc = score(best_d);
+        for (int d = lo; d <= hi; ++d) {
+            if (adapt_ms_ema[d] <= 0.0) {
+                continue;
+            }
+            const double sc = score(d);
+            if (d != best_d && sc > best_sc * (1.0 + adapt_hyst)) {
+                best_d = d;
+                best_sc = sc;
+            }
+        }
+
+        // Upward exploration: step up by +1 when either (a) d_next is stale past probe_every, or
+        // (b) survival at best_d surged above stepup_thr and cooldown elapsed (fast prose->code recovery).
+        if (best_d < hi) {
+            const int d_up = best_d + 1;
+            const int64_t age = adapt_step - adapt_last_try[d_up];
+            if (age >= adapt_probe_every) {
+                reason = "probe";
+                return d_up;
+            }
+            if (adapt_s_n[best_d] > 0 && adapt_s_ema[best_d] >= adapt_stepup_thr && age >= adapt_cooldown) {
+                reason = "stepup";
+                return d_up;
+            }
+        }
+
+        reason = (best_d == adapt_d_cur) ? "hold" : "score";
+        return best_d;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        if (adapt_on && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            adapt_armed[seq_id]    = 0;
+            adapt_t0[seq_id]       = 0;
+            adapt_d_active[seq_id] = 0;
+            if (adapt_reset_begin) {
+                std::fill(adapt_s_ema.begin(), adapt_s_ema.end(), 0.5);
+                std::fill(adapt_s_n.begin(), adapt_s_n.end(), 0);
+            }
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2127,6 +2434,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+        bool use_rows = false;
         if (!is_mem_shared) {
             batch.clear();
 
@@ -2136,7 +2444,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
-            if (dev_rows) {
+            if (dev_rows && dev_h_rows) {
+                use_rows = true;
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] >= 0 && last_row[seq_id] < 0) {
+                        use_rows = false;
+                        break;
+                    }
+                }
+            }
+            if (dev_rows && !use_rows) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
@@ -2158,7 +2475,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
 
                 if (dev_rows) {
-                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
+                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? (use_rows ? last_row[seq_id] : n_batch_tgt + seq_id) : k - 1);
                     continue;
                 }
 
@@ -2224,7 +2541,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
-                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                if (use_rows) {
+                    // [W10_DEV_HB_FIX_V1] Preserve row in n_batch_tgt + seq_id before the next target decode overwrites [0..n_batch-1].
+                    const int32_t save_row = n_batch_tgt + seq_id;
+                    const int32_t src_row  = h_offset + h_rows - 1;
+                    if (llama_copy_embeddings_nextn_row_dev(ctx_tgt, save_row, src_row)) {
+                        last_row[seq_id] = save_row;
+                    } else {
+                        last_row[seq_id] = -1;
+                        llama_get_embeddings_nextn_rows(ctx_tgt, src_row, 1, pending_h[seq_id].data());
+                    }
+                } else {
+                    llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                }
                 continue;
             }
 
@@ -2271,9 +2600,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         batch.clear();
 
+        const int64_t t_draft0 = mtp_prof ? ggml_time_us() : 0;
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        bool rows_ok = dev_h_rows;
+        if (rows_ok) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting && last_row[seq_id] < 0) { rows_ok = false; break; }
+            }
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2284,6 +2620,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+
+            if (mtp_policy_on) {
+                mtp_round_armed[seq_id] = false;
+                mtp_round_t0[seq_id] = ggml_time_us();
+            }
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2300,7 +2641,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (rows_ok) {
+                batch.set_embd_state_row(idx, last_row[seq_id]);
+            } else {
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             i_last[seq_id] = idx;
 
@@ -2309,9 +2654,114 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        std::vector<double> mtp_prod;
+        if (mtp_policy_on) {
+            mtp_prod.assign(n_seq, 1.0);
+        }
+
+        int adapt_d_override = 0;
+        const char * adapt_reason = "off";
+        const int64_t t_adapt0 = adapt_on ? ggml_time_us() : 0;
+        if (adapt_on && !chain_heads && !is_mem_shared && n_drafting > 0) {
+            int cap_single = params.n_max;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (drafting[s] && dparams[s].n_max > 0) {
+                    cap_single = std::min(cap_single, (int) dparams[s].n_max);
+                }
+            }
+            const int d_prev = adapt_d_cur;
+            adapt_d_override = adapt_select_depth(cap_single, adapt_reason);
+            if (strcmp(adapt_reason, "probe") != 0 && strcmp(adapt_reason, "stepup") != 0) {
+                adapt_d_cur = adapt_d_override;
+            }
+            adapt_step++;
+            if (adapt_d_override < (int) adapt_last_try.size()) {
+                adapt_last_try[adapt_d_override] = adapt_step;
+            }
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (!drafting[s]) {
+                    adapt_armed[s] = 0;
+                    continue;
+                }
+                const int s_cap = (dparams[s].n_max > 0) ? std::min(params.n_max, (int) dparams[s].n_max) : params.n_max;
+                adapt_d_active[s] = std::min(adapt_d_override, s_cap);
+                adapt_t0[s]       = t_adapt0;
+                adapt_single[s]   = (n_drafting == 1) ? 1 : 0;
+                adapt_armed[s]    = 0;
+            }
+            if (adapt_log && (d_prev != adapt_d_override || (adapt_step % 32) == 0)) {
+                std::string ss, ms;
+                for (int k = 1; k <= adapt_d_hi; ++k) {
+                    ss += string_format("%s%.2f", k > 1 ? "," : "", adapt_s_ema[k]);
+                }
+                for (int d = adapt_d_lo; d <= adapt_d_hi; ++d) {
+                    ms += string_format("%s%.2f", d > adapt_d_lo ? "," : "", adapt_ms_ema[d]);
+                }
+                fprintf(stderr, "[MTP_ADAPT] step=%lld d=%d->%d (%s) s=[%s] ms=[%s]\n",
+                        (long long) adapt_step, d_prev, adapt_d_override, adapt_reason, ss.c_str(), ms.c_str());
+                fflush(stderr);
+            }
+        }
+
+        const bool can_s2 = dev_token_s2 && dev_h_b && argmax_only && rows_ok && !chain_heads && !is_mem_shared
+                && !params.probabilistic && !log_ranks && !mtp_policy_on && params.p_min <= 0.0f && n_drafting == 1
+                && params.n_max > 0 && params.n_max <= 8;
+        if (can_s2) {
+            llama_seq_id active_seq = -1;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) { if (drafting[s]) { active_seq = s; break; } }
+            auto & dp = dparams.at(active_seq);
+            const int n_d = (adapt_on && adapt_d_active[active_seq] > 0) ? adapt_d_active[active_seq] : params.n_max;
+            bool ok_s2 = true;
+            for (int i = 0; i < n_d; ++i) {
+                const int64_t t0 = mtp_prof ? ggml_time_us() : 0;
+                llama_set_token_relay_slot(ctx_dft, i, /*skip_dtoh*/ true);
+                int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                if (mtp_prof && i < 8) { prof_pass_proc[i] += (ggml_time_us() - t0)/1000.0; prof_pass_n[i]++; }
+                if (ret != 0) { SPC_ERR("llama_process S2[%d] returned %d\n", i, ret); ok_s2 = false; break; }
+                batch.clear();
+                if (i + 1 < n_d) {
+                    const int32_t idx = batch.add(dp.id_last, dp.pos0 + i + 1, active_seq, true);
+                    batch.set_token_relay_row(idx, i);
+                    batch.set_embd_state_row_self(idx, 0);
+                }
+            }
+            llama_set_token_relay_slot(ctx_dft, -1, false);
+            if (ok_s2) {
+                int32_t ids_out[16] = {};
+                const int64_t ts = mtp_prof ? ggml_time_us() : 0;
+                llama_get_token_relay_ids(ctx_dft, 0, n_d, ids_out);
+                if (mtp_prof) { prof_pass_smp[0] += (ggml_time_us() - ts)/1000.0; }
+                for (int i = 0; i < n_d; ++i) {
+                    llama_token id = ids_out[i];
+                    if (mtp_subsample && id >= 0 && (size_t) id < mtp_head_ids.size()) {
+                        id = mtp_head_ids[id];
+                    }
+                    dp.result->push_back(id);
+                }
+                if (adapt_on && !dp.result->empty() && adapt_t0[active_seq] > 0) {
+                    adapt_d_active[active_seq] = (int32_t) dp.result->size();
+                    adapt_armed[active_seq]    = 1;
+                }
+            }
+            if (mtp_prof) {
+                prof_draft_ms += (ggml_time_us() - t_draft0)/1000.0;
+                if ((++prof_steps % 20) == 0) {
+                    fprintf(stderr, "MTPPROF(S2) steps=%lld draft=%.2f accept=%.2f | proc=[%.2f %.2f %.2f] read=%.2f ms\n",
+                            (long long) prof_steps, prof_draft_ms/prof_steps, prof_accept_ms/prof_steps,
+                            prof_pass_n[0] ? prof_pass_proc[0]/prof_pass_n[0] : 0.0,
+                            prof_pass_n[1] ? prof_pass_proc[1]/prof_pass_n[1] : 0.0,
+                            prof_pass_n[2] ? prof_pass_proc[2]/prof_pass_n[2] : 0.0,
+                            prof_pass_n[0] ? prof_pass_smp[0]/prof_pass_n[0] : 0.0);
+                    fflush(stderr);
+                }
+            }
+            return;
+        }
+
         int i = 0;
 
         while (n_drafting > 0) {
+            const int64_t t_pass_us = (mtp_policy_on || mtp_prof) ? ggml_time_us() : 0;
             // each step decodes under a different head, i.e. a different decoder layer, and
             // KV is per layer. process() filled this layer's KV only for positions < pos0
             // (prompt + accepted prefix) — nothing in the draft region yet. so reset the
@@ -2329,6 +2779,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (mtp_prof && i < 8) { prof_pass_proc[i] += (ggml_time_us() - t_pass_us)/1000.0; prof_pass_n[i]++; }
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -2346,24 +2797,79 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                const int64_t t_s0 = mtp_prof ? ggml_time_us() : 0;
+                llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                const int64_t t_s1 = mtp_prof ? ggml_time_us() : 0;
+                const float * h_row = dev_h_b ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                const int64_t t_s2 = mtp_prof ? ggml_time_us() : 0;
 
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                const bool fast_argmax = argmax_only && !dparams.at(seq_id).result_q && !log_ranks && !mtp_policy_on && params.p_min <= 0.0f && id_sampled != LLAMA_TOKEN_NULL;
+                llama_token id = LLAMA_TOKEN_NULL;
+                bool stop_drafting = false;
+                llama_token_data_array * cur_p = nullptr;
+                if (fast_argmax) {
+                    if (mtp_subsample) {
+                        GGML_ASSERT(id_sampled >= 0 && (size_t) id_sampled < mtp_head_ids.size());
+                        id_sampled = mtp_head_ids[id_sampled];
+                    }
+                    id = id_sampled;
+                    if (mtp_prof && i < 8) {
+                        prof_pass_smp[i] += (t_s1 - t_s0)/1000.0;
+                        prof_pass_h[i]   += (t_s2 - t_s1)/1000.0;
+                    }
+                } else {
+                    cur_p = common_sampler_get_candidates(smpl, true);
+                    if (mtp_prof && i < 8) {
+                        prof_pass_smp[i] += (t_s1 - t_s0)/1000.0;
+                        prof_pass_h[i]   += (t_s2 - t_s1)/1000.0;
+                        prof_pass_cnd[i] += (ggml_time_us() - t_s2)/1000.0;
+                    }
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    if (mtp_subsample) {
+                        for (uint32_t k_id = 0; k_id < cur_p->size; ++k_id) {
+                            GGML_ASSERT(cur_p->data[k_id].id >= 0 && (size_t) cur_p->data[k_id].id < mtp_head_ids.size());
+                            cur_p->data[k_id].id = mtp_head_ids[cur_p->data[k_id].id];
+                        }
+                        if (id_sampled != LLAMA_TOKEN_NULL) {
+                            id_sampled = mtp_head_ids[id_sampled];
+                        }
+                    }
+
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    if (log_ranks && seq_id == 0) { ranks.cands.emplace_back(cur_p->data, cur_p->data + std::min<size_t>(cur_p->size, 8)); }
+
+                    if (dev_token && id_sampled != LLAMA_TOKEN_NULL) {
+                        static const auto comp_logit = [](const llama_token_data & a, const llama_token_data & b) {
+                            return a.logit > b.logit;
+                        };
+                        std::partial_sort(cur_p->data, cur_p->data + cur_p->size, cur_p->data + cur_p->size, comp_logit);
+                        const bool tied = cur_p->size >= 2 && cur_p->data[0].logit == cur_p->data[1].logit;
+                        id = tied ? cur_p->data[0].id : id_sampled;
+                    } else {
+                        id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                    }
+
+                    stop_drafting = cur_p->data[0].p < params.p_min;
                 }
 
-                if (log_ranks && seq_id == 0) { ranks.cands.emplace_back(cur_p->data, cur_p->data + std::min<size_t>(cur_p->size, 8)); }
+                if (mtp_policy_on) {
+                    const int b_ctx = mtp_policy_bucket(dparams[seq_id].pos0);
+                    mtp_pol_b_last    = b_ctx;
+                    mtp_prod[seq_id] *= std::min(1.0, std::max(0.0, (double) cur_p->data[0].p * mtp_policy_calib));
+                    mtp_policy_cost_update(i, b_ctx, ((double) (ggml_time_us() - t_pass_us)) / 1000.0);
 
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                    double thr = 0.0;
+                    if (mtp_policy_threshold(i, b_ctx, thr)) {
+                        stop_drafting = mtp_prod[seq_id] < thr;
+                    }
+                }
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (stop_drafting) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2381,7 +2887,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                const int seq_n_max = (adapt_on && adapt_d_active[seq_id] > 0) ? adapt_d_active[seq_id] : params.n_max;
+                if (seq_n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2406,7 +2913,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     i_last[seq_id] = idx;
                 } else {
                     const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
-                    batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                    if (dev_h_b) {
+                        batch.set_embd_state_row_self(idx, i_last[seq_id]);
+                    } else {
+                        batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                    }
                     i_last[seq_id] = idx;
                 }
             }
@@ -2443,11 +2954,98 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 ranks.verified = dp.result->size();
             }
         }
+
+        if (mtp_prof) {
+            prof_draft_ms += (ggml_time_us() - t_draft0)/1000.0;
+            if ((++prof_steps % 20) == 0) {
+                fprintf(stderr, "MTPPROF steps=%lld draft=%.2f accept=%.2f | p0[proc=%.2f smp=%.2f h=%.2f cnd=%.2f] p1[%.2f/%.2f/%.2f/%.2f] p2[%.2f/%.2f/%.2f/%.2f]\n",
+                        (long long) prof_steps, prof_draft_ms/prof_steps, prof_accept_ms/prof_steps,
+                        prof_pass_n[0]?prof_pass_proc[0]/prof_pass_n[0]:0.0, prof_pass_n[0]?prof_pass_smp[0]/prof_pass_n[0]:0.0, prof_pass_n[0]?prof_pass_h[0]/prof_pass_n[0]:0.0, prof_pass_n[0]?prof_pass_cnd[0]/prof_pass_n[0]:0.0,
+                        prof_pass_n[1]?prof_pass_proc[1]/prof_pass_n[1]:0.0, prof_pass_n[1]?prof_pass_smp[1]/prof_pass_n[1]:0.0, prof_pass_n[1]?prof_pass_h[1]/prof_pass_n[1]:0.0, prof_pass_n[1]?prof_pass_cnd[1]/prof_pass_n[1]:0.0,
+                        prof_pass_n[2]?prof_pass_proc[2]/prof_pass_n[2]:0.0, prof_pass_n[2]?prof_pass_smp[2]/prof_pass_n[2]:0.0, prof_pass_n[2]?prof_pass_h[2]/prof_pass_n[2]:0.0, prof_pass_n[2]?prof_pass_cnd[2]/prof_pass_n[2]:0.0);
+                fflush(stderr);
+            }
+        }
+        if (mtp_policy_on) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                const auto & dp_arm = dparams[seq_id];
+                if (dp_arm.drafting && dp_arm.result != nullptr && !dp_arm.result->empty()) {
+                    mtp_round_armed[seq_id] = true;
+                }
+            }
+        }
+        if (adapt_on) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                const auto & dp_arm = dparams[seq_id];
+                if (dp_arm.drafting && dp_arm.result != nullptr && !dp_arm.result->empty() && adapt_t0[seq_id] > 0) {
+                    adapt_d_active[seq_id] = (int32_t) dp_arm.result->size();
+                    adapt_armed[seq_id]    = 1;
+                }
+            }
+        }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (adapt_on && !is_other && adapt_armed[seq_id]) {
+            adapt_armed[seq_id]  = 0;
+            const int64_t t0_us  = adapt_t0[seq_id];
+            const bool is_single = adapt_single[seq_id] != 0;
+            adapt_t0[seq_id]     = 0;
+            adapt_single[seq_id] = 0;
+            const int d_run = adapt_d_active[seq_id];
+            const int k_lim = std::min(d_run, adapt_d_hi);
+            for (int k = 1; k <= k_lim; ++k) {
+                const double hit = (n_accepted >= k) ? 1.0 : 0.0;
+                adapt_s_ema[k] = (adapt_s_n[k] == 0)
+                        ? hit
+                        : (1.0 - adapt_alpha_acc) * adapt_s_ema[k] + adapt_alpha_acc * hit;
+                adapt_s_n[k]++;
+            }
+            if (is_single && d_run >= adapt_d_lo && d_run <= adapt_d_hi && t0_us > 0) {
+                const double t_ms = ((double) (ggml_time_us() - t0_us)) / 1000.0;
+                adapt_ms_seen[d_run]++;
+                if (adapt_ms_seen[d_run] > adapt_ms_skip) {
+                    const double cap_ms = (adapt_ms_n[d_run] >= 3 && adapt_ms_ema[d_run] > 0.0)
+                            ? 2.5 * adapt_ms_ema[d_run]
+                            : 250.0;
+                    if (t_ms > 0.0 && t_ms < cap_ms) {
+                        adapt_ms_ema[d_run] = (adapt_ms_n[d_run] == 0)
+                                ? t_ms
+                                : (1.0 - adapt_alpha_ms) * adapt_ms_ema[d_run] + adapt_alpha_ms * t_ms;
+                        adapt_ms_n[d_run]++;
+                    }
+                }
+            }
+        }
+
+        if (mtp_policy_on && !is_other && mtp_round_armed[seq_id]) {
+            mtp_round_armed[seq_id] = false;
+
+            if (n_accepted > 0 && mtp_round_t0[seq_id] > 0) {
+                const double t_ms = ((double) (ggml_time_us() - mtp_round_t0[seq_id])) / 1000.0;
+                mtp_policy_value_update(t_ms / (double) n_accepted);
+
+                if ((++mtp_pol_upd % 64) == 0) {
+                    SPC_TRC("policy: value=%.2f ms/acc over %d steps, b_last=%d\n",
+                            mtp_value_ema, mtp_value_n, mtp_pol_b_last);
+                    for (int32_t w = 0; w < this->params.n_max &&
+                         (size_t) w * (size_t) mtp_policy_nbuck < mtp_cost_ema.size(); ++w) {
+                        const size_t cell = (size_t) w * (size_t) mtp_policy_nbuck +
+                                (size_t) std::min(mtp_pol_b_last, mtp_policy_nbuck - 1);
+                        double thr_cell = -1.0;
+                        if (mtp_cost_n[cell] >= mtp_policy_warmup &&
+                            mtp_value_n >= mtp_policy_warmup && mtp_value_ema > 0.0) {
+                            thr_cell = mtp_policy_tscl * mtp_cost_ema[cell] / mtp_value_ema;
+                        }
+                        SPC_TRC("policy:   w=%d b=%d cost=%.2f ms (n=%d) thr=%.3f\n",
+                                w, mtp_pol_b_last, mtp_cost_ema[cell], mtp_cost_n[cell], thr_cell);
+                    }
+                }
+            }
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
@@ -2455,12 +3053,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
+        const int64_t t_ac0 = mtp_prof ? ggml_time_us() : 0;
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
         if (dev_rows) {
+            if (dev_h_rows) {
+                // [W10_DEV_HB_FIX_V1] Preserve accepted row in n_batch_tgt + seq_id; skip if process() already copied it.
+                if (i_h != n_rows - 1 || last_row[seq_id] < 0) {
+                    const int32_t save_row = n_batch_tgt + seq_id;
+                    const int32_t src_row  = verify_row0[seq_id] + i_h;
+                    if (llama_copy_embeddings_nextn_row_dev(params.ctx_tgt, save_row, src_row)) {
+                        last_row[seq_id] = save_row;
+                    } else {
+                        last_row[seq_id] = -1;
+                        llama_get_embeddings_nextn_rows(params.ctx_tgt, src_row, 1, pending_h[seq_id].data());
+                    }
+                }
+                if (mtp_prof) prof_accept_ms += (ggml_time_us() - t_ac0)/1000.0;
+                return;
+            }
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
             }
+            if (mtp_prof) prof_accept_ms += (ggml_time_us() - t_ac0)/1000.0;
             return;
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
@@ -2474,6 +3089,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         data.resize(row_bytes);
+        if (dev_rows && dev_h_rows && last_row[seq_id] >= 0) {
+            if (llama_get_embeddings_nextn_rows(params.ctx_tgt, last_row[seq_id], 1, reinterpret_cast<float *>(data.data()))) {
+                return true;
+            }
+        }
         std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
         return true;
     }
@@ -2488,6 +3108,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        if (seq_id < (llama_seq_id) last_row.size()) {
+            last_row[seq_id] = -1;
+        }
     }
 };
 

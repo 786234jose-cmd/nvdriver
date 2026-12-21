@@ -18,6 +18,25 @@ static __global__ void k_qsa_list(const int32_t * __restrict__ top_k, const floa
     }
 }
 
+// [TAG_PF250_QSA_LIST_2D] 2D launch (grid.y = token) eliminates the 64-bit i / n_rows division and keeps score/tail rows in L1.
+static __global__ void k_qsa_list_2d(const int32_t * __restrict__ top_k, const float * __restrict__ score, const int32_t * __restrict__ pool_idxs, const int32_t * __restrict__ tail,
+        int32_t * __restrict__ rows, uint16_t * __restrict__ mask, const int n_top, const int n_pool, const int kpool, const int n_tail, const int n_rows, const int n_kv) {
+    const int t = blockIdx.y;
+    const int e = blockIdx.x*blockDim.x + threadIdx.x;
+    if (e >= n_rows) { return; }
+    int cell = -1;
+    if (e < n_top*kpool) {
+        const int p = top_k[int64_t(t)*n_top + e/kpool];
+        if (score[int64_t(t)*n_pool + p] > -1e30f) { cell = pool_idxs[int64_t(p)*kpool + e%kpool]; }
+    } else if (e < n_top*kpool + n_tail) {
+        cell = tail[int64_t(t)*n_tail + e - n_top*kpool];
+    }
+    const int64_t i = int64_t(t)*n_rows + e;
+    const bool live = cell >= 0 && cell < n_kv;
+    rows[i] = live ? cell : -1;
+    mask[i] = live ? 0 : 0xFC00;
+}
+
 // returns the number of nodes to skip after node i, 0 if the pattern does not match exactly
 static int ggml_cuda_try_qsa_list(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, const int i) {
     static const bool on = !getenv("GGML_CUDA_QSA_LIST") || atoi(getenv("GGML_CUDA_QSA_LIST")) != 0;
@@ -81,8 +100,15 @@ static int ggml_cuda_try_qsa_list(ggml_backend_cuda_context * ctx, ggml_cgraph *
     cudaStream_t stream = ctx->stream();
     ggml_cuda_pool_alloc<int32_t>  rows_t(ctx->pool(), clash ? n : 1);
     ggml_cuda_pool_alloc<uint16_t> mask_t(ctx->pool(), clash ? n : 1);
-    k_qsa_list<<<std::min<int64_t>(256, (n + 255)/256), 256, 0, stream>>>((const int32_t *) top_k->data, (const float *) score->data, (const int32_t *) pool->data, (const int32_t *) tail->data,
-        clash ? rows_t.ptr : (int32_t *) rows->data, clash ? mask_t.ptr : (uint16_t *) mask->data, (int) n_top, (int) n_pool, (int) kpool, (int) n_tail, (int) n_rows, (int) n_kv, n);
+    static const bool list_2d = getenv("GGML_CUDA_QSA_LIST_2D") && atoi(getenv("GGML_CUDA_QSA_LIST_2D")) != 0;
+    if (list_2d && n_tok <= 65535 && n_rows > 0) {
+        dim3 grid((unsigned) ((n_rows + 255)/256), (unsigned) n_tok, 1);
+        k_qsa_list_2d<<<grid, 256, 0, stream>>>((const int32_t *) top_k->data, (const float *) score->data, (const int32_t *) pool->data, (const int32_t *) tail->data,
+            clash ? rows_t.ptr : (int32_t *) rows->data, clash ? mask_t.ptr : (uint16_t *) mask->data, (int) n_top, (int) n_pool, (int) kpool, (int) n_tail, (int) n_rows, (int) n_kv);
+    } else {
+        k_qsa_list<<<std::min<int64_t>(256, (n + 255)/256), 256, 0, stream>>>((const int32_t *) top_k->data, (const float *) score->data, (const int32_t *) pool->data, (const int32_t *) tail->data,
+            clash ? rows_t.ptr : (int32_t *) rows->data, clash ? mask_t.ptr : (uint16_t *) mask->data, (int) n_top, (int) n_pool, (int) kpool, (int) n_tail, (int) n_rows, (int) n_kv, n);
+    }
     if (clash) {
         CUDA_CHECK(cudaMemcpyAsync(rows->data, rows_t.ptr, n*sizeof(int32_t),  cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(mask->data, mask_t.ptr, n*sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));

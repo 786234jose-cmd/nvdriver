@@ -10,6 +10,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "mx_moe.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
@@ -1954,6 +1955,9 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 
 // try and fuse nodes and return the number of nodes to skip
 #include "mx_fuse.cuh"
+// PF250_MISC_FUSE_V1
+#define GDN_DC_WITH_NORM_GATED
+#include "gdn_direct_conv.cuh"
 
 // ===================== qwen4exp hyper-connection chain fusions (from the 3090 runtime patch) =====================
 // P1: [SCALE ->] SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL in one kernel (hc_combine + next grouped norm)
@@ -2263,6 +2267,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return hc_up_pre;
     }
 
+    if (int n = gdn_dc::try_fuse_norm_gated(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = mxf::try_fuse(cuda_ctx, cgraph, i)) {
         return n;
     }
@@ -2653,6 +2660,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_node_count  = 3;
                 break;
             }
+
+            if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_moe_gemm_fast_enabled()) {
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (up->ne[2] > MMVQ_MAX_BATCH_SIZE &&
+                        !ggml_cuda_should_use_mmq_few(src0, src1, ids, up, cc) &&
+                        !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]) &&
+                        ggml_cuda_moe_gemm_fast_glu_supported(up, gate, glu, cc)) {
+                    ggml_cuda_moe_gemm_fast_glu(*cuda_ctx, up, gate, glu);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
         }
     }
 
@@ -2814,6 +2834,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     // the hyper-connection fusions read whole input rows while other blocks write their outputs: keep those alive
     ggml_cuda_hc_post_norm_deps(cgraph, params);
     ggml_cuda_hc_up_pre_deps(cgraph, params);
+    mxf::add_ple_conv_deps(cgraph, params); // PF_PLE_FUSE_OPT_V1
+    gdn_dc::add_alloc_deps(cgraph, params); // PF250_MISC_FUSE_V1
+    gdn_dc::add_norm_gated_deps(cgraph, params); // PF250_MISC_FUSE_V1
 
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {

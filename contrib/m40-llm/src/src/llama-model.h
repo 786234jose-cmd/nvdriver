@@ -931,6 +931,10 @@ struct llama_model {
     struct ggml_tensor * mtp_head     = nullptr;
     struct ggml_tensor * mtp_head_ids = nullptr;
 
+    // host copy of mtp_head_ids (sorted ascending) + GGML_CUDA_MTP_SUBSAMPLE gate (default OFF).
+    std::vector<int32_t> mtp_head_ids_host;
+    bool mtp_head_subsample = false;
+
     // dspark
     struct ggml_tensor * dspark_markov_w1   = nullptr;
     struct ggml_tensor * dspark_markov_w2   = nullptr;

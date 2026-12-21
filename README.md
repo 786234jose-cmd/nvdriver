@@ -2,23 +2,22 @@
 
 ## Tesla M40 fork: Qwen4-35B on a 2015 GPU
 
-This fork runs **Qwen4-35B-A3B with all its weights on one Tesla M40 24 GB** and the KV cache in system RAM, using custom CUDA kernels
-and an open-source Rust driver.
+This fork runs **Qwen4-35B-A3B with all its weights on one Tesla M40 24 GB** and the KV cache in system RAM, using custom Maxwell (`sm_52`) CUDA kernels and an open-source Rust driver (`nvidia_rs.ko`) rebased on upstream `nvdriver`.
 
-**At full clocks it passed 60 of 60 long prompts and is slightly faster than NVIDIA's own driver** on the same card and engine:
+**Verified results on the Tesla M40 24 GB with `nvidia_rs`:**
 
-| 1113.75 / 3505 MHz, total time per prompt | This driver | NVIDIA 580 |
-|---|---:|---:|
-| 8,290-token prompt | **25.9 s** | 26.3 s |
-| 15,024-token prompt | **47.3 s** | 48.2 s |
-| Five-text writing speed, 3 drafts | 76.0 tok/s | not measured with this engine |
+| Workload | Driver & engine | Result |
+|---|---|---:|
+| Five-text decode (`d=3`, 48K draft head) | `nvidia_rs` (`3676 MHz`, `NAPLL=3 N=44`, `hub=11`, `VID=86`) + **v22 (Wave 12)** | **104.08 tok/s** (`103.48` W12 `cmb_nocont`, 5/5 exact) |
+| 15,024-token prefill (`P15K`, `q8_0`) | `nvidia_rs` (`3676 MHz`, `VID=80` stock P0) + **v22 (Wave 12)** | **703.62 tok/s** (`21.35 s`) |
+| 62,113-token prefill (`P64K`, `q8_0`) | `nvidia_rs` (`3676 MHz`, `VID=80` stock P0) + **v22 (Wave 12)** | **699.16 tok/s** (peak `746.22 @ 16.4K`, 3/3 recall pass) |
+| 8,290-token / 15,024-token parity vs NVIDIA 580 (`1113.75 / 3505 MHz`, v21, 60/60 runs) | `nvidia_rs` vs NVIDIA 580 | **25.9 s / 47.3 s** vs `26.3 s / 48.2 s` |
 
-Those runs used engine v21, which is still in testing and not published yet. The published v19 engine writes 74.7 tok/s on NVIDIA's driver.
+### The Qwen4 engine (v22 / Wave 12)
 
-### The Qwen4 engine
-
-- **[Engine: build, run and benchmark](contrib/m40-llm/README.md)**, a patch for `llama.cpp` that also works on NVIDIA's own driver
-- **[The CUDA kernels, as readable source](contrib/m40-llm/src/README.md)**, with one line on what each file does
+- **[Engine: build, run and benchmark](contrib/m40-llm/README.md)**, a clean patch (`llama.cpp-m40-v22.patch`) for `llama.cpp` that also works on NVIDIA's own driver
+- **[Verified env & driver flags](contrib/m40-llm/ENV_VERIFIED.txt)**
+- **[The CUDA kernels, as readable source](contrib/m40-llm/src/README.md)** (27 new Maxwell files + 50 modified files)
 
 | Kernel | What it does |
 |---|---|

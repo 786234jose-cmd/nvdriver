@@ -1,0 +1,139 @@
+# Tesla M40 (GM200GL, sm_52, 24 GB) — Verified llama.cpp v22 + Wave 12 Env & Flags
+# Base commit: 2ed8d0971bdc7b488dd58d21fd6ce1a0dc2b5737
+# Patch: llama.cpp-m40-v22.patch (77 files: 50 modified, 27 added; git apply --check rc=0)
+# Paths and API keys omitted/generalized (<MODEL_GGUF>, <MMPROJ_GGUF>, <MTP_HEAD_48K>, <API_KEY>).
+
+## 1. Driver module parameters (nvidia_rs.ko, GM200)
+runtime_engines=1 maxwell_devinit=2 live_pci_irq=0 pci_target=0000:01:00.0
+driver_version=580.196.07 legacy_internal_vram_mb=80 force_pcie_gen=3
+gm200_gpio6=2 gm200_core_clock=2 gm200_gpc_khz=1113750 gm200_gpc_allow_vf_max=1
+gm200_p0_hub=11 gm200_p0_vid=1 gm200_memclk_mhz=3676
+gm200_cg=4 gm200_elcg=4 gm200_hub2=1 gm200_ltc244=3 gm200_dbg_buf=1
+gm200_oc_n=0 gm200_pwr_cap=0 gm200_napll=3 gm200_napll_n=44
+gm200_dvfs0_ov=0 gm200_mclk_tweak=0 gm200_cbc_base=0 gm200_l2_flush=0 gm200_fbpa_fix=0
+# Decode benchmark high: gm200_vid_duty=86 (0x56, ~309.9W peak on heavy q8_0 prefill)
+# Prefill & unattended serving: gm200_vid_duty=80 (0x50, <296W peak, 0 GPIO9 alerts)
+
+## 2. Decode High: 104.08 tok/s mean (pre-W12 milestone, VID=86) / 103.48 tok/s (W12 cmb_nocont, 5/5 exact)
+# Server flags:
+#   -m <MODEL_GGUF> -a qwen4-35b-a3b --host 127.0.0.1 --port 8090 --api-key <API_KEY>
+#   -c 1048576 -np 1 -ngl 99 --n-cpu-moe 0 -fa on -ctk q8_0 -ctv q8_0 --load-mode none --jinja
+#   -t 3 -b 2048 -ub 512 --spec-type draft-mtp --spec-draft-n-max 3 -ctkd q4_0 -ctvd q4_0
+#   --spec-draft-n-ubatch 128 --mmproj <MMPROJ_GGUF>
+# Env (w12_decode_base.json + cmb_nocont winners):
+GGML_CUDA_MX_MAXK=2048
+GGML_CUDA_MX_TYPES=23
+GGML_CUDA_GRAPHS_FORCE=1
+GGML_CUDA_MTP_SUBSAMPLE=1
+LLAMA_ARG_CACHE_RAM=16384
+LLAMA_ARG_BACKEND_SAMPLING=1
+LLAMA_KV_HOST_PINNED=1
+LLAMA_IDX_TYPE_K=q4_0
+LLAMA_QSA_ROWS_MIN_KV=2560
+LLAMA_MTP_HEAD_IDS=<MTP_HEAD_48K>
+LLAMA_MTP_WIDTH_GRAPHS=0
+LLAMA_MTP_DRAFT_GRAPHS=1
+LLAMA_MTP_PREFILL_KV_ONLY=1
+LLAMA_SCHED_NO_RESERVE_SYNC=1
+GGML_CUDA_RP=239
+GGML_CUDA_RP_WIDE=1
+GGML_CUDA_Q5_RP=17            # 16 in pre-W12 104.08; 17 in W12 cmb_nocont
+GGML_CUDA_ROUTER=4
+GGML_CUDA_ROUTER_CS=0
+GGML_CUDA_HC_LO_RP=6
+GGML_CUDA_SET_ROWS_VEC=1
+GGML_CUDA_IDX_SCAN_V2=2
+GGML_CUDA_HC_FUSE_UP=1
+GGML_CUDA_BF16_RP=1
+GGML_CUDA_BETA=2
+GGML_CUDA_BETA_RPB=1
+GGML_CUDA_Q6_FAST=1
+GGML_CUDA_Q8_4K_FAST=5
+GGML_CUDA_Q4K_DN=1
+GGML_CUDA_Q4K_DN_U32=1        # W12 cmb_nocont addition
+GGML_CUDA_Q5_CHUNK=1
+GGML_CUDA_GDN_NOQ8=1
+GGML_CUDA_GDN_PRE_FAST=1
+GGML_CUDA_GDN_V4=9
+GGML_CUDA_PLE_FUSE=1
+GGML_CUDA_KPOOL_ASYNC=1
+GGML_CUDA_IQ4XS_FAST=7
+GGML_CUDA_IQ4XS_M7V=0
+GGML_CUDA_IQ4XS_M7_CS=0
+GGML_CUDA_IQ4XS_M7_XMAD=0
+LLAMA_SPEC_MTP_DEV_H_B=1
+LLAMA_SPEC_MTP_DEV_TOKEN_S2=1
+# Additional W12 cmb_nocont winners (5/5 exact vs base_warm):
+GGML_CUDA_ARGMAX_FAST=1
+GGML_CUDA_TOPK_PREFILL_FAST=2
+GGML_CUDA_STAGE_ASYNC_INPUTS=1
+LLAMA_MTP_DEV_EVENT_WAIT=1
+LLAMA_SAMPLING_FAST_BACKEND=1
+LLAMA_SPEC_SKIP_PROMPT_COPY=1
+LLAMA_SPEC_LAZY_SMPL_CLONE=1
+LLAMA_QWEN4_QSA_NO_Q_CONT=1
+LLAMA_QWEN4_NO_GATE_CONT=1
+# Exact 5-text hashes (d=3): ['8f811774', '638f73c8', '191f16b7', '51504bd7', 'afc02a49'] (acc=892, st=403)
+
+## 3. Prefill Highs (VID=80, N=44, MCLK=3676, LLAMA_ARG_MMPROJ_OFFLOAD=0):
+#   P64K q8_0: 699.16 tok/s (88,839.2 ms, ub=2048, b=2048, dub=128, ctx=262144; 746.22 @ 16.4K, 726.02 @ 32.8K, 709.87 @ 62.1K)
+#   P15K q8_0: 703.62 tok/s (21,352.6 ms, dub=512)
+#   P15K q4_0: 703.01 tok/s (21,370.9 ms, dub=512)
+#   (Pre-W12 128K q4_0 milestone: 618.12 tok/s; P64K q4_0/q8_0 3/3 multi-depth recall PASS at 10%/50%/90%)
+# Env (w12_wy4_base = w12_pf_base.json + W12 overrides):
+LLAMA_ARG_MMPROJ_OFFLOAD=0
+LLAMA_KPOOL_CAUSAL_COMPACT=1
+LLAMA_MTP_PREFILL_KV_ONLY=1
+LLAMA_QSA_ROWS_MIN_KV=4096
+LLAMA_QWEN4_QSA_NO_Q_CONT=1
+LLAMA_QWEN4_NO_GATE_CONT=1
+GGML_CUDA_PLE_FUSE=1
+GGML_CUDA_HC_POST_VEC=1
+GGML_CUDA_HC_POST_NORM_FUSE=1
+GGML_CUDA_HC_SPLIT_260=3
+GGML_CUDA_HC260_GEMM=3
+GGML_CUDA_HC_LO_RP=6
+GGML_CUDA_Q8_512_GEMM=1
+GGML_CUDA_SET_ROWS_STAGE=1
+GGML_CUDA_SET_ROWS_VEC=1
+GGML_CUDA_GDN_WY=4
+GGML_CUDA_GDN_WY_MAX_WS_MB=144
+GGML_CUDA_GDN_DIRECT_CONV=1
+GGML_CUDA_GDN_DIRECT_CONV_L2=1
+GGML_CUDA_GDN_NORM_GATED=1
+GGML_CUDA_MOE_GEMM_FAST=1
+GGML_CUDA_MOE_FAST_T32=0
+GGML_CUDA_MOE_FAST_CACHE_TB=1
+GGML_CUDA_MOE_SUM8_PF=1
+GGML_CUDA_MOE_V3=0
+GGML_CUDA_MOE_FAST_SWZ=0
+GGML_CUDA_MOE_FAST_WPIPE=0
+GGML_CUDA_QSA_BULK_KV_ROWS=1
+GGML_CUDA_QSA_BULK_MIN_KV=4096
+GGML_CUDA_QSA_BULK_DOUBLE_BUF=1
+GGML_CUDA_QSA_BULK_DBUF_FIX=1
+GGML_CUDA_QSA_BULK_PATCH_MODE=2
+GGML_CUDA_QSA_BULK_PREFETCH_L0=1
+GGML_CUDA_QSA_BULK_LOG=0
+GGML_CUDA_QSA_LIST_2D=1
+GGML_CUDA_QSA_BULK_FAST_V2=1
+GGML_CUDA_QSA_BULK_FAST_V2_VP=2
+GGML_CUDA_QSA_MULTITOK=0
+GGML_CUDA_IDX_FUSED_TOPK=1
+GGML_CUDA_IDX_FUSED_TOPK_MODE=9
+GGML_CUDA_IDX_TILE_OPT_F16K=0
+GGML_CUDA_FATTN_TILE_SPARSE=0
+# Note: The 5 vec4 flags below were ON in w12_wy4_base (699.16 P64K / 703.62 P15K, nd=OK on prefill),
+# but bundled with NO_Q_CONT/NO_GATE_CONT they shifted decode hashes (acc=886 vs 892, 99.15 tok/s).
+# Leave OFF (=0) if decode hash parity/speed is prioritized; ON (=1) for peak prefill runs.
+GGML_CUDA_UNARY_GATED_F4=1    # 0 for strict decode hash parity
+GGML_CUDA_CPY_VEC4=1          # 0 for strict decode hash parity
+GGML_CUDA_MXF_VEC4=1          # 0 for strict decode hash parity
+GGML_CUDA_ROPE_NORM_FAST=1    # 0 for strict decode hash parity
+GGML_CUDA_GLU_VEC4=1          # 0 for strict decode hash parity
+
+## 4. Rejected / Do NOT enable
+# GGML_CUDA_GDN_WY=5, GGML_CUDA_MOE_FAST_SWZ=1, GGML_CUDA_MOE_FAST_WPIPE=1,
+# GGML_CUDA_MOE_V3=1, GGML_CUDA_QSA_MULTITOK=2/4/5, GGML_CUDA_Q6_FAST=3,
+# GGML_CUDA_GDN_V4=10/11, GGML_CUDA_D4_T5=1 (shifts d=4 acc 942->929)
+# Note: fattn.cu on disk was reverted from .pre-pf250-qsa-fv2-mt2 after MT=5 proved slower.

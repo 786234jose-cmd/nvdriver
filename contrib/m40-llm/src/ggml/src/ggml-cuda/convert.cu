@@ -297,10 +297,28 @@ static __global__ void dequantize_block_cont_q8_0_rp(const char * __restrict__ v
     y[e0 + 1] = (float)(int8_t)((u >> (sh + 8)) & 0xFF) * d0;
 }
 
+/* PF600_FINISH_Q8_RP_CONV_FAST */
+static bool ggml_cuda_q8_rp_conv_fast_enabled() {
+    static const bool on = [] {
+        const char * env = getenv("GGML_CUDA_Q8_RP_CONV_FAST");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
 void ggml_cuda_dequantize_q8_0_rp_to_fp32(const void * vx, float * y, const int64_t kr, const int64_t n, cudaStream_t stream) {
     const dim3 num_blocks((n + 2*CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / (2*CUDA_DEQUANTIZE_BLOCK_SIZE), 1, 1);
     if (kr == 4096) {
         dequantize_block_cont_q8_0_rp<2, 4096><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>((const char *) vx, y, kr, n);
+    } else if (ggml_cuda_q8_rp_conv_fast_enabled()) {
+        switch (kr) {
+            case 8192: dequantize_block_cont_q8_0_rp<2, 8192><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>((const char *) vx, y, kr, n); return;
+            case 2048: dequantize_block_cont_q8_0_rp<2, 2048><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>((const char *) vx, y, kr, n); return;
+            case 512:  dequantize_block_cont_q8_0_rp<2, 512><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>((const char *) vx, y, kr, n); return;
+            case 256:  dequantize_block_cont_q8_0_rp<2, 256><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>((const char *) vx, y, kr, n); return;
+            default:   break;
+        }
+        dequantize_block_cont_q8_0_rp<2, 0><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>((const char *) vx, y, kr, n);
     } else {
         dequantize_block_cont_q8_0_rp<2, 0><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>((const char *) vx, y, kr, n);
     }
@@ -364,6 +382,63 @@ static __global__ void dequantize_row_q6_K_rp(const char * __restrict__ P, float
 void ggml_cuda_dequantize_row_q6_K_rp_to_fp32(const void * vx, float * y, const int64_t k, cudaStream_t stream) {
     const int nb = (int)(k / QK_K);              // == M*NBLK superblocks; identical geometry to dequantize_row_q6_K_cuda
     dequantize_row_q6_K_rp<2, 1><<<nb, 64, 0, stream>>>((const char *) vx, y, k);
+}
+
+// rp-inplace permuted Q5_K weights (GGML_CUDA_Q5_RP): bit-exact inverse of k_rp_scatter_q5<R>.
+template <int R>
+static __global__ void dequantize_row_q5_K_rp(const char * __restrict__ P, float * __restrict__ yy, const int64_t k) {
+    constexpr int NBLK = 8;
+    constexpr int GRP  = 32 * R;
+    const int64_t M = k / (NBLK * QK_K);
+    const int64_t i = blockIdx.x;
+    const int64_t m = i >> 3;
+    const int   blk = (int) (i & 7);
+    const int64_t g = m / GRP;
+    const int    lr = (int) (m - g * GRP);
+    const int  lane = lr / R;
+    const int     r = lr - lane * R;
+
+    const char * QS = P;
+    const char * QH = P + M * 1024;
+    const char * DS = P + M * 1280;
+
+    const int tid = threadIdx.x;   // 64 threads, matching dequantize_q5_K
+    const int il  = tid >> 4;      // 0..3
+    const int ir  = tid & 15;      // 0..15
+    const int is  = 2 * il;        // 0..6
+    const int hl  = ir >> 3;       // 0..1
+    const int t   = 2 * il + hl;   // 0..7
+    const int bo  = (2 * ir) & 15; // even in 0..14 (never crosses a 16 B uint4 boundary)
+
+    const uint16_t ql2 = *(const uint16_t *) (QS + ((((g * (NBLK * 8) + blk * 8 + t) * R + r) * 32 + lane) << 4) + bo);
+    const uint16_t qh2 = *(const uint16_t *) (QH + ((((g * (NBLK * 2) + blk * 2 + hl) * R + r) * 32 + lane) << 4) + bo);
+    const char * p_ds  = DS + ((((g * NBLK + blk) * R + r) * 32 + lane) << 4);
+    const half2  dm    = *(const half2 *) p_ds;
+    const uint8_t * scales = (const uint8_t *) (p_ds + 4);
+
+    const float dall = __low2half(dm);
+    const float dmin = __high2half(dm);
+    uint8_t sc, mm;
+    get_scale_min_k4(is + 0, scales, sc, mm);
+    const float d1 = dall * sc; const float m1 = dmin * mm;
+    get_scale_min_k4(is + 1, scales, sc, mm);
+    const float d2 = dall * sc; const float m2 = dmin * mm;
+
+    const uint8_t ql0 = ql2 & 0xFFu, ql1 = ql2 >> 8;
+    const uint8_t qh0 = qh2 & 0xFFu, qh1 = qh2 >> 8;
+    float * y = yy + i * QK_K + 64 * il + 2 * ir;
+    uint8_t hm = 1u << (2 * il);
+    y[ 0] = d1 * ((ql0 & 0xF) + (qh0 & hm ? 16 : 0)) - m1;
+    y[ 1] = d1 * ((ql1 & 0xF) + (qh1 & hm ? 16 : 0)) - m1;
+    hm <<= 1;
+    y[32] = d2 * ((ql0 >>  4) + (qh0 & hm ? 16 : 0)) - m2;
+    y[33] = d2 * ((ql1 >>  4) + (qh1 & hm ? 16 : 0)) - m2;
+}
+
+void ggml_cuda_dequantize_q5_K_rp_to_fp32(const void * vx, float * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k > 0 && (k % (64 * 2048)) == 0);
+    const int nb = (int) (k / QK_K);
+    dequantize_row_q5_K_rp<2><<<nb, 64, 0, stream>>>((const char *) vx, y, k);
 }
 
 static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * __restrict__ y, const int64_t k, cudaStream_t stream) {

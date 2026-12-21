@@ -475,6 +475,9 @@ fn pmu_code<I: RegisterIo>(
     len: u32,
     sec: bool,
 ) -> Result<(), Error> {
+    if (pmu & 3) != 0 {
+        return Err(Error::OutOfBounds(pmu));
+    }
     io.write32(
         PMU + 0x180,
         0x0100_0000 | if sec { 0x1000_0000 } else { 0 } | pmu,
@@ -514,8 +517,15 @@ fn pmu_data<I: RegisterIo>(
 fn pmu_args<I: RegisterIo>(io: &mut I, argp: u32, argi: u32) -> Result<u32, Error> {
     io.write32(PMU + 0x1c0, argp)?;
     let base = io.read32(PMU + 0x1c4)?;
+    if super::bar0_poll::is_pri_fault_word(base) {
+        return Err(Error::Io(NvStatus(0xffff)));
+    }
     io.write32(PMU + 0x1c0, base.wrapping_add(argi))?;
-    Ok(io.read32(PMU + 0x1c4)?)
+    let ptr = io.read32(PMU + 0x1c4)?;
+    if super::bar0_poll::is_pri_fault_word(ptr) {
+        return Err(Error::Io(NvStatus(0xffff)));
+    }
+    Ok(ptr)
 }
 
 fn pmu_exec<I: RegisterIo>(io: &mut I, init_addr: u32) -> Result<(), Error> {
@@ -563,6 +573,12 @@ fn preflight_span(rom: &Rom<'_>, addr: u32, len: u32) -> Result<(), Error> {
 
 /// The boot, code and data payloads of a PMU application.
 fn preflight_app(rom: &Rom<'_>, app: &PmuApp) -> Result<(), Error> {
+    if (app.boot_addr_pmu & 3) != 0 {
+        return Err(Error::OutOfBounds(app.boot_addr_pmu));
+    }
+    if (app.code_addr_pmu & 3) != 0 {
+        return Err(Error::OutOfBounds(app.code_addr_pmu));
+    }
     preflight_span(rom, app.boot_addr, app.boot_size)?;
     preflight_span(rom, app.code_addr, app.code_size)?;
     preflight_span(rom, app.data_addr, app.data_size)

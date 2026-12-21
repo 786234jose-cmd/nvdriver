@@ -405,6 +405,102 @@ fn maxwell_devinit_attempt_guards_pri_faults_like_run() {
         src.contains("is_pri_fault_word(shadow)"),
         "maxwell_devinit::attempt must not write back a faulted PCI_ROM_SHADOW_REG value"
     );
+    assert!(
+        src.contains("if mode > 3"),
+        "maxwell_devinit::run must reject unsupported modes above 3 before hardware access"
+    );
+}
+
+#[test]
+fn misaligned_pmu_code_destinations_are_rejected_before_upload() {
+    let b = synthetic_rom();
+    let rom = Rom::new(&b).unwrap();
+    let base = plan(&rom).unwrap();
+
+    // Misaligned DEVINIT boot and code destinations fail preflight before any MMIO.
+    for (boot_pmu, code_pmu, bad) in [
+        (
+            base.devinit.boot_addr_pmu | 1,
+            base.devinit.code_addr_pmu,
+            base.devinit.boot_addr_pmu | 1,
+        ),
+        (
+            base.devinit.boot_addr_pmu,
+            base.devinit.code_addr_pmu | 2,
+            base.devinit.code_addr_pmu | 2,
+        ),
+    ] {
+        let mut p = base;
+        p.devinit.boot_addr_pmu = boot_pmu;
+        p.devinit.code_addr_pmu = code_pmu;
+        assert_eq!(
+            preflight_app(&rom, &p.devinit),
+            Err(Error::OutOfBounds(bad))
+        );
+    }
+
+    // Misaligned PRE_OS destination fails post(..., run_preos = true) before the first PMU write.
+    let mut p = base;
+    let mut preos = p.preos.expect("synthetic_rom has preos");
+    preos.code_addr_pmu |= 1;
+    p.preos = Some(preos);
+    let mut io = Mock::default();
+    assert_eq!(
+        post(&rom, &p, &mut io, &mut |_| {}, true),
+        Err(Error::OutOfBounds(preos.code_addr_pmu))
+    );
+    assert!(
+        io.writes.is_empty(),
+        "misaligned PRE_OS must fail before any MMIO write"
+    );
+}
+
+#[test]
+fn pmu_args_rejects_pri_fault_words_on_both_pointer_reads() {
+    struct FaultArgs {
+        reads: [u32; 2],
+        idx: usize,
+        writes: std::vec::Vec<(u32, u32)>,
+    }
+    impl RegisterIo for FaultArgs {
+        fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+            assert_eq!(o, 0x10_a1c4);
+            let v = self.reads[self.idx];
+            self.idx += 1;
+            Ok(v)
+        }
+        fn write32(&mut self, o: u32, v: u32) -> Result<(), NvStatus> {
+            self.writes.push((o, v));
+            Ok(())
+        }
+    }
+
+    // First read faulted: must not issue the second indirect address write.
+    let mut io1 = FaultArgs {
+        reads: [0xbadf_3000, 0x1000],
+        idx: 0,
+        writes: std::vec::Vec::new(),
+    };
+    assert_eq!(
+        pmu_args(&mut io1, 0x208, 0x08),
+        Err(Error::Io(NvStatus(0xffff)))
+    );
+    assert_eq!(io1.writes, std::vec![(0x10_a1c0, 0x208)]);
+
+    // Second read faulted: must return I/O error instead of handing a fault word to pmu_data.
+    let mut io2 = FaultArgs {
+        reads: [0x0400, 0xbadf_2000],
+        idx: 0,
+        writes: std::vec::Vec::new(),
+    };
+    assert_eq!(
+        pmu_args(&mut io2, 0x208, 0x08),
+        Err(Error::Io(NvStatus(0xffff)))
+    );
+    assert_eq!(
+        io2.writes,
+        std::vec![(0x10_a1c0, 0x208), (0x10_a1c0, 0x0408)]
+    );
 }
 
 #[test]

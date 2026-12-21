@@ -63,6 +63,9 @@ pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> 
     if mode == 0 {
         return Ok(());
     }
+    if mode > 3 {
+        return Err(-22);
+    }
     attempt(guard, mode)?;
     // All ones or a PRI error word also has the posted bit set.
     let posted = guard.read(dv::REG_POSTED).is_ok_and(dv::is_posted);

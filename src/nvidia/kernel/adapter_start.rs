@@ -1001,6 +1001,44 @@ fn finish_stage_teardown(
 }
 
 #[inline(never)]
+fn bar2_default_us(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
+    unsafe {
+        device_software::with(lease, guard, |mut view| {
+            view.with_timeout_data(|data| data.default_us)
+        })
+    }
+    .map_err(|error| error.kernel)?
+    .map_err(|_| -95)
+}
+
+#[inline(never)]
+fn bar2_run_and_verify(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    default_us: u32,
+    window: &mut pramin::Window,
+    plan: &bar2_setup::Plan,
+) -> Result<(), bar2_setup::Error> {
+    let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
+    let mut io = Bar2Io {
+        registers: guard,
+        default_us,
+        deadline_ns: 0,
+    };
+    let outcome = bar2_setup_run(pci, &mut io, window, plan);
+    if let Err(error) = outcome {
+        note(NOTE_BAR2_STAGE, bar2_error_code(error));
+    }
+    if let Ok(block) = bar2_setup::Io::read32(&mut io, 0x1714) {
+        note(NOTE_BAR2_BLOCK, block);
+    }
+    if outcome.is_ok() {
+        bar2_diag_verify(pci, &mut io, window, plan);
+    }
+    outcome
+}
+
+#[inline(never)]
 fn bar2_bringup(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -1010,16 +1048,10 @@ fn bar2_bringup(
 ) -> Result<Option<placement::InternalHeap<4>>, i32> {
     let pci = guard.pci_token();
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
-    let default_us = unsafe {
-        device_software::with(lease, guard, |mut view| {
-            view.with_timeout_data(|data| data.default_us)
-        })
-    }
-    .map_err(|error| error.kernel)?
-    .map_err(|_| -95)?;
-    let computed = compute_placement(guard, verified_display)?;
+    let default_us = bar2_default_us(lease, guard)?;
     recover_pramin_window(pci, guard)?;
     let saved_window = guard.read(PRAMIN_WINDOW_REGISTER)?;
+    let computed = compute_placement(guard, verified_display)?;
     let inputs = bar2_setup::Inputs {
         visible_limit: computed.ranges.visible_limit,
         hidden_base: computed.ranges.hidden_base,
@@ -1049,21 +1081,7 @@ fn bar2_bringup(
         return Err(mapped);
     }
     let mut window = pramin::Window::new();
-    let mut io = Bar2Io {
-        registers: guard,
-        default_us,
-        deadline_ns: 0,
-    };
-    let outcome = bar2_setup_run(pci, &mut io, &mut window, &plan);
-    if let Err(error) = outcome {
-        note(NOTE_BAR2_STAGE, bar2_error_code(error));
-    }
-    if let Ok(block) = bar2_setup::Io::read32(&mut io, 0x1714) {
-        note(NOTE_BAR2_BLOCK, block);
-    }
-    if outcome.is_ok() {
-        bar2_diag_verify(pci, &mut io, &mut window, &plan);
-    }
+    let outcome = bar2_run_and_verify(pci, guard, default_us, &mut window, &plan);
     let runtime_retirement = match (upper, &outcome) {
         (Some(upper), Ok(())) => {
             upper.runtime_retirement = upper_levels(lease, guard, &plan, &computed, upper);
@@ -4964,6 +4982,114 @@ fn legacy_pre_bringup_clocks(
     Ok(())
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_gm200_pre_acr_devinit(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    pre_acr_ina: Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
+) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_maxwell_devinit() -> u32;
+    }
+    let devinit_mode = unsafe { nv_rs_maxwell_devinit() };
+    if devinit_mode != 0 {
+        log_i2c2_lock_probe(pci, guard, 0x4c47_04a0);
+    }
+    crate::maxwell_devinit::run(guard, devinit_mode)?;
+    if devinit_mode != 0 {
+        log_i2c2_lock_probe(pci, guard, 0x4c47_04a4);
+        log_gm200_gpio_therm_snapshot(pci, guard, 0x4c47_0620);
+        let cfg_opt = pre_acr_ina.or_else(|| read_prom_ina3221_direct(guard));
+        if let Some(cfg) = cfg_opt {
+            log_pre_acr_ina3221(pci, guard, cfg);
+        } else {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0002) };
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn log_legacy_fw_load_result(
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    legacy_fw: &Result<LoadedPack, firmware_pack::Error>,
+) {
+    match legacy_fw {
+        Ok(loaded) => {
+            let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, count) };
+        }
+        Err(error) => {
+            let errno = match error {
+                firmware_pack::Error::Request(code) => *code,
+                firmware_pack::Error::Format(_) => -22,
+            };
+            let what = profile.id.missing_firmware_log();
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0);
+                nv_rs_legacy_fw_log(pci, what.as_ptr(), errno);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn resolve_legacy_vram_bytes(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    runtime: bool,
+    legacy_fw: &Result<LoadedPack, firmware_pack::Error>,
+) -> Result<(Option<u64>, u64, u16), i32> {
+    let family = if profile.id.is_pascal() {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
+    } else if profile.id.is_maxwell_gen1() {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
+    } else {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let posted_vram = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let posted_vram = if runtime
+        && matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        ) {
+        crate::devinit_bringup::gp104_runtime_vram(guard, lease.device()?, legacy_fw)?
+    } else {
+        None
+    };
+    let probed_vram_bytes = posted_vram.or_else(|| {
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+    });
+    let probed = probed_vram_bytes.is_some();
+    let pci_device = lease.device()?;
+    match nv_rs_core::mmu::vram::legacy_runtime_capacity(
+        profile.id,
+        pci_device,
+        probed,
+        probed_vram_bytes.unwrap_or(0),
+        effective_vram_limit_mb(pci),
+    ) {
+        Some(bytes) => Ok((probed_vram_bytes, bytes, pci_device)),
+        None => {
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                if let Some(pending) = lease.gp100_hbm_baseline() {
+                    if restore_gp100_hbm_baseline(pci, guard, pending) {
+                        lease.clear_gp100_hbm_baseline();
+                    }
+                }
+            }
+            Err(-5)
+        }
+    }
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -4994,25 +5120,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
-    match &legacy_fw {
-        Ok(loaded) => {
-            let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, count) };
-        }
-        Err(error) => {
-            // The pack is the ACR/HS image. RM queries still run without it, so
-            // the open continues; GSP firmware aborts because that image is the RM.
-            let errno = match error {
-                firmware_pack::Error::Request(code) => *code,
-                firmware_pack::Error::Format(_) => -22,
-            };
-            let what = profile.id.missing_firmware_log();
-            unsafe {
-                nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0);
-                nv_rs_legacy_fw_log(pci, what.as_ptr(), errno);
-            }
-        }
-    }
+    log_legacy_fw_load_result(pci, profile, &legacy_fw);
 
     // Fetch VBIOS INA3221 config before taking the register I/O lock to respect lock ordering.
     #[cfg(not(nv_rs_edu_guest))]
@@ -5027,24 +5135,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // opt-in cold start before anything is sized (`maxwell_devinit` module parameter, off).
     #[cfg(not(nv_rs_edu_guest))]
     if runtime && profile.id == ChipId::Gm200 {
-        unsafe extern "C" {
-            fn nv_rs_maxwell_devinit() -> u32;
-        }
-        let devinit_mode = unsafe { nv_rs_maxwell_devinit() };
-        if devinit_mode != 0 {
-            log_i2c2_lock_probe(pci, &mut guard, 0x4c47_04a0);
-        }
-        crate::maxwell_devinit::run(&mut guard, devinit_mode)?;
-        if devinit_mode != 0 {
-            log_i2c2_lock_probe(pci, &mut guard, 0x4c47_04a4);
-            log_gm200_gpio_therm_snapshot(pci, &mut guard, 0x4c47_0620);
-            let cfg_opt = pre_acr_ina.or_else(|| read_prom_ina3221_direct(&mut guard));
-            if let Some(cfg) = cfg_opt {
-                log_pre_acr_ina3221(pci, &mut guard, cfg);
-            } else {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0002) };
-            }
-        }
+        run_gm200_pre_acr_devinit(pci, &mut guard, pre_acr_ina)?;
     }
 
     // A window restore that failed in an earlier session must be repaired before PRAMIN is used.
@@ -5053,65 +5144,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
-    let family = if profile.id.is_pascal() {
-        nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
-    } else if profile.id.is_maxwell_gen1() {
-        // GM107/GM108 (HAL 0x18/0x19) take `_nv043986rm`; `hal_index <= 1` never matched (#245).
-        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
-    } else {
-        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
-    };
-    #[cfg(nv_rs_edu_guest)]
-    let posted_vram = None;
-    #[cfg(not(nv_rs_edu_guest))]
-    let posted_vram = if runtime
-        && matches!(
-            profile.id,
-            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
-                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
-        ) {
-        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
-    } else {
-        None
-    };
-    let probed_vram_bytes = posted_vram.or_else(|| {
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
-    });
-    // Capacity admission precedes every dependent hardware setup (PCIe and HBM
-    // restore/tune below): a cold GP100 with no physical probe fails here with
-    // -5 before any NEW obligation is created. Pre-existing retained state is
-    // not orphaned: a pending HBM/GDDR5X baseline stays owned by the lease and
-    // is retried on the next open, and the wrapper-owned flush page is retired
-    // or retained by its own path - this early return does not claim complete
-    // initial hardware quiescence. The configured vram_limit_mb clamp is
-    // applied after admission, so a probed board with a small administrative
-    // limit stays admitted and is clamped, never rejected.
+    let (probed_vram_bytes, vram_bytes, pci_device) =
+        resolve_legacy_vram_bytes(pci, lease, &mut guard, profile, runtime, &legacy_fw)?;
     let probed = probed_vram_bytes.is_some();
-    // Tesla M60 / P40 are gated like GP100 (no synthetic 16 GiB admission without a physical probe).
-    let pci_device = lease.device()?;
-    let vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
-        profile.id,
-        pci_device,
-        probed,
-        probed_vram_bytes.unwrap_or(0),
-        effective_vram_limit_mb(pci),
-    ) {
-        Some(bytes) => bytes,
-        None => {
-            // No NEW obligation exists yet, but a retained HBM baseline from
-            // an earlier session still belongs to this board: attempt its
-            // restore so repeated failed opens cannot leave it dangling.
-            // Tuning and initialization stay refused.
-            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-                if let Some(pending) = lease.gp100_hbm_baseline() {
-                    if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
-                        lease.clear_gp100_hbm_baseline();
-                    }
-                }
-            }
-            return Err(-5);
-        }
-    };
     // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
     // (physically probed and clamped to at least 256 MiB); it is deliberately
     // independent of the GP100 admission gate above.
@@ -5468,12 +5503,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 }
                             }
                             // Opt-in stock P0 VID0 raise (`_nv059266rm` sequence, VBIOS VDT v5.0
-                            // period=0x6c, P0 duty=0x50 = 1099.6 mV, max_uv=1275 mV).
+                            // period=0x6c, P0 duty=0x50 = 1099.6 mV, approved cap 0x68 = 1249.5 mV,
+                            // VBIOS max_uv=1275 mV / 0x6c).
                             if p0_vid == 1 {
+                                unsafe extern "C" {
+                                    fn nv_rs_gm200_vid_duty() -> u32;
+                                }
                                 const VID0_PERIOD: u32 = 0x02_0340;
                                 const VID0_DUTY: u32 = 0x02_0344;
                                 const P0_PERIOD: u32 = 0x0000_006c;
                                 const P0_DUTY: u32 = 0x0000_0050;
+                                const MAX_APPROVED_DUTY: u32 = 0x0000_0068;
+                                let req_duty = unsafe { nv_rs_gm200_vid_duty() };
+                                let target_duty = if req_duty == 0 {
+                                    P0_DUTY
+                                } else if (P0_DUTY..=MAX_APPROVED_DUTY).contains(&req_duty) {
+                                    req_duty
+                                } else {
+                                    return Err(-22);
+                                };
                                 let p_raw = guard.read(VID0_PERIOD).unwrap_or(u32::MAX);
                                 let d_raw = guard.read(VID0_DUTY).unwrap_or(u32::MAX);
                                 unsafe {
@@ -5489,7 +5537,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     || p_val != P0_PERIOD
                                     || (d_raw & 0x8000_0000) != 0
                                     || d_val < 0x20
-                                    || d_val > P0_DUTY
+                                    || d_val > target_duty
                                 {
                                     return Err(-22);
                                 }
@@ -5503,7 +5551,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if guard
                                     .write(
                                         VID0_DUTY,
-                                        (d_raw & 0xffff_f000) | P0_DUTY | 0x8000_0000,
+                                        (d_raw & 0xffff_f000) | target_duty | 0x8000_0000,
                                     )
                                     .is_err()
                                 {
@@ -5521,7 +5569,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 unsafe { nv_rs_bringup_note(pci, 0x4c47_04c2, latched) };
                                 if latched == u32::MAX
                                     || (latched & 0x8000_0000) != 0
-                                    || (latched & 0xfff) != P0_DUTY
+                                    || (latched & 0xfff) != target_duty
                                 {
                                     return Err(-110);
                                 }
@@ -8400,6 +8448,7 @@ fn gm200_clock_boot_or_retry(lease: &GpuLease, pci_device: u16) -> (bool, bool) 
         fn nv_rs_gm200_napll() -> u32;
         fn nv_rs_gm200_napll_n() -> u32;
         fn nv_rs_gm200_oc_n() -> u32;
+        fn nv_rs_gm200_dvfs0_ov() -> u32;
     }
     let raw_mode = unsafe { nv_rs_gm200_core_clock() };
     let req_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
@@ -8411,6 +8460,7 @@ fn gm200_clock_boot_or_retry(lease: &GpuLease, pci_device: u16) -> (bool, bool) 
         None
     };
     let oc_n = unsafe { nv_rs_gm200_oc_n() };
+    let dvfs0_ov = unsafe { nv_rs_gm200_dvfs0_ov() };
     let clock_mode = nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::from_param(
         raw_mode,
         req_gpc_khz,
@@ -8492,13 +8542,14 @@ fn gm200_clock_boot_or_retry(lease: &GpuLease, pci_device: u16) -> (bool, bool) 
             if napll_n.is_some() {
                 gm200_log_napll_regs(pci, &mut g, 0x4c47_07a0);
             }
-            if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode_napll(
+            if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode_napll_ov(
                 &mut g,
                 pci_device,
                 clock_mode,
                 vbios_limits.as_ref(),
                 napll_n,
                 napll_mode,
+                dvfs0_ov,
                 oc_n,
                 &mut |code, val| unsafe { nv_rs_bringup_note(pci, code, val) },
                 |us| unsafe {

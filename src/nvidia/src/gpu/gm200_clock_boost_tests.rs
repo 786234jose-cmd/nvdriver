@@ -1451,8 +1451,68 @@ fn m40_napll_dfs_sequence_and_fail_closed() {
     assert_eq!(gm200_napll_coeff(66), None);
     assert_eq!(gm200_oc_coeff(44), None);
     assert_eq!(gm200_oc_coeff(45), Some(0x0001_2d08));
-    assert_eq!(gm200_oc_coeff(52), Some(0x0001_3408));
-    assert_eq!(gm200_oc_coeff(53), None);
+    assert_eq!(gm200_oc_coeff(55), Some(0x0001_3708));
+    assert_eq!(gm200_oc_coeff(56), None);
+
+    // 1b. Approved VID0 ceiling (0x50..=0x68) and dvfs0_ov handling.
+    let mut hi_rej = MockNapllRegs::new(0x69);
+    let limits_chk = m40_vbios_limits();
+    assert!(boost_gm200_clocks_mode_napll_ov(
+        &mut hi_rej,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits_chk),
+        None,
+        0,
+        0,
+        55,
+        &mut |_, _| {},
+        |_| {},
+    )
+    .is_none());
+    assert!(hi_rej.writes.is_empty());
+
+    let mut hi_ok = MockNapllRegs::new(0x68);
+    hi_ok.regs.insert(GPC_DVFS1, 0x0000_1e00);
+    let mut saved_hi = boost_gm200_clocks_mode_napll_ov(
+        &mut hi_ok,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits_chk),
+        None,
+        0,
+        0,
+        55,
+        &mut |_, _| {},
+        |_| {},
+    )
+    .expect("OC_N=55 must succeed at approved VID0=0x68");
+    assert_eq!(hi_ok.regs.get(&GPC_COEFF), Some(&0x0001_3708));
+    assert_eq!(restore_gm200_clocks(&mut hi_ok, &mut saved_hi, |_| {}), Ok(()));
+
+    let mut dv_ov = MockNapllRegs::new(0x50);
+    dv_ov.regs.insert(GPC_DVFS0, 0x4000_0024);
+    let mut saved_dv = boost_gm200_clocks_mode_napll_ov(
+        &mut dv_ov,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllNoMclk {
+            requested_gpc_khz: 0,
+        },
+        Some(&limits_chk),
+        Some(39),
+        2,
+        0x101e,
+        0,
+        &mut |_, _| {},
+        |_| {},
+    )
+    .expect("NAPLL=2 N=39 dvfs0_ov=0x101e must succeed");
+    assert_eq!(dv_ov.regs.get(&GPC_DVFS0), Some(&0x4000_101e));
+    assert_eq!(restore_gm200_clocks(&mut dv_ov, &mut saved_dv, |_| {}), Ok(()));
 
     // 2. Refuse boot voltage (0x3c) for NAPLL/DFS with zero writes.
     let mut low_v = MockNapllRegs::new(0x3c);

@@ -748,6 +748,18 @@ static unsigned int gm200_oc_n = 0;
 module_param(gm200_oc_n, uint, 0444);
 MODULE_PARM_DESC(gm200_oc_n, "Opt-in non-NAPLL integer NDIV step above 1114 MHz for M40 at 0x50 (0=off default; valid range 45..52 = 1139..1316 MHz, VCO<=2632.5<=2800 MHz; requires VID0=0x50, HW alarms untouched)");
 u32 nv_rs_gm200_oc_n(void) { return gm200_oc_n; }
+static unsigned int gm200_mclk_tweak = 0;
+module_param(gm200_mclk_tweak, uint, 0444);
+MODULE_PARM_DESC(gm200_mclk_tweak, "Opt-in M40 GDDR5 timing/SSC profile for >=3505 MHz (0=stock timing[5] default, 1=timing[11] 0x10f290, 2=3004ns 0x10f290, 3=+RCD_WR20/RD29, 4=+tFAW42, 5=stock+zeroSSC, 6=4+zeroSSC)");
+u32 nv_rs_gm200_mclk_tweak(void) { return gm200_mclk_tweak; }
+static unsigned int gm200_vid_duty = 0;
+module_param(gm200_vid_duty, uint, 0444);
+MODULE_PARM_DESC(gm200_vid_duty, "Opt-in M40 VID0 PWM duty when gm200_p0_vid=1 (0=stock P0 0x50/1099.6mV; valid 0x50..0x68 = 1099.6..1249.5mV, clamped <=1.25V below VBIOS 0x6c/1275mV; restored on teardown)");
+u32 nv_rs_gm200_vid_duty(void) { return gm200_vid_duty; }
+static unsigned int gm200_dvfs0_ov = 0;
+module_param(gm200_dvfs0_ov, uint, 0444);
+MODULE_PARM_DESC(gm200_dvfs0_ov, "Opt-in M40 GPC_DVFS0 0x137010 override for NAPLL=2/3 (0=stock P0 0x1321; non-zero=(det_max<<8)|coeff masked 0x7f7f)");
+u32 nv_rs_gm200_dvfs0_ov(void) { return gm200_dvfs0_ov; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");

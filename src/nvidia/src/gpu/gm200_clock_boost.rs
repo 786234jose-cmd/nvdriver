@@ -100,7 +100,11 @@ const NAPLL_CAL_SEL: u32 = 0x13_7400;
 const NAPLL_MIN_N: u32 = 36;
 const NAPLL_MAX_N: u32 = 44;
 const OC_MIN_N: u32 = 45;
-const OC_MAX_N: u32 = 52;
+/// Highest integer `N` inside M40 VBIOS `PLL Info Table v0x40` `max_vco = 2800 MHz`
+/// (`N=55, M=8, PL=1` -> `VCO = 2784.375 MHz`, `1x = 1392.1875 MHz`).
+const OC_MAX_N: u32 = 55;
+const VID_DUTY_MIN_APPROVED: u32 = 0x50;
+const VID_DUTY_MAX_APPROVED: u32 = 0x68;
 /// `GPCPLL` refclk source (`maxwell_clock.rs`, `gm107_p0_boost.rs`, 2026-12-06 M40 recording).
 const GPC_REF_SRC: u32 = 0x13_7120;
 /// `GPCPLL` refclk LDIV (`maxwell_clock.rs`, `gm107_p0_boost.rs`, 2026-12-06 M40 recording).
@@ -1452,7 +1456,7 @@ pub const fn gm200_napll_coeff(n_override: u32) -> Option<u32> {
 }
 
 /// Validates and builds the `GPCPLL_COEFF` word `(M=8, PL=1)` for explicit opt-in non-NAPLL
-/// stepping above `1114 MHz` (`N=45..=52` -> `1139.06..=1316.25 MHz`, `VCO <= 2632.5 <= 2800 MHz`).
+/// stepping above `1114 MHz` (`N=45..=55` -> `1139.06..=1392.19 MHz`, `VCO <= 2784.4 <= 2800 MHz`).
 pub const fn gm200_oc_coeff(n: u32) -> Option<u32> {
     if n < OC_MIN_N || n > OC_MAX_N {
         return None;
@@ -1646,7 +1650,21 @@ fn write_dvfs0_field_strobed(io: &mut impl RegisterIo, shift: u32, val: u32) -> 
     write_ok && clear_ok
 }
 
-fn apply_gm200_dvfs0_stock_p0(io: &mut impl RegisterIo, note: &mut impl FnMut(u32, u32)) -> bool {
+fn apply_gm200_dvfs0_stock_p0(
+    io: &mut impl RegisterIo,
+    dvfs0_ov: u32,
+    note: &mut impl FnMut(u32, u32),
+) -> bool {
+    let target_coeff = if dvfs0_ov != 0 {
+        dvfs0_ov & GPC_DVFS0_FIELD_MASK
+    } else {
+        GPC_DVFS0_DFS_COEFF_STOCK_P0
+    };
+    let target_det_max = if dvfs0_ov != 0 {
+        (dvfs0_ov >> 8) & GPC_DVFS0_FIELD_MASK
+    } else {
+        GPC_DVFS0_DFS_DET_MAX_STOCK_P0
+    };
     if let Some(pre) = rd(io, GPC_DVFS0) {
         note(0x4c47_07c9, pre);
     }
@@ -1656,8 +1674,8 @@ fn apply_gm200_dvfs0_stock_p0(io: &mut impl RegisterIo, note: &mut impl FnMut(u3
     if let Some(wait) = rd(io, GPC_WAIT_REG) {
         note(0x4c47_07cc, wait);
     }
-    if !write_dvfs0_field_strobed(io, 0, GPC_DVFS0_DFS_COEFF_STOCK_P0)
-        || !write_dvfs0_field_strobed(io, 8, GPC_DVFS0_DFS_DET_MAX_STOCK_P0)
+    if !write_dvfs0_field_strobed(io, 0, target_coeff)
+        || !write_dvfs0_field_strobed(io, 8, target_det_max)
     {
         return false;
     }
@@ -1665,9 +1683,7 @@ fn apply_gm200_dvfs0_stock_p0(io: &mut impl RegisterIo, note: &mut impl FnMut(u3
     if let Some(v) = post {
         note(0x4c47_07ca, v);
     }
-    post.is_some_and(|v| {
-        (v & 0x7f7f) == ((GPC_DVFS0_DFS_DET_MAX_STOCK_P0 << 8) | GPC_DVFS0_DFS_COEFF_STOCK_P0)
-    })
+    post.is_some_and(|v| (v & 0x7f7f) == ((target_det_max << 8) | target_coeff))
 }
 
 fn restore_gm200_dvfs0(io: &mut impl RegisterIo, orig_dvfs0: u32) -> bool {
@@ -1788,6 +1804,36 @@ pub fn boost_gm200_clocks_mode_napll(
     dvfs0_mode: u32,
     oc_n: u32,
     note: &mut impl FnMut(u32, u32),
+    delay_us: impl FnMut(u32),
+) -> Option<SavedGm200Clocks> {
+    boost_gm200_clocks_mode_napll_ov(
+        io,
+        pci_device,
+        mode,
+        vbios_limits,
+        napll_n,
+        dvfs0_mode,
+        0,
+        oc_n,
+        note,
+        delay_us,
+    )
+}
+
+/// Same as [`boost_gm200_clocks_mode_napll`], with optional `dvfs0_ov` override
+/// (`0` = stock P0 `0x1321`, non-zero = `(det_max << 8) | coeff` masked `0x7f7f`).
+/// Permits owner-approved Tesla M40 `VID0` duty in `0x50..=0x68` (`1099.6..=1249.5 mV`).
+#[allow(clippy::too_many_arguments)]
+pub fn boost_gm200_clocks_mode_napll_ov(
+    io: &mut impl RegisterIo,
+    pci_device: u16,
+    mode: Gm200ClockMode,
+    vbios_limits: Option<&GpcVbiosLimits>,
+    napll_n: Option<u32>,
+    dvfs0_mode: u32,
+    dvfs0_ov: u32,
+    oc_n: u32,
+    note: &mut impl FnMut(u32, u32),
     mut delay_us: impl FnMut(u32),
 ) -> Option<SavedGm200Clocks> {
     if mode == Gm200ClockMode::Off {
@@ -1867,18 +1913,19 @@ pub fn boost_gm200_clocks_mode_napll(
         (Gm200ClockMode::GpcPllNoMclk { .. }, Some(n_req)) => Some(gm200_napll_coeff(n_req)?),
         _ => None,
     };
+    let vid_ok = rd(io, 0x02_0344)
+        .is_some_and(|v| (VID_DUTY_MIN_APPROVED..=VID_DUTY_MAX_APPROVED).contains(&v));
     if dvfs0_mode >= 2
         && (dvfs0_mode > 3
             || pci_device != PCI_DEVICE_TESLA_M40
-            || napll_n != Some(0)
             || napll_coeff.is_none()
-            || rd(io, 0x02_0344) != Some(0x50))
+            || !vid_ok)
     {
         return None;
     }
     let oc_coeff = match (mode, napll_coeff, oc_n) {
         (Gm200ClockMode::GpcPllNoMclk { .. }, None, n) if n != 0 => {
-            if pci_device != PCI_DEVICE_TESLA_M40 || rd(io, 0x02_0344) != Some(0x50) {
+            if pci_device != PCI_DEVICE_TESLA_M40 || !vid_ok {
                 return None;
             }
             Some(gm200_oc_coeff(n)?)
@@ -2187,7 +2234,7 @@ pub fn boost_gm200_clocks_mode_napll(
                         note(0x4c47_07ab, cal_data);
                         if dvfs0_mode >= 2 {
                             napll_dvfs0_touched = true;
-                            if !apply_gm200_dvfs0_stock_p0(io, note) {
+                            if !apply_gm200_dvfs0_stock_p0(io, dvfs0_ov, note) {
                                 napll_cal_ok = false;
                                 note(0x4c47_07ab, 0xdead_00d0);
                                 if restore_gm200_dvfs0(io, orig_gpc_dvfs0) {

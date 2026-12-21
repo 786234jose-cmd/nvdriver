@@ -43,9 +43,8 @@ impl M40MemclkTarget {
             0 => Some(Self::Off),
             3004 => Some(Self::Stock3004),
             3505 => Some(Self::Oc3505),
-            3525 | 3540 | 3548 | 3557 | 3570 | 3580 | 3591 | 3600 | 3620 | 3650 => {
-                Some(Self::OcStep(mhz))
-            }
+            3525 | 3540 | 3548 | 3557 | 3570 | 3580 | 3591 | 3600 | 3620 | 3650 | 3676 | 3700
+            | 3762 | 3800 | 3847 | 3900 | 3933 | 4000 | 4018 => Some(Self::OcStep(mhz)),
             _ => None,
         }
     }
@@ -79,6 +78,16 @@ impl M40MemclkTarget {
             Self::OcStep(3600) => (0x135a_1007, 0x0e1b_135a, 0x0006_2901),
             Self::OcStep(3620) => (0x1ad8_1007, 0x1599_1ad8, 0x0006_2901),
             Self::OcStep(3650) => (0x061b_1007, 0x00dc_061b, 0x0006_2a01),
+            // Exact integer N_eff = 43.0..47.0 steps (SDM = 0x1000) + round targets up to 4018.5 MHz.
+            Self::OcStep(3676) => (0x1000_1007, 0x0ac1_1000, 0x0006_2a01),
+            Self::OcStep(3700) => (0x18cc_1007, 0x138d_18cc, 0x0006_2a01),
+            Self::OcStep(3762) => (0x1000_1007, 0x0ac1_1000, 0x0006_2b01),
+            Self::OcStep(3800) => (0x1e39_1007, 0x18fa_1e39, 0x0006_2b01),
+            Self::OcStep(3847) => (0x1000_1007, 0x0ac1_1000, 0x0006_2c01),
+            Self::OcStep(3900) => (0x03a6_1007, 0xfe67_03a6, 0x0006_2d01),
+            Self::OcStep(3933) => (0x1000_1007, 0x0ac1_1000, 0x0006_2d01),
+            Self::OcStep(4000) => (0x0913_1007, 0x03d4_0913, 0x0006_2e01),
+            Self::OcStep(4018) => (0x1000_1007, 0x0ac1_1000, 0x0006_2e01),
             Self::OcStep(_) => (0x1000_1007, 0x0ac1_1000, 0x0006_2801),
         }
     }
@@ -439,6 +448,103 @@ pub fn encode_up<'a>(
     Ok(&out[..len])
 }
 
+/// Encodes the `405 -> 3004 / 3505 / OcStep MHz` PMU sequencer script into `out`
+/// with optional opt-in timing/SSC override `tweak` (`0` = stock `timing[5]`).
+pub fn encode_up_with_tweak<'a>(
+    target: M40MemclkTarget,
+    tweak: u32,
+    read: &mut dyn FnMut(u32) -> Option<u32>,
+    out: &'a mut [u32],
+) -> Result<&'a [u32], Error> {
+    if tweak > 8 {
+        return Err(Error::Unbalanced);
+    }
+    let script = encode_up(target, read, out)?;
+    let len = script.len();
+    if tweak == 0 {
+        return Ok(&out[..len]);
+    }
+    if matches!(target, M40MemclkTarget::Stock3004) {
+        return Err(Error::Unbalanced);
+    }
+    let (cfg0, cfg1_trig, cfg1_run, cfg3, zero_ssc) = match tweak {
+        // 1: exact VBIOS timing[11] CONFIG0 (RP=26, RAS=52, RFC=204, RC=73)
+        1 => (Some(0x1a68_cc49), None, None, None, false),
+        // 2: 3004-ns-equivalent CONFIG0 at ~3847 MHz (RP=29, RAS=60, RFC=214, RC=87)
+        2 => (Some(0x1d78_d657), None, None, None, false),
+        // 3: tweak=2 + CONFIG1 RCD_WR=20, RCD_RD=29 (MR-safe; CL/WL unchanged)
+        3 => (
+            Some(0x1d78_d657),
+            Some(0x2447_4295),
+            Some(0x2547_4295),
+            None,
+            false,
+        ),
+        // 4: tweak=3 + CONFIG3 t0/tFAW=42 (timing[11] value)
+        4 => (
+            Some(0x1d78_d657),
+            Some(0x2447_4295),
+            Some(0x2547_4295),
+            Some(0x2200_55ee),
+            false,
+        ),
+        // 5: stock timing[5] + zero-spread REFMPLL SSC (0x132034 = 0x1000_1000)
+        5 => (None, None, None, None, true),
+        // 6: tweak=4 + zero-spread REFMPLL SSC
+        6 => (
+            Some(0x1d78_d657),
+            Some(0x2447_4295),
+            Some(0x2547_4295),
+            Some(0x2200_55ee),
+            true,
+        ),
+        // 7: minimal single-field tRFC tweak (timing[5] -> RFC 167->204 only)
+        7 => (Some(0x175e_cc44), None, None, None, false),
+        // 8: minimal single-field RCD_RD tweak (timing[5] -> RCD_RD 25->29 only)
+        8 => (None, Some(0x2407_4295), Some(0x2507_4295), None, false),
+        _ => return Err(Error::Unbalanced),
+    };
+    let mut cfg0_hits = 0u32;
+    let mut cfg1_trig_hits = 0u32;
+    let mut cfg1_run_hits = 0u32;
+    let mut cfg3_hits = 0u32;
+    let mut ssc_hits = 0u32;
+    for i in 0..len.saturating_sub(1) {
+        match (out[i], out[i + 1]) {
+            (0x10_f290, 0x175e_a744) if cfg0.is_some() => {
+                out[i + 1] = cfg0.unwrap();
+                cfg0_hits += 1;
+            }
+            (0x10_f294, 0x2406_4295) if cfg1_trig.is_some() => {
+                out[i + 1] = cfg1_trig.unwrap();
+                cfg1_trig_hits += 1;
+            }
+            (0x10_f294, 0x2506_4295) if cfg1_run.is_some() => {
+                out[i + 1] = cfg1_run.unwrap();
+                cfg1_run_hits += 1;
+            }
+            (0x10_f29c, 0x2200_35ee) if cfg3.is_some() => {
+                out[i + 1] = cfg3.unwrap();
+                cfg3_hits += 1;
+            }
+            (0x13_2034, _) if zero_ssc => {
+                out[i + 1] = 0x1000_1000;
+                ssc_hits += 1;
+            }
+            _ => {}
+        }
+    }
+    if (cfg0.is_some() && cfg0_hits != 1)
+        || (cfg1_trig.is_some() && cfg1_trig_hits != 1)
+        || (cfg1_run.is_some() && cfg1_run_hits != 2)
+        || (cfg3.is_some() && cfg3_hits != 1)
+        || (zero_ssc && ssc_hits != 1)
+    {
+        return Err(Error::Unbalanced);
+    }
+    Ok(&out[..len])
+}
+
 /// Encodes the `3004/3505 -> 405 MHz` restore PMU sequencer script into `out`.
 pub fn encode_down<'a>(
     read: &mut dyn FnMut(u32) -> Option<u32>,
@@ -736,9 +842,10 @@ mod tests {
             M40MemclkTarget::from_mhz(3591),
             Some(M40MemclkTarget::OcStep(3591))
         );
-        assert_eq!(M40MemclkTarget::from_mhz(3700), None);
+        assert_eq!(M40MemclkTarget::from_mhz(4100), None);
         for m in [
-            3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650,
+            3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650, 3676, 3700, 3762, 3800,
+            3847, 3900, 3933, 4000, 4018,
         ] {
             let t = M40MemclkTarget::from_mhz(m).unwrap();
             let s = encode_up(t, &mut |_| Some(0), &mut words).unwrap();
@@ -932,7 +1039,8 @@ mod tests {
             let expected_up = sentinel | 0x0000_0020;
             let expected_down = sentinel & !0x0000_0020;
             for m in [
-                3004u32, 3505, 3525, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650,
+                3004u32, 3505, 3525, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650, 3676,
+                3700, 3762, 3800, 3847, 3900, 3933, 4000, 4018,
             ] {
                 let target = M40MemclkTarget::from_mhz(m).unwrap();
                 let enc = encode_up(
@@ -991,5 +1099,54 @@ mod tests {
             &mut words
         )
         .is_err());
+    }
+
+    #[test]
+    fn mclk_tweak_profiles_patch_expected_words_and_keep_default_exact() {
+        let mut base = [0u32; MAX_WORDS];
+        let mut tw = [0u32; MAX_WORDS];
+        let t = M40MemclkTarget::from_mhz(3847).unwrap();
+        let ref_s = encode_up(t, &mut |_| Some(0), &mut base).unwrap();
+        let t0 = encode_up_with_tweak(t, 0, &mut |_| Some(0), &mut tw).unwrap();
+        assert_eq!(ref_s, t0);
+        assert!(encode_up_with_tweak(t, 9, &mut |_| Some(0), &mut tw).is_err());
+        assert!(encode_up_with_tweak(
+            M40MemclkTarget::Stock3004,
+            1,
+            &mut |_| Some(0),
+            &mut tw
+        )
+        .is_err());
+
+        let has = |s: &[u32], r: u32, v: u32| s.windows(2).any(|w| w[0] == r && w[1] == v);
+        let t1 = encode_up_with_tweak(t, 1, &mut |_| Some(0), &mut tw).unwrap();
+        validate_script(t1).unwrap();
+        assert!(has(t1, 0x10_f290, 0x1a68_cc49));
+        assert!(has(t1, 0x10_f294, 0x2506_4295));
+
+        let t4 = encode_up_with_tweak(t, 4, &mut |_| Some(0), &mut tw).unwrap();
+        validate_script(t4).unwrap();
+        assert!(has(t4, 0x10_f290, 0x1d78_d657));
+        assert!(has(t4, 0x10_f294, 0x2447_4295));
+        assert!(has(t4, 0x10_f294, 0x2547_4295));
+        assert!(has(t4, 0x10_f29c, 0x2200_55ee));
+        assert_eq!(
+            t4.windows(2)
+                .filter(|w| w[0] == 0x10_f294 && w[1] == 0x2547_4295)
+                .count(),
+            2
+        );
+        assert!(!has(t4, 0x13_2034, 0x1000_1000));
+
+        let t5 = encode_up_with_tweak(t, 5, &mut |_| Some(0), &mut tw).unwrap();
+        validate_script(t5).unwrap();
+        assert!(has(t5, 0x10_f290, 0x175e_a744));
+        assert!(has(t5, 0x13_2034, 0x1000_1000));
+
+        let t6 = encode_up_with_tweak(t, 6, &mut |_| Some(0), &mut tw).unwrap();
+        validate_script(t6).unwrap();
+        assert!(has(t6, 0x10_f290, 0x1d78_d657));
+        assert!(has(t6, 0x10_f29c, 0x2200_55ee));
+        assert!(has(t6, 0x13_2034, 0x1000_1000));
     }
 }

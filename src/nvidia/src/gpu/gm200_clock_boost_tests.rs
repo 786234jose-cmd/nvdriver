@@ -1520,6 +1520,63 @@ fn m40_napll_dfs_sequence_and_fail_closed() {
         Ok(())
     );
 
+    // 1c. dvfs0_ov outside 0x7f7f or with a zero coeff/det_max field is refused, zero writes.
+    assert!(gm200_dvfs0_ov_valid(0));
+    assert!(gm200_dvfs0_ov_valid(0x101e));
+    assert!(gm200_dvfs0_ov_valid(0x7f7f));
+    for bad in [
+        0x8000u32,
+        0x0080,
+        0x1_101e,
+        0x8000_101e,
+        0x1000,
+        0x001e,
+        0x7f00,
+        0x007f,
+    ] {
+        assert!(!gm200_dvfs0_ov_valid(bad), "{bad:#x}");
+        let mut io = MockNapllRegs::new(0x50);
+        assert!(boost_gm200_clocks_mode_napll_ov(
+            &mut io,
+            PCI_DEVICE_TESLA_M40,
+            Gm200ClockMode::GpcPllNoMclk {
+                requested_gpc_khz: 0,
+            },
+            Some(&limits_chk),
+            Some(39),
+            2,
+            bad,
+            0,
+            &mut |_, _| {},
+            |_| {},
+        )
+        .is_none());
+        assert!(io.writes.is_empty(), "{bad:#x}");
+    }
+
+    // 1d. The override/OC path refuses when the VBIOS voltage table is missing (no VF floor).
+    let mut no_pwm = m40_vbios_limits();
+    no_pwm.volt_pwm = None;
+    for (napll_n, oc_n) in [(None, 55u32), (Some(39), 0)] {
+        let mut io = MockNapllRegs::new(0x68);
+        assert!(boost_gm200_clocks_mode_napll_ov(
+            &mut io,
+            PCI_DEVICE_TESLA_M40,
+            Gm200ClockMode::GpcPllNoMclk {
+                requested_gpc_khz: 0,
+            },
+            Some(&no_pwm),
+            napll_n,
+            0,
+            0,
+            oc_n,
+            &mut |_, _| {},
+            |_| {},
+        )
+        .is_none());
+        assert!(io.writes.is_empty(), "napll_n={napll_n:?} oc_n={oc_n}");
+    }
+
     // 2. Refuse boot voltage (0x3c) for NAPLL/DFS with zero writes.
     let mut low_v = MockNapllRegs::new(0x3c);
     let limits = m40_vbios_limits();

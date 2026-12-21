@@ -1650,6 +1650,15 @@ fn write_dvfs0_field_strobed(io: &mut impl RegisterIo, shift: u32, val: u32) -> 
     write_ok && clear_ok
 }
 
+/// A non-zero `gm200_dvfs0_ov` must be exactly `(det_max << 8) | coeff` inside `0x7f7f` with both
+/// fields non-zero; anything else is refused instead of being silently masked.
+pub const fn gm200_dvfs0_ov_valid(dvfs0_ov: u32) -> bool {
+    dvfs0_ov == 0
+        || ((dvfs0_ov & !0x7f7f) == 0
+            && (dvfs0_ov & GPC_DVFS0_FIELD_MASK) != 0
+            && ((dvfs0_ov >> 8) & GPC_DVFS0_FIELD_MASK) != 0)
+}
+
 fn apply_gm200_dvfs0_stock_p0(
     io: &mut impl RegisterIo,
     dvfs0_ov: u32,
@@ -1821,7 +1830,8 @@ pub fn boost_gm200_clocks_mode_napll(
 }
 
 /// Same as [`boost_gm200_clocks_mode_napll`], with optional `dvfs0_ov` override
-/// (`0` = stock P0 `0x1321`, non-zero = `(det_max << 8) | coeff` masked `0x7f7f`).
+/// (`0` = stock P0 `0x1321`, non-zero = `(det_max << 8) | coeff`; refused unless it fits
+/// `0x7f7f` with both fields non-zero, see [`gm200_dvfs0_ov_valid`]).
 /// Permits owner-approved Tesla M40 `VID0` duty in `0x50..=0x68` (`1099.6..=1249.5 mV`).
 #[allow(clippy::too_many_arguments)]
 pub fn boost_gm200_clocks_mode_napll_ov(
@@ -1841,6 +1851,9 @@ pub fn boost_gm200_clocks_mode_napll_ov(
     }
     // Refuse direct CPU REFMPLL/MCLK changes on Tesla M40 (#859).
     if mode.touches_mclk() && pci_device == PCI_DEVICE_TESLA_M40 {
+        return None;
+    }
+    if !gm200_dvfs0_ov_valid(dvfs0_ov) {
         return None;
     }
 
@@ -1946,7 +1959,10 @@ pub fn boost_gm200_clocks_mode_napll_ov(
             let n = (nc >> 8) & 0xff;
             // Base integer 1x frequency for `M=8, PL=1` on `405 MHz` ref (`405000 * n / 16`).
             let base_1x_khz = (live_ref_khz.saturating_mul(n)) / 16;
-            if let Some(vp) = limits.volt_pwm {
+            // The override/OC path never runs without the VBIOS voltage table: without it the
+            // live voltage cannot be checked against the VF floor, so refuse.
+            {
+                let vp = limits.volt_pwm?;
                 let mut volt_fault = false;
                 let live_uv = vp.live_volt_uv(|off| match rd(io, off as u32) {
                     Some(v) => v,

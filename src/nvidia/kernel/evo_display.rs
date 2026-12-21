@@ -1385,12 +1385,12 @@ pub(crate) unsafe fn configure_pre_gsp_display(
             return;
         }
         let arch = (boot0 >> 20) & 0x1ff;
-        // Only activate pre-GSP EVO display on Maxwell1/Maxwell2 (`0x110..=0x12f`), where
-        // GMMU V1 BAR1 and EVO v02_04/v02_05 Core channels are supported; never publish
-        // physical EVO connectors on Pascal/Volta (`0x130..=0x14f`) without an active runtime.
-        // Headless GM200 (`0x120` with display fused off, e.g. Tesla M40) still runs
-        // `setup_maxwell_bar1()` only (no DCB/PDISP) so CUDA USERD BAR1 works.
-        if !(0x110..=0x12f).contains(&arch) || (display_disabled && arch != 0x120) {
+        // Only headless GM200 (`0x120` with display fused off, i.e. the Tesla M40) runs here,
+        // and only `setup_maxwell_bar1()` (no DCB/EDID/PDISP) so CUDA USERD BAR1 works. Every
+        // other chip returns early, which is upstream behavior: the DCB/EDID/EVO PDISP half
+        // below would quiesce live EVO channels and may pulse the PDISP reset. The display
+        // half lives on the tesla-m40 branch; it is kept here but unreachable.
+        if arch != 0x120 || !display_disabled {
             return;
         }
         let is_gm20x = (0x120..=0x12f).contains(&arch);

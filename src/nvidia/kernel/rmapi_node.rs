@@ -4051,7 +4051,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
         #[cfg(nv_rs_edu_guest)]
         let legacy_reserve_mb = 512u32;
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(total_vram, legacy_reserve_mb);
+            nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(
+                total_vram,
+                legacy_reserve_mb,
+                profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200,
+            );
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(

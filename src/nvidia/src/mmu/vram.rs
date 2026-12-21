@@ -444,14 +444,20 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
 
 /// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell/Pascal legacy pre-GSP GPUs:
 /// - `vram_bytes == 0` (unprobed fallback): assumes 16 GiB (`0x4_0000_0000`).
-/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 4 MiB top guard
-///   (above GM200's subtracted 8 MiB firmware reserve, leaving >= 2.5 MiB below BAR1/EVO instmem).
+/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 48 MiB top guard
+///   (upstream layout). Only GM200 (Tesla M40) uses the tunable reserve and a 4 MiB top guard,
+///   because its caller already subtracts the 8 MiB firmware reserve
+///   (`GM200_FIRMWARE_VRAM_RESERVE`), leaving >= 2.5 MiB below BAR1/EVO instmem.
 /// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
 ///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
 pub const LEGACY_INTERNAL_RESERVE_MB_DEFAULT: u32 = 512;
 pub const LEGACY_INTERNAL_RESERVE_MB_MIN: u32 = 48;
 pub const LEGACY_INTERNAL_RESERVE_MB_MAX: u32 = 1024;
+/// Upstream top guard for every legacy chip except GM200.
+pub const LEGACY_TOP_GUARD_BYTES: u64 = 48 * 1024 * 1024;
+/// GM200 top guard, above the separately subtracted 8 MiB firmware reserve.
+pub const GM200_LEGACY_TOP_GUARD_BYTES: u64 = 4 * 1024 * 1024;
 
 #[inline]
 pub const fn clamp_legacy_internal_reserve_mb(raw: u32) -> u32 {
@@ -468,18 +474,36 @@ pub const fn clamp_legacy_internal_reserve_mb(raw: u32) -> u32 {
     (clamped + 1) & !1
 }
 
+/// Upstream layout for every legacy chip except GM200.
 #[inline]
 pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
-    legacy_vram_window_with_reserve(vram_bytes, LEGACY_INTERNAL_RESERVE_MB_DEFAULT)
+    legacy_vram_window_with_reserve(vram_bytes, LEGACY_INTERNAL_RESERVE_MB_DEFAULT, false)
 }
 
+/// `gm200` selects the Tesla M40 layout: tunable `reserve_mb` (`legacy_internal_vram_mb`) and a
+/// 4 MiB top guard. Every other chip keeps the upstream fixed 512 MiB reserve and 48 MiB guard and
+/// ignores `reserve_mb`, since the 48 MiB minimum reserve would leave no room under that guard.
 #[inline]
-pub const fn legacy_vram_window_with_reserve(vram_bytes: u64, reserve_mb: u32) -> (u64, u64, u64) {
-    let reserve_bytes = (clamp_legacy_internal_reserve_mb(reserve_mb) as u64) << 20;
+pub const fn legacy_vram_window_with_reserve(
+    vram_bytes: u64,
+    reserve_mb: u32,
+    gm200: bool,
+) -> (u64, u64, u64) {
+    let (reserve_bytes, top_guard) = if gm200 {
+        (
+            (clamp_legacy_internal_reserve_mb(reserve_mb) as u64) << 20,
+            GM200_LEGACY_TOP_GUARD_BYTES,
+        )
+    } else {
+        (
+            (LEGACY_INTERNAL_RESERVE_MB_DEFAULT as u64) << 20,
+            LEGACY_TOP_GUARD_BYTES,
+        )
+    };
     if vram_bytes == 0 {
         let top = 16 * 1024 * 1024 * 1024u64;
         let floor = top - reserve_bytes;
-        let cursor = top - 4 * 1024 * 1024;
+        let cursor = top - top_guard;
         return (cursor, floor, floor - 1);
     }
     if vram_bytes >= 512 * 1024 * 1024 {
@@ -490,7 +514,7 @@ pub const fn legacy_vram_window_with_reserve(vram_bytes: u64, reserve_mb: u32) -
             reserve_bytes
         };
         let floor = vram_bytes.saturating_sub(reserved);
-        let cursor = vram_bytes.saturating_sub(4 * 1024 * 1024);
+        let cursor = vram_bytes.saturating_sub(top_guard);
         return (cursor, floor, floor.saturating_sub(1));
     }
     let top = vram_bytes & !0xfff;
@@ -1361,13 +1385,33 @@ mod tests {
         assert_eq!(
             legacy_vram_window(0),
             (
-                (16u64 << 30) - (4 << 20),
+                (16u64 << 30) - (48 << 20),
                 (16u64 << 30) - (512 << 20),
                 (16u64 << 30) - (512 << 20) - 1,
             )
         );
         assert_eq!(
-            legacy_vram_window_with_reserve(24_568 << 20, 56),
+            legacy_vram_window_with_reserve(0, 512, true),
+            (
+                (16u64 << 30) - (4 << 20),
+                (16u64 << 30) - (512 << 20),
+                (16u64 << 30) - (512 << 20) - 1,
+            )
+        );
+        // Non-GM200 chips keep the upstream 48 MiB guard and fixed 512 MiB reserve.
+        for reserve in [0u32, 48, 56, 512, 1024] {
+            assert_eq!(
+                legacy_vram_window_with_reserve(8u64 << 30, reserve, false),
+                (
+                    (8u64 << 30) - (48 << 20),
+                    (8u64 << 30) - (512 << 20),
+                    (8u64 << 30) - (512 << 20) - 1,
+                ),
+                "reserve={reserve}"
+            );
+        }
+        assert_eq!(
+            legacy_vram_window_with_reserve(24_568 << 20, 56, true),
             (
                 (24_568 << 20) - (4 << 20),
                 (24_568 << 20) - (56 << 20),
@@ -1375,7 +1419,7 @@ mod tests {
             )
         );
         assert_eq!(
-            legacy_vram_window_with_reserve(24_568 << 20, 48),
+            legacy_vram_window_with_reserve(24_568 << 20, 48, true),
             (
                 (24_568 << 20) - (4 << 20),
                 (24_568 << 20) - (48 << 20),
@@ -1384,10 +1428,13 @@ mod tests {
         );
         for mb in [16u64, 64, 128, 256, 512, 4096] {
             let limit = mb << 20;
-            let (cursor, floor, video_last) = legacy_vram_window(limit);
-            assert!(video_last < floor, "legacy mb={mb}");
-            assert!(floor < cursor, "legacy mb={mb}");
-            assert!(cursor < limit, "legacy mb={mb}");
+            for gm200 in [false, true] {
+                let (cursor, floor, video_last) =
+                    legacy_vram_window_with_reserve(limit, 512, gm200);
+                assert!(video_last < floor, "legacy mb={mb} gm200={gm200}");
+                assert!(floor < cursor, "legacy mb={mb} gm200={gm200}");
+                assert!(cursor < limit, "legacy mb={mb} gm200={gm200}");
+            }
         }
     }
 

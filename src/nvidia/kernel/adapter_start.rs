@@ -1920,6 +1920,8 @@ fn prepare_legacy_acr_hs_image(
     acr_bundle: u32,
     sig_bundle: u32,
     require_sig: bool,
+    gm200: bool,
+    falcon_base: u32,
     scratch: &mut LegacyAcrScratch,
 ) -> Result<PreparedLegacyAcrHs, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
@@ -1987,8 +1989,45 @@ fn prepare_legacy_acr_hs_image(
     }
 
     // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
-    // `NV_PPWR_PMU_SCP_CTL_STAT` is `0x10ac08` (`firmware_signature::read_debug_fuse`), NOT `base + 0x1008`.
-    // Propagate transport errors and reject PRI fault words before selecting prod vs debug mode.
+    if !gm200 {
+        // Upstream behavior for every chip except GM200: best-effort debug-fuse read at
+        // `falcon_base + 0x1008` and a silent skip when the patch location is out of range.
+        if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
+            if loc_rec.stored.len() >= 4 {
+                let patch_loc = rd32(loc_rec.stored, 0) as usize;
+                let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
+                let is_debug = (scp_ctl & (1 << 20)) != 0;
+                let sig_rec = if is_debug {
+                    pack.tagged(sig_bundle, 0x39)
+                        .or_else(|| pack.tagged(sig_bundle, 0x3d))
+                } else {
+                    pack.tagged(sig_bundle, 0x3d)
+                        .or_else(|| pack.tagged(sig_bundle, 0x39))
+                };
+                if let Some(sig) = sig_rec {
+                    if sig.stored.len() >= 16
+                        && patch_loc.checked_add(16).is_some_and(|e| e <= img_len)
+                    {
+                        for i in 0..16 {
+                            scratch.image[patch_loc + i] = sig.stored[i];
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(PreparedLegacyAcrHs {
+            img_len,
+            os_code_off,
+            os_code_sz,
+            os_data_off,
+            os_data_sz,
+            app_code_off,
+            app_code_sz,
+        });
+    }
+    // GM200: `NV_PPWR_PMU_SCP_CTL_STAT` is `0x10ac08` (`firmware_signature::read_debug_fuse`),
+    // NOT `base + 0x1008`. Propagate transport errors and reject PRI fault words before
+    // selecting prod vs debug mode, and refuse a patch location outside the loaded sections.
     let loc_rec = pack.tagged(sig_bundle, 0x3b);
     let scp_ctl = guard.read(0x10_ac08)?;
     if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(scp_ctl) {
@@ -2072,7 +2111,9 @@ fn preflight_legacy_acr_hs_pack(
     sig_bundle: u32,
     scratch: &mut LegacyAcrScratch,
 ) -> Result<(), i32> {
-    let _ = prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, true, scratch)?;
+    let _ = prepare_legacy_acr_hs_image(
+        guard, pack, acr_bundle, sig_bundle, true, true, 0x10_a000, scratch,
+    )?;
     Ok(())
 }
 
@@ -2086,8 +2127,9 @@ fn preflight_gm200_acr_pack(
     let (u_bundle, u_sig) = ChipId::Gm200.acr_unload_bundles().ok_or(-22)?;
     preflight_legacy_acr_hs_pack(guard, pack, u_bundle, u_sig, scratch)?;
     let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
-    let load_prep =
-        prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, true, scratch)?;
+    let load_prep = prepare_legacy_acr_hs_image(
+        guard, pack, acr_bundle, sig_bundle, true, true, 0x10_a000, scratch,
+    )?;
     let load_desc = load_prep.os_data_off.checked_add(0x200).ok_or(-22)?;
     if load_desc.checked_add(0x78).ok_or(-22)? > load_prep.img_len
         || 0x200 + 0x78 > load_prep.os_data_sz
@@ -2105,7 +2147,7 @@ fn run_legacy_acr_hs_falcon(
     acr_bundle: u32,
     sig_bundle: u32,
     falcon_base: u32,
-    pmu_pri_reset: bool,
+    gm200: bool,
     wpr: Option<(u64, u32, u64)>,
     mut started_out: Option<&mut bool>,
     reserved_scratch: Option<&mut LegacyAcrScratch>,
@@ -2135,7 +2177,16 @@ fn run_legacy_acr_hs_falcon(
         os_data_sz,
         app_code_off,
         app_code_sz,
-    } = prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, false, scratch)?;
+    } = prepare_legacy_acr_hs_image(
+        guard,
+        pack,
+        acr_bundle,
+        sig_bundle,
+        false,
+        gm200,
+        falcon_base,
+        scratch,
+    )?;
     let rd32 = |buf: &[u8], off: usize| -> u32 {
         u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
     };
@@ -2168,10 +2219,12 @@ fn run_legacy_acr_hs_falcon(
         wr_u32(0x64, 0);
     }
 
-    // Reset PMU Falcon cleanly before loading HS image (`NV_PMC_ENABLE` bit 13 on Maxwell/GP100,
-    // plus `0x10a3c0` ONLY on GP102..GP108 when `pmu_pri_reset` is set) and enable physical FBIF.
+    // GM200 only: reset the PMU Falcon cleanly before loading the HS image (`NV_PMC_ENABLE`
+    // bit 13) and enable physical FBIF. Every other chip keeps the upstream sequence
+    // (no reset here; GP102..GP108 run their `0x10a3c0` PMU PRI reset after ACR).
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-    if falcon_base == 0x10_a000 {
+    let gm200_pmu = gm200 && falcon_base == 0x10_a000;
+    if gm200_pmu {
         let pmc = guard.read(0x200)?;
         if is_pri_fault_word(pmc) {
             return Err(-5);
@@ -2182,21 +2235,14 @@ fn run_legacy_acr_hs_falcon(
         guard.write(0x200, pmc | (1 << 13))?;
         let _ = guard.read(0x200)?;
         unsafe { nv_rs_os_busy_us(10) };
-        if pmu_pri_reset {
-            let _ = guard.write(0x10_a3c0, 1);
-            let _ = guard.read(0x10_a3c0);
-            unsafe { nv_rs_os_busy_us(10) };
-            let _ = guard.write(0x10_a3c0, 0);
-            let _ = guard.read(0x10_a3c0);
-            unsafe { nv_rs_os_busy_us(10) };
-        }
     }
 
-    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1), rejecting PRI faults.
+    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1). GM200 rejects PRI faults
+    // and a scrub timeout; other chips keep the upstream best-effort wait.
     let mut scrub_idle = false;
     for _ in 0..10_000 {
         let dma = guard.read(falcon_base + 0x10c)?;
-        if is_pri_fault_word(dma) {
+        if gm200 && is_pri_fault_word(dma) {
             return Err(-5);
         }
         if (dma & 0x6) == 0 {
@@ -2205,11 +2251,11 @@ fn run_legacy_acr_hs_falcon(
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    if !scrub_idle {
+    if gm200 && !scrub_idle {
         return Err(-110);
     }
 
-    if falcon_base == 0x10_a000 {
+    if gm200_pmu {
         // Clear pending IRQs and allow physical FB DMA without a bound context.
         guard.write(0x10_a014, u32::MAX)?;
         guard.write(0x10_a10c, 0)?;
@@ -2236,7 +2282,7 @@ fn run_legacy_acr_hs_falcon(
             )?;
             let mut off = 0usize;
             while off < len {
-                if off == 0 || (dst_off + off) % 256 == 0 {
+                if (gm200 && off == 0) || (dst_off + off) % 256 == 0 {
                     guard.write(falcon_base + 0x188, ((dst_off + off) >> 8) as u32)?;
                 }
                 let w = rd32(&scratch.image, src_off + off);
@@ -2262,6 +2308,23 @@ fn run_legacy_acr_hs_falcon(
     }
 
     // Kick Falcon HS execution at BOOTVEC=0 and wait for CPUCTL.HALTED (bit 4).
+    if !gm200 {
+        // Upstream sequence for every chip except GM200.
+        if let Some(started) = started_out.as_deref_mut() {
+            *started = true;
+        }
+        guard.write(falcon_base + 0x040, 0)?;
+        guard.write(falcon_base + 0x104, 0)?;
+        guard.write(falcon_base + 0x100, 0x2)?;
+        for _ in 0..200_000 {
+            let cpuctl = guard.read(falcon_base + 0x100)?;
+            if (cpuctl & 0x10) != 0 {
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        return guard.read(falcon_base + 0x040);
+    }
     guard.write(falcon_base + 0x040, 0xdead_beef)?;
     guard.write(falcon_base + 0x104, 0)?;
     let cpuctl_pre = guard.read(falcon_base + 0x100)?;
@@ -3355,7 +3418,7 @@ fn gm200_acr_unload_verified(
         u_bundle,
         u_sig,
         0x10_a000,
-        false,
+        true,
         None,
         None,
         reserved_scratch,
@@ -3917,7 +3980,7 @@ fn gm200_boot_acr_and_fecs(
         acr_bundle,
         sig_bundle,
         0x10_a000,
-        false,
+        true,
         Some((wpr_start, GM200_WPR1_BYTES, wpr_shadow)),
         Some(wpr1_locked),
         Some(acr_scratch),
@@ -5062,8 +5125,17 @@ fn resolve_legacy_vram_bytes(
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
-        ) {
-        crate::devinit_bringup::gp104_runtime_vram(guard, lease.device()?, unsafe { nv_rs_pascal_cold_post_unverified() }, legacy_fw)?
+        )
+    {
+        // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) takes no arguments and only
+        // returns a read-only (0400) module parameter that is fixed once the module is loaded.
+        let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
+        crate::devinit_bringup::gp104_runtime_vram(
+            guard,
+            lease.device()?,
+            allow_unverified,
+            legacy_fw,
+        )?
     } else {
         None
     };
@@ -5954,7 +6026,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 acr_bundle,
                                 sig_bundle,
                                 plan.falcon_base,
-                                profile.pmu_pri_reset,
+                                profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200,
                                 None,
                                 None,
                                 None,

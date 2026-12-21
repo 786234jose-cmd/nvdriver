@@ -2263,6 +2263,8 @@ pub struct LiveEngine {
     pub debug_wr_page: u64,
     pub debug_rd_page: u64,
     hang_watch: MaxwellHangWatch,
+    /// Limit the runtime hang tick last used (0 = watch disabled); the close path reuses it.
+    hang_watch_limit_ns: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
@@ -2604,6 +2606,7 @@ impl LiveEngine {
             debug_wr_page: 0,
             debug_rd_page: 0,
             hang_watch: MaxwellHangWatch::IDLE,
+            hang_watch_limit_ns: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
@@ -10022,7 +10025,8 @@ impl LiveEngine {
 
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) -> bool {
-        self.clear_pfifo_pbdma_intrs_inner(true) == PfifoDrainResult::Clean
+        self.clear_pfifo_pbdma_intrs_inner(true, self.arch_mode.is_pascal())
+            == PfifoDrainResult::Clean
     }
 
     #[inline(never)]
@@ -10092,7 +10096,7 @@ impl LiveEngine {
             }
         }
         let inner = if (fifo & !0x4000_0000) != 0 {
-            self.clear_pfifo_pbdma_intrs_inner(true)
+            self.clear_pfifo_pbdma_intrs_inner(true, self.arch_mode.is_pascal())
         } else if self.drain_pfifo_hub_faults_checked() {
             PfifoDrainResult::Clean
         } else {
@@ -10109,6 +10113,7 @@ impl LiveEngine {
     fn clear_pfifo_pbdma_intrs_inner(
         &self,
         preserve_maxwell_ctxsw_timeout: bool,
+        capture_mmu_faults: bool,
     ) -> PfifoDrainResult {
         use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 
@@ -10215,7 +10220,8 @@ impl LiveEngine {
         } else {
             intr & !PFIFO_INTR_0_PBDMA_INTR
         };
-        let capture_mmu_faults = preserve_maxwell_ctxsw_timeout && self.arch_mode.is_pascal();
+        // Independent of `preserve_maxwell_ctxsw_timeout`: only teardown drops Pascal MMU faults.
+        let capture_mmu_faults = capture_mmu_faults && self.arch_mode.is_pascal();
         if capture_mmu_faults {
             self.queue_pascal_mmu_faults();
             ack_intr &= !(1 << 28);
@@ -11740,7 +11746,7 @@ impl LiveEngine {
                 self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
             }
             let pgraph_cleared = self.rc_clear_pgraph_exceptions();
-            self.clear_pfifo_pbdma_intrs_inner(false);
+            self.clear_pfifo_pbdma_intrs_inner(false, self.arch_mode.is_pascal());
             let bus_ok = self.flush_bus_checked().is_ok();
             let preempt = self.rd32(TSG_PREEMPT_REG);
             let eng_rl = self.rd32(0x2284);
@@ -12243,16 +12249,70 @@ impl LiveEngine {
         self.deactivate()
     }
 
-    /// Checks whether Maxwell PGRAPH is stuck across two snapshots taken 100 ms apart
+    /// The hang watch and quarantine exist only for the Tesla M40 (GM200) port; every other
+    /// chip keeps upstream teardown with no hang check.
+    fn hang_watch_applies(&self) -> bool {
+        matches!(self.arch_mode, EngineArchMode::Maxwell(ChipId::Gm200))
+    }
+
+    /// True when the PCI device was removed or its channel is offline (AER / surprise removal);
+    /// a faulted read then says nothing about PGRAPH and must not latch the quarantine.
+    fn pci_offline(&self) -> bool {
+        #[cfg(test)]
+        {
+            tests::mock_pci_removed(self.pci).unwrap_or(false)
+        }
+        #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+        {
+            unsafe { nv_rs_pci_is_removed(self.pci) }
+        }
+        #[cfg(all(not(test), nv_rs_edu_guest))]
+        {
+            false
+        }
+    }
+
+    /// Reads `0x40_0700`; a PRI-fault word is re-read before it counts, so one faulted read
+    /// never latches. Returns `None` when the PCI channel is offline.
+    fn read_pgraph_status_confirmed(&self) -> Option<u32> {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        let mut v = u32::MAX;
+        for i in 0..MAXWELL_FAULT_CONFIRM_READS {
+            if self.pci_offline() {
+                return None;
+            }
+            v = self.pci_read32_checked(0x40_0700).unwrap_or(u32::MAX);
+            if !is_pri_fault_word(v) {
+                return Some(v);
+            }
+            if i + 1 < MAXWELL_FAULT_CONFIRM_READS {
+                #[cfg(not(any(nv_rs_edu_guest, test)))]
+                unsafe {
+                    nv_rs_os_sleep_ms(MAXWELL_STALL_STEP_MS);
+                }
+            }
+        }
+        if self.pci_offline() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    /// Checks whether GM200 PGRAPH is stuck across two snapshots taken 100 ms apart
     /// (reading LTC registers last) before teardown touches `CCSR` (`0x80003c`), preempt,
     /// runlists, or clock/gating restore registers. Healthy idle teardown (`0x400700 == 0`)
-    /// takes one MMIO read with zero delay.
+    /// takes one MMIO read with zero delay. `expect_mix` is the stalled sample the runtime
+    /// tick already timed; when set, the window must still show exactly that sample.
     #[inline(never)]
-    fn check_and_quarantine_maxwell_hang(&self) -> bool {
+    fn check_and_quarantine_maxwell_hang(&self, expect_mix: Option<u64>) -> bool {
         use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         #[cfg(not(any(nv_rs_edu_guest, test)))]
         if unsafe { nv_rs_pci_is_hang_quarantined(self.pci) } {
             return true;
+        }
+        if !self.hang_watch_applies() || self.pci_offline() {
+            return false;
         }
         // A long but healthy kernel also holds PGRAPH busy with no PBDMA movement for 100 ms,
         // so require the whole window without progress before the snapshots may latch.
@@ -12264,13 +12324,13 @@ impl LiveEngine {
                     nv_rs_os_sleep_ms(MAXWELL_STALL_STEP_MS);
                 }
             },
+            expect_mix,
         ) {
             return false;
         }
-        let pgraph_st = match self.pci_read32_checked(0x40_0700) {
-            Ok(0) => return false,
-            Ok(v) => v,
-            Err(_) => u32::MAX,
+        let pgraph_st = match self.read_pgraph_status_confirmed() {
+            None | Some(0) => return false,
+            Some(v) => v,
         };
         let mut s1 = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
         let s1 = capture_maxwell_hang_snapshot_into(&mut s1, |reg| {
@@ -12349,7 +12409,9 @@ impl LiveEngine {
     pub(crate) fn hang_watch_tick(&mut self, now_ns: u64, power_mw: Option<u32>) -> bool {
         let base_limit_ns = u64::from(gm200_hang_watch_s()) * 1_000_000_000;
         let limit_ns = maxwell_hang_limit_ns(base_limit_ns, power_mw);
-        if limit_ns == 0 || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+        self.hang_watch_limit_ns = limit_ns;
+        if limit_ns == 0 || self.pci.is_null() || !self.hang_watch_applies() {
+            self.hang_watch = MaxwellHangWatch::IDLE;
             return false;
         }
         let sample =
@@ -12364,14 +12426,37 @@ impl LiveEngine {
         if !self.hang_watch.stalled(sample, now_ns, limit_ns) {
             return false;
         }
+        let mix = self.hang_watch.mix;
         self.hang_watch = MaxwellHangWatch::IDLE;
-        self.check_and_quarantine_maxwell_hang()
+        self.check_and_quarantine_maxwell_hang(Some(mix))
+    }
+
+    /// Close/deactivate gate: returns the stalled sample only when the runtime tick has already
+    /// timed it for the tick's own limit (`gm200_hang_watch_s`, 10/60 s). `gm200_hang_watch_s=0`
+    /// disables it, and a close never latches on a shorter window than the tick.
+    fn close_path_stall_due(&self) -> Option<u64> {
+        if !self.active
+            || self.pci.is_null()
+            || !self.hang_watch_applies()
+            || gm200_hang_watch_s() == 0
+        {
+            return None;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let now_ns = crate::clock::LinuxClock.monotonic_ns();
+            self.hang_watch.due(now_ns, self.hang_watch_limit_ns)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            None
+        }
     }
 
     /// Runs the hang check for a closing file; see `nv_rs_rmapi_quarantine_hung_engines`.
     fn quarantine_if_hung(&self) {
-        if self.active && !self.pci.is_null() && self.arch_mode.is_maxwell() {
-            let _ = self.check_and_quarantine_maxwell_hang();
+        if let Some(mix) = self.close_path_stall_due() {
+            let _ = self.check_and_quarantine_maxwell_hang(Some(mix));
         }
     }
 
@@ -12383,12 +12468,13 @@ impl LiveEngine {
         register_golden_scratch(self.pci, 0);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
+        let close_stall = self.close_path_stall_due();
         self.hang_watch = MaxwellHangWatch::IDLE;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
-        if self.active && !self.pci.is_null() && self.arch_mode.is_maxwell() {
-            if self.check_and_quarantine_maxwell_hang() {
+        if let Some(mix) = close_stall {
+            if self.check_and_quarantine_maxwell_hang(Some(mix)) {
                 register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
                 clear_gr_reset_deferred(self.gpu_id);
                 // `disarm_pgraph_irq` masks through MMIO, which is now blocked.
@@ -12574,7 +12660,7 @@ impl LiveEngine {
                     unsafe { nv_rs_os_busy_us(20) };
                 }
             }
-            self.clear_pfifo_pbdma_intrs_inner(false);
+            self.clear_pfifo_pbdma_intrs_inner(false, false);
             // If a recovery step (fault cancel or CE reset) ran after an initial runlist
             // preempt timeout, clear the runlist failure ONLY when `RUNLIST_PREEMPT_REG`
             // independently confirms that all used runlist bits have retired. Never treat
@@ -12832,7 +12918,8 @@ impl LiveEngine {
             && self.pending_v1_pt_publishes.is_empty()
             && self.uncertain_v1_detaches.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
-        let pbdma_clean = self.clear_pfifo_pbdma_intrs_inner(false) == PfifoDrainResult::Clean;
+        let pbdma_clean =
+            self.clear_pfifo_pbdma_intrs_inner(false, false) == PfifoDrainResult::Clean;
         #[cfg(not(nv_rs_edu_guest))]
         self.fini_maxwell_uvm_pt_window();
         let bar1_clean = match self.restore_pascal_userd_bar1() {
@@ -13724,7 +13811,11 @@ impl LiveEngine {
         #[cfg(any(nv_rs_edu_guest, test))]
         let legacy_reserve_mb = 512u32;
         let (mut cursor, floor, _video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(vram_bytes, legacy_reserve_mb);
+            nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(
+                vram_bytes,
+                legacy_reserve_mb,
+                profile.id == ChipId::Gm200,
+            );
         #[cfg(not(any(nv_rs_edu_guest, test)))]
         {
             unsafe extern "C" {
@@ -13784,7 +13875,7 @@ impl LiveEngine {
         self.rm_default_pdb = 0;
         self.active = false;
         if let Err(err) =
-            self.alloc_mmu_debug_pages(profile.id.is_maxwell() && gm200_dbg_buf_enabled())
+            self.alloc_mmu_debug_pages(profile.id == ChipId::Gm200 && gm200_dbg_buf_enabled())
         {
             if self.has_pascal_userd_bar1() {
                 let _ = self.restore_pascal_userd_bar1();
@@ -14243,8 +14334,10 @@ impl LiveEngine {
                     break;
                 }
             } else {
-                let fault_id = self.rd32(0x259c);
-                if fault_id == u32::MAX {
+                let Ok(fault_id) = self.pci_read32_checked(0x259c) else {
+                    break;
+                };
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fault_id) {
                     break;
                 }
                 if fault_id != 0 {
@@ -16559,7 +16652,7 @@ impl Engine for LiveEngine {
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);
                 self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-                self.clear_pfifo_pbdma_intrs_inner(false);
+                self.clear_pfifo_pbdma_intrs_inner(false, self.arch_mode.is_pascal());
                 let clear = rl_bit & !self.hbm_sched_held();
                 self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
                 self.flush_bus();
@@ -31514,8 +31607,13 @@ mod tests {
         eng.vram_cursor = leg_cursor;
         eng.vram_cursor_init = leg_cursor;
         eng.vram_floor = leg_floor;
-        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 508 << 20);
+        // Upstream layout (every chip except GM200): 512 MiB reserve, 48 MiB top guard.
+        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
         assert_eq!(eng.internal_window_used_bytes(), 0);
+        // GM200 keeps its 4 MiB guard above the separately subtracted firmware reserve.
+        let (gm_cursor, gm_floor, _) =
+            nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(16u64 << 30, 512, true);
+        assert_eq!(gm_cursor - gm_floor, 508 << 20);
     }
 
     #[test]
@@ -32020,14 +32118,16 @@ mod tests {
 
     #[test]
     fn maxwell_stall_window_needs_two_seconds_without_progress() {
-        let run = |f: &dyn Fn(u32, u32) -> u32| {
+        let run_expect = |f: &dyn Fn(u32, u32) -> u32, expect: Option<u64>| {
             let steps = core::cell::Cell::new(0u32);
             let hung = maxwell_stalled_for_window(
                 |reg| f(reg, steps.get()),
                 || steps.set(steps.get() + 1),
+                expect,
             );
             (hung, steps.get())
         };
+        let run = |f: &dyn Fn(u32, u32) -> u32| run_expect(f, None);
         let busy = |reg: u32| match reg {
             0x40_0700 => 0x0124_2001,
             0x40_9b00 => 0x805f_c376,
@@ -32042,8 +32142,21 @@ mod tests {
         // A 1.5 s kernel that then finishes or moves on is not a hang.
         assert!(!run(&|reg, n| if n >= 150 && reg == 0x40_0700 { 0 } else { busy(reg) }).0);
         assert!(!run(&|reg, n| if n >= 150 && reg == 0x04_0018 { 4 } else { busy(reg) }).0);
-        // A dead bus on 0x40_0700 is reported at once.
-        assert_eq!(run(&|_, _| u32::MAX), (true, 0));
+        // A dead bus on 0x40_0700 needs consecutive faulted reads, never a single one.
+        assert_eq!(
+            run(&|_, _| u32::MAX),
+            (true, MAXWELL_FAULT_CONFIRM_READS - 1)
+        );
+        // One faulted read followed by a valid busy or idle read is not a hang.
+        assert!(!run(&|reg, n| if n == 0 { u32::MAX } else { busy(reg) }).0);
+        assert!(!run(&|_, n| if n == 0 { u32::MAX } else { 0 }).0);
+        // The close/tick confirmation must see the exact stall the runtime tick timed.
+        let timed = match maxwell_stall_sample(busy) {
+            MaxwellStallSample::Busy(mix) => mix,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(run_expect(&|reg, _| busy(reg), Some(timed ^ 1)), (false, 0));
+        assert!(run_expect(&|reg, _| busy(reg), Some(timed)).0);
         // A2: stale 0x40_0700 with no resident GR ctx (0x40_9b00 bit 31 clear) or bit 0 clear is Idle.
         assert_eq!(run(&|reg, _| if reg == 0x40_0700 { 0x0040_0081 } else { 0 }), (false, 0));
         assert_eq!(run(&|reg, _| if reg == 0x40_0700 { 0x0124_2000 } else { busy(reg) }), (false, 0));
@@ -32052,6 +32165,40 @@ mod tests {
             run(&|reg, _| if reg == 0x50_0700 { 0xbadf_5040 } else { busy(reg) }),
             (false, 0)
         );
+    }
+
+    #[test]
+    fn hang_watch_is_gm200_only_and_close_path_uses_the_tick_limit() {
+        const S: u64 = 1_000_000_000;
+        let mut eng = LiveEngine::new();
+        for (mode, applies) in [
+            (EngineArchMode::Maxwell(ChipId::Gm200), true),
+            (EngineArchMode::Maxwell(ChipId::Gm107), false),
+            (EngineArchMode::Maxwell(ChipId::Gm204), false),
+            (EngineArchMode::Maxwell(ChipId::Gm206), false),
+            (EngineArchMode::Pascal(ChipId::Gp104), false),
+            (EngineArchMode::VoltaGv100, false),
+        ] {
+            eng.arch_mode = mode;
+            assert_eq!(eng.hang_watch_applies(), applies, "{mode:?}");
+            if !applies {
+                // Never quarantines and never reads PGRAPH on other chips.
+                assert!(!eng.check_and_quarantine_maxwell_hang(None));
+                assert_eq!(eng.close_path_stall_due(), None);
+            }
+        }
+        // The close path reuses the tick's limit: a stall timed for less never latches.
+        let mut watch = MaxwellHangWatch::IDLE;
+        assert_eq!(watch.due(100 * S, 10 * S), None);
+        assert!(!watch.stalled(MaxwellStallSample::Busy(7), 100 * S, 10 * S));
+        assert_eq!(watch.due(102 * S, 10 * S), None);
+        assert_eq!(watch.due(110 * S - 1, 10 * S), None);
+        assert_eq!(watch.due(110 * S, 10 * S), Some(7));
+        // 60 s high-power limit and the disabled (0) watch.
+        assert_eq!(watch.due(150 * S, 60 * S), None);
+        assert_eq!(watch.due(1_000 * S, 0), None);
+        // Clock going backwards never fires.
+        assert_eq!(watch.due(50 * S, 10 * S), None);
     }
 
     #[test]
@@ -32370,8 +32517,11 @@ const MAXWELL_HANG_REGS: [u32; 33] = [
 ];
 
 const MAXWELL_STALL_STEP_MS: u32 = 10;
-/// 2 s without any progress; a healthy busy GPU leaves at its first change.
+/// 2 s confirmation window without any progress; a healthy busy GPU leaves at its first change.
+/// It only confirms a stall the runtime tick already timed for `gm200_hang_watch_s`.
 const MAXWELL_STALL_STEPS: u32 = 200;
+/// Consecutive faulted `0x40_0700` reads needed before a PRI fault counts as a dead bus.
+const MAXWELL_FAULT_CONFIRM_READS: u32 = 3;
 const MAXWELL_STALL_REGS: [u32; 9] = [
     0x40_0700, 0x40_0704, 0x40_0708, 0x04_0014, 0x04_0018, 0x04_005c, 0x40_9b00, 0x50_0700,
     0x50_4600,
@@ -32434,13 +32584,26 @@ fn maxwell_stall_sample(mut read_reg: impl FnMut(u32) -> u32) -> MaxwellStallSam
 }
 
 /// Returns true only when PGRAPH is busy with a valid GR context and none of `MAXWELL_STALL_REGS`
-/// changes for the whole window, or when `0x40_0700` itself faults. Idle or Unknown returns false.
-fn maxwell_stalled_for_window(mut read_reg: impl FnMut(u32) -> u32, mut step: impl FnMut()) -> bool {
-    let mut first: Option<u64> = None;
+/// changes for the whole window, or when `0x40_0700` faults on `MAXWELL_FAULT_CONFIRM_READS`
+/// consecutive reads. Idle or Unknown returns false. With `expect_mix`, the first busy sample
+/// must equal the stall the runtime tick already timed.
+fn maxwell_stalled_for_window(
+    mut read_reg: impl FnMut(u32) -> u32,
+    mut step: impl FnMut(),
+    expect_mix: Option<u64>,
+) -> bool {
+    let mut first: Option<u64> = expect_mix;
+    let mut faults = 0u32;
     for _ in 0..=MAXWELL_STALL_STEPS {
         match (maxwell_stall_sample(&mut read_reg), first) {
             (MaxwellStallSample::Idle | MaxwellStallSample::Unknown(_, _), _) => return false,
-            (MaxwellStallSample::Fault, _) => return true,
+            (MaxwellStallSample::Fault, _) => {
+                faults += 1;
+                if faults >= MAXWELL_FAULT_CONFIRM_READS {
+                    return true;
+                }
+            }
+            (MaxwellStallSample::Busy(_), _) if faults != 0 => return false,
             (MaxwellStallSample::Busy(mix), None) => first = Some(mix),
             (MaxwellStallSample::Busy(mix), Some(seen)) if seen != mix => return false,
             (MaxwellStallSample::Busy(_), Some(_)) => {}
@@ -32476,6 +32639,15 @@ impl MaxwellHangWatch {
             return false;
         }
         now_ns.saturating_sub(self.since_ns) >= limit_ns
+    }
+
+    /// Read-only: the stalled sample when the tick has timed it for at least `limit_ns`.
+    fn due(&self, now_ns: u64, limit_ns: u64) -> Option<u64> {
+        (limit_ns != 0
+            && self.busy
+            && now_ns >= self.since_ns
+            && now_ns - self.since_ns >= limit_ns)
+            .then_some(self.mix)
     }
 }
 

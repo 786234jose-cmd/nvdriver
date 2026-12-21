@@ -24,7 +24,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gm107_clock::live_mclk_khz,
     m40_memclk_script::MAX_WORDS,
-    m40_memclk_up::{encode_down, encode_up, M40MemclkTarget},
+    m40_memclk_up::{encode_down, encode_up_with_tweak, M40MemclkTarget},
     pmu_i2c,
     pmu_init::{rebuild, Init, Layout, MAX_FRAME},
     pmu_queue::{Publisher, GM200_QUEUES},
@@ -397,8 +397,16 @@ fn run_encoded_script(
         return Err(MemclkRunError::PreSend(-5));
     }
     let enc_res = if is_up {
-        encode_up(
+        unsafe extern "C" {
+            fn nv_rs_gm200_mclk_tweak() -> u32;
+        }
+        let tweak = unsafe { nv_rs_gm200_mclk_tweak() };
+        if tweak != 0 {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_02e6, tweak) };
+        }
+        encode_up_with_tweak(
             target,
+            tweak,
             &mut |reg| {
                 guard
                     .read(reg)

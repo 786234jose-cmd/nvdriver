@@ -19,11 +19,19 @@ use std::collections::VecDeque;
 // unit-test hooks inactive so all operations reach the scripted PCI stub.
 use Pci as c_void;
 type NvStatus = u32;
+#[allow(non_snake_case)]
+const fn NvStatus(raw: u32) -> NvStatus { raw }
+unsafe fn nv_rs_bringup_note(_: *mut Pci, _: u32, _: u32) {}
+const FECS_CURRENT_CTX: u32 = 0x0040_9b00;
 mod status {
     pub const INVALID_STATE: u32 = 1;
 }
 mod nv_rs_core {
     pub mod gpu {
+        pub mod hwpm {
+            pub const NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR: u32 = 0x0041_9e48;
+            pub const NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR: u32 = 0x0041_9e50;
+        }
         pub mod bar0_poll {
             pub fn is_pri_fault_word(v: u32) -> bool {
                 v == u32::MAX || (v >> 20) == 0xbad
@@ -92,6 +100,7 @@ struct LiveEngine {
 #[derive(Default)]
 struct PgraphExceptionSummary {
     exception: u32,
+    current_ctx: u32,
     gpc_detail: u32,
     warp_esr: u32,
 }
@@ -337,9 +346,20 @@ class GrInterruptServiceTests(unittest.TestCase):
         self.assertIsNotNone(writer)
         self.assertIsNotNone(sw_method)
         self.assertIsNotNone(gpc_esr)
+        clear = re.search(
+            r"^pub\(crate\) fn clear_maxwell_pgraph_exceptions<.*?^\}",
+            engine, re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(clear)
+        registers = re.findall(
+            r"^const MAXWELL_(?:GPC_ESR_SUMMARY_REGS|GPC_ESR_SUBUNIT_REGS|PPCS_PES_HWW_ESR):.*?;$",
+            engine, re.MULTILINE | re.DOTALL,
+        )
+        self.assertEqual(len(registers), 3)
         harness = HARNESS.replace(
             "/* PCI_READER */",
-            reader.group() + "\n" + writer.group() + "\n" + sw_method.group() + "\n" + gpc_esr.group(),
+            reader.group() + "\n" + writer.group() + "\n" + sw_method.group() + "\n" + gpc_esr.group()
+            + "\n" + "\n".join(registers) + "\n" + clear.group(),
         )
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "gr_interrupt.rs"

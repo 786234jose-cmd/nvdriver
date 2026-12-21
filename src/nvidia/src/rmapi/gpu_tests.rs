@@ -24866,6 +24866,16 @@ mod pr10_tests {
             status::NOT_SUPPORTED.0
         );
 
+        // Missing GR topology independently requires an attach read. Populate
+        // it for every case below so each assertion isolates the display fuse.
+        assert!(node.gpu_needs_attach_registers(0));
+        for id in [id0, id1, id2, id4] {
+            node.gpus.facts_mut(id).unwrap().gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping {
+                gpc_mask: 1,
+                tpc_masks: [1, 0, 0, 0, 0, 0, 0, 0],
+            });
+        }
+
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
         // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
         // cached without rereading.

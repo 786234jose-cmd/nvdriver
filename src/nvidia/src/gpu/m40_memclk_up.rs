@@ -37,7 +37,8 @@ pub enum M40MemclkTarget {
 
 impl M40MemclkTarget {
     /// Parses the `gm200_memclk_mhz` module parameter. Accepts `{0, 3004, 3505}` plus explicit
-    /// OC wall-probe steps `{3525, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650}`.
+    /// OC wall-probe steps `{3525, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650,
+    /// 3676, 3700, 3762, 3800, 3847, 3900, 3933, 4000, 4018}`.
     pub const fn from_mhz(mhz: u32) -> Option<Self> {
         match mhz {
             0 => Some(Self::Off),

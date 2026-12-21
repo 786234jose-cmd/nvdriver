@@ -674,7 +674,7 @@ MODULE_PARM_DESC(gm200_pmu_script_test, "Opt-in GM200 PMU sequencer smoke test a
 u32 nv_rs_gm200_pmu_script_test(void) { return gm200_pmu_script_test; }
 static unsigned int gm200_memclk_mhz = 0;
 module_param(gm200_memclk_mhz, uint, 0444);
-MODULE_PARM_DESC(gm200_memclk_mhz, "Opt-in Tesla M40 PMU sequencer memory clock switch (0=off default, 3004=stock P0, 3505=+1000, or wall steps 3525/3540/3548/3557/3570/3580/3591/3600/3620/3650; all other values refused)");
+MODULE_PARM_DESC(gm200_memclk_mhz, "Opt-in Tesla M40 PMU sequencer memory clock switch (0=off default, 3004=stock P0, 3505=+1000, or wall steps 3525/3540/3548/3557/3570/3580/3591/3600/3620/3650/3676/3700/3762/3800/3847/3900/3933/4000/4018; all other values refused)");
 u32 nv_rs_gm200_memclk_mhz(void) { return gm200_memclk_mhz; }
 static unsigned int gm200_memclk_probe = 0;
 module_param(gm200_memclk_probe, uint, 0444);
@@ -682,7 +682,7 @@ MODULE_PARM_DESC(gm200_memclk_probe, "Diagnostic probe for gm200_memclk_mhz (0=n
 u32 nv_rs_gm200_memclk_probe(void) { return gm200_memclk_probe; }
 static unsigned int gm200_p0_vid = 0;
 module_param(gm200_p0_vid, uint, 0444);
-MODULE_PARM_DESC(gm200_p0_vid, "Opt-in Tesla M40 stock P0 VID0 PWM (0=off default, 1=raise 0x020344 to verified VBIOS P0 0x50 / 1099.6mV before gm200_memclk_mhz switch, restore after clean DOWN)");
+MODULE_PARM_DESC(gm200_p0_vid, "Opt-in Tesla M40 stock P0 VID0 PWM (0=off default, 1=request gm200_vid_duty or default P0 0x50 before gm200_memclk_mhz switch, restore after clean DOWN)");
 u32 nv_rs_gm200_p0_vid(void) { return gm200_p0_vid; }
 static unsigned int gm200_p0_hub = 0;
 module_param(gm200_p0_hub, uint, 0444);
@@ -742,19 +742,19 @@ MODULE_PARM_DESC(gm200_napll, "Opt-in M40 580-faithful NAPLL/DFS adaptive clocki
 u32 nv_rs_gm200_napll(void) { return gm200_napll; }
 static unsigned int gm200_napll_n = 0;
 module_param(gm200_napll_n, uint, 0444);
-MODULE_PARM_DESC(gm200_napll_n, "Opt-in integer NDIV override when gm200_napll=1 (0=stock 580 P0 N=36 0x00012408; valid range 36..44; HW alarms and 0x50 cap untouched)");
+MODULE_PARM_DESC(gm200_napll_n, "Opt-in integer NDIV override for NAPLL (0=default N=36, valid range 36..44)");
 u32 nv_rs_gm200_napll_n(void) { return gm200_napll_n; }
 static unsigned int gm200_oc_n = 0;
 module_param(gm200_oc_n, uint, 0444);
-MODULE_PARM_DESC(gm200_oc_n, "Opt-in non-NAPLL integer NDIV step above 1114 MHz for M40 at 0x50 (0=off default; valid range 45..52 = 1139..1316 MHz, VCO<=2632.5<=2800 MHz; requires VID0=0x50, HW alarms untouched)");
+MODULE_PARM_DESC(gm200_oc_n, "Opt-in non-NAPLL integer NDIV step above 1114 MHz for M40 (0=off default, experimental range 45..55, subject to VID checks)");
 u32 nv_rs_gm200_oc_n(void) { return gm200_oc_n; }
 static unsigned int gm200_mclk_tweak = 0;
 module_param(gm200_mclk_tweak, uint, 0444);
-MODULE_PARM_DESC(gm200_mclk_tweak, "Opt-in M40 GDDR5 timing/SSC profile for >=3505 MHz (0=stock timing[5] default, 1=timing[11] 0x10f290, 2=3004ns 0x10f290, 3=+RCD_WR20/RD29, 4=+tFAW42, 5=stock+zeroSSC, 6=4+zeroSSC)");
+MODULE_PARM_DESC(gm200_mclk_tweak, "Opt-in M40 GDDR5 timing/SSC profile for >=3505 MHz (0=stock timing[5] default, 1=timing[11] 0x10f290, 2=3004ns 0x10f290, 3=+RCD_WR20/RD29, 4=+tFAW42, 5=stock+zeroSSC, 6=4+zeroSSC, 7=tRFC, 8=RCD_RD)");
 u32 nv_rs_gm200_mclk_tweak(void) { return gm200_mclk_tweak; }
 static unsigned int gm200_vid_duty = 0;
 module_param(gm200_vid_duty, uint, 0444);
-MODULE_PARM_DESC(gm200_vid_duty, "Opt-in M40 VID0 PWM duty when gm200_p0_vid=1 (0=stock P0 0x50/1099.6mV; valid 0x50..0x68 = 1099.6..1249.5mV, clamped <=1.25V below VBIOS 0x6c/1275mV; restored on teardown)");
+MODULE_PARM_DESC(gm200_vid_duty, "Opt-in M40 VID0 PWM duty when gm200_p0_vid=1 (0=stock P0 0x50/1099.6mV; experimental range 0x50..0x68, other nonzero values rejected, restore after clean DOWN)");
 u32 nv_rs_gm200_vid_duty(void) { return gm200_vid_duty; }
 static unsigned int gm200_dvfs0_ov = 0;
 module_param(gm200_dvfs0_ov, uint, 0444);

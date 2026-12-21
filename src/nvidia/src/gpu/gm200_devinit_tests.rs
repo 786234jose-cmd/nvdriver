@@ -419,6 +419,12 @@ fn maxwell_devinit_attempt_guards_pri_faults_like_run() {
         guard_at < attempt_at && guard_at < read_at,
         "maxwell_devinit::run must reject modes above 3 before attempt() or any register access"
     );
+    let guard_block = &run_body[guard_at..];
+    let guard_block = &guard_block[..guard_block.find('}').expect("guard block closes")];
+    assert!(
+        guard_block.contains("return Err(-22)"),
+        "mode > 3 guard in run() must return -EINVAL before attempt()"
+    );
 }
 
 #[test]

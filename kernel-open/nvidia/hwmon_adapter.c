@@ -263,8 +263,12 @@ static void nv_rs_hwmon_apply_sample(struct nv_rs_hwmon_slot *slot,
         atomic_set(&slot->temp_max_mc, s->temp_max_mc);
     if (m & NV_RS_HWMON_VALID_TEMP_CRIT)
         atomic_set(&slot->temp_crit_mc, s->temp_crit_mc);
-    if (m & NV_RS_HWMON_VALID_POWER)
-        atomic64_set(&slot->power_uw, (s64)s->power_uw);
+    if (m & NV_RS_HWMON_VALID_POWER) {
+        if (s->power_uw > 0)
+            atomic64_set(&slot->power_uw, (s64)s->power_uw);
+        else
+            m &= ~NV_RS_HWMON_VALID_POWER;
+    }
     if (m & NV_RS_HWMON_VALID_POWER_CAP)
         atomic64_set(&slot->power_cap_uw, (s64)s->power_cap_uw);
     if (m & NV_RS_HWMON_VALID_VOLT)
@@ -621,6 +625,8 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
 
         if (slot->pub_seq[i] != seq_before[i])
             continue;
+        if (ok && i == NV_RS_HWMON_LIVE_POWER && sample.power_uw <= 0)
+            ok = false;
         if (ok && pin &&
             (!(sample.pin_valid_mask & 0x3fu) ||
              !nv_rs_hwmon_pin_stamp_for_sample(&sample, jiffies, &ch_stamp) ||
@@ -641,6 +647,8 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
             slot->live_session[i] = session;
         } else {
             atomic_andnot(bit, &slot->valid_mask);
+            if (i == NV_RS_HWMON_LIVE_POWER)
+                atomic64_set(&slot->power_uw, 0);
             if (pin)
                 slot->pin_valid_mask = 0;
         }
@@ -1426,6 +1434,28 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
     }
 }
 
+void nv_rs_hwmon_invalidate_power(u32 gpu_id)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                atomic_andnot(NV_RS_HWMON_VALID_POWER, &slot->valid_mask);
+                atomic64_set(&slot->power_uw, 0);
+                slot->pub_seq[NV_RS_HWMON_LIVE_POWER]++;
+                slot->mirror_seq++;
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
+        }
+    }
+}
+
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
 {
     struct nv_rs_hwmon_sample eff;
@@ -1451,6 +1481,8 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
             if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
                 unsigned long flags;
                 spin_lock_irqsave(&slot->sample_lock, flags);
+                if ((eff.valid_mask & NV_RS_HWMON_VALID_POWER) && eff.power_uw <= 0)
+                    eff.valid_mask &= ~NV_RS_HWMON_VALID_POWER;
                 if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
                     (!(eff.pin_valid_mask & 0x3fu) ||
                      !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source)))
@@ -1593,6 +1625,11 @@ void nv_rs_hwmon_update(u32 gpu_id, u32 temp_c, u32 power_mw, u32 volt_uv,
 }
 
 void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
+{
+    (void)gpu_id;
+}
+
+void nv_rs_hwmon_invalidate_power(u32 gpu_id)
 {
     (void)gpu_id;
 }

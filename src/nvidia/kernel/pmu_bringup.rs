@@ -247,6 +247,7 @@ fn restore_hbm_pfifo_sched(
     crate::rmapi_node::set_hbm_sched_guard_mask(gpu_id, 0);
     let owned = crate::rmapi_node::hbm_sched_pause_mask(gpu_id);
     if owned == 0 {
+        unsafe { crate::rmapi_node::on_hbm_sched_released(gpu_id) };
         return;
     }
     // Caller holds `nv_rs_rmapi_lock`: exclude any bits now also owned by RMAPI/CE
@@ -285,6 +286,7 @@ fn restore_hbm_pfifo_sched(
     if remaining != 0 {
         unsafe { nv_rs_bringup_note(pci_token, NOTE_HBM_PFIFO_RESTORE_FAIL, remaining) };
     }
+    unsafe { crate::rmapi_node::on_hbm_sched_released(gpu_id) };
 }
 /// PMU Load: status, state word, and argument words +0 and +0x28.
 const NOTE_LOAD_STATUS: u32 = 0x504d_0020;
@@ -2786,15 +2788,15 @@ fn runtime_gr_reset_and_reload(
     // Clear PFIFO TRIGGER_MMU_FAULT (0x2a30) before running FECS golden init.
     let _ = RegisterIo::write32(reset_io.registers, 0x2a30, 0);
     if fecs_ok {
+        let pci = reset_io.registers.pci_token();
         let mut golden_io = RegsGoldenIo(reset_io.registers);
-        if let Some((scratch_inst, global_cbs)) = crate::rmapi_engine::golden_reset_params() {
+        if let Some((scratch_inst, global_cbs)) = crate::rmapi_engine::golden_reset_params(pci) {
             let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                 &mut golden_io,
                 scratch_inst,
                 &loaded.golden,
                 &global_cbs,
             );
-            let pci = reset_io.registers.pci_token();
             Notes(pci).note(0x474f_0011, out.status.0);
             Notes(pci).note(0x474f_0012, out.step);
         }
@@ -4485,7 +4487,7 @@ fn run_runtime_engines(
                                         let pl_gpc = tick_aux.power_cap_gov
                                             .tick(effective_pl_mw, new_gpc, hw_power_mw)
                                             .min(thermal_cap);
-                                        if hw_power_mw.is_some() {
+                                        if hw_power_mw.is_some_and(|mw| mw > 0) {
                                             tick_aux.power_cap_gov.clamp_closed_loop_cap(pl_gpc);
                                         }
                                         let live_gpc = p0_state.restore
@@ -4618,7 +4620,7 @@ fn run_runtime_engines(
                                                 }
                                                 let boost_target = if volt_up_ok { eff_pl_gpc } else { prev_gpc };
                                                 if (!volt_up_ok || eff_pl_gpc < pl_gpc)
-                                                    && hw_power_mw.is_some()
+                                                    && hw_power_mw.is_some_and(|mw| mw > 0)
                                                 {
                                                     tick_aux.power_cap_gov.clamp_closed_loop_cap(boost_target);
                                                 }
@@ -6475,10 +6477,9 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
     io.surface_at(gv100_pmu_tables::COPY_OUT.surface + 0x1c, 8)
         .and_then(|at| io.bar2_read_bytes(at, &mut rec))
         .ok()?;
-    Some((
-        u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
-        u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
-    ))
+    let mw = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+    let ma = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    (mw > 0).then_some((mw, ma))
 }
 
 /// One live board-power read (mW) for the monitor tick. None until this session's boot

@@ -162,6 +162,35 @@ unsafe extern "C" {
         bytes: *mut u8,
         length: usize,
     ) -> u32;
+    fn nv_rs_rmapi_os_semsurf_write_32(
+        sem_gpu: u32,
+        sem_token: u64,
+        sem_off: u64,
+        max_gpu: u32,
+        max_token: u64,
+        max_off: u64,
+        val: u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_semsurf_read_32(
+        sem_gpu: u32,
+        sem_token: u64,
+        sem_off: u64,
+        max_gpu: u32,
+        max_token: u64,
+        max_off: u64,
+        val_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_semsurf_raise_32(
+        sem_gpu: u32,
+        sem_token: u64,
+        sem_off: u64,
+        max_gpu: u32,
+        max_token: u64,
+        max_off: u64,
+        target: u64,
+        out_raised: *mut bool,
+        out_max_bumped: *mut bool,
+    ) -> u32;
     fn nv_rs_rmapi_os_mem_check_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
     fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
     fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
@@ -230,6 +259,98 @@ pub(crate) fn alloc_locked_kernel_read(
     NvStatus(unsafe {
         nv_rs_rmapi_os_kernel_read(gpu, pages, offset, bytes.as_mut_ptr(), bytes.len())
     })
+}
+
+/// Alloc-lock + shared RM/KMS `nv_rs_semsurf_io_lock` synchronized 32-bit semaphore write
+/// with bounded `BUSY_RETRY` backoff.
+pub(crate) fn alloc_locked_semsurf_write_32(
+    sem_gpu: u32,
+    sem_pages: OsToken,
+    sem_off: u64,
+    max_gpu: u32,
+    max_pages: OsToken,
+    max_off: u64,
+    val: u64,
+) -> NvStatus {
+    let mut attempt = 0u32;
+    loop {
+        // SAFETY: C bridge validates both allocations under `nv_rs_rmapi_alloc_lock` before
+        // modifying either word and holds `nv_rs_semsurf_io_lock` across both writes.
+        let st = NvStatus(unsafe {
+            nv_rs_rmapi_os_semsurf_write_32(
+                sem_gpu, sem_pages, sem_off, max_gpu, max_pages, max_off, val,
+            )
+        });
+        if st != status::BUSY_RETRY || attempt >= KERNEL_WRITE_BUSY_MAX_RETRIES {
+            return st;
+        }
+        attempt += 1;
+        unsafe { nv_rs_rmapi_os_sleep_us(50) };
+    }
+}
+
+/// Alloc-lock + shared RM/KMS `nv_rs_semsurf_io_lock` synchronized stabilized 32-bit semaphore read.
+pub(crate) fn alloc_locked_semsurf_read_32(
+    sem_gpu: u32,
+    sem_pages: OsToken,
+    sem_off: u64,
+    max_gpu: u32,
+    max_pages: OsToken,
+    max_off: u64,
+) -> Result<u64, NvStatus> {
+    let mut val = 0u64;
+    let st = NvStatus(unsafe {
+        nv_rs_rmapi_os_semsurf_read_32(
+            sem_gpu, sem_pages, sem_off, max_gpu, max_pages, max_off, &mut val,
+        )
+    });
+    if st == status::OK {
+        Ok(val)
+    } else {
+        Err(st)
+    }
+}
+
+/// Alloc-lock + shared RM/KMS `nv_rs_semsurf_io_lock` synchronized atomic 32-bit semaphore raise
+/// with bounded `BUSY_RETRY` backoff. On error, returns `(status, max_bumped)` where `max_bumped`
+/// is true iff an attempt modified `maxSubmitted` without completing the low-word update.
+pub(crate) fn alloc_locked_semsurf_raise_32(
+    sem_gpu: u32,
+    sem_pages: OsToken,
+    sem_off: u64,
+    max_gpu: u32,
+    max_pages: OsToken,
+    max_off: u64,
+    target: u64,
+) -> Result<bool, (NvStatus, bool)> {
+    let mut attempt = 0u32;
+    let mut any_max_bumped = false;
+    loop {
+        let mut raised = false;
+        let mut max_bumped = false;
+        let st = NvStatus(unsafe {
+            nv_rs_rmapi_os_semsurf_raise_32(
+                sem_gpu,
+                sem_pages,
+                sem_off,
+                max_gpu,
+                max_pages,
+                max_off,
+                target,
+                &mut raised,
+                &mut max_bumped,
+            )
+        });
+        any_max_bumped |= max_bumped;
+        if st == status::OK {
+            return Ok(raised);
+        }
+        if st != status::BUSY_RETRY || attempt >= KERNEL_WRITE_BUSY_MAX_RETRIES {
+            return Err((st, any_max_bumped));
+        }
+        attempt += 1;
+        unsafe { nv_rs_rmapi_os_sleep_us(50) };
+    }
 }
 
 /// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) 64-bit atomic compare-and-swap with
@@ -312,12 +433,12 @@ pub struct KernelOs;
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
+        let id_bytes = super::bar1_identity_bytes_checked(gpu)?;
         let bar1_base = super::bar1_identity_base(gpu);
-        let id_bytes = super::bar1_identity_bytes(gpu);
         let (gsp_bar1_base, gsp_bar1_len) = crate::gsp_bringup::bar1_identity_window_locked(gpu);
         if gsp_bar1_base != 0
             && bar1_base == gsp_bar1_base
@@ -377,15 +498,16 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
     let mut address = 0u64;
     let mut owner = 0u64;
     #[cfg(not(nv_rs_edu_guest))]
-    if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-        // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+    if super::pascal_userd_bar1_active(gpu) {
+        // The dedicated root has no framebuffer identity mapping.
         return Err(status::NOT_SUPPORTED);
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    let id_bytes = super::bar1_identity_bytes_checked(gpu)?;
     #[cfg(not(nv_rs_edu_guest))]
     let bar1_base = super::bar1_identity_base(gpu);
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let id_bytes = super::bar1_identity_bytes(gpu);
         let (gsp_bar1_base, gsp_bar1_len) =
             crate::gsp_bringup::bar1_identity_window_locked(gpu);
         let use_gsp_window =
@@ -940,6 +1062,46 @@ impl OsMemory for KernelOs {
     }
     fn kernel_read(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
         alloc_locked_kernel_read(gpu, pages, offset, bytes)
+    }
+    fn semsurf_read_32(
+        &mut self,
+        sem_gpu: u32,
+        sem_pages: OsToken,
+        sem_off: u64,
+        max_gpu: u32,
+        max_pages: OsToken,
+        max_off: u64,
+    ) -> Result<u64, NvStatus> {
+        alloc_locked_semsurf_read_32(sem_gpu, sem_pages, sem_off, max_gpu, max_pages, max_off)
+    }
+    fn semsurf_write_32(
+        &mut self,
+        sem_gpu: u32,
+        sem_pages: OsToken,
+        sem_off: u64,
+        max_gpu: u32,
+        max_pages: OsToken,
+        max_off: u64,
+        val: u64,
+    ) -> NvStatus {
+        alloc_locked_semsurf_write_32(
+            sem_gpu, sem_pages, sem_off, max_gpu, max_pages, max_off, val,
+        )
+    }
+    fn semsurf_raise_32(
+        &mut self,
+        sem_gpu: u32,
+        sem_pages: OsToken,
+        sem_off: u64,
+        max_gpu: u32,
+        max_pages: OsToken,
+        max_off: u64,
+        target: u64,
+    ) -> Result<bool, NvStatus> {
+        alloc_locked_semsurf_raise_32(
+            sem_gpu, sem_pages, sem_off, max_gpu, max_pages, max_off, target,
+        )
+        .map_err(|(st, _)| st)
     }
     fn check_atomic_backing(
         &self,

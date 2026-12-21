@@ -99,7 +99,7 @@ impl<'a> CachedPromPage<'a> {
 
 /// Reads PROM byte `off` through 32-bit BAR0 reads.
 #[inline(always)]
-fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
+pub(crate) fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     let w = rd32(PROM_BASE + u64::from(off & !3));
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
@@ -152,7 +152,11 @@ fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, 
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
-fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
+pub(crate) fn prom_bit_token_pointer(
+    rd32: &mut impl FnMut(u64) -> u32,
+    p: u32,
+    tok_sz: u32,
+) -> u32 {
     if tok_sz >= 8 {
         u32::from_le_bytes([
             prom_u8(rd32, p + 4),
@@ -310,7 +314,9 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
 
 /// Finds the BIT header when its 8-bit checksum
 /// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
-fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn prom_bit_header_checked(
+    rd32: &mut impl FnMut(u64) -> u32,
+) -> Option<(u32, u32, u32, u32)> {
     prom_bit_scan(rd32, true)
 }
 
@@ -330,12 +336,12 @@ pub struct VbiosP0Clocks {
 }
 
 #[inline(always)]
-fn prom_u16(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u16 {
+pub(crate) fn prom_u16(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u16 {
     u16::from_le_bytes([prom_u8(rd32, off), prom_u8(rd32, off + 1)])
 }
 
 #[inline(always)]
-fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
+pub(crate) fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
     u32::from_le_bytes([
         prom_u8(rd32, off),
         prom_u8(rd32, off + 1),
@@ -346,7 +352,7 @@ fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
 
 /// Computes `(image0_end, expansion_delta)` from the PCI ROM `PCIR` chain (`_nv060069rm`:
 /// BIT pointers past `image0_end` are shifted by the total UEFI/expansion image length).
-fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
+pub(crate) fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
     let mut off = 0u32;
     let mut image0_end = 0u32;
     let mut expansion_delta = 0u32;
@@ -393,7 +399,7 @@ fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
 }
 
 #[inline(always)]
-fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Option<u32> {
+pub(crate) fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Option<u32> {
     if raw_ptr == 0 {
         return None;
     }
@@ -2556,6 +2562,9 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
+    if power_mw == 0 {
+        return status::NOT_SUPPORTED;
+    }
     const WORDS: [(usize, u32); 26] = [
         (0x000, 0xff),
         (0x004, 0x83),
@@ -2585,9 +2594,6 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
         (0xe38, 0x455),
     ];
     apply_words(params, &WORDS);
-    if power_mw == 0 {
-        return status::NOT_SUPPORTED;
-    }
     put(params, 0x008, power_mw);
     put(params, 0x010, power_mw);
     put(params, 0x024, power_mw);
@@ -2695,11 +2701,22 @@ pub const TU102_QUADRO_RTX_6000_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 260_000,
 };
 
+/// Tesla M40 24 GB (`GM200`, `10de:17fd`, VBIOS `84.00.56.00.03`) fallback board envelope:
+/// min 180 W, default and max 250 W, verified from `m40_vbios.bin` `PWR_POLICY` v3.0
+/// (`BIT 'P' +0x2c`, `tgpPolicyIdx = 5`, entry `@0x871b`).
+pub const GM200_TESLA_M40_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 180_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
     let dev = pci_device_id >> 16;
-    if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
+    if arch[0] == 0x120 && arch[1] == 0 && dev == 0x17fd {
+        GM200_TESLA_M40_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS
@@ -5040,6 +5057,28 @@ mod tests {
             pwr_limits_for_board([0x160, 2, 0xa1], 0x1e30_10de),
             TU102_QUADRO_RTX_6000_PWR_LIMITS
         );
+        // Tesla M40 24 GB (GM200 10de:17fd): PWR_POLICY v3.0 entry [5] = 180/250/250 W.
+        assert_eq!(
+            pwr_limits_for_board([0x120, 0, 0xa1], 0x17fd_10de),
+            GM200_TESLA_M40_PWR_LIMITS
+        );
+        assert_eq!(
+            GM200_TESLA_M40_PWR_LIMITS,
+            PwrLimits {
+                min_mw: 180_000,
+                default_mw: 250_000,
+                max_mw: 250_000,
+            }
+        );
+        // Zero power must return NOT_SUPPORTED without leaving 39.5 W (0x9a4c) in params.
+        let mut buf = [0u8; 16916];
+        assert_eq!(
+            pmgr_pwr_monitor_status_with_mw(0, &mut buf),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(&buf[0x008..0x00c], &[0; 4]);
+        assert_eq!(&buf[0x010..0x014], &[0; 4]);
+        assert_eq!(&buf[0x024..0x028], &[0; 4]);
         assert_eq!(
             TU102_QUADRO_RTX_6000_PWR_LIMITS,
             PwrLimits {

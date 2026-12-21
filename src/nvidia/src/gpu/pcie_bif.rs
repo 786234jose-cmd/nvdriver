@@ -107,7 +107,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     get_upstream_tls: impl FnOnce() -> u32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     io: &mut R,
-    delay_us: impl FnMut(u32),
+    mut delay_us: impl FnMut(u32),
 ) -> Option<(PcieSpeed, PcieSpeed, PcieSpeed)> {
     let requested = PcieSpeed::from_u32(req_gen)?;
     if requested < PcieSpeed::Gen2 {
@@ -125,8 +125,15 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     }
     let prev_upstream = get_upstream_tls();
     let set_rc = set_upstream_tls(effective as u32);
-    match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
-        Ok((before, after)) => Some((before, effective, after)),
+    match bif.force_link_speed_with_retrain(io, requested, upstream_max, &mut delay_us) {
+        Ok((before, after)) => {
+            if after < effective {
+                if let Ok(xp_after) = xp_retrain_gen(io, effective, &mut delay_us) {
+                    return Some((before, effective, xp_after));
+                }
+            }
+            Some((before, effective, after))
+        }
         Err(_) => {
             if set_rc == 0 && (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32
             {
@@ -135,6 +142,111 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
             None
         }
     }
+}
+
+/// Endpoint XP-initiated PCIe link speed change (`_nv017283rm` + `_nv017107rm` for GM200/GV100).
+/// Required in VFIO/QEMU guests where the virtual root port ignores endpoint `LnkCtl[5]` retrains.
+pub fn xp_retrain_gen<R: RegisterIo>(
+    io: &mut R,
+    effective: PcieSpeed,
+    mut delay_us: impl FnMut(u32),
+) -> Result<PcieSpeed, NvStatus> {
+    let mode = effective as u32;
+    if !(2..=3).contains(&mode) {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let rmw = |io: &mut R, reg: u32, clear: u32, set: u32| -> Result<(), NvStatus> {
+        let old = io.read32(reg)?;
+        let next = (old & !clear) | set;
+        if next != old {
+            io.write32(reg, next)?;
+        }
+        Ok(())
+    };
+    // Enable Gen2/Gen3 capabilities (`_nv017283rm`).
+    rmw(io, 0x2_241c, 0, 0x81)?;
+    rmw(io, 0x8_841c, 0x4000_2000, 0)?;
+    rmw(io, NV_XVE_LINK_CONTROL_STATUS_2, 0xf, mode)?;
+    rmw(io, 0x8_c1c0, 0x000f_0000, mode << 16)?;
+    let c2c0 = io.read32(0x8_c2c0)?;
+    if (c2c0 & 0x0080_0001) != 0 {
+        io.write32(0x8_c2c0, c2c0 & !0x0080_0001)?;
+    }
+    let c2c0 = io.read32(0x8_c2c0)?;
+    if (c2c0 & 0x0070_0000) != 0 {
+        io.write32(0x8_c2c0, c2c0 & !0x0070_0000)?;
+    }
+    // Temporarily disable L0s/L1 in `0x88150` and raise `0x8b8c0[2]` (`_nv017107rm`).
+    let saved_88150 = io.read32(NV_XVE_PRIV_XV_0)?;
+    let tmp_88150 = saved_88150 & !0x180;
+    if tmp_88150 != saved_88150 {
+        let _ = io.write32(NV_XVE_PRIV_XV_0, tmp_88150);
+    }
+    let saved_8b8c0 = io.read32(0x8_b8c0)?;
+    io.write32(0x8_b8c0, saved_8b8c0 | 4)?;
+
+    let res = (|| -> Result<PcieSpeed, NvStatus> {
+        // Phase 1: wait for `0x8c040[4:0] == 0`.
+        let mut initial = 0u32;
+        for _ in 0..50_000u32 {
+            initial = io.read32(0x8_c040)?;
+            if initial != u32::MAX && (initial & 0x1f) == 0 {
+                break;
+            }
+            delay_us(1);
+        }
+        let speed_bits = if mode == 3 { 0 } else { 0x4_0000 };
+        let lanes = (io.read32(NV_XVE_LINK_CONTROL_STATUS)? >> 20) & 0x3f;
+        let width_bits = match lanes {
+            1 => 0x0070_0000,
+            2 => 0x0060_0000,
+            4 => 0x0050_0000,
+            8 => 0x0040_0000,
+            _ => 0,
+        };
+        let target = (initial & 0xff83_ffff) | speed_bits | width_bits;
+        for _ in 0..50_000u32 {
+            io.write32(0x8_c040, target)?;
+            if io.read32(0x8_c040)? == target {
+                break;
+            }
+            delay_us(1);
+        }
+        let trigger = (target & !0xf) | 1;
+        let mut observed = 1u32;
+        for _ in 0..11u32 {
+            io.write32(0x8_c040, trigger)?;
+            for _ in 0..50_000u32 {
+                let v = io.read32(0x8_c040)?;
+                if v != u32::MAX && (v & 0x1f) == 0 {
+                    break;
+                }
+                delay_us(1);
+            }
+            let cfg = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            if cfg != u32::MAX {
+                observed = (cfg >> 16) & 0xf;
+            }
+            if observed == mode {
+                return Ok(effective);
+            }
+            delay_us(100);
+        }
+        // Restore speed field to observed speed on failure.
+        let cur = io.read32(0x8_c040)?;
+        let obs_bits = match observed {
+            2 => 0x4_0000,
+            3 => 0,
+            _ => 0x8_0000,
+        };
+        let _ = io.write32(0x8_c040, (cur & 0xfff3_ffff) | obs_bits);
+        PcieSpeed::from_u32(observed).ok_or(NvStatus(0x65))
+    })();
+    let _ = io.write32(0x8_b8c0, saved_8b8c0);
+    if tmp_88150 != saved_88150 {
+        let _ = io.write32(NV_XVE_PRIV_XV_0, saved_88150);
+    }
+    res
 }
 
 /// PCIe Active State Power Management (ASPM) mode (`LINK_CONTROL[1:0]`).

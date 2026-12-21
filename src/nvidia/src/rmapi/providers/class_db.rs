@@ -135,6 +135,9 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        // Other Maxwell (GM108/GM20x) video objects need an MMU v1 context mapping that
+        // `video_object_alloc` does not implement on this branch; do not advertise them.
+        0xc3b0 | 0xc3b7 if matches!(family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2) => None,
         0xc3b0 => Some(MediaEngineProfile::for_chip(family, arch[1]).nvdec_class),
         0xc3b7 => MediaEngineProfile::for_chip(family, arch[1]).nvenc_class,
         other => Some(other),
@@ -413,6 +416,15 @@ mod tests {
             if (boot42_arch, boot42_impl) == (0x11, 7) {
                 assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xa0b0));
                 assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc0b7));
+                continue;
+            }
+            if matches!(
+                profile.family,
+                crate::gpu::chip_arch::ArchFamily::Maxwell1
+                    | crate::gpu::chip_arch::ArchFamily::Maxwell2
+            ) {
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), None);
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), None);
                 continue;
             }
             let media = MediaEngineProfile::for_chip(profile.family, boot42_impl);

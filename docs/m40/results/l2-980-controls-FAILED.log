@@ -1,0 +1,14 @@
+=== EXP tag=neg_ctrl_d40_0 hub=11 mclk=3505 napll=2 heat=0C seq=W,R8K_1,P15K_1,R8K_2 extra='gm200_cbc_base=0 gm200_l2_flush=0 gm200_fbpa_fix=0' writes='10fd40=00000000' sha=857afca76eba4f0b ===
+WRITE POST_FMA 10fd40: 00000020 -> 00000000 (req 00000000)
+RUN W t_pre=42.0C t_post=47.0C dt=1.0s err=None text='The user says "Say ready." — a simple re'
+RUN R8K_1 t_pre=44.0C t_post=56.0C dt=26.7s needle=True ptok=8290 pf=357.9 dec=46.7 draft=219 acc=85 h=68695625 exp=68695625
+RUN P15K_1 t_pre=56.0C t_post=58.0C dt=48.7s needle=True ptok=15024 pf=330.6 dec=52.4 draft=189 acc=95 h=4b518d41 exp=4b518d41
+ABORT_REASON: STALL_TIMEOUT at R8K_2 dt=13.2s err=RemoteDisconnected('Remote end closed connection without response')
+CLEANUP tag=neg_ctrl_d40_0 rc=5 lsmod_rs=LOADED
+
+=== EXP tag=plain_hub11_d40_20 hub=11 mclk=3505 napll=0 heat=0C seq=W,R8K_1,P15K_1,R8K_2,P15K_2,R8K_3 extra='gm200_cbc_base=3 gm200_l2_flush=1 gm200_fbpa_fix=7' writes='' sha=857afca76eba4f0b ===
+RUN W t_pre=39.0C t_post=43.0C dt=0.9s err=None text='The user says "Say ready." — a simple re'
+RUN R8K_1 t_pre=43.0C t_post=54.0C dt=26.5s needle=True ptok=8290 pf=360.1 dec=46.9 draft=219 acc=85 h=68695625 exp=68695625
+ABORT_REASON: STALL_TIMEOUT at P15K_1 dt=43.8s err=500 {"error":{"code":500,"message":"got exception: vector::_M_range_check: __n (which is 2147483647) >= this->size() (which is 248320)","type":"server_error"}}
+CLEANUP tag=plain_hub11_d40_20 rc=5 lsmod_rs=GONE
+

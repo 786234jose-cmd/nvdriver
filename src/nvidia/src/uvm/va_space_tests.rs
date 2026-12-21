@@ -4695,6 +4695,59 @@ fn blackwell2_uvm_va_matches_the_57_bit_mmu() {
     assert_eq!(ampere.page_sizes, 0x1000 | 0x1_0000 | 0x20_0000);
 }
 
+#[test]
+fn maxwell_uvm_properties_match_40_bit_mmu_v1() {
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x110), 40);
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x120), 40);
+
+    let gm10x = GpuProperties::for_arch(0, UUID_A, 0x110);
+    assert_eq!(gm10x.va_bits, 40);
+    assert_eq!(gm10x.max_channel_va, 1 << 40);
+    assert_eq!(gm10x.page_sizes, 0x1000 | 0x2_0000);
+    assert!(!gm10x.scoped_atomics_supported);
+    assert!(!gm10x.replayable_faults_supported);
+
+    let gm20x = GpuProperties::for_arch(0, UUID_A, 0x120);
+    assert_eq!(gm20x.va_bits, 40);
+    assert_eq!(gm20x.max_channel_va, 1 << 40);
+    assert_eq!(gm20x.page_sizes, 0x1000 | 0x1_0000);
+    assert!(!gm20x.scoped_atomics_supported);
+    assert!(!gm20x.replayable_faults_supported);
+
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x120,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    let default = [attributes(&UUID_A, [0; 5])];
+    for (base, expected) in [
+        ((1u64 << 40) - 0x1000, 0u32),
+        (1u64 << 40, status::OUT_OF_RANGE.0),
+    ] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1000
+            ),
+            0,
+            "{base:x} create"
+        );
+        assert_eq!(
+            map(&mut file, &mut mock, base, 0x1000, &default, 1),
+            expected,
+            "{base:x} map"
+        );
+    }
+}
+
 /// 57-bit `can_address` on arch `0x1b0`: the lower half ends at `1 << 56`, and
 /// the upper canonical half starts at `0xff00_0000_0000_0000`.
 #[test]

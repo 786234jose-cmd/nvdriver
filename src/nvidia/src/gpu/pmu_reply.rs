@@ -35,6 +35,11 @@ pub fn classify(frame: &[u8]) -> Result<Message<'_>, NvStatus> {
 }
 
 impl Receiver {
+    /// Returns the sticky error if a prior `MESSAGE_TAIL` write left the reply tail uncertain.
+    pub const fn uncertain_tail(&self) -> Option<NvStatus> {
+        self.uncertain_tail
+    }
+
     /// Read and acknowledge a complete runtime frame. The caller holds
     /// the direct port lock and serializes the single host tail writer.
     pub fn receive<'a>(

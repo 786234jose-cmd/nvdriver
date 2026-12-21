@@ -218,6 +218,8 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_memclk_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_memclk_switch_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_backing_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_default_size_binary.py --check
@@ -225,6 +227,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/generate_rmapi_tables.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_rmapi_binary.py
 	cd $(ROOT) && python3 tools/generate_rmapi_class_db.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_mclk_pll_oracle.py --check
 	cd $(ROOT) && NV_RS_RMAPI_ORACLE=$(ROOT)/target/rmapi/original-rmapi.txt $(CARGO) test -p nv-rs-core --lib rmapi::oracle_tests -- --include-ignored
 	cd $(ROOT) && NV_RS_RMAPI_GPU_ORACLE=$(ROOT)/target/rmapi/original-rmapi-gpu.txt $(CARGO) test -p nv-rs-core --lib rmapi::gpu_tests -- --include-ignored
 	cd $(ROOT) && NV_RS_RMAPI_CAPTURE=$(RMAPI_CAPTURES) $(CARGO) test -p nv-rs-core --lib rmapi::replay_tests -- --include-ignored

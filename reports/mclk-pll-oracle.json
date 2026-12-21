@@ -1,0 +1,18 @@
+{
+  "artifact_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "functions": [
+    "_nv019852rm",
+    "_nv020419rm",
+    "_nv012699rm",
+    "_nv020663rm"
+  ],
+  "scripted": [
+    "clock HAL 0x2b0 (source kHz = case base + 1000 * source id)",
+    "_nv020570rm (returns 0)",
+    "loggers",
+    "_nv020158rm (assert)"
+  ],
+  "search_cases": 240,
+  "found": 134,
+  "divide_by_zero": 0
+}

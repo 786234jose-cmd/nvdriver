@@ -1,0 +1,9 @@
+=== HUB11_DIAG tag=dvfs0_m2 hub=11 mclk=3505 napll=2 cg=4 elcg=4 hub2=1 ltc244=3 dbg_buf=1 reserve_mb=80 extra='' sha=67d2d92c6a4b2726 ===
+1_baseline               ev=  2.599 ms uniq_sms=24 max_b=1 cyc=[2813555..2813595] gt_us=[2505..2587] eff_mhz=1087.3
+10_after_free16G         ev=  2.596 ms uniq_sms=24 max_b=1 cyc=[2813439..2813467] gt_us=[2502..2587] eff_mhz=1087.3
+CLOCK_VERIFY_OK hub=11 ltc=00012e13 napll=2 eff_mhz=[1087.3, 1087.3]
+RUN R8K_1 dt=27.6s needle=True ptok=8290 pf=345.9 dec=46.0 h=68695625
+RUN P15K_1 dt=49.6s needle=True ptok=15024 pf=325.9 dec=48.0 h=4b518d41
+STOP_STALL: STALL_TIMEOUT at R8K_2 dt=17.5s err=RemoteDisconnected('Remote end closed connection without response')
+ABORT_REASON: STALL_TIMEOUT at R8K_2 dt=17.5s err=RemoteDisconnected('Remote end closed connection without response')
+CLEANUP tag=dvfs0_m2 rc=5 lsmod_rs=LOADED

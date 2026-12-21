@@ -1,6 +1,8 @@
 use super::*;
 
 extern crate std;
+const HEAD: u32 = GV100_QUEUES.head;
+const TAIL: u32 = GV100_QUEUES.tail;
 use std::{collections::VecDeque, vec::Vec};
 
 struct Io {
@@ -120,4 +122,48 @@ fn trace_failure_distinguishes_unpublished_and_uncertain() {
         publisher.publish(&mut io, queue, &frame),
         Err(Error::HeadUncertain(status))
     );
+}
+
+/// GM200 (`_nv052160rm`): queue 1 reads its head and tail at 0x10a4a4/0x10a4b4 and publishes
+/// the new head there; nothing touches the GV100 pair.
+#[test]
+fn gm200_publisher_uses_its_queue_registers() {
+    struct Loose {
+        writes: Vec<(u32, u32)>,
+        reads: Vec<u32>,
+    }
+    impl RegisterIo for Loose {
+        fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+            self.reads.push(address);
+            Ok(match address {
+                0x10a4a4 | 0x10a4b4 => 0x800,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes.push((address, value));
+            Ok(())
+        }
+    }
+    let mut io = Loose {
+        writes: Vec::new(),
+        reads: Vec::new(),
+    };
+    let queue = Queue {
+        index: 1,
+        physical_index: 1,
+        offset: 0x800,
+        bytes: 0x100,
+    };
+    let frame = [0x0a, 12, 1, 3, 0, 0, 0, 0, 0x40, 0x0a, 0, 0];
+    Publisher::new(GM200_QUEUES)
+        .publish(&mut io, queue, &frame)
+        .unwrap();
+    assert_eq!(io.writes.last(), Some(&(0x10a4a4, 0x80c)));
+    assert!(io.reads.contains(&0x10a4b4));
+    assert!(io
+        .reads
+        .iter()
+        .chain(io.writes.iter().map(|w| &w.0))
+        .all(|&a| !(0x10a800..0x10a840).contains(&a)));
 }

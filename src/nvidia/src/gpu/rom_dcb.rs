@@ -446,7 +446,7 @@ impl DcbGpioEntry {
             on_enable: ((word1 >> 7) & 1) as u8,
             pwm: ((word0 >> 31) & 1) as u8,
             mode: ((word0 >> 16) & 0xff) as u8,
-            input_hw_enum: (word1 & 0xf) as u8,
+            input_hw_enum: ((word0 >> 24) & 0x1f) as u8,
             output_hw_enum: ((word0 >> 29) & 1) as u8,
             init_state: ((word0 >> 7) & 1) as u8,
         })
@@ -576,7 +576,8 @@ mod tests {
         assert_eq!(g41.mode, 3);
         assert_eq!(g41.pwm, 1);
         assert_eq!(g41.output_hw_enum, 1);
-        assert_eq!(g41.input_hw_enum, 5);
+        // word0 = 0xa003_2209 -> (word0 >> 24) & 0x1f = 0; word1 & 0xf = 5 is a separate field.
+        assert_eq!(g41.input_hw_enum, 0);
         assert_eq!(g41.off_enable, 1);
         assert_eq!(g41.on_enable, 1);
     }

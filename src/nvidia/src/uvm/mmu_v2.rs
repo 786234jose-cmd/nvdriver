@@ -918,8 +918,13 @@ mod tests {
         let set: std::string::String = body(node, "    fn set_page_directory(&mut self")
             .split_whitespace()
             .collect();
-        assert!(set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid(),)")
-            || set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid())"));
+        assert!(
+            set.contains(
+                "set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),tree.root_entries(),!tree.root_vid(),)"
+            ) || set.contains(
+                "set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),tree.root_entries(),!tree.root_vid())"
+            )
+        );
         assert!(body(node, "    fn write64(").contains("if page.vid"));
         let ioctl = body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_ioctl(");
         let faults = body(

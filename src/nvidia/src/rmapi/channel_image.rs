@@ -78,6 +78,23 @@ impl PdbWords {
             hi: (directory.address >> 32) as u32,
         }
     }
+
+    /// `gmmuInstBlkInitPdb_GM10X`/`_GM20X` (`_nv040836rm`): Maxwell MMU v1 page directory,
+    /// setting bit 11 (`PDB_BIG_PAGE_64K`) only on Maxwell Gen2 (`GM20x`) where per-VAS big
+    /// page selection is supported, with no `PDB_VER2` or fault-replay bits.
+    pub fn new_v1(directory: &PageDir, per_vas_big_page: bool) -> Self {
+        let mut lo = directory.address as u32 & !0xfff;
+        if per_vas_big_page {
+            lo |= PDB_BIG_PAGE_64K;
+        }
+        if directory.sysmem {
+            lo |= PDB_TARGET_SYS_COHERENT | PDB_VOLATILE;
+        }
+        Self {
+            lo,
+            hi: ((directory.address >> 32) as u32) & 0xff,
+        }
+    }
 }
 
 /// The base words in the original's order (`kgmmuInstBlkInit_IMPL`): the address limit
@@ -204,6 +221,33 @@ pub fn ramfc_words(
         (0xf4, config | 0x1000),
         word(0xf4),
         word(0xac),
+    ]))
+}
+
+/// The RAMFC slot sequence of `_nv028300rm` on Maxwell (`GM10x`/`GM20x`, `_nv005971rm`):
+/// writes `0x9c = 0x100` (`_nv028000rm`) and `0xfc = runqueue & 1` (`_nv028016rm`), while
+/// leaving GV100-only words `0xac` (`_nv028292rm`), `0xf4` (`_nv028023rm`/`_nv027989rm`),
+/// `0x218` (`_nv028014rm`), and `0x220/0x224` (`_nv027999rm`) untouched.
+pub fn ramfc_words_maxwell(
+    memory: &[u8; RAMFC_IMAGE_BYTES],
+    runqueue: u8,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    let word = |offset: u32| (offset, get(memory, offset));
+    sink(Op::Write(&[
+        word(0x48),
+        word(0x4c),
+        word(0x00),
+        word(0x14),
+        word(0x10),
+        (0x9c, 0x100),
+        word(0x84),
+        word(0x94),
+        word(0x30),
+        word(0xf8),
+        word(0xe8),
+        word(0xe4),
+        (0xfc, u32::from(runqueue & 1)),
     ]))
 }
 

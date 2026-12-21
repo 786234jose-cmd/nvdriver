@@ -1,0 +1,30 @@
+long chat with image:
+{"m": "try", "t": "recall", "asked": 100000, "right": 10, "missed": [], "ptok": 98374, "new": 98374, "prefill": 201.2, "decode": 63.2, "draft": 512, "acc": 478, "vram": 24331, "wall": 517}
+v18 real 1      2926 ms/step 39.0 38.9 38.9 39.0 | median 38.93 | 54.8 tok/s | text 19e56a79 | peak 24186
+v18 real 1      8652 ms/step 40.4 40.0 39.5 39.6 | median 39.61 | 52.9 tok/s | text 6bb75675 | peak 24187
+v19 1           2926 ms/step 38.5 38.4 38.4 38.4 | median 38.44 | 55.5 tok/s | text 19e56a79 | peak 24154
+v19 1           8652 ms/step 39.5 39.2 39.7 39.2 | median 39.24 | 53.3 tok/s | text 6bb75675 | peak 24155
+v18 real 2      2926 ms/step 39.1 38.9 39.1 38.9 | median 38.93 | 54.8 tok/s | text 19e56a79 | peak 24186
+v18 real 2      8652 ms/step 41.4 39.9 39.4 39.5 | median 39.46 | 53.1 tok/s | text 6bb75675 | peak 24187
+v19 2           2926 ms/step 41.3 38.4 38.4 38.4 | median 38.37 | 55.6 tok/s | text 19e56a79 | peak 24154
+v19 2           8652 ms/step 39.3 39.2 39.2 39.2 | median 39.24 | 53.3 tok/s | text 6bb75675 | peak 24155
+2926 tokens: v18 [38.93, 38.93] v19 [38.44, 38.37]
+8652 tokens: v18 [39.61, 39.46] v19 [39.24, 39.24]
+FASTER yes
+TEXT VS v18 SAME
+referee: stock's float path
+  groups of 1 (335): stock 0.193  v16 0.215  repaired 0.203 | v16 minus stock +0.022 [-0.016, +0.064] | repaired minus v16 -0.012 [-0.056, +0.024]
+  groups of 3 (170): stock 0.174  v16 0.232  repaired 0.216 | v16 minus stock +0.059 [+0.011, +0.107] | repaired minus v16 -0.017 [-0.060, +0.023]
+  groups of 5 (110): stock 0.165  v16 0.284  repaired 0.217 | v16 minus stock +0.118 [+0.049, +0.196] | repaired minus v16 -0.066 [-0.146, +0.002]
+referee: our float path
+  groups of 1 (335): stock 0.226  v16 0.187  repaired 0.188 | v16 minus stock -0.039 [-0.076, -0.004] | repaired minus v16 +0.001 [-0.027, +0.030]
+  groups of 3 (170): stock 0.200  v16 0.186  repaired 0.208 | v16 minus stock -0.015 [-0.059, +0.037] | repaired minus v16 +0.022 [-0.018, +0.065]
+  groups of 5 (110): stock 0.215  v16 0.201  repaired 0.220 | v16 minus stock -0.014 [-0.077, +0.058] | repaired minus v16 +0.019 [-0.051, +0.097]
+GATE PASS
+drafts 2 | code 74.4 tok/s 2.86/step 38.4 ms | prose 60.9 tok/s 2.33/step 38.3 ms | json 72.3 tok/s 2.72/step 37.7 ms | math 70.2 tok/s 2.65/step 37.8 ms | edit 77.2 tok/s 2.92/step 37.8 ms | mean 71.0 tok/s, 38.0 ms | peak 24095
+drafts 3 | code 79.7 tok/s 3.47/step 43.5 ms | prose 58.0 tok/s 2.55/step 43.9 ms | json 80.7 tok/s 3.51/step 43.5 ms | math 70.6 tok/s 3.26/step 46.2 ms | edit 84.7 tok/s 3.77/step 44.5 ms | mean 74.7 tok/s, 44.3 ms | peak 24098
+attention check: 500 0 0 PASS 0.00024
+rec19 peak memory: 24264 MiB
+rec19big peak memory: 24331 MiB
+tool calls correct: 4 of 4
+strict JSON ok: True

@@ -1396,11 +1396,13 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let rc = crate::gsp_route::modeset_gsp_register_mem(
+        let (rc, fresh) = crate::gsp_route::modeset_gsp_register_mem(
             gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
         );
-        if rc == 0 && (h_class == 0 || h_class == 0x0040) {
-            let _ = crate::rmapi_node::register_modeset_video_mem(
+        if rc == 0 && (h_class == 0 || h_class == 0x0040)
+            && !crate::rmapi_node::has_modeset_video_mem(h_client, h_memory, gpu_id, phys_addr, size)
+        {
+            let reg_rc = crate::rmapi_node::register_modeset_video_mem(
                 h_client,
                 h_device,
                 h_memory,
@@ -1409,6 +1411,14 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
                 size,
                 pte_kind as u8,
             );
+            if reg_rc != 0 {
+                if fresh {
+                    let _ = crate::gsp_route::modeset_gsp_rollback_mem(
+                        gpu_id, h_client, h_device, h_memory,
+                    );
+                }
+                return reg_rc;
+            }
         }
         rc
     }
@@ -3943,5 +3953,13 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
         }
         Err(DscError::InvalidParameter) => -22,
         Err(_) => -34, // -ERANGE
+    }
+}
+
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+pub(crate) fn retry_retained_evo_pci_lease(gpu_id: u32) -> bool {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        crate::evo_display::retry_retained_pci_lease(gpu_id)
     }
 }

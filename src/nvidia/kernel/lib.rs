@@ -19,6 +19,8 @@ mod device_software;
 mod devinit_bringup;
 #[allow(dead_code)]
 mod dma;
+#[cfg(not(nv_rs_edu_guest))]
+mod evo_display;
 #[allow(dead_code)]
 mod fault_bar2;
 #[allow(dead_code)]
@@ -60,6 +62,7 @@ mod ga10x_mem;
 mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_scrub;
+mod gm200_pmu_script;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]
@@ -79,6 +82,7 @@ mod irq;
 mod kernel_vec;
 #[allow(dead_code)]
 mod lsf_image;
+mod maxwell_devinit;
 #[allow(dead_code)]
 mod mmu_init;
 #[allow(dead_code)]

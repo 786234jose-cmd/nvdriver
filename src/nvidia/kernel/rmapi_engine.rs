@@ -14,9 +14,9 @@ use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
-    PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
-    XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
+    FECS_CURRENT_CTX, PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_INTR_SCHED_ERROR,
+    PFIFO_SCHED_ERROR_CTXSW_TIMEOUT, PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0,
+    PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -28,8 +28,8 @@ use nv_rs_core::gpu::rc_recovery::{
 };
 use nv_rs_core::gpu::registers::RegisterIo;
 use nv_rs_core::gpu::thermal_power::{
-    ClockPerfTable, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
-    ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+    ClockPerfTable, DieSensor, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
+    ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_0, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
 };
 use crate::bar1_dynamic_hw::{DynBar1Io, DynamicBar1Hw};
 use nv_rs_core::mmu::bar1_dynamic::{force_64k_for_aperture, BAR1_MAILBOX_RESERVED};
@@ -62,14 +62,32 @@ unsafe extern "C" {
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    fn nv_rs_os_sleep_ms(milliseconds: u32);
+    #[cfg(test)]
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    fn nv_rs_pci_set_hang_quarantine(pci: *mut c_void);
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    fn nv_rs_pci_is_hang_quarantined(pci: *mut c_void) -> bool;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
+    fn nv_rs_irq_prepare(
+        pci: *mut c_void,
+        allowed: u32,
+        max_vectors: u32,
+        ops: *const IrqCallbacks,
+        context: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_close(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_uvm_alloc_fault_ring(
         gpu_id: u32,
         dma_out: *mut u64,
@@ -127,7 +145,11 @@ unsafe extern "C" {
     );
 }
 
-static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
+static GOLDEN_SCRATCH_LOCK: AtomicBool = AtomicBool::new(false);
+static GOLDEN_SCRATCH_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+static GOLDEN_SCRATCH_INST: [AtomicU64; MAX_LIVE_GPUS] =
+    [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
 static NEXT_RUNTIME_GEN: AtomicU64 = AtomicU64::new(1);
 
 const MAX_FATAL_FAULTS_PER_SERVICE: usize = 8;
@@ -336,10 +358,68 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
     batch.release_unused_reservations();
 }
 
+fn lock_golden_scratch() {
+    while GOLDEN_SCRATCH_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_golden_scratch() {
+    GOLDEN_SCRATCH_LOCK.store(false, Ordering::Release);
+}
+
+fn register_golden_scratch(pci: *mut c_void, inst: u64) {
+    if pci.is_null() {
+        return;
+    }
+    lock_golden_scratch();
+    if inst == 0 {
+        for i in 0..MAX_LIVE_GPUS {
+            if GOLDEN_SCRATCH_PCI[i].load(Ordering::Relaxed) == pci {
+                GOLDEN_SCRATCH_INST[i].store(0, Ordering::Relaxed);
+                GOLDEN_SCRATCH_PCI[i].store(core::ptr::null_mut(), Ordering::Relaxed);
+            }
+        }
+        unlock_golden_scratch();
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Relaxed) == pci {
+            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Relaxed);
+            unlock_golden_scratch();
+            return;
+        }
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Relaxed).is_null() {
+            GOLDEN_SCRATCH_PCI[i].store(pci, Ordering::Relaxed);
+            GOLDEN_SCRATCH_INST[i].store(inst, Ordering::Relaxed);
+            break;
+        }
+    }
+    unlock_golden_scratch();
+}
+
 /// Returns the scratch instance block VRAM physical address and global CB layout
-/// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
-pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
-    let inst = GOLDEN_SCRATCH_INST.load(Ordering::Acquire);
+/// for `pci` used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
+pub(crate) fn golden_reset_params(
+    pci: *mut c_void,
+) -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
+    if pci.is_null() {
+        return None;
+    }
+    lock_golden_scratch();
+    let mut inst = 0u64;
+    for i in 0..MAX_LIVE_GPUS {
+        if GOLDEN_SCRATCH_PCI[i].load(Ordering::Relaxed) == pci {
+            inst = GOLDEN_SCRATCH_INST[i].load(Ordering::Relaxed);
+            break;
+        }
+    }
+    unlock_golden_scratch();
     if inst == 0 {
         return None;
     }
@@ -436,6 +516,13 @@ fn log_gv100_service_outcome(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PfifoDrainResult {
+    Clean,
+    DeferredCtxswTimeout,
+    Failed,
+}
+
 /// Atomic per-`LiveEngine` IRQ callback context kept completely separate from
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
 /// NEVER borrow `&mut LiveEngine` or `&LiveEngine`, eliminating aliasing UB with
@@ -444,7 +531,12 @@ struct LiveIrqContext {
     pci: AtomicPtr<c_void>,
     gpu_id: AtomicU32,
     runtime_gen: AtomicU64,
+    is_maxwell: AtomicBool,
     armed: AtomicBool,
+    pmc_lock: AtomicBool,
+    rearm_failed: AtomicBool,
+    pgraph_fifo_enable_pending: AtomicBool,
+    rearm_retry_budget: AtomicU32,
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
@@ -456,11 +548,32 @@ impl LiveIrqContext {
             pci: AtomicPtr::new(core::ptr::null_mut()),
             gpu_id: AtomicU32::new(0),
             runtime_gen: AtomicU64::new(0),
+            is_maxwell: AtomicBool::new(false),
             armed: AtomicBool::new(false),
+            pmc_lock: AtomicBool::new(false),
+            rearm_failed: AtomicBool::new(false),
+            pgraph_fifo_enable_pending: AtomicBool::new(false),
+            rearm_retry_budget: AtomicU32::new(4),
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
         }
+    }
+
+    #[inline]
+    fn lock_pmc(&self) {
+        while self
+            .pmc_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn unlock_pmc(&self) {
+        self.pmc_lock.store(false, Ordering::Release);
     }
 
     fn sync_from_engine(
@@ -477,6 +590,22 @@ impl LiveIrqContext {
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
         self.pci.store(pci, Ordering::Release);
+    }
+
+    fn consume_rearm_retry_budget(&self) -> bool {
+        let mut rem_budget = self.rearm_retry_budget.load(Ordering::SeqCst);
+        while let Some(next) = rem_budget.checked_sub(1) {
+            match self.rearm_retry_budget.compare_exchange_weak(
+                rem_budget,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(cur) => rem_budget = cur,
+            }
+        }
+        false
     }
 
     fn load_servicer(&self) -> StormGuardedServicer {
@@ -496,8 +625,278 @@ impl LiveIrqContext {
             return false;
         }
         let mut irq_io = IrqTopIo(pci);
+        if self.is_maxwell.load(Ordering::Acquire) {
+            let intr = irq_io.read32(PMC_INTR_0).unwrap_or(u32::MAX);
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(intr)
+                || (intr & (PMC_BIT_PFIFO | PMC_BIT_PGRAPH)) == 0
+            {
+                return false;
+            }
+            let _ = irq_io.write32(PMC_INTR_EN_0, 0);
+            let _ = irq_io.read32(PMC_INTR_EN_0);
+            return true;
+        }
         let servicer = self.load_servicer();
         matches!(servicer.top_half(&mut irq_io), Ok(true))
+    }
+
+    #[inline(never)]
+    fn service_maxwell_thread(&self, pci: *mut c_void, batch: &mut FatalFaultBatch) {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        const MAXWELL_STORM_PASSES: u32 = 4;
+        let mut io = IrqCheckedIo(pci);
+        let rd = |io: &mut IrqCheckedIo, reg: u32| io.read32(reg).unwrap_or(u32::MAX);
+        let wr = |io: &mut IrqCheckedIo, reg: u32, val: u32| {
+            let _ = io.write32(reg, val);
+        };
+        let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        let mut rearmed = false;
+        let mut closed_intentionally = false;
+        let mut last_rem_res: Result<u32, NvStatus> = Ok(0);
+
+        for pass in 0..MAXWELL_STORM_PASSES {
+            let mut batch_full = false;
+            for _ in 0..64 {
+                let pmc = rd(&mut io, PMC_INTR_0);
+                if pmc == 0 || is_pri_fault_word(pmc) || (pmc & mask) == 0 {
+                    break;
+                }
+                if (pmc & PMC_BIT_PFIFO) != 0 {
+                    let mut pbdma_ok = true;
+                    for p in 0..3u32 {
+                        let base = 0x4_0000 + p * 0x2000;
+                        let i0 = rd(&mut io, base + 0x108);
+                        if is_pri_fault_word(i0) {
+                            pbdma_ok = false;
+                            break;
+                        }
+                        let mut ack_i0 = i0;
+                        if (i0 & 0x0080_0000) != 0
+                            && !clear_maxwell_pbdma_device_slot(
+                                &mut io,
+                                |io, reg| io.read32(reg).map_err(|_| ()),
+                                |io, reg, val| io.write32(reg, val).map_err(|_| ()),
+                                base,
+                            )
+                        {
+                            ack_i0 &= !0x0080_0000;
+                            pbdma_ok = false;
+                        }
+                        if ack_i0 != 0 && io.write32(base + 0x108, ack_i0).is_err() {
+                            pbdma_ok = false;
+                        }
+                        let i1 = rd(&mut io, base + 0x148);
+                        if is_pri_fault_word(i1) {
+                            pbdma_ok = false;
+                        } else if i1 != 0 && io.write32(base + 0x148, i1).is_err() {
+                            pbdma_ok = false;
+                        }
+                    }
+                    let fifo = rd(&mut io, 0x2100);
+                    if fifo != 0 && !is_pri_fault_word(fifo) {
+                        // Exclude PFIFO PBDMA_INTR (bit 29) if any PBDMA slot read/clear
+                        // or W1C acknowledgement failed so PFIFO stays pending for retry.
+                        let mut ack_fifo = if pbdma_ok { fifo } else { fifo & !0x2000_0000 };
+                        // Check PFIFO_INTR_SCHED_ERROR (bit 8) before clearing so a hung
+                        // Maxwell context switch raises Xid 31 / RC recovery just like GV100.
+                        if (fifo & 0x0000_0100) != 0 {
+                            let sched_err = rd(&mut io, PFIFO_INTR_SCHED_ERROR);
+                            if is_pri_fault_word(sched_err) {
+                                ack_fifo &= !0x0000_0100;
+                            } else if (sched_err & 0xff) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
+                                if !batch.can_accept() {
+                                    ack_fifo &= !0x0000_0100;
+                                    batch_full = true;
+                                } else {
+                                    let cur_ctx = rd(&mut io, FECS_CURRENT_CTX);
+                                    if is_pri_fault_word(cur_ctx) {
+                                        // Cannot distinguish a hung channel from an idle
+                                        // context on a PRI-faulted FECS_CURRENT_CTX read;
+                                        // leave bit 8 pending for bounded retry instead of
+                                        // acknowledging without RC recovery.
+                                        ack_fifo &= !0x0000_0100;
+                                    } else {
+                                        let summary = PgraphExceptionSummary {
+                                            current_ctx: cur_ctx,
+                                            ..PgraphExceptionSummary::default()
+                                        };
+                                        batch.record(summary, XID_FIFO_CTXSW_TIMEOUT);
+                                    }
+                                }
+                            }
+                        }
+                        if ack_fifo != 0 {
+                            wr(&mut io, 0x2100, ack_fifo);
+                        }
+                    }
+                }
+                let gr_intr_probe = rd(&mut io, 0x40_0100);
+                if (pmc & PMC_BIT_PGRAPH) != 0
+                    || (gr_intr_probe != 0 && !is_pri_fault_word(gr_intr_probe))
+                {
+                    let gr_intr = if (pmc & PMC_BIT_PGRAPH) != 0 {
+                        rd(&mut io, 0x40_0100)
+                    } else {
+                        gr_intr_probe
+                    };
+                    if gr_intr != 0 && !is_pri_fault_word(gr_intr) {
+                        let mut ack_intr = gr_intr;
+                        if (gr_intr & 0x10) != 0
+                            && !service_maxwell_pgraph_sw_method(
+                                &mut io,
+                                |io, reg| io.read32(reg).map_err(|_| ()),
+                                |io, reg, val| io.write32(reg, val).map_err(|_| ()),
+                            )
+                        {
+                            ack_intr &= !0x10;
+                        }
+                        if (gr_intr & 0x0020_0000) != 0 {
+                            let ex = rd(&mut io, 0x40_0108);
+                            if !is_pri_fault_word(ex) {
+                                unsafe { nv_rs_bringup_note(pci, NOTE_PGRAPH_EXCEPTION, ex) };
+                            }
+                            if !batch.can_accept() {
+                                ack_intr &= !0x0020_0000;
+                                batch_full = true;
+                                #[cfg(not(nv_rs_edu_guest))]
+                                {
+                                    let gid = self.gpu_id.load(Ordering::Acquire);
+                                    if gid != 0 {
+                                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gid) };
+                                    }
+                                }
+                            } else {
+                                let mut summary = PgraphExceptionSummary::default();
+                                match clear_maxwell_pgraph_exceptions(
+                                    &mut io,
+                                    false,
+                                    true,
+                                    &mut summary,
+                                    |io, reg| io.read32(reg).map_err(|_| ()),
+                                    |io, reg, val| io.write32(reg, val).map_err(|_| ()),
+                                    |code, val| unsafe { nv_rs_bringup_note(pci, code, val) },
+                                ) {
+                                    Ok(()) => {
+                                        if summary.fatal_xid_code().is_some() {
+                                            batch.record_distinct(summary, 0);
+                                        }
+                                    }
+                                    Err(PgraphClearPhaseError::CleanupFailed(_)) => {
+                                        if summary.fatal_xid_code().is_some() {
+                                            batch.record_distinct(summary, 0);
+                                        }
+                                        ack_intr &= !0x0020_0000;
+                                    }
+                                    Err(PgraphClearPhaseError::CaptureFailed(_)) => {
+                                        ack_intr &= !0x0020_0000;
+                                    }
+                                }
+                            }
+                        }
+                        if ack_intr != 0 {
+                            wr(&mut io, 0x40_0100, ack_intr);
+                        } else if (gr_intr & 0x0020_0000) != 0 {
+                            // Unhandled/sticky PGRAPH exception bit(s) left unacked; stop spinning.
+                            batch_full = true;
+                        }
+                        let fifo_en_ok = match io.read32(0x40_0500) {
+                            Ok(ctl) if !is_pri_fault_word(ctl) => {
+                                if (ctl & 1) == 0 {
+                                    io.write32(0x40_0500, ctl | 1).is_ok()
+                                } else {
+                                    true
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !fifo_en_ok {
+                            self.pgraph_fifo_enable_pending
+                                .store(true, Ordering::Release);
+                        } else {
+                            self.pgraph_fifo_enable_pending
+                                .store(false, Ordering::Release);
+                        }
+                    }
+                }
+                if batch_full {
+                    break;
+                }
+            }
+
+            if self.pgraph_fifo_enable_pending.load(Ordering::Acquire) {
+                if let Ok(ctl) = io.read32(0x40_0500) {
+                    if !is_pri_fault_word(ctl)
+                        && ((ctl & 1) != 0 || io.write32(0x40_0500, ctl | 1).is_ok())
+                    {
+                        self.pgraph_fifo_enable_pending
+                            .store(false, Ordering::Release);
+                    }
+                }
+            }
+
+            last_rem_res = io.read32(PMC_INTR_0);
+            if let Ok(raw) = last_rem_res {
+                if !is_pri_fault_word(raw)
+                    && (raw & mask) == 0
+                    && !self.pgraph_fifo_enable_pending.load(Ordering::Acquire)
+                {
+                    // Serialize the final `armed` check and PMC rearm write against
+                    // `live_irq_mask` so `closed_intentionally` is only latched after a
+                    // confirmed mask clears `armed` under `pmc_lock`.
+                    self.lock_pmc();
+                    if !self.armed.load(Ordering::SeqCst) {
+                        self.unlock_pmc();
+                        closed_intentionally = true;
+                        break;
+                    }
+                    let wrote = (0..2).any(|_| {
+                        io.write32(XVE_EOI, 0).is_ok() && io.write32(PMC_INTR_EN_0, 1).is_ok()
+                    });
+                    self.unlock_pmc();
+                    rearmed = wrote;
+                    break;
+                }
+                if !batch_full && !is_pri_fault_word(raw) && pass + 1 < MAXWELL_STORM_PASSES {
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if rearmed {
+            self.stuck_mask.fetch_and(!mask, Ordering::Release);
+            self.rearm_failed.store(false, Ordering::Release);
+            self.rearm_retry_budget.store(4, Ordering::Release);
+            return;
+        }
+
+        let rem = last_rem_res.map_or(mask, |r| {
+            if is_pri_fault_word(r) {
+                mask
+            } else {
+                r & mask
+            }
+        });
+        self.armed.store(false, Ordering::SeqCst);
+        if !closed_intentionally {
+            self.rearm_failed.store(true, Ordering::SeqCst);
+        }
+        fence(Ordering::SeqCst);
+        let _ = io.write32(PMC_INTR_EN_0, 0);
+        let _ = io.write32(0x640, 0);
+        if !closed_intentionally && self.consume_rearm_retry_budget() {
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                let gid = self.gpu_id.load(Ordering::Acquire);
+                if gid != 0 {
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gid) };
+                }
+            }
+        }
+        if rem != 0 {
+            self.stuck_mask.fetch_or(rem, Ordering::Release);
+            unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, rem) };
+        }
     }
 
     /// Threaded bottom-half entry for `StormGuardedServicer` with storm-breaker telemetry.
@@ -518,6 +917,10 @@ impl LiveIrqContext {
         let gpu_id = self.gpu_id.load(Ordering::Acquire);
         let runtime_gen = self.runtime_gen.load(Ordering::Acquire);
         batch.set_gpu_id(gpu_id);
+        if self.is_maxwell.load(Ordering::Acquire) {
+            self.service_maxwell_thread(pci, batch);
+            return (gpu_id, runtime_gen);
+        }
         let mut io = IrqCheckedIo(pci);
         let mut last_err = status::OK;
         let mut outcome = ServiceOutcome::default();
@@ -583,6 +986,9 @@ impl LiveIrqContext {
             if !self.armed.load(Ordering::SeqCst) {
                 let mut top_io = IrqTopIo(pci);
                 let _ = StormGuardedServicer::mask_stall(&mut top_io, base_servicer.active_mask);
+            } else if final_servicer.active_mask != 0 && final_servicer.stuck_mask == 0 {
+                self.rearm_failed.store(false, Ordering::Release);
+                self.rearm_retry_budget.store(4, Ordering::Release);
             }
             return (gpu_id, runtime_gen);
         }
@@ -806,6 +1212,33 @@ pub(crate) unsafe fn note_irq_rearm_failure(pci: *mut c_void, err: i32) {
     }
 }
 
+/// Consumes one unit of bounded IRQ rearm retry budget for `gpu_id` and queues a deferred
+/// interrupt-service poll when budget remains, matching `service_maxwell_thread`'s retry cap.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn request_irq_rearm_retry_poll(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    for ctx in &LIVE_IRQ_CONTEXTS {
+        if ctx.gpu_id.load(Ordering::Acquire) == gpu_id {
+            ctx.rearm_failed.store(true, Ordering::Release);
+            if ctx.consume_rearm_retry_budget() {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
+            }
+            return;
+        }
+    }
+}
+
+/// Queues a deferred interrupt-service poll for `gpu_id` after the caller has consumed one
+/// unit of `LiveEngine::non_irq_retry_budget` (used when `live_pci_irq=0`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn request_non_irq_retry_poll(gpu_id: u32) {
+    if gpu_id != 0 {
+        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
+    }
+}
+
 pub(crate) fn set_cold_irq_handle(pci: *mut c_void, handle: *mut c_void) {
     if pci.is_null() {
         return;
@@ -865,20 +1298,24 @@ struct IrqTopIo(*mut c_void);
 
 impl RegisterIo for IrqTopIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.0.is_null() {
+            return Err(status::INVALID_STATE);
+        }
         let mut val = 0u32;
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val);
-            }
+        let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val) };
+        if rc != 0 || val == u32::MAX {
+            return Err(status::INVALID_STATE);
         }
         Ok(val)
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_write32_irq(self.0, u64::from(offset), value);
-            }
+        if self.0.is_null() {
+            return Err(status::INVALID_STATE);
+        }
+        let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
+        if rc != 0 {
+            return Err(status::INVALID_STATE);
         }
         Ok(())
     }
@@ -890,12 +1327,39 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
             return -22;
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
-        irq.armed.store(false, Ordering::SeqCst);
         let pci = irq.pci.load(Ordering::Acquire);
-        if !pci.is_null() {
-            let mut irq_io = IrqTopIo(pci);
-            let _ = StormGuardedServicer::mask_all(&mut irq_io);
+        if pci.is_null() {
+            irq.armed.store(false, Ordering::SeqCst);
+            return -5;
         }
+        let mut irq_io = IrqTopIo(pci);
+        let is_maxwell = irq.is_maxwell.load(Ordering::Acquire);
+        if is_maxwell {
+            // Serialize under `pmc_lock` against `service_maxwell_thread`'s rearm write:
+            // - A confirmed mask sets `armed = false` before releasing `pmc_lock`.
+            // - A failed mask leaves `armed` intact so the C owner's still-armed handler
+            //   can continue servicing live interrupt sources without false intentional-close.
+            irq.lock_pmc();
+            let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
+            let tree_ok = irq_io.write32(0x640, 0).is_ok();
+            let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
+                !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
+            });
+            let masked = en_ok && tree_ok && rb_ok;
+            if masked {
+                irq.armed.store(false, Ordering::SeqCst);
+            }
+            irq.unlock_pmc();
+            if !masked {
+                return -5;
+            }
+            return 0;
+        }
+        let masked = StormGuardedServicer::mask_all(&mut irq_io).is_ok();
+        if !masked {
+            return -5;
+        }
+        irq.armed.store(false, Ordering::SeqCst);
         0
     }
 }
@@ -907,15 +1371,88 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
         let pci = irq.pci.load(Ordering::Acquire);
-        let active = irq.active_mask.load(Ordering::Acquire);
-        let stuck = irq.stuck_mask.load(Ordering::Acquire);
-        if pci.is_null() || active == 0 || stuck != 0 {
+        if pci.is_null() {
             return -5;
         }
         let mut irq_io = IrqTopIo(pci);
-        let _ = irq_io.write32(XVE_EOI, 0);
-        let _ = irq_io.write32(PMC_INTR_EN_SET_0, active);
+        if irq.is_maxwell.load(Ordering::Acquire) {
+            let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+            if irq_io.write32(0x640, mask).is_err()
+                || irq_io.write32(0x644, 0).is_err()
+                || irq_io.write32(0x648, 0).is_err()
+            {
+                return -5;
+            }
+            let Ok(raw_intr) = irq_io.read32(PMC_INTR_0) else {
+                return -5;
+            };
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(raw_intr) {
+                return -5;
+            }
+            let rem = raw_intr & mask;
+            if rem != 0 {
+                nv_rs_bringup_note(pci, NOTE_IRQ_STORM, rem);
+                return -5;
+            }
+            if irq.pgraph_fifo_enable_pending.load(Ordering::Acquire) {
+                let Ok(ctl) = irq_io.read32(0x40_0500) else {
+                    return -5;
+                };
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(ctl) {
+                    return -5;
+                }
+                if (ctl & 1) == 0 && irq_io.write32(0x40_0500, ctl | 1).is_err() {
+                    return -5;
+                }
+                irq.pgraph_fifo_enable_pending.store(false, Ordering::Release);
+            }
+            // Clear prior failure state and publish `armed` BEFORE enabling PMC_INTR_EN_0 so
+            // a concurrent servicer disarm cannot have `rearm_failed` erased or its mask writes
+            // raced out of order; recheck `armed`/`rearm_failed` after enabling with a SeqCst fence,
+            // and replenish `rearm_retry_budget` only once arming is confirmed.
+            irq.stuck_mask.fetch_and(!mask, Ordering::SeqCst);
+            irq.rearm_failed.store(false, Ordering::SeqCst);
+            irq.armed.store(true, Ordering::SeqCst);
+            if irq_io.write32(XVE_EOI, 0).is_err() || irq_io.write32(PMC_INTR_EN_0, 1).is_err() {
+                irq.armed.store(false, Ordering::SeqCst);
+                irq.rearm_failed.store(true, Ordering::SeqCst);
+                let _ = irq_io.write32(PMC_INTR_EN_0, 0);
+                let _ = irq_io.write32(0x640, 0);
+                return -5;
+            }
+            fence(Ordering::SeqCst);
+            if !irq.armed.load(Ordering::SeqCst) || irq.rearm_failed.load(Ordering::SeqCst) {
+                let _ = irq_io.write32(PMC_INTR_EN_0, 0);
+                let _ = irq_io.write32(0x640, 0);
+                irq.armed.store(false, Ordering::SeqCst);
+                irq.rearm_failed.store(true, Ordering::SeqCst);
+                return -5;
+            }
+            irq.rearm_retry_budget.store(4, Ordering::SeqCst);
+            // Recheck after replenishing so an IRQ failure racing between the first check
+            // and budget store (when budget was 0) still returns an error for bounded retry.
+            if !irq.armed.load(Ordering::SeqCst) || irq.rearm_failed.load(Ordering::SeqCst) {
+                let _ = irq_io.write32(PMC_INTR_EN_0, 0);
+                let _ = irq_io.write32(0x640, 0);
+                irq.armed.store(false, Ordering::SeqCst);
+                irq.rearm_failed.store(true, Ordering::SeqCst);
+                return -5;
+            }
+            return 0;
+        }
+        let active = irq.active_mask.load(Ordering::Acquire);
+        let stuck = irq.stuck_mask.load(Ordering::Acquire);
+        if active == 0 || stuck != 0 {
+            return -5;
+        }
+        if irq_io.write32(XVE_EOI, 0).is_err()
+            || irq_io.write32(PMC_INTR_EN_SET_0, active).is_err()
+        {
+            return -5;
+        }
         irq.armed.store(true, Ordering::SeqCst);
+        irq.rearm_failed.store(false, Ordering::Release);
+        irq.rearm_retry_budget.store(4, Ordering::Release);
         0
     }
 }
@@ -960,6 +1497,9 @@ const NOTE_GOLDEN: u32 = 0x474f_0001;
 const NOTE_GOLDEN_STEP: u32 = 0x474f_0002;
 const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
 const NOTE_GOLDEN_STAT: u32 = 0x474f_0004;
+const NOTE_GOLDEN_IO_ERR: u32 = 0x474f_0005;
+const NOTE_GOLDEN_IO_OFF: u32 = 0x474f_0006;
+const NOTE_GOLDEN_FLUSH_ERR: u32 = 0x474f_0007;
 const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_PGRAPH_EXCEPTION: u32 = 0x4952_0003;
@@ -970,6 +1510,7 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
 const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
+const NOTE_PT_QUIESCENCE_MASK: u32 = 0x5054_0002;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
@@ -1000,6 +1541,15 @@ const GOLDEN_PAGEPOOL_SIZE: u64 = global_buffer_size(gr_global_buffers::pagepool
 )) as u64;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
+/// Maxwell (`GM200`) kernel-reserved GR context & global CB GPU virtual addresses inside
+/// `[0x0000_00f0_0000_0000, 0x0000_00ff_ffff_ffff]` (`KERNEL_CTX_VA_START..=END`) so user
+/// OpenGL/Vulkan VA allocations never collide with global CBs or per-TSG GR contexts.
+const MAXWELL_BUNDLE_CB_VA: u64 = 0x0000_00f0_0000_6000;
+const MAXWELL_PAGEPOOL_VA: u64 = 0x0000_00f0_0020_0000;
+const MAXWELL_GOLDEN_CTX_VA: u64 = 0x0000_00f0_0040_0000;
+const MAXWELL_ATTRIB_CB_VA: u64 = 0x0000_00f0_0100_0000;
+const MAXWELL_TSG_CTX_VA_BASE: u64 = 0x0000_00f0_0400_0000;
+const MAXWELL_TSG_CTX_VA_STRIDE: u64 = 0x0040_0000;
 const GOLDEN_ATTRIB_CB_SIZE: u32 = global_buffer_size(gr_global_buffers::attribute_cb(
     &gr_global_buffers::GV100_FAMILY,
     GV100_TPCS_BEFORE_INIT,
@@ -1105,6 +1655,23 @@ impl PteRecoveryState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingV1PtPublish {
+    pdb: u64,
+    pde_addr: u64,
+    pt_addr: u64,
+    is_big: bool,
+    in_active_prep: bool,
+    aborted_prep: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingPromoteRollback {
+    inst_addr: u64,
+    prev_wfi: u64,
+    prev_ramfc_ac: Option<u32>,
+}
+
 #[derive(Clone, Copy)]
 enum PdRetirement {
     AbandonedOnly,
@@ -1154,6 +1721,18 @@ fn inst_pdb_addrs(inst: u64) -> Option<(u64, u64)> {
 
 fn inst_pdb_value(root: UvmPageDirectoryRoot) -> u64 {
     (root.phys & !0xfff) | 0xc00 | (u64::from(!root.vidmem) << 1)
+}
+
+fn inst_pdb_value_v1(root: UvmPageDirectoryRoot, per_vas_big_page: bool) -> u64 {
+    let mut lo = (root.phys as u32) & !0xfff;
+    if per_vas_big_page {
+        lo |= 0x800; // NV_RAMIN_BIG_PAGE_SIZE_64KB (GM20x per-VAS big page)
+    }
+    if !root.vidmem {
+        lo |= 0x6; // TARGET_SYS_MEM_COHERENT (2) | VOLATILE_TRUE (4)
+    }
+    let hi = ((root.phys >> 32) as u32) & 0xff;
+    u64::from(lo) | (u64::from(hi) << 32)
 }
 
 #[derive(Clone, Copy)]
@@ -1257,6 +1836,8 @@ pub struct TsgGrCtx {
     pub active: bool,
     pub group_id: u32,
     pub vram: u64,
+    pub zcull_mode: u32,
+    pub zcull_va: u64,
 }
 
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
@@ -1384,14 +1965,27 @@ pub(crate) fn gv100_vram_window_live(vram_usable: u64) -> (u64, u64, u64) {
     })
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct MaxwellUvmPtPool {
+    base: u64,
+    bytes: u64,
+    generation: u32,
+    bitmap: *mut u64,
+    bitmap_words: usize,
+    pt_wc: bool,
+    used_pages: usize,
+}
+
 #[derive(Clone, Copy)]
 struct PascalUserdBar1 {
     data: u64,
     bytes: u64,
+    va_base: u64,
     previous_block: u32,
     previous_userd: u32,
     programmed_block: u32,
     programmed_userd: u32,
+    keep_bar1_block: bool,
     ready: bool,
 }
 
@@ -1469,7 +2063,34 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 }
 
+fn pramin_read32_checked_pci(pci: *mut c_void, phys: u64) -> Result<u32, NvStatus> {
+    let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(status::INVALID_STATE)?;
+    let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
+    if saved == u32::MAX {
+        return Err(status::INVALID_STATE);
+    }
+    let res = (|| {
+        pci_write32_checked(pci, PRAMIN_WIN_REG, (phys >> 16) as u32)?;
+        pci_read32_checked(pci, PRAMIN_BASE + (phys & 0xffff))
+    })();
+    let restore = if crate::gpu::pramin_verify_restore(
+        pci,
+        &mut (),
+        saved,
+        |(), w| pci_write32_checked(pci, PRAMIN_WIN_REG, w).is_ok(),
+        |()| pci_read32_checked(pci, PRAMIN_WIN_REG).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(status::INVALID_STATE)
+    };
+    let val = res?;
+    restore?;
+    Ok(val)
+}
+
 fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatus> {
+    let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(status::INVALID_STATE)?;
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
     if saved == u32::MAX {
         return Err(status::INVALID_STATE);
@@ -1485,7 +2106,17 @@ fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatu
         let hi = pci_read32_checked(pci, PRAMIN_BASE + ((phys + 4) & 0xffff))?;
         Ok(u64::from(lo) | (u64::from(hi) << 32))
     })();
-    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    let restore = if crate::gpu::pramin_verify_restore(
+        pci,
+        &mut (),
+        saved,
+        |(), w| pci_write32_checked(pci, PRAMIN_WIN_REG, w).is_ok(),
+        |()| pci_read32_checked(pci, PRAMIN_WIN_REG).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(status::INVALID_STATE)
+    };
     let val = res?;
     restore?;
     Ok(val)
@@ -1496,6 +2127,7 @@ fn pramin_write_pair_checked_pci(
     first: (u64, u32),
     second: (u64, u32),
 ) -> Result<(), (NvStatus, bool)> {
+    let _pramin = crate::gpu::pramin_try_lock(pci).ok_or((status::INVALID_STATE, false))?;
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG).map_err(|st| (st, false))?;
     if saved == u32::MAX {
         return Err((status::INVALID_STATE, false));
@@ -1512,7 +2144,17 @@ fn pramin_write_pair_checked_pci(
         }
         pci_write32_checked(pci, PRAMIN_BASE + (second.0 & 0xffff), second.1)
     })();
-    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    let restore = if crate::gpu::pramin_verify_restore(
+        pci,
+        &mut (),
+        saved,
+        |(), w| pci_write32_checked(pci, PRAMIN_WIN_REG, w).is_ok(),
+        |()| pci_read32_checked(pci, PRAMIN_WIN_REG).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(status::INVALID_STATE)
+    };
     if let Err(st) = res {
         return Err((st, may_have_stored));
     }
@@ -1561,6 +2203,22 @@ fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus>
     flush_bus_mask_checked_pci(pci, 3)
 }
 
+/// Outcome of attempting to release a Maxwell MMU v1 default UVM VAS root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UvmVasFreeOutcome {
+    /// Maxwell MMU v1 root (and any child tables) was cleared, TLB-invalidated, and returned
+    /// to `free_v1_128k`; caller may detach surviving sysmem backings targeting this root.
+    Freed,
+    /// No Maxwell MMU v1 root was reclaimed (e.g. MMU v2, `rm_default_pdb`, or inactive/retired
+    /// engine lifetime); caller must NOT detach surviving sysmem backings.
+    NotApplicable,
+    /// Root could not be freed yet and is retained in `pending_v1_vas_frees` for retry.
+    Deferred,
+    /// Root could not be freed immediately and `pending_v1_vas_frees` could not grow; caller
+    /// must keep its own ownership record for retry instead of dropping the VAS slot.
+    EnqueueFailed,
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
@@ -1590,13 +2248,21 @@ pub struct LiveEngine {
     /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    #[cfg(not(nv_rs_edu_guest))]
+    maxwell_uvm_pt_pool: Option<MaxwellUvmPtPool>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     /// Initial `vram_cursor` at `activate` / `activate_legacy` (top of the internal allocator window).
     pub vram_cursor_init: u64,
     pub vram_floor: u64,
+    pub vram_arena_top: u64,
     pub dummy_page: u64,
+    /// Separate 128 KiB-aligned VRAM MMU debug write/read sink buffers (GM200 `0x100cc8`/`0x100ccc`
+    /// and `0x4188b4`/`0x4188b8`, matching stock 580 `0x100cc4 = 0x40000`).
+    pub debug_wr_page: u64,
+    pub debug_rd_page: u64,
+    hang_watch: MaxwellHangWatch,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
@@ -1618,6 +2284,8 @@ pub struct LiveEngine {
     /// FECS-queried context buffer sizes (MAIN, PATCH, PM, etc.).
     pub gr_ctx_sizes: [ContextBuffer; CONTEXT_BUFFERS],
     pub gr_ctx_count: usize,
+    /// Bitmask of `gr_ctx_sizes` slots measured from hardware FECS rather than fallback values.
+    pub gr_ctx_measured_mask: u8,
     /// Backing VRAM physical address of the immutable FECS-saved golden GR context image.
     pub gr_ctx_vram: u64,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
@@ -1637,11 +2305,20 @@ pub struct LiveEngine {
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
+    pub irq_owned: bool,
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
     /// Slot index in `LIVE_IRQ_CONTEXTS` (`0..MAX_LIVE_GPUS`), or `u8::MAX` for standalone test engines.
     irq_ctx_slot: u8,
+    /// Bounded deferred-poll retry budget for `live_pci_irq=0` (per-GPU, reset on every
+    /// runtime activation, deactivation, and clean poll).
+    non_irq_retry_budget: u8,
+    /// True when GM200 golden-context creation failed to confirm `GR_CUR_CTX` bit 31
+    /// retirement for the scratch context; retained into rollback/deactivation until
+    /// quiesced GR teardown confirms retirement.
+    golden_scratch_unretired: bool,
+    golden_scratch_inst: u64,
     /// Monotonic activation generation bumped on every `activate` / `deactivate` so
     /// deferred RC recovery work from a prior runtime activation never targets a recycled
     /// instance-block address in a successor activation.
@@ -1693,6 +2370,11 @@ pub struct LiveEngine {
     pub fault_ring_cpu: *mut c_void,
     pub fault_ring_dev: *mut c_void,
     pub fault_ring_entries: u32,
+    /// Persistent coherent DMA buffer programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR` (`0x100c10`)
+    /// on Maxwell (`GM200`) so GPU `SYS_MEMBAR` flushes never trigger strict-IOMMU `IO_PAGE_FAULT`.
+    pub sysmem_flush_phys: u64,
+    pub sysmem_flush_cpu: *mut c_void,
+    pub sysmem_flush_dev: *mut c_void,
     /// Persistent kernel UVM CE channel entries per runlist so RM user runlist
     /// rebuilds (`runlist_begin`) preserve stock `nvidia-uvm.ko`'s paging channels.
     pub uvm_rl_entries: [KernelVec<(u16, u16, u64, u64)>; MAX_RUNLISTS],
@@ -1717,6 +2399,48 @@ pub struct LiveEngine {
     /// Reclaimed 8 KiB (`PDE0`) page-table pages from failed preflights ready for reuse by
     /// `walk_or_alloc_v2_pte4k_checked`.
     pub free_pt_8k: KernelVec<u64>,
+    /// Reclaimed 128 KiB Maxwell MMU v1 page directories and small-page tables ready for reuse.
+    pub free_v1_128k: KernelVec<u64>,
+    /// Reclaimed 8 KiB Maxwell MMU v1 big-page (64 KiB) tables ready for reuse.
+    pub free_v1_8k: KernelVec<u64>,
+    /// Detached 128 KiB / 8 KiB Maxwell MMU v1 tables awaiting confirmed TLB invalidation
+    /// before returning to `free_v1_128k` / `free_v1_8k`.
+    pending_v1_reclaim_128k: KernelVec<(u64, u64)>,
+    pending_v1_reclaim_8k: KernelVec<(u64, u64)>,
+    /// Destroyed Maxwell MMU v1 UVM default page directories (`(va_space, pdb)`) waiting to
+    /// be released back to `free_v1_128k` once pending migrations/restores/publishes drain.
+    pending_v1_vas_frees: KernelVec<(u64, u64)>,
+    /// Live Maxwell MMU v1 page directories allocated via `uvm_create_vas` and not yet
+    /// released by `free_vaspace_page_dir`, used to pre-reserve `pending_v1_vas_frees`.
+    live_v1_vas_roots: KernelVec<u64>,
+    /// Per-table live-PTE witness cache `(pt_addr, witness_pte_addr)` for engine-owned
+    /// Maxwell v1 page tables so small unmaps on populated tables verify non-emptiness in
+    /// one checked 64-bit read instead of scanning the full 128 KiB / 8 KiB table.
+    v1_pt_live_hints: KernelVec<(u64, u64)>,
+    /// Newly allocated Maxwell MMU v1 page tables whose PDE write+readback both failed,
+    /// retained until a checked PDE read confirms whether the table is published in `pdb`
+    /// or safe to return to the free pool.
+    pending_v1_pt_publishes: KernelVec<PendingV1PtPublish>,
+    /// Maxwell MMU v1 PDE clears whose checked write may have landed while immediate
+    /// readback failed: `(pdb, pde_addr, small_pt, big_pt)` retained until checked readback
+    /// resolves whether the child tables were detached or remain linked in `pdb`.
+    uncertain_v1_detaches: KernelVec<(u64, u64, u64, u64)>,
+    /// Maxwell MMU v1 big-PTE demotions whose 16 small PTEs were already written and bus-flushed
+    /// before clearing `big_pte_addr` failed: `(pdb, big_pte_addr)` so retries finish the
+    /// big-PTE clear without overwriting surviving sibling small PTEs.
+    /// Pending Maxwell MMU v1 64 KiB big-PTE clear markers `(pdb, big_pte_addr, cleared_subrange)`
+    /// whose replacement 4 KiB small PTEs were already written and bus-flushed before clearing the
+    /// big PTE failed or tore. `cleared_subrange` is `true` only when the demotion originated from
+    /// a partial unmap (`unmap_start < unmap_end`), and `false` for map-side equivalent demotions.
+    pending_v1_demote_clears: KernelVec<(u64, u64, bool)>,
+    /// Unconfirmed `promote_ctx` / `gr_object_alloc` WFI/RAMFC rollbacks retained until checked restore + flush.
+    pending_promote_rollbacks: KernelVec<PendingPromoteRollback>,
+    /// Original GR0 scheduler disable bit (`SCHED_DISABLE_REG & 1 != 0`) retained whenever a
+    /// `gr_object_alloc` / `bind_gr_ctxsw_zcull` restore write fails so retries preserve it.
+    pending_gr0_sched_restore: Option<bool>,
+    /// Previous ZCULL header `(ctx_vram, old_mode, old_va)` to restore before resuming GR0
+    /// whenever a failed `bind_gr_ctxsw_zcull` could not immediately roll back the VRAM header.
+    pending_zcull_rollback: Option<(u64, u32, u64)>,
     /// All 4 KiB page-table pages allocated by this engine's `alloc_vram_pt_tracked(0x1000, ...)`
     /// so `unmap_in_pdb_checked` only reclaims engine-owned leaf tables (never externally owned
     /// UVM tables).
@@ -1729,6 +2453,14 @@ pub struct LiveEngine {
     /// scatter maps never leak linked tables.
     pub prepared_map_pdb: u64,
     pub prepared_map_links: KernelVec<CreatedPtLink>,
+    /// Page directory and newly linked Maxwell MMU v1 tables `(pde_addr, pt_addr, is_big)`
+    /// owned by an in-flight scatter-map preparation, detached & reclaimed on abort.
+    prepared_map_v1_pdb: u64,
+    prepared_map_v1_links: KernelVec<(u64, u64, bool)>,
+    /// Persistent abort queue `(pdb, pde_addr, pt_addr, is_big)` for unresolved Maxwell MMU v1
+    /// table cleanups so OOM, transient I/O errors, or pending PTE restores are retried without
+    /// being lost or overwritten by a subsequent scatter-map preparation.
+    abandoned_v1_map_links: KernelVec<(u64, u64, u64, bool)>,
     /// True when `unmap_in_pdb_checked` mutated PTEs and failed to confirm the subsequent
     /// bus flush or MMU TLB invalidation. Cleared once a later `unmap_in_pdb_checked` or
     /// `deactivate()` confirms a checked bus flush + full (`ALL_VA | ALL_PDB`) TLB invalidation.
@@ -1861,11 +2593,17 @@ impl LiveEngine {
             method_bufs: KernelVec::new(),
             raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
+            #[cfg(not(nv_rs_edu_guest))]
+            maxwell_uvm_pt_pool: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_cursor_init: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
+            vram_arena_top: 0,
             dummy_page: 0,
+            debug_wr_page: 0,
+            debug_rd_page: 0,
+            hang_watch: MaxwellHangWatch::IDLE,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
@@ -1882,6 +2620,7 @@ impl LiveEngine {
                 alignment: 0,
             }; CONTEXT_BUFFERS],
             gr_ctx_count: 0,
+            gr_ctx_measured_mask: 0,
             gr_ctx_vram: 0,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
@@ -1893,10 +2632,14 @@ impl LiveEngine {
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             irq_armed: false,
+            irq_owned: false,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             irq_ctx_slot: u8::MAX,
+            non_irq_retry_budget: 4,
+            golden_scratch_unretired: false,
+            golden_scratch_inst: 0,
             runtime_gen: 0,
             scrub_ce: ScrubCeState::empty(),
             ce_pce2lce_key: u64::MAX,
@@ -1918,6 +2661,9 @@ impl LiveEngine {
             fault_ring_cpu: core::ptr::null_mut(),
             fault_ring_dev: core::ptr::null_mut(),
             fault_ring_entries: 0,
+            sysmem_flush_phys: 0,
+            sysmem_flush_cpu: core::ptr::null_mut(),
+            sysmem_flush_dev: core::ptr::null_mut(),
             uvm_rl_entries: [const { KernelVec::new() }; MAX_RUNLISTS],
             p2p_peers: [P2pPeerSlot::empty(); 8],
             nvlink_ready: false,
@@ -1936,10 +2682,26 @@ impl LiveEngine {
             last_throttle: ThermalThrottleLevel::Nominal,
             free_pt_4k: KernelVec::new(),
             free_pt_8k: KernelVec::new(),
+            free_v1_128k: KernelVec::new(),
+            free_v1_8k: KernelVec::new(),
+            pending_v1_reclaim_128k: KernelVec::new(),
+            pending_v1_reclaim_8k: KernelVec::new(),
+            pending_v1_vas_frees: KernelVec::new(),
+            live_v1_vas_roots: KernelVec::new(),
+            v1_pt_live_hints: KernelVec::new(),
+            pending_v1_pt_publishes: KernelVec::new(),
+            uncertain_v1_detaches: KernelVec::new(),
+            pending_v1_demote_clears: KernelVec::new(),
+            pending_promote_rollbacks: KernelVec::new(),
+            pending_gr0_sched_restore: None,
+            pending_zcull_rollback: None,
             owned_pt_4k: KernelVec::new(),
             unresolved_pt_detaches: KernelVec::new(),
             prepared_map_pdb: 0,
             prepared_map_links: KernelVec::new(),
+            prepared_map_v1_pdb: 0,
+            prepared_map_v1_links: KernelVec::new(),
+            abandoned_v1_map_links: KernelVec::new(),
             pending_unmap_invalidation: false,
             pending_unmap_invalidation_pdb: 0,
             pending_unmap_invalidation_pdbs: KernelVec::new(),
@@ -1950,6 +2712,10 @@ impl LiveEngine {
             external_pd_roots: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
         }
+    }
+
+    pub(crate) fn is_maxwell(&self) -> bool {
+        self.arch_mode.is_maxwell()
     }
 
     fn record_channel(&mut self, channel: u32) {
@@ -2010,6 +2776,26 @@ impl LiveEngine {
             .unwrap_or(0)
     }
 
+    fn skips_tsg_preempt_for_runlist(
+        &mut self,
+        rl_u8: u8,
+        cached_copy_rl_mask: &mut Option<u32>,
+    ) -> bool {
+        let copy_runlist_mask = if matches!(rl_u8, 1..=5)
+            && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
+        {
+            *cached_copy_rl_mask.get_or_insert_with(|| self.maxwell_copy_runlist_mask())
+        } else {
+            0
+        };
+        legacy_fifo::skips_tsg_preempt(
+            self.arch_mode.is_legacy_8b_runlist(),
+            self.arch_mode.is_maxwell(),
+            rl_u8,
+            copy_runlist_mask,
+        )
+    }
+
     pub const fn pt_quiescence_unconfirmed(&self) -> bool {
         self.pt_quiescence_unconfirmed
     }
@@ -2034,6 +2820,10 @@ impl LiveEngine {
         }
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
+        self.free_v1_128k.clear_and_free();
+        self.free_v1_8k.clear_and_free();
+        self.pending_v1_vas_frees.clear_and_free();
+        self.live_v1_vas_roots.clear_and_free();
         if self.unresolved_pt_detaches.is_empty() {
             self.owned_pt_4k.clear_and_free();
         }
@@ -2050,6 +2840,9 @@ impl LiveEngine {
         self.dyn_bar1.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
+        self.prepared_map_v1_links.clear_and_free();
+        self.prepared_map_v1_pdb = 0;
+        self.abandoned_v1_map_links.clear_and_free();
         self.pending_unmap_invalidation = false;
         self.pending_unmap_invalidation_pdb = 0;
         self.pending_unmap_invalidation_pdbs.clear_and_free();
@@ -2058,6 +2851,16 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.pending_v1_reclaim_128k.clear_and_free();
+        self.pending_v1_reclaim_8k.clear_and_free();
+        self.v1_pt_live_hints.clear_and_free();
+        self.pending_v1_pt_publishes.clear_and_free();
+        self.uncertain_v1_detaches.clear_and_free();
+        self.pending_v1_demote_clears.clear_and_free();
+        self.pending_promote_rollbacks.clear_and_free();
+        self.pending_gr0_sched_restore = None;
+        self.pending_zcull_rollback = None;
+        self.hang_watch = MaxwellHangWatch::IDLE;
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -2198,7 +3001,11 @@ impl LiveEngine {
             }
             return;
         }
-        if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
+        if self.arch_mode.is_maxwell()
+            || !self.active
+            || self.pci.is_null()
+            || !unsafe { nv_rs_live_pci_irq() }
+        {
             return;
         }
         self.disarm_pgraph_irq();
@@ -2218,6 +3025,9 @@ impl LiveEngine {
                 let Some(irq_ctx) = self.live_irq_ctx() else {
                     return;
                 };
+                irq_ctx
+                    .is_maxwell
+                    .store(self.arch_mode.is_maxwell(), Ordering::Release);
                 irq_ctx.sync_from_engine(
                     self.pci,
                     self.gpu_id,
@@ -2292,6 +3102,111 @@ impl LiveEngine {
         LIVE_IRQ_CONTEXTS.get(slot)
     }
 
+    /// Arms storm-guarded PFIFO/PBDMA + PGRAPH PCI interrupts on Maxwell (`GM200`).
+    #[inline(never)]
+    pub fn arm_maxwell_irq(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+            return Ok(());
+        }
+        if !unsafe { nv_rs_live_pci_irq() } {
+            return Ok(());
+        }
+        let Some(irq_ctx) = self.live_irq_ctx() else {
+            return Err(-19);
+        };
+        self.disarm_pgraph_irq();
+        if self.has_retained_irq() {
+            return Err(-16);
+        }
+        irq_ctx.is_maxwell.store(true, Ordering::Release);
+        irq_ctx.rearm_failed.store(false, Ordering::Release);
+        irq_ctx.pgraph_fifo_enable_pending.store(false, Ordering::Release);
+        irq_ctx.rearm_retry_budget.store(4, Ordering::Release);
+        irq_ctx.sync_from_engine(self.pci, self.gpu_id, self.runtime_gen, self.irq_servicer);
+        let setup_ok = (|| -> Result<(), NvStatus> {
+            self.pci_write32_checked(u64::from(PMC_INTR_EN_0), 0)?;
+            let _ = self.pci_read32_checked(u64::from(PMC_INTR_EN_0))?;
+            // Clear pending PFIFO/PBDMA/PGRAPH state and enable only PBDMA SW_METHOD + PGRAPH.
+            self.pci_write32_checked(0x2100, u32::MAX)?;
+            self.pci_write32_checked(0x2140, 0x2000_0100)?; // NV_PFIFO_INTR_EN_0: PBDMA_INTR | SCHED_ERROR
+            for p in 0..3u64 {
+                let base = 0x4_0000 + p * 0x2000;
+                // `_nv027979rm`: clear PBDMA INTR_STALL bit 11 (`ACQUIRE`) before arming.
+                let stall = self.pci_read32_checked(base + 0x13c)?;
+                if is_pri_fault_word(stall) {
+                    return Err(status::INVALID_STATE);
+                }
+                self.pci_write32_checked(base + 0x13c, stall & !0x800)?;
+                self.pci_write32_checked(base + 0x108, u32::MAX)?;
+                self.pci_write32_checked(base + 0x10c, 0xffff_f7ff)?; // `_nv027979rm`
+                self.pci_write32_checked(base + 0x148, u32::MAX)?;
+                self.pci_write32_checked(base + 0x14c, u32::MAX)?; // `_nv027979rm`
+            }
+            let gr_intr = self.pci_read32_checked(0x40_0100)?;
+            if is_pri_fault_word(gr_intr) {
+                return Err(status::INVALID_STATE);
+            }
+            if gr_intr != 0 {
+                self.pci_write32_checked(0x40_0100, gr_intr)?;
+            }
+            self.pci_write32_checked(0x40_0500, 0x0001_0001)?; // NV_PGRAPH_FIFO access enable
+            self.pci_write32_checked(0x40_013c, 0xffff_ffff)?; // NV_PGRAPH_INTR_EN
+            self.pci_write32_checked(0x40_0138, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION_EN
+            self.pci_write32_checked(0x40_0130, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION1_EN
+            self.pci_write32_checked(0x40_0134, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION2_EN
+            // Maxwell `NV_PMC_INTR_MSK_0` (`0x640`, `_nv037759rm`): enable ONLY PFIFO + PGRAPH
+            // in PMC tree 0 (and silence trees 1/2 at `0x644`/`0x648`).
+            let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+            self.pci_write32_checked(0x640, mask)?;
+            self.pci_write32_checked(0x644, 0)?;
+            self.pci_write32_checked(0x648, 0)?;
+            let raw_pmc = self.pci_read32_checked(u64::from(PMC_INTR_0))?;
+            if is_pri_fault_word(raw_pmc) {
+                return Err(status::INVALID_STATE);
+            }
+            let rem2 = raw_pmc & mask;
+            if rem2 != 0 {
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, rem2) };
+                return Err(status::INVALID_STATE);
+            }
+            Ok(())
+        })();
+        if setup_ok.is_err() {
+            return Err(-5);
+        }
+        let mut raw: *mut c_void = core::ptr::null_mut();
+        let prep_err = unsafe {
+            nv_rs_irq_prepare(
+                self.pci,
+                2 | 4,
+                1,
+                &LIVE_IRQ_OPS,
+                (irq_ctx as *const LiveIrqContext as *mut LiveIrqContext).cast(),
+                &mut raw,
+            )
+        };
+        if prep_err != 0 || raw.is_null() {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, prep_err as u32) };
+            return Err(if prep_err < 0 { prep_err } else { -5 });
+        }
+        self.irq_handle = raw;
+        self.irq_owned = true;
+        register_live_irq_handle(self.gpu_id, raw);
+        let arm_err = unsafe { nv_rs_irq_arm(raw) };
+        if arm_err != 0 {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
+            self.disarm_pgraph_irq();
+            return Err(if arm_err < 0 { arm_err } else { -5 });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn has_retained_irq(&self) -> bool {
+        !self.irq_handle.is_null()
+    }
     /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) {
@@ -2299,20 +3214,42 @@ impl LiveEngine {
         clear_gr_reset_deferred(self.gpu_id);
         if !self.irq_handle.is_null() {
             let handle = self.irq_handle;
-            self.irq_handle = core::ptr::null_mut();
-            unsafe {
-                let _ = nv_rs_irq_quiesce(handle);
+            let owned = self.irq_owned;
+            let rc = unsafe {
+                if owned {
+                    nv_rs_irq_close(handle)
+                } else {
+                    nv_rs_irq_quiesce(handle)
+                }
+            };
+            if rc == 0 {
+                self.irq_handle = core::ptr::null_mut();
+                self.irq_owned = false;
             }
         }
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
-            self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
-            irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+            if self.irq_handle.is_null() {
+                self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
+                irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+            }
         }
-        if self.irq_armed && !self.pci.is_null() {
-            let _ = StormGuardedServicer::mask_all(self);
+        if self.irq_handle.is_null() && self.irq_armed && !self.pci.is_null() {
+            let mut irq_io = IrqTopIo(self.pci);
+            let masked = if self.arch_mode.is_maxwell() {
+                let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
+                let tree_ok = irq_io.write32(0x640, 0).is_ok();
+                let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
+                    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
+                });
+                en_ok && tree_ok && rb_ok
+            } else {
+                StormGuardedServicer::mask_all(&mut irq_io).is_ok()
+            };
+            if masked {
+                self.irq_armed = false;
+            }
         }
-        self.irq_armed = false;
     }
 
     /// Rebuilds the storm-guarded PGRAPH servicer state while the Linux IRQ line is
@@ -2328,13 +3265,25 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return;
         }
+        let mut rearm_failed = false;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
+            rearm_failed = irq_ctx.rearm_failed.load(Ordering::Acquire);
         }
         if only_if_stuck
             && self.irq_servicer.active_mask != 0
             && self.irq_servicer.stuck_mask == 0
+            && !rearm_failed
         {
+            return;
+        }
+        if self.arch_mode.is_maxwell() {
+            if let Some(irq_ctx) = self.live_irq_ctx() {
+                batch.set_gpu_id(self.gpu_id);
+                let _ = self.pci_write32_checked(u64::from(PMC_INTR_EN_0), 0);
+                irq_ctx.service_maxwell_thread(self.pci, batch);
+                self.irq_servicer = irq_ctx.load_servicer();
+            }
             return;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
@@ -2344,6 +3293,9 @@ impl LiveEngine {
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
+            irq_ctx
+                .is_maxwell
+                .store(self.arch_mode.is_maxwell(), Ordering::Release);
             irq_ctx.sync_from_engine(
                 self.pci,
                 self.gpu_id,
@@ -2519,6 +3471,7 @@ impl LiveEngine {
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -2538,9 +3491,63 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         res?;
         restore
+    }
+
+    fn alloc_mmu_debug_pages(&mut self, alloc_128k_pair: bool) -> Result<(), i32> {
+        self.dummy_page = 0;
+        self.debug_wr_page = 0;
+        self.debug_rd_page = 0;
+        let saved_cursor = self.vram_cursor;
+        if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
+            if alloc_128k_pair {
+                if self.pramin_zero_checked(dummy, 0x1000).is_err() {
+                    self.vram_cursor = saved_cursor;
+                    return Err(-5);
+                }
+            } else {
+                self.pramin_zero(dummy, 0x1000);
+            }
+            self.dummy_page = dummy;
+        } else if alloc_128k_pair {
+            return Err(-12);
+        }
+        if !alloc_128k_pair {
+            return Ok(());
+        }
+        const DBG_BYTES: u64 = 0x2_0000;
+        let Some(wr) = self.alloc_vram(DBG_BYTES, DBG_BYTES) else {
+            self.dummy_page = 0;
+            self.vram_cursor = saved_cursor;
+            return Err(-12);
+        };
+        let Some(rd) = self.alloc_vram(DBG_BYTES, DBG_BYTES) else {
+            self.dummy_page = 0;
+            self.vram_cursor = saved_cursor;
+            return Err(-12);
+        };
+        if self.pramin_zero_checked(wr, DBG_BYTES).is_err()
+            || self.pramin_zero_checked(rd, DBG_BYTES).is_err()
+        {
+            self.dummy_page = 0;
+            self.vram_cursor = saved_cursor;
+            return Err(-5);
+        }
+        self.debug_wr_page = wr;
+        self.debug_rd_page = rd;
+        Ok(())
     }
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
@@ -2554,46 +3561,107 @@ impl LiveEngine {
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
-        self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return;
+        }
+        let _ = self.pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32);
+        let _ = self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), val);
+        let _ = crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        );
     }
 
     fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
         }
         let write = self.pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
             .and_then(|()| self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), value));
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         write.and(restore)
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
-        let val = self.rd32(PRAMIN_BASE + (phys & 0xffff));
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return u32::MAX;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return u32::MAX;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return u32::MAX;
+        }
+        let val = self
+            .pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
+            .and_then(|()| self.pci_read32_checked(PRAMIN_BASE + (phys & 0xffff)))
+            .unwrap_or(u32::MAX);
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            return u32::MAX;
+        }
         val
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return;
+        }
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
         while off < bytes {
             let addr = phys + off;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                self.wr32(PRAMIN_WIN_REG, win);
+                if self.pci_write32_checked(PRAMIN_WIN_REG, win).is_err() {
+                    break;
+                }
                 cur_win = win;
             }
-            self.wr32(PRAMIN_BASE + (addr & 0xffff), 0);
+            if self.pci_write32_checked(PRAMIN_BASE + (addr & 0xffff), 0).is_err() {
+                break;
+            }
             off += 4;
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let _ = crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        );
     }
 
     fn pramin_write64(&self, phys: u64, val: u64) {
@@ -2602,10 +3670,99 @@ impl LiveEngine {
     }
 
     /// Copies `bytes` (4-byte aligned) of VRAM from `src` to `dst` via the BAR0 PRAMIN
+    /// window in 256-byte chunks using checked PCI I/O, returning an error if any window
+    /// switch, read, or write fails.
+    #[inline(never)]
+    fn pramin_copy_checked(&self, dst: u64, src: u64, bytes: u64) -> Result<(), NvStatus> {
+        if (bytes & 3) != 0 || (dst & 3) != 0 || (src & 3) != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
+        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
+        if saved == u32::MAX || (saved >> 20) == 0xbad {
+            return Err(status::INVALID_STATE);
+        }
+        let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
+        let mut off = 0u64;
+        let mut res = Ok(());
+        while off < bytes {
+            let chunk = ((bytes - off) / 4).min(64) as usize;
+            let mut cur_win = u32::MAX;
+            for (i, slot) in buf.iter_mut().take(chunk).enumerate() {
+                let addr = src + off + (i as u64) * 4;
+                let win = (addr >> 16) as u32;
+                if win != cur_win {
+                    if let Err(st) = self.pci_write32_checked(PRAMIN_WIN_REG, win) {
+                        res = Err(st);
+                        break;
+                    }
+                    cur_win = win;
+                }
+                match self.pci_read32_checked(PRAMIN_BASE + (addr & 0xffff)) {
+                    Ok(v) => {
+                        slot.write(v);
+                    }
+                    Err(st) => {
+                        res = Err(st);
+                        break;
+                    }
+                }
+            }
+            if res.is_err() {
+                break;
+            }
+            cur_win = u32::MAX;
+            for (i, slot) in buf.iter().take(chunk).enumerate() {
+                let addr = dst + off + (i as u64) * 4;
+                let win = (addr >> 16) as u32;
+                if win != cur_win {
+                    if let Err(st) = self.pci_write32_checked(PRAMIN_WIN_REG, win) {
+                        res = Err(st);
+                        break;
+                    }
+                    cur_win = win;
+                }
+                let word = unsafe { slot.assume_init() };
+                if let Err(st) = self.pci_write32_checked(PRAMIN_BASE + (addr & 0xffff), word) {
+                    res = Err(st);
+                    break;
+                }
+            }
+            if res.is_err() {
+                break;
+            }
+            off += (chunk as u64) * 4;
+        }
+        let restore_res = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
+        res.and(restore_res)
+    }
+
+    /// Copies `bytes` (4-byte aligned) of VRAM from `src` to `dst` via the BAR0 PRAMIN
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
     fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
+        if (bytes & 3) != 0 || (dst & 3) != 0 || (src & 3) != 0 {
+            return;
+        }
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return;
+        }
         let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
         let mut off = 0u64;
         while off < bytes {
@@ -2632,7 +3789,13 @@ impl LiveEngine {
             }
             off += (chunk as u64) * 4;
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let _ = crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        );
     }
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
@@ -2682,10 +3845,34 @@ impl LiveEngine {
             return None;
         }
         if self.arch_mode.is_maxwell() {
-            // Maxwell MMU v1: 2-level 40-bit VA, 8-byte dual PDE table (16 KiB = 2048 PDEs).
-            let pde = self.alloc_vram(0x4000, 0x1000)?;
-            self.pramin_zero(pde, 0x4000);
-            self.flush_bus();
+            let Ok(shift) = self.maxwell_uvm_big_page_shift() else {
+                return None;
+            };
+            // Pre-reserve deferred-free tracking capacity for every live Maxwell root so
+            // `uvm_free_vas` cannot lose a root to OOM during address-space teardown.
+            let needed = self
+                .pending_v1_vas_frees
+                .len()
+                .saturating_add(self.live_v1_vas_roots.len())
+                .saturating_add(1);
+            if !self.pending_v1_vas_frees.reserve_total(needed)
+                || !self.live_v1_vas_roots.reserve_one()
+            {
+                return None;
+            }
+            // Maxwell MMU v1 (64 KiB big pages, shift=16): 2-level 40-bit VA, 14-bit PDE index = 16384 PDEs (128 KiB).
+            let pde_bytes = (1u64 << u32::from(40 - (shift + 10))) * 8;
+            if pde_bytes != 0x2_0000 {
+                return None;
+            }
+            let (pde, prev_cursor) = self.alloc_v1_128k_rollbackable()?;
+            if self.pramin_zero_checked(pde, pde_bytes).is_err()
+                || self.flush_bus_checked().is_err()
+            {
+                self.release_unpublished_v1_128k(pde, prev_cursor);
+                return None;
+            }
+            let _ = self.live_v1_vas_roots.push(pde);
             return Some((pde, pde));
         }
         let pde3 = self.alloc_vram(0x1000, 0x1000)?;
@@ -2702,6 +3889,77 @@ impl LiveEngine {
         self.pramin_write64(pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2);
         self.flush_bus();
         Some((pde3, pde0))
+    }
+
+    /// Releases a Maxwell MMU v1 default page directory allocated by `uvm_create_vas` back to
+    /// `free_v1_128k` (along with any child page tables) once no unresolved migration, external
+    /// root record, PTE restore, publish, or uncertain detach still references it.
+    /// Returns `Freed` when released immediately, `Deferred` when safely recorded on
+    /// `pending_v1_vas_frees` for retry, or `EnqueueFailed` if the retry queue could not grow.
+    #[inline(never)]
+    pub(crate) fn uvm_free_vas(&mut self, va_space: u64, pdb: u64) -> UvmVasFreeOutcome {
+        if !self.active
+            || self.pci.is_null()
+            || !self.arch_mode.is_maxwell()
+            || pdb == 0
+            || pdb == self.rm_default_pdb
+        {
+            return UvmVasFreeOutcome::NotApplicable;
+        }
+        if self.try_free_uvm_v1_vas(pdb) {
+            self.pending_v1_vas_frees
+                .retain_unordered(|entry| entry.1 != pdb);
+            return UvmVasFreeOutcome::Freed;
+        }
+        if self
+            .pending_v1_vas_frees
+            .as_slice()
+            .iter()
+            .any(|&(_, p)| p == pdb)
+            || self.pending_v1_vas_frees.push((va_space, pdb)).is_some()
+        {
+            // Transfer ownership out of `live_v1_vas_roots` once `pending_v1_vas_frees` holds
+            // the root so future queue reservations count each root exactly once.
+            self.live_v1_vas_roots.retain_unordered(|p| *p != pdb);
+            UvmVasFreeOutcome::Deferred
+        } else {
+            UvmVasFreeOutcome::EnqueueFailed
+        }
+    }
+
+    fn try_free_uvm_v1_vas(&mut self, pdb: u64) -> bool {
+        if self.pdb_has_unresolved_migration(pdb)
+            || self
+                .external_pd_roots
+                .as_slice()
+                .iter()
+                .any(|r| r.root.vidmem && r.root.phys == pdb)
+        {
+            return false;
+        }
+        self.free_vaspace_page_dir(0, pdb)
+    }
+
+    pub(crate) fn drain_pending_v1_vas_frees(
+        &mut self,
+        mut on_freed: impl FnMut(u32, u64, u64, u64),
+    ) -> bool {
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+            return self.pending_v1_vas_frees.is_empty();
+        }
+        let mut i = 0usize;
+        while i < self.pending_v1_vas_frees.len() {
+            let (va_space, pdb) = self.pending_v1_vas_frees.as_slice()[i];
+            if self.try_free_uvm_v1_vas(pdb) {
+                let last = self.pending_v1_vas_frees.len() - 1;
+                self.pending_v1_vas_frees.as_mut_slice().swap(i, last);
+                let _ = self.pending_v1_vas_frees.pop();
+                on_freed(self.gpu_id, self.uvm_lifetime, va_space, pdb);
+            } else {
+                i += 1;
+            }
+        }
+        self.pending_v1_vas_frees.is_empty()
     }
 
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
@@ -2767,9 +4025,11 @@ impl LiveEngine {
         physical_page: impl Fn(u64) -> u64,
     ) -> Result<(), NvStatus> {
         if self.arch_mode.is_maxwell() {
+            let shift = self.maxwell_uvm_big_page_shift()?;
+            let small_pt_bytes = (1u64 << u32::from(shift - 2)) * 8;
             for p in 0..total_pages {
                 let va = va_base + p * 0x1000;
-                let walk = mmu_v1::walk_va(va, 16)?;
+                let walk = mmu_v1::walk_va(va, shift)?;
                 let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
                 let raw_pde = self.uvm_read_pde_checked(pde_addr)?;
                 let dec = mmu_v1::decode_pde_multi(raw_pde);
@@ -2778,9 +4038,11 @@ impl LiveEngine {
                 {
                     dec.addr_small
                 } else {
-                    // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000).ok_or(status::NO_MEMORY)?;
-                    self.pramin_zero_checked(pt, 0x2_0000)?;
+                    // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full) for shift=16.
+                    let pt = self
+                        .alloc_vram(small_pt_bytes, 0x1000)
+                        .ok_or(status::NO_MEMORY)?;
+                    self.pramin_zero_checked(pt, small_pt_bytes)?;
                     let mut next = dec;
                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
                     next.addr_small = pt;
@@ -2854,7 +4116,8 @@ impl LiveEngine {
 
     fn unmap_leaf_checked(&self, pdb: u64, pde0: u64, va: u64) -> Result<(u64, u64, u64), NvStatus> {
         if self.arch_mode.is_maxwell() {
-            let walk = mmu_v1::walk_va(va, 16)?;
+            let shift = self.maxwell_uvm_big_page_shift()?;
+            let walk = mmu_v1::walk_va(va, shift)?;
             let pde = self.uvm_read_pde_checked(pdb + u64::from(walk.pde_index) * 8)?;
             let pde = mmu_v1::decode_pde_multi(pde);
             let table = match pde.aperture_small {
@@ -2862,7 +4125,8 @@ impl LiveEngine {
                 mmu_v1::PdeAperture::VideoMemory if pde.addr_small != 0 => pde.addr_small,
                 _ => return Err(status::INVALID_STATE),
             };
-            Ok((table, u64::from(walk.small_pte_index), 0x4000))
+            let small_entries = 1u64 << u32::from(shift - 2);
+            Ok((table, u64::from(walk.small_pte_index), small_entries))
         } else {
             let table = if pde0 == 0 {
                 self.walk_v2_pte4k_with_slot_checked(pdb, va)?.map_or(0, |(_, table)| table)
@@ -2891,8 +4155,14 @@ impl LiveEngine {
             Err(st) => return st,
         };
         let va_end = va_base + pages * 0x1000;
-        if self.arch_mode.is_maxwell() && let Err(st) = mmu_v1::walk_va(va_end - 0x1000, 16) {
-            return st;
+        if self.arch_mode.is_maxwell() {
+            let shift = match self.maxwell_uvm_big_page_shift() {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            if let Err(st) = mmu_v1::walk_va(va_end - 0x1000, shift) {
+                return st;
+            }
         }
         let maxwell = self.arch_mode.is_maxwell();
         let prior_pte = |r: &FailedPteRestore| {
@@ -2903,9 +4173,19 @@ impl LiveEngine {
         let Some(capacity) = other_ptes.checked_add(pages as usize) else {
             return status::NO_MEMORY;
         };
-        if !self.failed_pte_restores.reserve_total(capacity) {
+        if !self.failed_pte_restores.reserve_total(capacity)
+            || !self.reserve_pending_unmap_invalidation(pde3)
+            || (extra_tlb_pde3 != 0
+                && extra_tlb_pde3 != pde3
+                && !self.pending_unmap_invalidation_pdbs.reserve_total(
+                    self.pending_unmap_invalidation_pdbs
+                        .len()
+                        .saturating_add(2),
+                ))
+        {
             return status::NO_MEMORY;
         }
+        let removed_prior = self.failed_pte_restores.len() > other_ptes;
         self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
         let mut processed = 0;
         let mut clear_err = None;
@@ -2954,7 +4234,16 @@ impl LiveEngine {
             }
             return st;
         }
-        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        self.on_root_invalidation_confirmed(
+            &[pde3, extra_tlb_pde3],
+            PdRetirement::AbandonedOnly,
+        );
+        #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+        if removed_prior {
+            crate::uvm_interface_ffi::notify_backing_retirement();
+        }
+        #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+        let _ = removed_prior;
         self.release_empty_pte_restore_capacity();
         status::OK
     }
@@ -3003,7 +4292,7 @@ impl LiveEngine {
         }
         if self.rm_default_pdb == 0 {
             let root_bytes = if self.arch_mode.is_maxwell() {
-                0x4000
+                0x2_0000
             } else {
                 0x1000
             };
@@ -3316,7 +4605,7 @@ impl LiveEngine {
                         );
                     }
                 }
-                self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
                 return;
             }
         }
@@ -3338,7 +4627,7 @@ impl LiveEngine {
             );
         }
         if invalidated {
-            self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         }
     }
 
@@ -3528,7 +4817,7 @@ impl LiveEngine {
             let mut promoted = 0usize;
             if can_reclaim {
                 any_full_invalidation = true;
-                promoted = self.on_full_invalidation_confirmed(retirement);
+                promoted = self.on_root_invalidation_confirmed(&[target_pde3], retirement);
                 total_promoted = total_promoted.saturating_add(promoted);
             }
             if io_failed
@@ -3885,10 +5174,10 @@ impl LiveEngine {
             // closed if it cannot confirm invalidation.
             self.record_pending_unmap_invalidation(pde3);
         } else {
-            // Bus flush + ALL_VA | ALL_PDB TLB invalidation succeeded: clear prior invalidation
-            // debt without clearing `last_map_unconfirmed` (a failed PTE restore requires RM to
+            // Bus flush + TLB invalidation succeeded: clear prior invalidation debt for this
+            // root without clearing `last_map_unconfirmed` (a failed PTE restore requires RM to
             // keep its pending backing record and unmap the range separately).
-            let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            let _ = self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         }
         if !restore_ok || !inv_ok {
             self.last_map_unconfirmed = true;
@@ -3903,6 +5192,2031 @@ impl LiveEngine {
     /// when `restore_sparse` is true and the prior entry was 0) on failure, setting
     /// `last_map_touched_ptes` if any PTE may have been stored and `last_map_unconfirmed`
     /// if rollback invalidation cannot be confirmed.
+    /// Allocates a 128 KiB (4 KiB-aligned) Maxwell MMU v1 page directory or small-page table,
+    /// reusing reclaimed blocks from `free_v1_128k` before drawing from `vram_cursor`.
+    #[inline(never)]
+    fn alloc_v1_128k_rollbackable(&mut self) -> Option<(u64, Option<u64>)> {
+        if let Some(reused) = self.free_v1_128k.pop() {
+            return Some((reused, None));
+        }
+        let prev_cursor = self.vram_cursor;
+        let addr = self.alloc_vram(0x2_0000, 0x1000)?;
+        Some((addr, Some(prev_cursor)))
+    }
+
+    #[inline(never)]
+    fn release_unpublished_v1_128k(&mut self, addr: u64, prev_cursor: Option<u64>) {
+        if let Some(prev) = prev_cursor {
+            if self.vram_cursor == addr {
+                self.vram_cursor = prev;
+                return;
+            }
+        }
+        self.free_v1_128k_block(addr);
+    }
+
+    #[inline(never)]
+    fn try_free_v1_128k_block(&mut self, addr: u64) -> bool {
+        addr == 0 || self.free_v1_128k.push(addr).is_some()
+    }
+
+    #[inline(never)]
+    fn free_v1_128k_block(&mut self, addr: u64) {
+        let _ = self.try_free_v1_128k_block(addr);
+    }
+
+    /// Allocates an 8 KiB (4 KiB-aligned) Maxwell MMU v1 64 KiB big-page table,
+    /// reusing reclaimed blocks from `free_v1_8k` before drawing from `vram_cursor`.
+    #[inline(never)]
+    fn alloc_v1_8k_rollbackable(&mut self) -> Option<(u64, Option<u64>)> {
+        if let Some(reused) = self.free_v1_8k.pop() {
+            return Some((reused, None));
+        }
+        let prev_cursor = self.vram_cursor;
+        let addr = self.alloc_vram(0x2000, 0x1000)?;
+        Some((addr, Some(prev_cursor)))
+    }
+
+    #[inline(never)]
+    fn release_unpublished_v1_8k(&mut self, addr: u64, prev_cursor: Option<u64>) {
+        if let Some(prev) = prev_cursor {
+            if self.vram_cursor == addr {
+                self.vram_cursor = prev;
+                return;
+            }
+        }
+        self.free_v1_8k_block(addr);
+    }
+
+    /// Reconciles uncertain Maxwell MMU v1 PDE clears retained after an unconfirmed write +
+    /// failed readback: independently checks whether `small_pt` / `big_pt` were detached,
+    /// queuing any detached child into `pending_v1_reclaim_*` with invalidation debt before
+    /// retiring the uncertain record.
+    #[inline(never)]
+    fn reconcile_uncertain_v1_detaches(&mut self) {
+        if !self.active || self.pci.is_null() {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.uncertain_v1_detaches.len() {
+            let (u_pdb, u_pde, u_small, u_big) = self.uncertain_v1_detaches.as_slice()[i];
+            let Ok(cur_raw) = self.uvm_read_pde_checked(u_pde) else {
+                i += 1;
+                continue;
+            };
+            let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+            let cur_small = if cur_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory {
+                cur_dec.addr_small
+            } else {
+                0
+            };
+            let cur_big = if cur_dec.aperture_big == mmu_v1::PdeAperture::VideoMemory {
+                cur_dec.addr_big
+            } else {
+                0
+            };
+            let small_detached = u_small != 0 && cur_small != u_small;
+            let big_detached = u_big != 0 && cur_big != u_big;
+            if (small_detached && !self.pending_v1_reclaim_128k.reserve_one())
+                || (big_detached && !self.pending_v1_reclaim_8k.reserve_one())
+                || ((small_detached || big_detached)
+                    && !self.reserve_pending_unmap_invalidation(u_pdb))
+            {
+                i += 1;
+                continue;
+            }
+            if small_detached {
+                let _ = self.pending_v1_reclaim_128k.push((u_pdb, u_small));
+            }
+            if big_detached {
+                let _ = self.pending_v1_reclaim_8k.push((u_pdb, u_big));
+            }
+            if small_detached || big_detached {
+                self.record_pending_unmap_invalidation(u_pdb);
+            }
+            let last = self.uncertain_v1_detaches.len() - 1;
+            self.uncertain_v1_detaches.as_mut_slice().swap(i, last);
+            let _ = self.uncertain_v1_detaches.pop();
+        }
+    }
+
+    /// Retries pool insertion for Maxwell MMU v1 tables whose TLB invalidation was already
+    /// confirmed (`rec_pdb == 0`) without requiring another PDB invalidation.
+    #[inline(never)]
+    fn retry_confirmed_v1_reclaims(&mut self) {
+        let mut i = 0usize;
+        while i < self.pending_v1_reclaim_128k.len() {
+            let (rec_pdb, blk) = self.pending_v1_reclaim_128k.as_slice()[i];
+            if rec_pdb == 0 && self.try_free_v1_128k_block(blk) {
+                let last = self.pending_v1_reclaim_128k.len() - 1;
+                self.pending_v1_reclaim_128k.as_mut_slice().swap(i, last);
+                let _ = self.pending_v1_reclaim_128k.pop();
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0usize;
+        while j < self.pending_v1_reclaim_8k.len() {
+            let (rec_pdb, blk) = self.pending_v1_reclaim_8k.as_slice()[j];
+            if rec_pdb == 0 && self.try_free_v1_8k_block(blk) {
+                let last = self.pending_v1_reclaim_8k.len() - 1;
+                self.pending_v1_reclaim_8k.as_mut_slice().swap(j, last);
+                let _ = self.pending_v1_reclaim_8k.pop();
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn try_free_v1_8k_block(&mut self, addr: u64) -> bool {
+        addr == 0 || self.free_v1_8k.push(addr).is_some()
+    }
+
+    #[inline(never)]
+    fn free_v1_8k_block(&mut self, addr: u64) {
+        let _ = self.try_free_v1_8k_block(addr);
+    }
+
+    /// Returns `Ok(true)` if every 32-bit word in `[phys, phys + bytes)` reads as 0 via PRAMIN,
+    /// `Ok(false)` if any word is non-zero (and not a PRI fault sentinel), or `Err` on I/O fault.
+    #[inline(never)]
+    fn pramin_table_first_nonzero_checked(
+        &self,
+        phys: u64,
+        bytes: u64,
+    ) -> Result<Option<u64>, NvStatus> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
+        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
+        if saved == u32::MAX {
+            return Err(status::INVALID_STATE);
+        }
+        let res = (|| {
+            let mut off = 0u64;
+            let mut cur_win = u32::MAX;
+            while off < bytes {
+                let addr = phys + off;
+                let win = (addr >> 16) as u32;
+                if win != cur_win {
+                    self.pci_write32_checked(PRAMIN_WIN_REG, win)?;
+                    cur_win = win;
+                }
+                let word = self.pci_read32_checked(PRAMIN_BASE + (addr & 0xffff))?;
+                if word == u32::MAX {
+                    return Err(status::INVALID_STATE);
+                }
+                if word != 0 {
+                    return Ok(Some(addr & !7u64));
+                }
+                off += 4;
+            }
+            Ok(None)
+        })();
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
+        let first_nz = res?;
+        restore?;
+        Ok(first_nz)
+    }
+
+    fn pramin_table_is_zero_checked(&self, phys: u64, bytes: u64) -> Result<bool, NvStatus> {
+        self.pramin_table_first_nonzero_checked(phys, bytes)
+            .map(|nz| nz.is_none())
+    }
+
+    /// Seeds a live-PTE witness hint for `pt_addr` if no hint is currently recorded.
+    fn seed_v1_pt_live_hint(&mut self, pt_addr: u64, pte_addr: u64) {
+        const MAX_V1_PT_LIVE_HINTS: usize = 256;
+        if self.v1_pt_live_hints.iter().any(|&(p, _)| p == pt_addr) {
+            return;
+        }
+        if self.v1_pt_live_hints.len() >= MAX_V1_PT_LIVE_HINTS {
+            self.v1_pt_live_hints.as_mut_slice()[0] = (pt_addr, pte_addr);
+        } else {
+            let _ = self.v1_pt_live_hints.push((pt_addr, pte_addr));
+        }
+    }
+
+    /// Updates or inserts a live-PTE witness hint for `pt_addr`.
+    fn set_v1_pt_live_hint(&mut self, pt_addr: u64, pte_addr: u64) {
+        const MAX_V1_PT_LIVE_HINTS: usize = 256;
+        for entry in self.v1_pt_live_hints.as_mut_slice() {
+            if entry.0 == pt_addr {
+                entry.1 = pte_addr;
+                return;
+            }
+        }
+        if self.v1_pt_live_hints.len() >= MAX_V1_PT_LIVE_HINTS {
+            self.v1_pt_live_hints.as_mut_slice()[0] = (pt_addr, pte_addr);
+        } else {
+            let _ = self.v1_pt_live_hints.push((pt_addr, pte_addr));
+        }
+    }
+
+    /// Checks whether a Maxwell v1 page table `[phys, phys + bytes)` is completely zero,
+    /// using its cached live-PTE witness to prove non-emptiness in one 64-bit PRAMIN read
+    /// before falling back to a full scan only when the witness itself was cleared.
+    fn v1_pt_is_empty_checked(&mut self, phys: u64, bytes: u64) -> Result<bool, NvStatus> {
+        let hint = self
+            .v1_pt_live_hints
+            .iter()
+            .find(|&&(p, _)| p == phys)
+            .map(|&(_, w)| w);
+        if let Some(witness) = hint
+            && witness >= phys
+            && witness.saturating_add(8) <= phys.saturating_add(bytes)
+        {
+            let val = self.uvm_read_pde_checked(witness)?;
+            if val != 0 {
+                return Ok(false);
+            }
+        }
+        match self.pramin_table_first_nonzero_checked(phys, bytes)? {
+            Some(nz_pte) => {
+                self.set_v1_pt_live_hint(phys, nz_pte);
+                Ok(false)
+            }
+            None => {
+                self.v1_pt_live_hints.retain_unordered(|e| e.0 != phys);
+                Ok(true)
+            }
+        }
+    }
+
+    fn has_pending_pte_restore_in_range(&self, pdb: u64, base: u64, bytes: u64) -> bool {
+        if self.failed_pte_restores_overflow {
+            return true;
+        }
+        let end = base.saturating_add(bytes);
+        self.failed_pte_restores
+            .iter()
+            .any(|r| r.pdb == pdb && r.pte_addr >= base && r.pte_addr < end)
+    }
+
+    /// Drains `abandoned_v1_map_links`, detaching and reclaiming newly linked empty Maxwell
+    /// MMU v1 tables only when no pending PTE restore targets the table. Unresolved entries
+    /// (pending PTE restore, reservation OOM, or transient PRAMIN/PDE error) remain queued
+    /// for subsequent retries and teardown.
+    #[inline(never)]
+    fn drain_abandoned_v1_map_links(&mut self) {
+        self.drain_abandoned_v1_map_links_for(None);
+    }
+
+    #[inline(never)]
+    fn drain_abandoned_v1_map_links_for(&mut self, scope_pdb: Option<u64>) {
+        if !self.active || self.pci.is_null() || self.abandoned_v1_map_links.is_empty() {
+            return;
+        }
+        let mut detached_pdbs = AutoKernelVec::<u64>::new();
+        let mut i = 0usize;
+        while i < self.abandoned_v1_map_links.len() {
+            let (pdb, pde_addr, pt_addr, is_big) = self.abandoned_v1_map_links.as_slice()[i];
+            let table_bytes = if is_big { 0x2000 } else { 0x2_0000 };
+            if self.has_pending_pte_restore_in_range(pdb, pt_addr, table_bytes) {
+                i += 1;
+                continue;
+            }
+            let reclaim_reserved = if is_big {
+                self.pending_v1_reclaim_8k.reserve_one()
+            } else {
+                self.pending_v1_reclaim_128k.reserve_one()
+            };
+            let need_new_root = !detached_pdbs.0.as_slice().contains(&pdb);
+            if !reclaim_reserved
+                || !self.uncertain_v1_detaches.reserve_one()
+                || (need_new_root
+                    && (!detached_pdbs.0.reserve_one()
+                        || !self.reserve_pending_unmap_invalidation_for_batch(
+                            detached_pdbs.0.as_slice(),
+                            pdb,
+                        )))
+            {
+                i += 1;
+                continue;
+            }
+            let Ok(cur_raw) = self.uvm_read_pde_checked(pde_addr) else {
+                i += 1;
+                continue;
+            };
+            let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+            let still_linked = if is_big {
+                cur_dec.aperture_big == mmu_v1::PdeAperture::VideoMemory
+                    && cur_dec.addr_big == pt_addr
+            } else {
+                cur_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                    && cur_dec.addr_small == pt_addr
+            };
+            if !still_linked {
+                let last = self.abandoned_v1_map_links.len() - 1;
+                self.abandoned_v1_map_links.as_mut_slice().swap(i, last);
+                let _ = self.abandoned_v1_map_links.pop();
+                continue;
+            }
+            match self.pramin_table_is_zero_checked(pt_addr, table_bytes) {
+                Ok(false) => {
+                    // Populated/live PTEs remain: table stays owned by `pdb`.
+                    let last = self.abandoned_v1_map_links.len() - 1;
+                    self.abandoned_v1_map_links.as_mut_slice().swap(i, last);
+                    let _ = self.abandoned_v1_map_links.pop();
+                    continue;
+                }
+                Err(_) => {
+                    i += 1;
+                    continue;
+                }
+                Ok(true) => {}
+            }
+            let mut next = cur_dec;
+            if is_big {
+                next.aperture_big = mmu_v1::PdeAperture::Invalid;
+                next.addr_big = 0;
+                next.vol_big = false;
+            } else {
+                next.aperture_small = mmu_v1::PdeAperture::Invalid;
+                next.addr_small = 0;
+                next.vol_small = false;
+            }
+            let mut resolved = false;
+            let mut detached = false;
+            match self.pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next)) {
+                Ok(()) => {
+                    resolved = true;
+                    detached = true;
+                    if is_big {
+                        let _ = self.pending_v1_reclaim_8k.push((pdb, pt_addr));
+                    } else {
+                        let _ = self.pending_v1_reclaim_128k.push((pdb, pt_addr));
+                    }
+                }
+                Err((_, wrote)) => {
+                    if wrote {
+                        match self.uvm_read_pde_checked(pde_addr) {
+                            Ok(rb_raw) => {
+                                let rb_dec = mmu_v1::decode_pde_multi(rb_raw);
+                                let rb_linked = if is_big {
+                                    rb_dec.aperture_big == mmu_v1::PdeAperture::VideoMemory
+                                        && rb_dec.addr_big == pt_addr
+                                } else {
+                                    rb_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                                        && rb_dec.addr_small == pt_addr
+                                };
+                                if !rb_linked {
+                                    resolved = true;
+                                    detached = true;
+                                    if is_big {
+                                        let _ = self.pending_v1_reclaim_8k.push((pdb, pt_addr));
+                                    } else {
+                                        let _ = self.pending_v1_reclaim_128k.push((pdb, pt_addr));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                resolved = true;
+                                detached = true;
+                                let (u_small, u_big) =
+                                    if is_big { (0, pt_addr) } else { (pt_addr, 0) };
+                                let _ = self
+                                    .uncertain_v1_detaches
+                                    .push((pdb, pde_addr, u_small, u_big));
+                            }
+                        }
+                    }
+                }
+            }
+            if detached && !detached_pdbs.0.as_slice().contains(&pdb) {
+                let _ = detached_pdbs.0.push(pdb);
+            }
+            if resolved {
+                let last = self.abandoned_v1_map_links.len() - 1;
+                self.abandoned_v1_map_links.as_mut_slice().swap(i, last);
+                let _ = self.abandoned_v1_map_links.pop();
+            } else {
+                i += 1;
+            }
+        }
+        for &pdb in detached_pdbs.0.as_slice() {
+            if self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok() {
+                let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                self.retry_confirmed_v1_reclaims();
+            } else {
+                // Keep failed invalidation in the per-root debt queue so detached empty tables
+                // stay quarantined without tainting an unrelated current mapping attempt's
+                // `last_map_unconfirmed` flag.
+                let _ = scope_pdb;
+                self.record_pending_unmap_invalidation(pdb);
+            }
+        }
+    }
+
+    /// Commits or aborts the active Maxwell MMU v1 scatter-map preparation transaction for `pdb`.
+    /// On abort, transfers newly linked tables to the persistent `abandoned_v1_map_links` queue
+    /// and drains it so OOM, I/O errors, or pending PTE restores remain retryable across later
+    /// preparations and teardown.
+    #[inline(never)]
+    fn finish_prepared_v1_tables(&mut self, pdb: u64, commit: bool) {
+        if commit {
+            for rec in self.pending_v1_pt_publishes.as_mut_slice().iter_mut() {
+                if rec.pdb == pdb && rec.in_active_prep {
+                    rec.in_active_prep = false;
+                }
+            }
+        } else {
+            for rec in self.pending_v1_pt_publishes.as_mut_slice().iter_mut() {
+                if rec.pdb == pdb && rec.in_active_prep {
+                    rec.in_active_prep = false;
+                    rec.aborted_prep = true;
+                }
+            }
+        }
+        if self.prepared_map_v1_pdb == 0 {
+            self.prepared_map_v1_links.clear_and_free();
+            if !commit {
+                self.reconcile_pending_v1_pt_publishes(Some(pdb));
+                self.drain_abandoned_v1_map_links();
+            }
+            return;
+        }
+        if self.prepared_map_v1_pdb != pdb {
+            debug_assert_eq!(
+                self.prepared_map_v1_pdb, pdb,
+                "finish_prepared_v1_tables called with mismatched PDB"
+            );
+            return;
+        }
+        if commit || self.prepared_map_v1_links.is_empty() {
+            self.prepared_map_v1_links.clear_and_free();
+            self.prepared_map_v1_pdb = 0;
+            if !commit {
+                self.reconcile_pending_v1_pt_publishes(Some(pdb));
+            }
+            self.drain_abandoned_v1_map_links();
+            return;
+        }
+        while let Some((pde_addr, pt_addr, is_big)) = self.prepared_map_v1_links.pop() {
+            if self
+                .abandoned_v1_map_links
+                .push((pdb, pde_addr, pt_addr, is_big))
+                .is_none()
+            {
+                // Preserve the unmoved entry in `prepared_map_v1_links` so teardown/retry sees it.
+                let _ = self.prepared_map_v1_links.push((pde_addr, pt_addr, is_big));
+                break;
+            }
+        }
+        if self.prepared_map_v1_links.is_empty() {
+            self.prepared_map_v1_links.clear_and_free();
+            self.prepared_map_v1_pdb = 0;
+        }
+        self.reconcile_pending_v1_pt_publishes(Some(pdb));
+        self.drain_abandoned_v1_map_links();
+    }
+
+    /// Re-checks newly allocated Maxwell MMU v1 page tables whose PDE write + readback both
+    /// failed: if the PDE now names `pt_addr`, tables from committed maps stay owned by `pdb`
+    /// while tables from aborted preparations are queued on `abandoned_v1_map_links` for empty
+    /// table cleanup; if not linked, recycle `pt_addr` once the free pool accepts it.
+    #[inline(never)]
+    fn reconcile_pending_v1_pt_publishes(&mut self, only_pdb: Option<u64>) {
+        if !self.active || self.pci.is_null() {
+            return;
+        }
+        let mut queued_abandoned = false;
+        let mut i = 0usize;
+        while i < self.pending_v1_pt_publishes.len() {
+            let rec = self.pending_v1_pt_publishes.as_slice()[i];
+            if only_pdb.is_some_and(|p| p != rec.pdb) {
+                i += 1;
+                continue;
+            }
+            let Ok(cur_raw) = self.uvm_read_pde_checked(rec.pde_addr) else {
+                i += 1;
+                continue;
+            };
+            let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+            let published = if rec.is_big {
+                cur_dec.aperture_big == mmu_v1::PdeAperture::VideoMemory
+                    && cur_dec.addr_big == rec.pt_addr
+            } else {
+                cur_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                    && cur_dec.addr_small == rec.pt_addr
+            };
+            let resolved = if published {
+                if rec.aborted_prep {
+                    if self
+                        .abandoned_v1_map_links
+                        .push((rec.pdb, rec.pde_addr, rec.pt_addr, rec.is_big))
+                        .is_some()
+                    {
+                        queued_abandoned = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            } else if rec.is_big {
+                self.try_free_v1_8k_block(rec.pt_addr)
+            } else {
+                self.try_free_v1_128k_block(rec.pt_addr)
+            };
+            if resolved {
+                let last = self.pending_v1_pt_publishes.len() - 1;
+                self.pending_v1_pt_publishes.as_mut_slice().swap(i, last);
+                let _ = self.pending_v1_pt_publishes.pop();
+            } else {
+                i += 1;
+            }
+        }
+        if queued_abandoned {
+            self.drain_abandoned_v1_map_links_for(only_pdb);
+        }
+    }
+
+    /// Returns `Ok(true)` if no 4 KiB small PTEs are populated across
+    /// `[va_base, va_base + big_page_count * 64 KiB)` in `pdb`, allowing safe
+    /// promotion to 64 KiB big-page PTEs without shadowing small/sparse entries.
+    #[inline(never)]
+    fn v1_small_range_empty_in_pdb(
+        &mut self,
+        pdb: u64,
+        va_base: u64,
+        big_page_count: u64,
+    ) -> Result<bool, NvStatus> {
+        for p in 0..big_page_count {
+            let va = va_base + p * 0x1_0000;
+            let walk = mmu_v1::walk_va(va, 16)?;
+            let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+            let raw_pde = self.uvm_read_pde_checked(pde_addr)?;
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
+                let small_base = dec.addr_small + u64::from(walk.small_pte_index) * 8;
+                for sub in 0..16u64 {
+                    if self.uvm_read_pde_checked(small_base + sub * 8)? != 0 {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Maps `page_count` 4 KiB pages into a Maxwell 2-level MMU v1 page directory (`big_page_shift = 16`)
+    /// with explicit `pte_kind`, `read_only`, and `volatile` attributes, then flushes bus & MMU TLB.
+    /// Journals prior leaf PTEs and rolls back (setting `last_map_touched_ptes` /
+    /// `last_map_unconfirmed`) if any mid-range write or TLB flush fails.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_v1_pages_in_pdb(
+        &mut self,
+        pdb: u64,
+        va_base: u64,
+        page_count: u64,
+        is_video: bool,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        privilege: bool,
+        restore_sparse: bool,
+        phys_fn: impl Fn(u64) -> Result<u64, NvStatus>,
+    ) -> NvStatus {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if !self.active || self.pci.is_null() || pdb == 0 {
+            return status::INVALID_STATE;
+        }
+        if pdb >= (1u64 << 40) {
+            return status::INVALID_ARGUMENT;
+        }
+        if !self.uses_mmu_v1_per_vas_big_page(0) {
+            return status::NOT_SUPPORTED;
+        }
+        if page_count == 0 {
+            return status::OK;
+        }
+        if (va_base & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > (1u64 << 40) {
+            return status::INVALID_ARGUMENT;
+        }
+        let Ok(pages_usize) = usize::try_from(page_count) else {
+            return status::INVALID_ARGUMENT;
+        };
+        // Reconcile any pending v1 PT publish debt BEFORE sizing and reserving
+        // rollback capacity so a failed reservation returns NO_MEMORY before any PTE write.
+        self.reconcile_pending_v1_pt_publishes(Some(pdb));
+        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
+            return status::NO_MEMORY;
+        };
+        if !self.reserve_pending_unmap_invalidation(pdb) {
+            return status::NO_MEMORY;
+        }
+        let mut old_ptes: KernelVec<JournaledPte> = KernelVec::new();
+        if !old_ptes.reserve_total(pages_usize)
+            || !self.failed_pte_restores.reserve_total(restore_capacity)
+        {
+            old_ptes.clear_and_free();
+            return status::NO_MEMORY;
+        }
+        let aperture = if is_video {
+            mmu_v1::PteAperture::VideoMemory
+        } else {
+            mmu_v1::PteAperture::SysMemCoh
+        };
+        let mut direct_links: KernelVec<(u64, u64, bool)> = KernelVec::new();
+        let mut err_st = status::OK;
+        for p in 0..page_count {
+            let va = va_base + p * 0x1000;
+            let walk = match mmu_v1::walk_va(va, 16) {
+                Ok(w) => w,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+            let raw_pde = match self.uvm_read_pde_checked(pde_addr) {
+                Ok(v) => v,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                && dec.addr_small != 0
+            {
+                dec.addr_small
+            } else {
+                let in_prep = self.prepared_map_v1_pdb == pdb;
+                if !self.pending_v1_pt_publishes.reserve_one()
+                    || (in_prep && !self.prepared_map_v1_links.reserve_one())
+                    || (!in_prep
+                        && (!direct_links.reserve_one()
+                            || !self.abandoned_v1_map_links.reserve_total(
+                                self.abandoned_v1_map_links
+                                    .len()
+                                    .saturating_add(direct_links.len())
+                                    .saturating_add(1),
+                            )))
+                {
+                    err_st = status::NO_MEMORY;
+                    break;
+                }
+                let Some((pt, prev_cursor)) = self.alloc_v1_128k_rollbackable() else {
+                    err_st = status::NO_MEMORY;
+                    break;
+                };
+                if let Err(st) = self.pramin_zero_checked(pt, 0x2_0000) {
+                    self.release_unpublished_v1_128k(pt, prev_cursor);
+                    err_st = st;
+                    break;
+                }
+                let mut next = dec;
+                next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
+                next.addr_small = pt;
+                next.vol_small = false;
+                if let Err((st, wrote)) =
+                    self.pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next))
+                {
+                    if !wrote {
+                        self.release_unpublished_v1_128k(pt, prev_cursor);
+                    } else {
+                        match self.uvm_read_pde_checked(pde_addr) {
+                            Ok(cur_raw) => {
+                                let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+                                if cur_dec.aperture_small != mmu_v1::PdeAperture::VideoMemory
+                                    || cur_dec.addr_small != pt
+                                {
+                                    self.release_unpublished_v1_128k(pt, prev_cursor);
+                                } else if in_prep {
+                                    let _ = self.prepared_map_v1_links.push((pde_addr, pt, false));
+                                } else {
+                                    let _ = direct_links.push((pde_addr, pt, false));
+                                }
+                            }
+                            Err(_) => {
+                                let _ = self.pending_v1_pt_publishes.push(PendingV1PtPublish {
+                                    pdb,
+                                    pde_addr,
+                                    pt_addr: pt,
+                                    is_big: false,
+                                    in_active_prep: in_prep,
+                                    aborted_prep: !in_prep,
+                                });
+                                self.last_map_touched_ptes = true;
+                                self.last_map_unconfirmed = true;
+                            }
+                        }
+                    }
+                    err_st = st;
+                    break;
+                }
+                if in_prep {
+                    let _ = self.prepared_map_v1_links.push((pde_addr, pt, false));
+                } else {
+                    let _ = direct_links.push((pde_addr, pt, false));
+                }
+                pt
+            };
+            let phys = match phys_fn(p) {
+                Ok(a) => a,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            let fits = if is_video {
+                nv_rs_core::uvm::mmu_v1::phys_fits(nv_rs_core::uvm::mmu_v1::Aperture::Video, phys)
+            } else {
+                nv_rs_core::uvm::mmu_v1::sys_non_coherent_phys_fits(phys)
+            };
+            if (phys & 0xfff) != 0 || !fits {
+                err_st = status::INVALID_ARGUMENT;
+                break;
+            }
+            let pte_addr = pt_small + u64::from(walk.small_pte_index) * 8;
+            let prev = match self.uvm_read_pde_checked(pte_addr) {
+                Ok(v) => v,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            if old_ptes
+                .push(JournaledPte {
+                    pte_addr,
+                    va,
+                    prev,
+                    created_leaf_idx: NO_CREATED_LINK,
+                })
+                .is_none()
+            {
+                err_st = status::NO_MEMORY;
+                break;
+            }
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege,
+                read_only,
+                encrypted: false,
+                phys_addr: phys,
+                peer_id: 0,
+                volatile,
+                aperture,
+                lock: false,
+                kind: pte_kind,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: read_only,
+            });
+            if let Err((st, wrote)) = self.pramin_write64_checked(pte_addr, pte) {
+                if !wrote {
+                    let _ = old_ptes.pop();
+                } else {
+                    self.last_map_touched_ptes = true;
+                }
+                err_st = st;
+                break;
+            }
+            self.seed_v1_pt_live_hint(pt_small, pte_addr);
+        }
+        if err_st == status::OK {
+            if let Err(st) = self.flush_bus_checked() {
+                err_st = st;
+            } else if let Err(st) = self.flush_tlb_checked(pdb) {
+                err_st = st;
+            } else {
+                // Retire superseded MapRollback records for leaves this checked retry
+                // has now cleanly rewritten and invalidated, preserving other leaves/roots.
+                let prev_restores = self.failed_pte_restores.len();
+                self.failed_pte_restores.retain_unordered(|restore| {
+                    !(restore.pdb == pdb
+                        && restore.state == PteRecoveryState::MapRollback
+                        && old_ptes
+                            .as_slice()
+                            .iter()
+                            .any(|e| e.pte_addr == restore.pte_addr))
+                });
+                let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
+                let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+                if cleared_rollback {
+                    crate::uvm_interface_ffi::notify_backing_retirement();
+                }
+                #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+                let _ = cleared_rollback;
+            }
+        }
+        if err_st != status::OK {
+            if !old_ptes.is_empty() {
+                self.last_map_touched_ptes = true;
+                let mut restore_ok = true;
+                while let Some(entry) = old_ptes.pop() {
+                    let restore_val = if entry.prev == 0 && restore_sparse {
+                        1u64 << 32
+                    } else {
+                        entry.prev
+                    };
+                    if self.pramin_write64_checked(entry.pte_addr, restore_val).is_err() {
+                        restore_ok = false;
+                        if self
+                            .failed_pte_restores
+                            .push(FailedPteRestore {
+                                pdb,
+                                pde0: 0,
+                                va: entry.va,
+                                pte_addr: entry.pte_addr,
+                                state: PteRecoveryState::MapRollback,
+                            })
+                            .is_none()
+                        {
+                            self.failed_pte_restores_overflow = true;
+                        }
+                    }
+                }
+                let inv_ok = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok();
+                if !inv_ok {
+                    self.record_pending_unmap_invalidation(pdb);
+                } else {
+                    let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                }
+                if !restore_ok || !inv_ok {
+                    self.last_map_unconfirmed = true;
+                }
+            } else if self.last_map_touched_ptes {
+                self.record_pending_unmap_invalidation(pdb);
+                self.last_map_unconfirmed = true;
+            }
+            if !direct_links.is_empty() {
+                while let Some((pde_addr, pt_addr, is_big)) = direct_links.pop() {
+                    let _ = self
+                        .abandoned_v1_map_links
+                        .push((pdb, pde_addr, pt_addr, is_big));
+                }
+                self.drain_abandoned_v1_map_links_for(Some(pdb));
+            }
+        }
+        direct_links.clear_and_free();
+        old_ptes.clear_and_free();
+        err_st
+    }
+
+    /// Maps `big_page_count` contiguous 64 KiB VRAM big pages into a Maxwell 2-level MMU v1
+    /// page directory (`big_page_shift = 16`, 8 KiB big-page tables of 1024 PTEs per 64 MiB PDE)
+    /// with explicit `pte_kind`, `read_only`, and `volatile` attributes, then flushes bus & MMU TLB.
+    /// Journals prior leaf PTEs and rolls back (recording `FailedPteRestore` /
+    /// `last_map_touched_ptes` / `last_map_unconfirmed`) if any write or TLB flush fails.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_v1_big_vram_in_pdb(
+        &mut self,
+        pdb: u64,
+        va_base: u64,
+        vram_phys: u64,
+        big_page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> NvStatus {
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if !self.active || self.pci.is_null() || pdb == 0 {
+            return status::INVALID_STATE;
+        }
+        if pdb >= (1u64 << 37) || vram_phys >= (1u64 << 37) {
+            return status::INVALID_ARGUMENT;
+        }
+        if (va_base & 0xffff) != 0 || (vram_phys & 0xffff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        if !self.uses_mmu_v1_per_vas_big_page(0) {
+            return status::NOT_SUPPORTED;
+        }
+        if big_page_count == 0 {
+            return status::OK;
+        }
+        let Some(span) = big_page_count.checked_mul(0x1_0000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if vram_phys.checked_add(span).is_none_or(|end| end > (1u64 << 37)) {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > (1u64 << 40) {
+            return status::INVALID_ARGUMENT;
+        }
+        let Ok(pages_usize) = usize::try_from(big_page_count) else {
+            return status::INVALID_ARGUMENT;
+        };
+        // Reconcile any pending v1 PT publish debt BEFORE sizing and reserving
+        // rollback capacity so a failed reservation returns NO_MEMORY before any PTE write.
+        self.reconcile_pending_v1_pt_publishes(Some(pdb));
+        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
+            return status::NO_MEMORY;
+        };
+        if !self.reserve_pending_unmap_invalidation(pdb) {
+            return status::NO_MEMORY;
+        }
+        let mut old_ptes: KernelVec<JournaledPte> = KernelVec::new();
+        if !old_ptes.reserve_total(pages_usize)
+            || !self.failed_pte_restores.reserve_total(restore_capacity)
+        {
+            old_ptes.clear_and_free();
+            return status::NO_MEMORY;
+        }
+        let mut direct_links: KernelVec<(u64, u64, bool)> = KernelVec::new();
+        let mut err_st = status::OK;
+        for p in 0..big_page_count {
+            let va = va_base + p * 0x1_0000;
+            let walk = match mmu_v1::walk_va(va, 16) {
+                Ok(w) => w,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+            let raw_pde = match self.uvm_read_pde_checked(pde_addr) {
+                Ok(v) => v,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            let pt_big = if dec.aperture_big == mmu_v1::PdeAperture::VideoMemory
+                && dec.addr_big != 0
+            {
+                dec.addr_big
+            } else {
+                // 1024 64 KiB big PTEs per 64 MiB PDE = 8 KiB big PT.
+                let in_prep = self.prepared_map_v1_pdb == pdb;
+                if !self.pending_v1_pt_publishes.reserve_one()
+                    || (in_prep && !self.prepared_map_v1_links.reserve_one())
+                    || (!in_prep
+                        && (!direct_links.reserve_one()
+                            || !self.abandoned_v1_map_links.reserve_total(
+                                self.abandoned_v1_map_links
+                                    .len()
+                                    .saturating_add(direct_links.len())
+                                    .saturating_add(1),
+                            )))
+                {
+                    err_st = status::NO_MEMORY;
+                    break;
+                }
+                let Some((pt, prev_cursor)) = self.alloc_v1_8k_rollbackable() else {
+                    err_st = status::NO_MEMORY;
+                    break;
+                };
+                if let Err(st) = self.pramin_zero_checked(pt, 0x2000) {
+                    self.release_unpublished_v1_8k(pt, prev_cursor);
+                    err_st = st;
+                    break;
+                }
+                let mut next = dec;
+                next.aperture_big = mmu_v1::PdeAperture::VideoMemory;
+                next.addr_big = pt;
+                next.vol_big = false;
+                if let Err((st, wrote)) =
+                    self.pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next))
+                {
+                    if !wrote {
+                        self.release_unpublished_v1_8k(pt, prev_cursor);
+                    } else {
+                        match self.uvm_read_pde_checked(pde_addr) {
+                            Ok(cur_raw) => {
+                                let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+                                if cur_dec.aperture_big != mmu_v1::PdeAperture::VideoMemory
+                                    || cur_dec.addr_big != pt
+                                {
+                                    // Confirmed not published into the PDE: safe to recycle.
+                                    self.release_unpublished_v1_8k(pt, prev_cursor);
+                                } else if in_prep {
+                                    let _ = self.prepared_map_v1_links.push((pde_addr, pt, true));
+                                } else {
+                                    let _ = direct_links.push((pde_addr, pt, true));
+                                }
+                            }
+                            Err(_) => {
+                                // Publication is uncertain: retain a pending-publish record so
+                                // later retry/teardown confirms ownership or recycles `pt`.
+                                let _ = self.pending_v1_pt_publishes.push(PendingV1PtPublish {
+                                    pdb,
+                                    pde_addr,
+                                    pt_addr: pt,
+                                    is_big: true,
+                                    in_active_prep: in_prep,
+                                    aborted_prep: !in_prep,
+                                });
+                                self.last_map_touched_ptes = true;
+                                self.last_map_unconfirmed = true;
+                            }
+                        }
+                    }
+                    err_st = st;
+                    break;
+                }
+                if in_prep {
+                    let _ = self.prepared_map_v1_links.push((pde_addr, pt, true));
+                } else {
+                    let _ = direct_links.push((pde_addr, pt, true));
+                }
+                pt
+            };
+            let phys = vram_phys + p * 0x1_0000;
+            let pte_addr = pt_big + u64::from(walk.big_pte_index) * 8;
+            let prev = match self.uvm_read_pde_checked(pte_addr) {
+                Ok(v) => v,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            if old_ptes
+                .push(JournaledPte {
+                    pte_addr,
+                    va,
+                    prev,
+                    created_leaf_idx: NO_CREATED_LINK,
+                })
+                .is_none()
+            {
+                err_st = status::NO_MEMORY;
+                break;
+            }
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only,
+                encrypted: false,
+                phys_addr: phys,
+                peer_id: 0,
+                volatile,
+                aperture: mmu_v1::PteAperture::VideoMemory,
+                lock: false,
+                kind: pte_kind,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: read_only,
+            });
+            // Retire any stale demotion clear marker for this big-PTE slot before installing
+            // a new 64 KiB big-page mapping at `pte_addr`.
+            self.pending_v1_demote_clears
+                .retain_unordered(|r| r.0 != pdb || r.1 != pte_addr);
+            if let Err((st, wrote)) = self.pramin_write64_checked(pte_addr, pte) {
+                if !wrote {
+                    let _ = old_ptes.pop();
+                } else {
+                    self.last_map_touched_ptes = true;
+                }
+                err_st = st;
+                break;
+            }
+            self.seed_v1_pt_live_hint(pt_big, pte_addr);
+        }
+        if err_st == status::OK {
+            if let Err(st) = self.flush_bus_checked() {
+                err_st = st;
+            } else if let Err(st) = self.flush_tlb_checked(pdb) {
+                err_st = st;
+            } else {
+                // Retire superseded MapRollback records for leaves this checked retry
+                // has now cleanly rewritten and invalidated, preserving other leaves/roots.
+                let prev_restores = self.failed_pte_restores.len();
+                self.failed_pte_restores.retain_unordered(|restore| {
+                    !(restore.pdb == pdb
+                        && restore.state == PteRecoveryState::MapRollback
+                        && old_ptes
+                            .as_slice()
+                            .iter()
+                            .any(|e| e.pte_addr == restore.pte_addr))
+                });
+                let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
+                let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+                if cleared_rollback {
+                    crate::uvm_interface_ffi::notify_backing_retirement();
+                }
+                #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+                let _ = cleared_rollback;
+            }
+        }
+        if err_st != status::OK {
+            if !old_ptes.is_empty() {
+                self.last_map_touched_ptes = true;
+                let mut restore_ok = true;
+                while let Some(entry) = old_ptes.pop() {
+                    if self.pramin_write64_checked(entry.pte_addr, entry.prev).is_err() {
+                        restore_ok = false;
+                        if self
+                            .failed_pte_restores
+                            .push(FailedPteRestore {
+                                pdb,
+                                pde0: 0,
+                                va: entry.va,
+                                pte_addr: entry.pte_addr,
+                                state: PteRecoveryState::MapRollback,
+                            })
+                            .is_none()
+                        {
+                            self.failed_pte_restores_overflow = true;
+                        }
+                    }
+                }
+                let inv_ok = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok();
+                if !inv_ok {
+                    self.record_pending_unmap_invalidation(pdb);
+                } else {
+                    let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                }
+                if !restore_ok || !inv_ok {
+                    self.last_map_unconfirmed = true;
+                }
+            } else if self.last_map_touched_ptes {
+                self.record_pending_unmap_invalidation(pdb);
+                self.last_map_unconfirmed = true;
+            }
+            if !direct_links.is_empty() {
+                while let Some((pde_addr, pt_addr, is_big)) = direct_links.pop() {
+                    let _ = self
+                        .abandoned_v1_map_links
+                        .push((pdb, pde_addr, pt_addr, is_big));
+                }
+                self.drain_abandoned_v1_map_links_for(Some(pdb));
+            }
+        }
+        direct_links.clear_and_free();
+        old_ptes.clear_and_free();
+        err_st
+    }
+
+    /// Demotes a live (or sparse) 64 KiB Maxwell MMU v1 big PTE at `chunk_va` into 16 4 KiB
+    /// small PTEs so a partial `<64 KiB` unmap (`[unmap_start, unmap_end)`) clears only the
+    /// requested subpages while preserving the rest of the 64 KiB translation.
+    ///
+    /// Returns `Ok(true)` when this call populated all 16 small PTEs and cleared `big_pte_addr`,
+    /// `Ok(false)` when finishing a previously torn `big_pte_addr` clear whose small PTEs were
+    /// already flushed (so the caller should fall through to clear the target 4 KiB small PTE),
+    /// or `Err((status, may_have_stored))` propagating whether the big-PTE clear may have landed.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn demote_v1_big_pte_for_partial_unmap(
+        &mut self,
+        pdb: u64,
+        pde_addr: u64,
+        dec: mmu_v1::PdeMultiParams,
+        chunk_va: u64,
+        big_pte_addr: u64,
+        cur_big: u64,
+        unmap_start: u64,
+        unmap_end: u64,
+        clear_pte: u64,
+    ) -> Result<bool, (NvStatus, bool)> {
+        if let Some(pos) = self
+            .pending_v1_demote_clears
+            .iter()
+            .position(|&(p, addr, _)| p == pdb && addr == big_pte_addr)
+        {
+            // Small PTEs for this 64 KiB chunk were already written and bus-flushed before
+            // the previous big-PTE clear tore or failed: finish clearing the big PTE without
+            // reconstructing or overwriting the surviving sibling small PTEs.
+            self.pramin_write64_checked(big_pte_addr, 0)?;
+            let last = self.pending_v1_demote_clears.len() - 1;
+            self.pending_v1_demote_clears.as_mut_slice().swap(pos, last);
+            let _ = self.pending_v1_demote_clears.pop();
+            return Ok(false);
+        }
+        if !self.pending_v1_demote_clears.reserve_one() {
+            return Err((status::NO_MEMORY, false));
+        }
+        let mut next_dec = dec;
+        let mut fresh_small_pt: Option<u64> = None;
+        let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+            && dec.addr_small != 0
+        {
+            dec.addr_small
+        } else {
+            if !self.pending_v1_pt_publishes.reserve_one()
+                || !self.abandoned_v1_map_links.reserve_one()
+            {
+                return Err((status::NO_MEMORY, false));
+            }
+            let Some((pt, prev_cursor)) = self.alloc_v1_128k_rollbackable() else {
+                return Err((status::NO_MEMORY, false));
+            };
+            if let Err(st) = self.pramin_zero_checked(pt, 0x2_0000) {
+                self.release_unpublished_v1_128k(pt, prev_cursor);
+                return Err((st, false));
+            }
+            next_dec.aperture_small = mmu_v1::PdeAperture::VideoMemory;
+            next_dec.addr_small = pt;
+            next_dec.vol_small = false;
+            if let Err((st, wrote)) =
+                self.pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next_dec))
+            {
+                if !wrote {
+                    self.release_unpublished_v1_128k(pt, prev_cursor);
+                } else {
+                    match self.uvm_read_pde_checked(pde_addr) {
+                        Ok(cur_raw) => {
+                            let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+                            if cur_dec.aperture_small != mmu_v1::PdeAperture::VideoMemory
+                                || cur_dec.addr_small != pt
+                            {
+                                self.release_unpublished_v1_128k(pt, prev_cursor);
+                            } else {
+                                // Readback confirmed the empty small table is already linked
+                                // in the PDE: queue it for detached + invalidated cleanup so
+                                // the outer operation / teardown drains it without stealing
+                                // the current root's reserved invalidation debt slot.
+                                let _ = self
+                                    .abandoned_v1_map_links
+                                    .push((pdb, pde_addr, pt, false));
+                            }
+                        }
+                        Err(_) => {
+                            let _ = self.pending_v1_pt_publishes.push(PendingV1PtPublish {
+                                pdb,
+                                pde_addr,
+                                pt_addr: pt,
+                                is_big: false,
+                                in_active_prep: false,
+                                aborted_prep: true,
+                            });
+                        }
+                    }
+                }
+                return Err((st, false));
+            }
+            fresh_small_pt = Some(pt);
+            pt
+        };
+
+        let chunk_walk = match mmu_v1::walk_va(chunk_va, 16) {
+            Ok(w) => w,
+            Err(st) => {
+                if let Some(pt) = fresh_small_pt {
+                    let _ = self.abandoned_v1_map_links.push((pdb, pde_addr, pt, false));
+                }
+                return Err((st, false));
+            }
+        };
+        let small_base = pt_small + u64::from(chunk_walk.small_pte_index) * 8;
+        let dec_pte = mmu_v1::decode_pte(cur_big);
+        let is_sparse_big = !dec_pte.valid && dec_pte.volatile;
+        let mut any_small_pte_written = false;
+        for sub in 0..16u64 {
+            let sub_va = chunk_va + sub * 0x1000;
+            let pte_val = if (unmap_start..unmap_end).contains(&sub_va) {
+                clear_pte
+            } else if dec_pte.valid {
+                let mut sub_params = dec_pte;
+                sub_params.phys_addr = dec_pte.phys_addr + sub * 0x1000;
+                mmu_v1::encode_pte(sub_params)
+            } else if is_sparse_big {
+                1u64 << 32
+            } else {
+                0
+            };
+            if let Err((st, may_have_stored)) =
+                self.pramin_write64_checked(small_base + sub * 8, pte_val)
+            {
+                // If a freshly linked 128 KiB small table is still confirmed empty (the
+                // very first small-PTE write failed without storing), hand it to checked
+                // detached+invalidated cleanup instead of leaking an empty linked table.
+                // Keep any populated (or potentially populated) table linked.
+                if !any_small_pte_written && !may_have_stored {
+                    if let Some(pt) = fresh_small_pt {
+                        let _ = self.abandoned_v1_map_links.push((pdb, pde_addr, pt, false));
+                    }
+                }
+                return Err((st, false));
+            }
+            any_small_pte_written = true;
+        }
+        // Publish all 4 KiB small PTEs before clearing the 64 KiB big PTE so live subpages
+        // never briefly fault during demotion. Record `(pdb, big_pte_addr, cleared_subrange)`
+        // before attempting the clear so a torn 64-bit clear retry finishes without overwriting
+        // sibling small PTEs while preserving whether a subrange was already unmapped.
+        self.flush_bus_checked().map_err(|st| (st, false))?;
+        let cleared_subrange = unmap_start < unmap_end;
+        let _ = self
+            .pending_v1_demote_clears
+            .push((pdb, big_pte_addr, cleared_subrange));
+        match self.pramin_write64_checked(big_pte_addr, 0) {
+            Ok(()) => {
+                let _ = self.pending_v1_demote_clears.pop();
+                Ok(true)
+            }
+            Err((st, may_have_stored)) => Err((st, may_have_stored)),
+        }
+    }
+
+    /// Demotes any live 64 KiB big PTEs overlapped by `[va_base, va_base + page_count * 4 KiB)`
+    /// into semantically equivalent 4 KiB small PTEs and clears the big PTEs + flushes the TLB
+    /// before small-page replacement writes occur (so rollback preserves prior translations).
+    /// Also discharges any prior pending invalidation debt for `pdb` before replacement writes
+    /// begin, and returns `Ok(true)` if any pre-existing `pending_v1_demote_clears` marker
+    /// (e.g. from a prior failed partial unmap) was replayed so the caller reports recovery on
+    /// any subsequent mapping failure.
+    #[inline(never)]
+    fn demote_v1_big_ptes_for_small_map(
+        &mut self,
+        pdb: u64,
+        va_base: u64,
+        page_count: u64,
+    ) -> Result<bool, NvStatus> {
+        if page_count == 0 {
+            return Ok(false);
+        }
+        if !self.active || self.pci.is_null() || pdb == 0 {
+            return Err(status::INVALID_STATE);
+        }
+        if (va_base & 0xfff) != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        if va_end > (1u64 << 40) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if self.has_pending_unmap_invalidation_for(pdb) {
+            // Preflush prior root invalidation debt before mutating any PTE for this mapping.
+            // On failure, leave the current untouched mapping's per-attempt flags false so RM
+            // does not retire or unmap an unrelated live range while retaining root debt.
+            self.flush_bus_checked()
+                .and_then(|()| self.flush_tlb_checked(pdb))?;
+            let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+        }
+        let chunk_start = va_base & !0xffff;
+        let chunk_end = va_end.div_ceil(0x1_0000).saturating_mul(0x1_0000);
+        let mut demoted = false;
+        let mut replayed_unmap_demote = false;
+        let mut chunk_va = chunk_start;
+        while chunk_va < chunk_end {
+            let walk = mmu_v1::walk_va(chunk_va, 16)?;
+            let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+            let raw_pde = match self.uvm_read_pde_checked(pde_addr) {
+                Ok(v) => v,
+                Err(st) => {
+                    if demoted {
+                        if self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok() {
+                            let _ = self
+                                .on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                        } else {
+                            // Equivalent demotion preserved the old backing's translations: record
+                            // root invalidation debt while keeping the old mapping and pin live.
+                            self.record_pending_unmap_invalidation(pdb);
+                        }
+                        if replayed_unmap_demote {
+                            self.last_map_touched_ptes = true;
+                            self.last_map_unconfirmed = true;
+                        }
+                    }
+                    return Err(st);
+                }
+            };
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            if dec.aperture_big == mmu_v1::PdeAperture::VideoMemory && dec.addr_big != 0 {
+                let big_pte_addr = dec.addr_big + u64::from(walk.big_pte_index) * 8;
+                let cur_big = match self.uvm_read_pde_checked(big_pte_addr) {
+                    Ok(v) => v,
+                    Err(st) => {
+                        if demoted {
+                            if self.flush_bus_checked().is_ok()
+                                && self.flush_tlb_checked(pdb).is_ok()
+                            {
+                                let _ = self.on_root_invalidation_confirmed(
+                                    &[pdb],
+                                    PdRetirement::AbandonedOnly,
+                                );
+                            } else {
+                                self.record_pending_unmap_invalidation(pdb);
+                            }
+                            if replayed_unmap_demote {
+                                self.last_map_touched_ptes = true;
+                                self.last_map_unconfirmed = true;
+                            }
+                        }
+                        return Err(st);
+                    }
+                };
+                if cur_big == 0 {
+                    // Big PTE is already confirmed zero: retire any stale demotion clear marker
+                    // so a subsequent partial unmap after this small-page remap cannot match it.
+                    self.pending_v1_demote_clears
+                        .retain_unordered(|r| r.0 != pdb || r.1 != big_pte_addr);
+                } else {
+                    if !self.reserve_pending_unmap_invalidation(pdb) {
+                        if demoted {
+                            if self.flush_bus_checked().is_ok()
+                                && self.flush_tlb_checked(pdb).is_ok()
+                            {
+                                let _ = self.on_root_invalidation_confirmed(
+                                    &[pdb],
+                                    PdRetirement::AbandonedOnly,
+                                );
+                            } else {
+                                self.record_pending_unmap_invalidation(pdb);
+                            }
+                            if replayed_unmap_demote {
+                                self.last_map_touched_ptes = true;
+                                self.last_map_unconfirmed = true;
+                            }
+                        }
+                        return Err(status::NO_MEMORY);
+                    }
+                    let was_pending_unmap_clear = self
+                        .pending_v1_demote_clears
+                        .iter()
+                        .any(|&(p, addr, cleared_subrange)| {
+                            p == pdb && addr == big_pte_addr && cleared_subrange
+                        });
+                    match self.demote_v1_big_pte_for_partial_unmap(
+                        pdb,
+                        pde_addr,
+                        dec,
+                        chunk_va,
+                        big_pte_addr,
+                        cur_big,
+                        chunk_va,
+                        chunk_va,
+                        0,
+                    ) {
+                        Ok(_fresh_equiv) => {
+                            demoted = true;
+                            if was_pending_unmap_clear {
+                                // Replayed a prior partial-unmap big-PTE clear marker whose
+                                // small PTEs already cleared a subrange (not equivalent to old
+                                // big PTE): report map recovery if this remap does not complete.
+                                replayed_unmap_demote = true;
+                            }
+                        }
+                        Err((st, may_have_stored)) => {
+                            if may_have_stored {
+                                if was_pending_unmap_clear {
+                                    replayed_unmap_demote = true;
+                                }
+                                // A torn big-PTE clear left `(pdb, big_pte_addr)` queued in
+                                // `pending_v1_demote_clears`: try once to finish clearing it so
+                                // the translation matches the already-flushed 4 KiB small PTEs.
+                                let clear_done = self
+                                    .demote_v1_big_pte_for_partial_unmap(
+                                        pdb,
+                                        pde_addr,
+                                        dec,
+                                        chunk_va,
+                                        big_pte_addr,
+                                        cur_big,
+                                        chunk_va,
+                                        chunk_va,
+                                        0,
+                                    )
+                                    .is_ok();
+                                let flushed = self.flush_bus_checked().is_ok()
+                                    && self.flush_tlb_checked(pdb).is_ok();
+                                if clear_done && flushed {
+                                    let _ = self.on_root_invalidation_confirmed(
+                                        &[pdb],
+                                        PdRetirement::AbandonedOnly,
+                                    );
+                                } else {
+                                    self.record_pending_unmap_invalidation(pdb);
+                                    if !clear_done {
+                                        // Torn big-PTE clear could not be resolved: signal RM
+                                        // touched/unconfirmed recovery for this mapping.
+                                        self.last_map_touched_ptes = true;
+                                        self.last_map_unconfirmed = true;
+                                    }
+                                }
+                                if replayed_unmap_demote {
+                                    self.last_map_touched_ptes = true;
+                                    self.last_map_unconfirmed = true;
+                                }
+                            } else if demoted {
+                                if self.flush_bus_checked().is_ok()
+                                    && self.flush_tlb_checked(pdb).is_ok()
+                                {
+                                    let _ = self.on_root_invalidation_confirmed(
+                                        &[pdb],
+                                        PdRetirement::AbandonedOnly,
+                                    );
+                                } else {
+                                    self.record_pending_unmap_invalidation(pdb);
+                                }
+                                if replayed_unmap_demote {
+                                    self.last_map_touched_ptes = true;
+                                    self.last_map_unconfirmed = true;
+                                }
+                            }
+                            return Err(st);
+                        }
+                    }
+                }
+            }
+            chunk_va = chunk_va.saturating_add(0x1_0000);
+        }
+        if demoted {
+            if let Err(st) = self
+                .flush_bus_checked()
+                .and_then(|()| self.flush_tlb_checked(pdb))
+            {
+                // Fresh equivalent demotion only replaced 64 KiB big PTEs with identical 4 KiB
+                // small PTEs for the existing backing: retain root invalidation debt while keeping
+                // the existing mapping record and backing pin live. If we replayed a prior
+                // partial-unmap clear marker, the old mapping is no longer intact so also report
+                // touched/unconfirmed recovery to RM.
+                self.record_pending_unmap_invalidation(pdb);
+                if replayed_unmap_demote {
+                    self.last_map_touched_ptes = true;
+                    self.last_map_unconfirmed = true;
+                }
+                return Err(st);
+            }
+            let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+        }
+        Ok(replayed_unmap_demote)
+    }
+
+    /// Clears (or restores Maxwell2 sparse PTE `VOL=1, VALID=0`) 64 KiB big and 4 KiB small PTEs
+    /// covering `[va_base, va_base + ceil_4k(size))` in a Maxwell MMU v1 page directory.
+    #[inline(never)]
+    fn unmap_v1_in_pdb(
+        &mut self,
+        pdb: u64,
+        va_base: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        if size == 0 {
+            return status::OK;
+        }
+        if !self.active || self.pci.is_null() || pdb == 0 {
+            return status::INVALID_STATE;
+        }
+        if !self.uses_mmu_v1_per_vas_big_page(0) {
+            return status::NOT_SUPPORTED;
+        }
+        if (va_base & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let page_count = size.div_ceil(0x1000);
+        let Some(span) = page_count.checked_mul(0x1000) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let Some(va_end) = va_base.checked_add(span) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if va_end > (1u64 << 40) {
+            return status::INVALID_ARGUMENT;
+        }
+        let prior_pte = |r: &FailedPteRestore| {
+            r.pdb == pdb
+                && r.pde0 == 0
+                && r.state == PteRecoveryState::UnmapClear
+                && (va_base..va_end).contains(&r.va)
+        };
+        let other_ptes = self.failed_pte_restores.iter().filter(|r| !prior_pte(r)).count();
+        let Some(capacity) = other_ptes.checked_add(page_count as usize) else {
+            return status::NO_MEMORY;
+        };
+        if !self.failed_pte_restores.reserve_total(capacity)
+            || !self.reserve_pending_unmap_invalidation(pdb)
+        {
+            return status::NO_MEMORY;
+        }
+        // Maxwell2 (`GM20X`) sparse PTE: VALID=0, VOL=1 (`bit 32`).
+        let clear_pte: u64 = if restore_sparse { 1u64 << 32 } else { 0 };
+        let mut touched = false;
+        for p in 0..page_count {
+            let va = va_base + p * 0x1000;
+            let walk = match mmu_v1::walk_va(va, 16) {
+                Ok(w) => w,
+                Err(st) => {
+                    if touched {
+                        let flush_ok = self.flush_bus_checked().is_ok()
+                            && self.flush_tlb_checked(pdb).is_ok();
+                        if flush_ok {
+                            let _ = self.on_root_invalidation_confirmed(
+                                &[pdb],
+                                PdRetirement::AbandonedOnly,
+                            );
+                        } else {
+                            self.record_pending_unmap_invalidation(pdb);
+                        }
+                    }
+                    return st;
+                }
+            };
+            let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+            let raw_pde = match self.uvm_read_pde_checked(pde_addr) {
+                Ok(v) => v,
+                Err(st) => {
+                    self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
+                    for q in p..page_count {
+                        self.record_failed_unmap_pte(pdb, 0, va_base + q * 0x1000, 0);
+                        if self.failed_pte_restores_overflow {
+                            break;
+                        }
+                    }
+                    if touched {
+                        let flush_ok = self.flush_bus_checked().is_ok()
+                            && self.flush_tlb_checked(pdb).is_ok();
+                        if flush_ok {
+                            let _ = self.on_root_invalidation_confirmed(
+                                &[pdb],
+                                PdRetirement::AbandonedOnly,
+                            );
+                        } else {
+                            self.record_pending_unmap_invalidation(pdb);
+                        }
+                    }
+                    return st;
+                }
+            };
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            if dec.aperture_big == mmu_v1::PdeAperture::VideoMemory && dec.addr_big != 0 {
+                let big_pte_addr = dec.addr_big + u64::from(walk.big_pte_index) * 8;
+                let whole_big_page = (va & 0xffff) == 0 && (va_end - va) >= 0x1_0000;
+                let big_fail_addr = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                    && dec.addr_small != 0
+                {
+                    0
+                } else {
+                    big_pte_addr
+                };
+                let cur_big = match self.uvm_read_pde_checked(big_pte_addr) {
+                    Ok(v) => v,
+                    Err(st) => {
+                        self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
+                        self.record_failed_unmap_pte(pdb, 0, va, big_fail_addr);
+                        if !self.failed_pte_restores_overflow {
+                            for q in (p + 1)..page_count {
+                                self.record_failed_unmap_pte(pdb, 0, va_base + q * 0x1000, 0);
+                                if self.failed_pte_restores_overflow {
+                                    break;
+                                }
+                            }
+                        }
+                        if touched {
+                            let flush_ok = self.flush_bus_checked().is_ok()
+                                && self.flush_tlb_checked(pdb).is_ok();
+                            if flush_ok {
+                                let _ = self.on_root_invalidation_confirmed(
+                                    &[pdb],
+                                    PdRetirement::AbandonedOnly,
+                                );
+                            } else {
+                                self.record_pending_unmap_invalidation(pdb);
+                            }
+                        }
+                        return st;
+                    }
+                };
+                if cur_big == 0 {
+                    // Big PTE is already confirmed zero: retire any stale demotion clear marker
+                    // so a future remapping of this 64 KiB slot cannot match it.
+                    self.pending_v1_demote_clears
+                        .retain_unordered(|r| r.0 != pdb || r.1 != big_pte_addr);
+                }
+                if whole_big_page {
+                    let big_clear = if restore_sparse
+                        && dec.aperture_small != mmu_v1::PdeAperture::VideoMemory
+                    {
+                        clear_pte
+                    } else {
+                        0
+                    };
+                    if cur_big != big_clear {
+                        if let Err((st, may_have_stored)) =
+                            self.pramin_write64_checked(big_pte_addr, big_clear)
+                        {
+                            if may_have_stored {
+                                touched = true;
+                            }
+                            self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
+                            self.record_failed_unmap_pte(pdb, 0, va, big_fail_addr);
+                            if !self.failed_pte_restores_overflow {
+                                for q in (p + 1)..page_count {
+                                    self.record_failed_unmap_pte(pdb, 0, va_base + q * 0x1000, 0);
+                                    if self.failed_pte_restores_overflow {
+                                        break;
+                                    }
+                                }
+                            }
+                            if touched {
+                                let flush_ok = self.flush_bus_checked().is_ok()
+                                    && self.flush_tlb_checked(pdb).is_ok();
+                                if flush_ok {
+                                    let _ = self.on_root_invalidation_confirmed(
+                                        &[pdb],
+                                        PdRetirement::AbandonedOnly,
+                                    );
+                                } else {
+                                    self.record_pending_unmap_invalidation(pdb);
+                                }
+                            }
+                            return st;
+                        }
+                        self.pending_v1_demote_clears
+                            .retain_unordered(|r| r.0 != pdb || r.1 != big_pte_addr);
+                        touched = true;
+                    }
+                } else if cur_big != 0 {
+                    // Partial `<64 KiB` unmap against a live (or sparse) 64 KiB big PTE:
+                    // demote the big PTE to 4 KiB small PTEs so only `[va_base, va_end)` is
+                    // cleared and the remaining subpages stay mapped.
+                    let chunk_va = va & !0xffff;
+                    match self.demote_v1_big_pte_for_partial_unmap(
+                        pdb,
+                        pde_addr,
+                        dec,
+                        chunk_va,
+                        big_pte_addr,
+                        cur_big,
+                        va_base,
+                        va_end,
+                        clear_pte,
+                    ) {
+                        Ok(demoted_fresh) => {
+                            touched = true;
+                            if demoted_fresh {
+                                continue;
+                            }
+                        }
+                        Err((st, may_have_stored)) => {
+                            if may_have_stored {
+                                touched = true;
+                            }
+                            self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
+                            self.record_failed_unmap_pte(pdb, 0, va, big_fail_addr);
+                            if !self.failed_pte_restores_overflow {
+                                for q in (p + 1)..page_count {
+                                    self.record_failed_unmap_pte(pdb, 0, va_base + q * 0x1000, 0);
+                                    if self.failed_pte_restores_overflow {
+                                        break;
+                                    }
+                                }
+                            }
+                            if touched {
+                                let flush_ok = self.flush_bus_checked().is_ok()
+                                    && self.flush_tlb_checked(pdb).is_ok();
+                                if flush_ok {
+                                    let _ = self.on_root_invalidation_confirmed(
+                                        &[pdb],
+                                        PdRetirement::AbandonedOnly,
+                                    );
+                                } else {
+                                    self.record_pending_unmap_invalidation(pdb);
+                                }
+                            }
+                            return st;
+                        }
+                    }
+                }
+            }
+            if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
+                let pte_addr = dec.addr_small + u64::from(walk.small_pte_index) * 8;
+                if let Err((st, may_have_stored)) = self.pramin_write64_checked(pte_addr, clear_pte)
+                {
+                    if may_have_stored {
+                        touched = true;
+                    }
+                    self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
+                    self.record_failed_unmap_pte(pdb, 0, va, pte_addr);
+                    if !self.failed_pte_restores_overflow {
+                        for q in (p + 1)..page_count {
+                            self.record_failed_unmap_pte(pdb, 0, va_base + q * 0x1000, 0);
+                            if self.failed_pte_restores_overflow {
+                                break;
+                            }
+                        }
+                    }
+                    if touched {
+                        let flush_ok = self.flush_bus_checked().is_ok()
+                            && self.flush_tlb_checked(pdb).is_ok();
+                        if flush_ok {
+                            let _ = self.on_root_invalidation_confirmed(
+                                &[pdb],
+                                PdRetirement::AbandonedOnly,
+                            );
+                        } else {
+                            self.record_pending_unmap_invalidation(pdb);
+                        }
+                    }
+                    return st;
+                }
+                touched = true;
+            }
+        }
+        let prev_restores = self.failed_pte_restores.len();
+        if touched || self.has_pending_unmap_invalidation_for(pdb) {
+            if let Err(st) = self.flush_bus_checked() {
+                self.record_pending_unmap_invalidation(pdb);
+                return st;
+            }
+            if let Err(st) = self.flush_tlb_checked(pdb) {
+                self.record_pending_unmap_invalidation(pdb);
+                return st;
+            }
+            let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+            self.failed_pte_restores.retain_unordered(|restore| {
+                restore.pdb != pdb || !(va_base..va_end).contains(&restore.va)
+            });
+        } else {
+            self.failed_pte_restores.retain_unordered(|restore| {
+                restore.pdb != pdb
+                    || restore.state == PteRecoveryState::AwaitingInvalidation
+                    || !(va_base..va_end).contains(&restore.va)
+            });
+        }
+        let cleared_restores = self.failed_pte_restores.len() < prev_restores;
+        #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+        if cleared_restores {
+            crate::uvm_interface_ffi::notify_backing_retirement();
+        }
+        #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+        let _ = cleared_restores;
+        self.release_empty_pte_restore_capacity();
+        if !restore_sparse {
+            self.reclaim_empty_v1_tables_in_range(pdb, va_base, va_end);
+        }
+        status::OK
+    }
+
+    fn owns_v1_pt_block(&self, addr: u64, bytes: u64) -> bool {
+        addr != 0
+            && addr >= self.vram_floor
+            && addr >= self.vram_cursor
+            && (self.vram_arena_top == 0
+                || addr
+                    .checked_add(bytes)
+                    .is_some_and(|end| end <= self.vram_arena_top))
+    }
+
+    /// Detaches empty engine-owned Maxwell v1 small (128 KiB) and big (8 KiB) page tables
+    /// across PDEs touched by a confirmed non-sparse unmap `[va_base, va_end)`. Populated
+    /// tables, sparse entries (non-zero `VOL=1` PTEs), and tables with pending recovery
+    /// stay linked; detached blocks return to the pools only after confirmed TLB invalidation.
+    #[inline(never)]
+    fn reclaim_empty_v1_tables_in_range(&mut self, pdb: u64, va_base: u64, va_end: u64) {
+        if !self.active
+            || self.pci.is_null()
+            || pdb == 0
+            || va_end <= va_base
+            || self.failed_pte_restores_overflow
+        {
+            return;
+        }
+        let Ok(first_walk) = mmu_v1::walk_va(va_base, 16) else {
+            return;
+        };
+        let Ok(last_walk) = mmu_v1::walk_va(va_end - 1, 16) else {
+            return;
+        };
+        let mut detached_any = false;
+        let mut pde_idx = first_walk.pde_index;
+        while pde_idx <= last_walk.pde_index {
+            let pde_va_start = u64::from(pde_idx) << 26;
+            let pde_va_end = pde_va_start.saturating_add(1u64 << 26);
+            let pde_addr = pdb + u64::from(pde_idx) * 8;
+            let has_recovery = self.failed_pte_restores.iter().any(|r| {
+                r.pdb == pdb && r.va >= pde_va_start && r.va < pde_va_end
+            }) || self.pending_v1_pt_publishes.iter().any(|r| {
+                r.pdb == pdb && r.pde_addr == pde_addr
+            }) || self.abandoned_v1_map_links.iter().any(|r| {
+                r.0 == pdb && r.1 == pde_addr
+            }) || self.uncertain_v1_detaches.iter().any(|r| {
+                r.0 == pdb && r.1 == pde_addr
+            });
+            if has_recovery {
+                pde_idx += 1;
+                continue;
+            }
+            let Ok(cur_raw) = self.uvm_read_pde_checked(pde_addr) else {
+                pde_idx += 1;
+                continue;
+            };
+            if cur_raw == 0 {
+                pde_idx += 1;
+                continue;
+            }
+            let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+            let mut next = cur_dec;
+            let mut detach_small = 0u64;
+            let mut detach_big = 0u64;
+
+            if cur_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                && self.owns_v1_pt_block(cur_dec.addr_small, 0x2_0000)
+                && self.v1_pt_is_empty_checked(cur_dec.addr_small, 0x2_0000) == Ok(true)
+            {
+                detach_small = cur_dec.addr_small;
+                next.aperture_small = mmu_v1::PdeAperture::Invalid;
+                next.addr_small = 0;
+                next.vol_small = false;
+            }
+            if cur_dec.aperture_big == mmu_v1::PdeAperture::VideoMemory
+                && self.owns_v1_pt_block(cur_dec.addr_big, 0x2000)
+                && !self.pending_v1_demote_clears.iter().any(|&(rp, addr, _)| {
+                    rp == pdb && addr >= cur_dec.addr_big && addr < cur_dec.addr_big + 0x2000
+                })
+                && self.v1_pt_is_empty_checked(cur_dec.addr_big, 0x2000) == Ok(true)
+            {
+                detach_big = cur_dec.addr_big;
+                next.aperture_big = mmu_v1::PdeAperture::Invalid;
+                next.addr_big = 0;
+                next.vol_big = false;
+            }
+            if detach_small == 0 && detach_big == 0 {
+                pde_idx += 1;
+                continue;
+            }
+            let cap_ok = (detach_small == 0 || self.pending_v1_reclaim_128k.reserve_one())
+                && (detach_big == 0 || self.pending_v1_reclaim_8k.reserve_one())
+                && self.uncertain_v1_detaches.reserve_one()
+                && self.reserve_pending_unmap_invalidation(pdb);
+            if !cap_ok {
+                break;
+            }
+            match self.pramin_write64_checked(pde_addr, mmu_v1::encode_pde_multi(next)) {
+                Ok(()) => {
+                    detached_any = true;
+                    if detach_small != 0 {
+                        let _ = self.pending_v1_reclaim_128k.push((pdb, detach_small));
+                    }
+                    if detach_big != 0 {
+                        let _ = self.pending_v1_reclaim_8k.push((pdb, detach_big));
+                    }
+                }
+                Err((_, wrote)) => {
+                    if wrote {
+                        match self.uvm_read_pde_checked(pde_addr) {
+                            Ok(rb_raw) => {
+                                let rb_dec = mmu_v1::decode_pde_multi(rb_raw);
+                                if detach_small != 0
+                                    && (rb_dec.aperture_small != mmu_v1::PdeAperture::VideoMemory
+                                        || rb_dec.addr_small != detach_small)
+                                {
+                                    detached_any = true;
+                                    let _ = self.pending_v1_reclaim_128k.push((pdb, detach_small));
+                                }
+                                if detach_big != 0
+                                    && (rb_dec.aperture_big != mmu_v1::PdeAperture::VideoMemory
+                                        || rb_dec.addr_big != detach_big)
+                                {
+                                    detached_any = true;
+                                    let _ = self.pending_v1_reclaim_8k.push((pdb, detach_big));
+                                }
+                            }
+                            Err(_) => {
+                                detached_any = true;
+                                let _ = self.uncertain_v1_detaches.push((
+                                    pdb,
+                                    pde_addr,
+                                    detach_small,
+                                    detach_big,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            pde_idx += 1;
+        }
+        if detached_any {
+            if self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok() {
+                let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+                self.retry_confirmed_v1_reclaims();
+            } else {
+                self.record_pending_unmap_invalidation(pdb);
+            }
+        }
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn map_sysmem_in_pdb_full(
@@ -3920,7 +7234,74 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
+            if !self.active || self.pci.is_null() || pde3 == 0 {
+                return status::INVALID_STATE;
+            }
+            if page_count == 0 {
+                return status::OK;
+            }
+            if (va_base & 0xfff) != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            let Some(va_span) = page_count.checked_mul(0x1000) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let Some(va_end) = va_base.checked_add(va_span) else {
+                return status::INVALID_ARGUMENT;
+            };
+            if va_end > (1u64 << 40) {
+                return status::INVALID_ARGUMENT;
+            }
+            if start_page.checked_add(page_count).is_none() {
+                return status::INVALID_ARGUMENT;
+            }
+            let Ok(pages_usize) = usize::try_from(page_count) else {
+                return status::INVALID_ARGUMENT;
+            };
+            // Pre-resolve and validate all OS DMA addresses BEFORE publishing any 128 KiB v1
+            // page table so a failed DMA lookup never leaves an empty page table linked.
+            let mut dma_addrs = AutoKernelVec::<u64>::new();
+            if !dma_addrs.0.reserve_total(pages_usize) {
+                return status::NO_MEMORY;
+            }
+            let gpu_id = self.gpu_id;
+            for k in 0..page_count {
+                let mut phys = 0u64;
+                if unsafe {
+                    nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + k, &mut phys)
+                } != 0
+                {
+                    return status::INVALID_ADDRESS;
+                }
+                if phys == 0 || (phys & 0xfff) != 0 || phys >= (1u64 << 40) {
+                    return status::INVALID_ARGUMENT;
+                }
+                if dma_addrs.0.push(phys).is_none() {
+                    return status::NO_MEMORY;
+                }
+            }
+            let replayed_unmap_demote =
+                match self.demote_v1_big_ptes_for_small_map(pde3, va_base, page_count) {
+                    Ok(replayed) => replayed,
+                    Err(st) => return st,
+                };
+            let st = self.map_v1_pages_in_pdb(
+                pde3,
+                va_base,
+                page_count,
+                false,
+                pte_kind,
+                read_only,
+                volatile,
+                false,
+                restore_sparse,
+                |page| Ok(dma_addrs.0.as_slice()[page as usize]),
+            );
+            if st != status::OK && replayed_unmap_demote {
+                self.last_map_touched_ptes = true;
+                self.last_map_unconfirmed = true;
+            }
+            return st;
         }
         if !self.active || self.pci.is_null() || pde3 == 0 {
             return status::INVALID_STATE;
@@ -4107,7 +7488,7 @@ impl LiveEngine {
             self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
             return st;
         }
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        let _ = self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         self.release_empty_pte_restore_capacity();
         status::OK
     }
@@ -4145,9 +7526,6 @@ impl LiveEngine {
     ) -> Result<(), NvStatus> {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.uses_mmu_v2() {
-            return Err(status::NOT_SUPPORTED);
-        }
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
         }
@@ -4297,10 +7675,60 @@ impl LiveEngine {
     ///    that table, keeping records whose parent clear is unconfirmed (`!parent_cleared`) or
     ///    whose free-pool return fails under memory pressure.
     /// Returns the number of quarantined leaves promoted from `sparse_adopt_pending`.
+    fn reserve_pending_unmap_invalidation(&mut self, pde3: u64) -> bool {
+        if pde3 == 0
+            || self.pending_unmap_invalidation_pdb == 0
+            || self.pending_unmap_invalidation_pdb == pde3
+            || self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3)
+        {
+            return true;
+        }
+        self.pending_unmap_invalidation_pdbs.reserve_one()
+    }
+
+    /// Reserves persistent invalidation-debt capacity for every distinct root in `batch`
+    /// plus `extra_pdb` so multiple roots detached in one drain cannot contend for the same
+    /// unreserved scalar slot if all invalidations fail.
+    fn reserve_pending_unmap_invalidation_for_batch(
+        &mut self,
+        batch: &[u64],
+        extra_pdb: u64,
+    ) -> bool {
+        let mut unrecorded = 0usize;
+        let is_recorded = |r: u64| -> bool {
+            r == 0
+                || self.pending_unmap_invalidation_pdb == r
+                || self.pending_unmap_invalidation_pdbs.as_slice().contains(&r)
+        };
+        for &r in batch {
+            if !is_recorded(r) {
+                unrecorded += 1;
+            }
+        }
+        if !is_recorded(extra_pdb) && !batch.contains(&extra_pdb) {
+            unrecorded += 1;
+        }
+        let scalar_free = usize::from(self.pending_unmap_invalidation_pdb == 0);
+        let vec_needed = unrecorded.saturating_sub(scalar_free);
+        if vec_needed == 0 {
+            return true;
+        }
+        let Some(total) = self.pending_unmap_invalidation_pdbs.len().checked_add(vec_needed) else {
+            return false;
+        };
+        self.pending_unmap_invalidation_pdbs.reserve_total(total)
+    }
+
     fn record_pending_unmap_invalidation(&mut self, pde3: u64) {
         self.pending_unmap_invalidation = true;
-        self.pending_unmap_invalidation_pdb = pde3;
-        if pde3 != 0 && !self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3) {
+        if pde3 == 0 {
+            return;
+        }
+        if self.pending_unmap_invalidation_pdb == 0 || self.pending_unmap_invalidation_pdb == pde3 {
+            self.pending_unmap_invalidation_pdb = pde3;
+            return;
+        }
+        if !self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3) {
             if self.pending_unmap_invalidation_pdbs.push(pde3).is_none() {
                 self.pending_unmap_invalidation_overflow = true;
             }
@@ -4316,33 +7744,139 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn on_root_invalidation_confirmed(
+        &mut self,
+        roots: &[u64],
+        retirement: PdRetirement,
+    ) -> usize {
+        if self.arch_mode.is_maxwell() {
+            self.on_invalidation_confirmed(Some(roots), retirement)
+        } else {
+            self.on_invalidation_confirmed(None, retirement)
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(never)]
     fn on_full_invalidation_confirmed(&mut self, retirement: PdRetirement) -> usize {
-        self.failed_pte_restores
-            .retain_unordered(|restore| restore.state != PteRecoveryState::AwaitingInvalidation);
-        self.pending_unmap_invalidation = false;
-        self.pending_unmap_invalidation_pdb = 0;
-        self.pending_unmap_invalidation_pdbs.clear_len();
-        self.pending_unmap_invalidation_overflow = false;
+        self.on_invalidation_confirmed(None, retirement)
+    }
+
+    #[inline(never)]
+    fn on_invalidation_confirmed(
+        &mut self,
+        targeted_roots: Option<&[u64]>,
+        retirement: PdRetirement,
+    ) -> usize {
+        let covers = |pdb: u64| -> bool {
+            match targeted_roots {
+                None => true,
+                Some(roots) => pdb != 0 && roots.contains(&pdb),
+            }
+        };
+        let prev_restores = self.failed_pte_restores.len();
+        self.failed_pte_restores.retain_unordered(|restore| {
+            !(restore.state == PteRecoveryState::AwaitingInvalidation && covers(restore.pdb))
+        });
+        let mut cleared_target = self.failed_pte_restores.len() < prev_restores;
+        if targeted_roots.is_none() {
+            if self.pending_unmap_invalidation {
+                cleared_target = true;
+            }
+            self.pending_unmap_invalidation = false;
+            self.pending_unmap_invalidation_pdb = 0;
+            self.pending_unmap_invalidation_pdbs.clear_len();
+            self.pending_unmap_invalidation_overflow = false;
+        } else if !self.pending_unmap_invalidation_overflow {
+            if self.pending_unmap_invalidation_pdb != 0
+                && covers(self.pending_unmap_invalidation_pdb)
+            {
+                self.pending_unmap_invalidation_pdb = 0;
+                cleared_target = true;
+            }
+            let prev_pdbs = self.pending_unmap_invalidation_pdbs.len();
+            self.pending_unmap_invalidation_pdbs
+                .retain_unordered(|pdb| !covers(*pdb));
+            if self.pending_unmap_invalidation_pdbs.len() < prev_pdbs {
+                cleared_target = true;
+            }
+            if self.pending_unmap_invalidation_pdb == 0 {
+                if let Some(next_pdb) = self.pending_unmap_invalidation_pdbs.pop() {
+                    self.pending_unmap_invalidation_pdb = next_pdb;
+                }
+            }
+            self.pending_unmap_invalidation = self.pending_unmap_invalidation_pdb != 0
+                || !self.pending_unmap_invalidation_pdbs.is_empty();
+        }
+        let mut i = 0usize;
+        while i < self.pending_v1_reclaim_128k.len() {
+            let (rec_pdb, blk) = self.pending_v1_reclaim_128k.as_slice()[i];
+            if rec_pdb == 0 || covers(rec_pdb) {
+                if self.try_free_v1_128k_block(blk) {
+                    let last = self.pending_v1_reclaim_128k.len() - 1;
+                    self.pending_v1_reclaim_128k.as_mut_slice().swap(i, last);
+                    let _ = self.pending_v1_reclaim_128k.pop();
+                    cleared_target = true;
+                } else {
+                    // Invalidation is confirmed; mark `rec_pdb = 0` so future retirement
+                    // retries pool insertion without needing another PDB invalidation.
+                    self.pending_v1_reclaim_128k.as_mut_slice()[i].0 = 0;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0usize;
+        while j < self.pending_v1_reclaim_8k.len() {
+            let (rec_pdb, blk) = self.pending_v1_reclaim_8k.as_slice()[j];
+            if rec_pdb == 0 || covers(rec_pdb) {
+                if self.try_free_v1_8k_block(blk) {
+                    let last = self.pending_v1_reclaim_8k.len() - 1;
+                    self.pending_v1_reclaim_8k.as_mut_slice().swap(j, last);
+                    let _ = self.pending_v1_reclaim_8k.pop();
+                    cleared_target = true;
+                } else {
+                    self.pending_v1_reclaim_8k.as_mut_slice()[j].0 = 0;
+                    j += 1;
+                }
+            } else {
+                j += 1;
+            }
+        }
         // Any abandoned PD migration already had all its VA-space channels retired; a confirmed
-        // checked bus flush + `ALL_VA | ALL_PDB` TLB invalidation retires it cleanly.
+        // checked bus flush + covering TLB invalidation retires it cleanly.
         let retire_all_roots = matches!(retirement, PdRetirement::Quiesced { dest_restored: true });
-        self.unresolved_pd_migrations
-            .retain_unordered(|m| !retire_all_roots && !m.abandoned);
+        let prev_migs = self.unresolved_pd_migrations.len();
+        self.unresolved_pd_migrations.retain_unordered(|m| {
+            let old_covered = covers(m.old.phys) || covers(m.recovery_pde3);
+            let distinct_new = m.new.vidmem && m.new.phys != 0 && m.new.phys != m.old.phys;
+            let new_covered = !distinct_new || covers(m.new.phys);
+            !((retire_all_roots || m.abandoned) && old_covered && new_covered)
+        });
+        let prev_ext = self.external_pd_roots.len();
         self.external_pd_roots
-            .retain_unordered(|r| !retire_all_roots && !r.abandoned);
+            .retain_unordered(|r| !((retire_all_roots || r.abandoned) && covers(r.root.phys)));
+        if self.unresolved_pd_migrations.len() < prev_migs
+            || self.external_pd_roots.len() < prev_ext
+        {
+            cleared_target = true;
+        }
         let mut promoted = 0usize;
         for entry in self.unresolved_pt_detaches.as_mut_slice() {
-            if entry.sparse_adopt_pending {
+            if entry.sparse_adopt_pending && covers(entry.pde3) {
                 entry.sparse_adopted = true;
                 entry.sparse_adopt_pending = false;
                 promoted = promoted.saturating_add(1);
             }
         }
-        for link in self.prepared_map_links.as_mut_slice() {
-            if link.sparse_adopt_pending {
-                link.sparse_adopted = true;
-                link.sparse_adopt_pending = false;
-                promoted = promoted.saturating_add(1);
+        if covers(self.prepared_map_pdb) {
+            for link in self.prepared_map_links.as_mut_slice() {
+                if link.sparse_adopt_pending {
+                    link.sparse_adopted = true;
+                    link.sparse_adopt_pending = false;
+                    promoted = promoted.saturating_add(1);
+                }
             }
         }
         let len = self.unresolved_pt_detaches.len();
@@ -4351,6 +7885,7 @@ impl LiveEngine {
             let entry = self.unresolved_pt_detaches.as_slice()[idx];
             if !entry.parent_cleared
                 || entry.child_bytes == 0
+                || !covers(entry.pde3)
                 || self.pdb_has_unresolved_migration(entry.pde3)
             {
                 continue;
@@ -4389,7 +7924,11 @@ impl LiveEngine {
                 .retain(|entry| entry.child_bytes != 0);
         }
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
-        crate::uvm_interface_ffi::notify_backing_retirement();
+        if targeted_roots.is_none() || cleared_target || promoted > 0 || reclaimed > 0 {
+            crate::uvm_interface_ffi::notify_backing_retirement();
+        }
+        #[cfg(not(all(not(nv_rs_edu_guest), not(feature = "host"))))]
+        let _ = cleared_target;
         promoted
     }
 
@@ -4459,7 +7998,7 @@ impl LiveEngine {
         restore_sparse: bool,
     ) -> NvStatus {
         if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
+            return self.unmap_v1_in_pdb(pde3, va_base, size, restore_sparse);
         }
         if size == 0 {
             return status::OK;
@@ -4487,7 +8026,9 @@ impl LiveEngine {
         let Some(capacity) = other_ptes.checked_add(page_count as usize) else {
             return status::NO_MEMORY;
         };
-        if !self.failed_pte_restores.reserve_total(capacity) {
+        if !self.failed_pte_restores.reserve_total(capacity)
+            || !self.reserve_pending_unmap_invalidation(pde3)
+        {
             return status::NO_MEMORY;
         }
         if !restore_sparse {
@@ -4511,7 +8052,7 @@ impl LiveEngine {
                     let flush_ok =
                         self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok();
                     if flush_ok {
-                        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                        self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
                     } else if mutated_pte {
                         self.record_pending_unmap_invalidation(pde3);
                     }
@@ -4548,7 +8089,10 @@ impl LiveEngine {
                             let flush_ok = self.flush_bus_checked().is_ok()
                                 && self.flush_tlb_checked(pde3).is_ok();
                             if flush_ok {
-                                self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                                self.on_root_invalidation_confirmed(
+                                    &[pde3],
+                                    PdRetirement::AbandonedOnly,
+                                );
                             } else if mutated_pte {
                                 self.record_pending_unmap_invalidation(pde3);
                             }
@@ -4585,8 +8129,8 @@ impl LiveEngine {
             }
             return st;
         }
-        // Checked bus flush and full ALL_VA | ALL_PDB TLB invalidation both succeeded.
-        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        // Checked bus flush and TLB invalidation both succeeded.
+        self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         self.failed_pte_restores
             .retain_unordered(|restore| restore.pdb != pde3 || !(va_base..va_end).contains(&restore.va));
         let mut reclaim_failed = self.pdb_has_unresolved_migration(pde3);
@@ -4637,7 +8181,7 @@ impl LiveEngine {
                             );
                         }
                     }
-                    self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                    self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
                 } else {
                     reclaim_failed = true;
                     for &(pde0_slot, pte4k, pde3_index) in &empty_tables.0.as_slice()[..detached] {
@@ -4887,7 +8431,7 @@ impl LiveEngine {
                         );
                     }
                 }
-                let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                let _ = self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
                 return;
             }
         }
@@ -4910,7 +8454,7 @@ impl LiveEngine {
             );
         }
         if retired {
-            let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            let _ = self.on_root_invalidation_confirmed(&[pde3], PdRetirement::AbandonedOnly);
         }
     }
 
@@ -5027,9 +8571,6 @@ impl LiveEngine {
         if size == 0 {
             return status::OK;
         }
-        if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
-        }
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
@@ -5067,7 +8608,65 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
+            let page_count = size.div_ceil(0x1000);
+            if (vram_phys & 0xfff) != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            if page_count
+                .checked_mul(0x1000)
+                .and_then(|span| vram_phys.checked_add(span))
+                .is_none()
+            {
+                return status::INVALID_ARGUMENT;
+            }
+            if !restore_sparse
+                && (va_base & 0xffff) == 0
+                && (vram_phys & 0xffff) == 0
+                && (size & 0xffff) == 0
+                && size >= 0x1_0000
+            {
+                let big_pages = size >> 16;
+                if !self.active || self.pci.is_null() || pde3 == 0 {
+                    return status::INVALID_STATE;
+                }
+                match self.v1_small_range_empty_in_pdb(pde3, va_base, big_pages) {
+                    Ok(true) => {
+                        return self.map_v1_big_vram_in_pdb(
+                            pde3,
+                            va_base,
+                            vram_phys,
+                            big_pages,
+                            pte_kind,
+                            read_only,
+                            volatile,
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(st) => return st,
+                }
+            }
+            let replayed_unmap_demote =
+                match self.demote_v1_big_ptes_for_small_map(pde3, va_base, page_count) {
+                    Ok(replayed) => replayed,
+                    Err(st) => return st,
+                };
+            let st = self.map_v1_pages_in_pdb(
+                pde3,
+                va_base,
+                page_count,
+                true,
+                pte_kind,
+                read_only,
+                volatile,
+                false,
+                restore_sparse,
+                |page| Ok(vram_phys + page * 0x1000),
+            );
+            if st != status::OK && replayed_unmap_demote {
+                self.last_map_touched_ptes = true;
+                self.last_map_unconfirmed = true;
+            }
+            return st;
         }
         if !self.active || self.pci.is_null() || pde3 == 0 {
             return status::INVALID_STATE;
@@ -5137,9 +8736,6 @@ impl LiveEngine {
     ) -> Result<(), NvStatus> {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.uses_mmu_v2() {
-            return Err(status::NOT_SUPPORTED);
-        }
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
         }
@@ -5173,9 +8769,6 @@ impl LiveEngine {
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
-        }
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
@@ -5197,6 +8790,9 @@ impl LiveEngine {
     ) -> Result<u64, (NvStatus, Option<u64>)> {
         if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
             return Err((status::INVALID_STATE, None));
+        }
+        if !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            return Err((status::NOT_SUPPORTED, None));
         }
         // Allocate or reuse the hidden BAR2 fault method buffer BEFORE saving
         // `self.vram_cursor` so a failure rollback can never rewind the bump
@@ -5426,30 +9022,77 @@ impl LiveEngine {
         }
     }
 
-    /// Retires abandoned page directories and migrations after a checked full invalidation.
+    /// Retires abandoned page directories and migrations after a checked invalidation.
+    /// On Maxwell, each targeted confirmation retires only the invalidated root(s), so loop
+    /// up to a bounded number of passes until all abandoned records are drained.
     #[inline(never)]
     fn retry_abandoned_page_directories(&mut self) -> NvStatus {
-        let Some(pdb) = self
+        const MAX_MAXWELL_PASSES: usize = 64;
+        let max_passes = if self.arch_mode.is_maxwell() {
+            MAX_MAXWELL_PASSES
+        } else {
+            1
+        };
+        for _ in 0..max_passes {
+            let abandoned_mig = self
+                .unresolved_pd_migrations
+                .as_slice()
+                .iter()
+                .find(|m| m.abandoned)
+                .copied();
+            let Some((pdb, extra_new)) = abandoned_mig
+                .map(|m| {
+                    let extra = (m.new.vidmem && m.new.phys != 0 && m.new.phys != m.old.phys)
+                        .then_some(m.new);
+                    (m.old, extra)
+                })
+                .or_else(|| {
+                    self.external_pd_roots
+                        .as_slice()
+                        .iter()
+                        .find(|r| r.abandoned)
+                        .map(|r| (r.root, None))
+                })
+            else {
+                return status::OK;
+            };
+            if !self.active || self.pci.is_null() {
+                return status::INVALID_STATE;
+            }
+            if let Err(st) = self.flush_bus_checked() {
+                return st;
+            }
+            if let Err(st) = self.flush_tlb_for_root_checked(pdb) {
+                return st;
+            }
+            let mut extra_phys = 0u64;
+            if self.arch_mode.is_maxwell() {
+                if let Some(new_root) = extra_new {
+                    if let Err(st) = self.flush_tlb_for_root_checked(new_root) {
+                        return st;
+                    }
+                    extra_phys = new_root.phys;
+                }
+            }
+            let _ = self.on_root_invalidation_confirmed(
+                &[pdb.phys, extra_phys],
+                PdRetirement::AbandonedOnly,
+            );
+            if !self.arch_mode.is_maxwell() {
+                return status::OK;
+            }
+        }
+        let any_left = self
             .unresolved_pd_migrations
             .as_slice()
             .iter()
-            .find(|m| m.abandoned)
-            .map(|m| m.old)
-            .or_else(|| self.external_pd_roots.as_slice().iter().find(|r| r.abandoned).map(|r| r.root))
-        else {
-            return status::OK;
-        };
-        if !self.active || self.pci.is_null() {
-            return status::INVALID_STATE;
+            .any(|m| m.abandoned)
+            || self.external_pd_roots.as_slice().iter().any(|r| r.abandoned);
+        if any_left {
+            status::TIMEOUT
+        } else {
+            status::OK
         }
-        if let Err(st) = self.flush_bus_checked() {
-            return st;
-        }
-        if let Err(st) = self.flush_tlb_for_root_checked(pdb) {
-            return st;
-        }
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
-        status::OK
     }
 
     #[inline(never)]
@@ -5481,6 +9124,39 @@ impl LiveEngine {
             {
                 continue;
             }
+            if self.arch_mode.is_maxwell() && restore.pte_addr == 0 {
+                let Ok(walk) = mmu_v1::walk_va(restore.va, 16) else {
+                    continue;
+                };
+                let Ok(raw_pde) =
+                    self.uvm_read_pde_checked(restore.pdb + u64::from(walk.pde_index) * 8)
+                else {
+                    continue;
+                };
+                let dec = mmu_v1::decode_pde_multi(raw_pde);
+                let small_addr = match dec.aperture_small {
+                    mmu_v1::PdeAperture::Invalid => 0,
+                    mmu_v1::PdeAperture::VideoMemory if dec.addr_small != 0 => {
+                        dec.addr_small + u64::from(walk.small_pte_index) * 8
+                    }
+                    _ => continue,
+                };
+                let big_addr = match dec.aperture_big {
+                    mmu_v1::PdeAperture::Invalid => 0,
+                    mmu_v1::PdeAperture::VideoMemory if dec.addr_big != 0 => {
+                        dec.addr_big + u64::from(walk.big_pte_index) * 8
+                    }
+                    _ => continue,
+                };
+                let small_ok = small_addr == 0 || self.pramin_write64_checked(small_addr, 0).is_ok();
+                let big_ok = big_addr == 0 || self.pramin_write64_checked(big_addr, 0).is_ok();
+                if small_ok && big_ok {
+                    let slot = &mut self.failed_pte_restores.as_mut_slice()[index];
+                    slot.pte_addr = if small_addr != 0 { small_addr } else { big_addr };
+                    slot.state = PteRecoveryState::AwaitingInvalidation;
+                }
+                continue;
+            }
             let addr = if restore.pte_addr != 0 {
                 restore.pte_addr
             } else {
@@ -5497,11 +9173,120 @@ impl LiveEngine {
             }
         }
         if root.phys != 0 {
+            let first_mig_new = self
+                .unresolved_pd_migrations
+                .as_slice()
+                .first()
+                .and_then(|m| {
+                    (m.old == root && m.new.vidmem && m.new.phys != 0 && m.new.phys != m.old.phys)
+                        .then_some(m.new)
+                });
             for _ in 0..3 {
                 if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok() {
-                    self.on_full_invalidation_confirmed(PdRetirement::Quiesced { dest_restored: true });
+                    let mut extra_phys = 0u64;
+                    if self.arch_mode.is_maxwell() {
+                        if let Some(new_root) = first_mig_new {
+                            if self.flush_tlb_for_root_checked(new_root).is_err() {
+                                continue;
+                            }
+                            extra_phys = new_root.phys;
+                        }
+                    }
+                    self.on_root_invalidation_confirmed(
+                        &[root.phys, extra_phys],
+                        PdRetirement::Quiesced { dest_restored: true },
+                    );
                     self.release_empty_pte_restore_capacity();
                     break;
+                }
+            }
+            if self.arch_mode.is_maxwell() {
+                self.reconcile_uncertain_v1_detaches();
+                self.retry_confirmed_v1_reclaims();
+                for _ in 0..64 {
+                    let next_pair = self
+                        .unresolved_pd_migrations
+                        .as_slice()
+                        .first()
+                        .map(|m| {
+                            let extra = (m.new.vidmem
+                                && m.new.phys != 0
+                                && m.new.phys != m.old.phys)
+                                .then_some(m.new);
+                            (m.old, extra)
+                        })
+                        .or_else(|| {
+                            self.external_pd_roots
+                                .as_slice()
+                                .first()
+                                .map(|r| (r.root, None))
+                        })
+                        .or_else(|| {
+                            self.failed_pte_restores
+                                .iter()
+                                .find(|r| r.state == PteRecoveryState::AwaitingInvalidation)
+                                .map(|r| (self.tlb_root(r.pdb), None))
+                        })
+                        .or_else(|| {
+                            (self.pending_unmap_invalidation_pdb != 0)
+                                .then(|| (self.tlb_root(self.pending_unmap_invalidation_pdb), None))
+                        })
+                        .or_else(|| {
+                            self.pending_v1_reclaim_128k
+                                .iter()
+                                .find(|&&(p, _)| p != 0)
+                                .map(|&(p, _)| (self.tlb_root(p), None))
+                        })
+                        .or_else(|| {
+                            self.pending_v1_reclaim_8k
+                                .iter()
+                                .find(|&&(p, _)| p != 0)
+                                .map(|&(p, _)| (self.tlb_root(p), None))
+                        });
+                    let Some((next, extra_new)) = next_pair else {
+                        break;
+                    };
+                    if next.phys == 0 {
+                        break;
+                    }
+                    let mut extra_phys = 0u64;
+                    let ok = self.flush_bus_checked().is_ok()
+                        && self.flush_tlb_for_root_checked(next).is_ok()
+                        && match extra_new {
+                            Some(nr) => {
+                                if self.flush_tlb_for_root_checked(nr).is_ok() {
+                                    extra_phys = nr.phys;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            None => true,
+                        };
+                    if ok {
+                        let before = (
+                            self.unresolved_pd_migrations.len(),
+                            self.external_pd_roots.len(),
+                            self.failed_pte_restores.len(),
+                            self.pending_unmap_invalidation_pdb,
+                        );
+                        self.on_root_invalidation_confirmed(
+                            &[next.phys, extra_phys],
+                            PdRetirement::Quiesced { dest_restored: true },
+                        );
+                        self.release_empty_pte_restore_capacity();
+                        let after = (
+                            self.unresolved_pd_migrations.len(),
+                            self.external_pd_roots.len(),
+                            self.failed_pte_restores.len(),
+                            self.pending_unmap_invalidation_pdb,
+                        );
+                        if after == before {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -5560,6 +9345,32 @@ impl LiveEngine {
         }
     }
 
+    pub(crate) fn is_maxwell_per_vas_big_page(&self) -> bool {
+        matches!(
+            self.arch_mode,
+            EngineArchMode::Maxwell(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206)
+        )
+    }
+
+    /// Returns the Maxwell MMU v1 big-page shift (`16` for 64 KiB on GM20x) or
+    /// `NOT_SUPPORTED` for 128 KiB Maxwell1 chips (GM107/GM108) where 128 KiB UVM
+    /// page tables are not yet implemented.
+    fn maxwell_uvm_big_page_shift(&self) -> Result<u8, NvStatus> {
+        if self.is_maxwell_per_vas_big_page() {
+            Ok(16)
+        } else {
+            Err(status::NOT_SUPPORTED)
+        }
+    }
+
+    fn inst_pdb_value_for_root(&self, root: UvmPageDirectoryRoot) -> u64 {
+        if self.arch_mode.is_maxwell() {
+            inst_pdb_value_v1(root, self.is_maxwell_per_vas_big_page())
+        } else {
+            inst_pdb_value(root)
+        }
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub fn uvm_set_registered_page_directory(
@@ -5572,11 +9383,24 @@ impl LiveEngine {
         channel_insts: &[u64],
     ) -> NvStatus {
         let external = new != default;
+        if self.arch_mode.is_maxwell() {
+            if old.phys >= (1u64 << 40) || new.phys >= (1u64 << 40) {
+                return status::INVALID_ARGUMENT;
+            }
+            // Maxwell MMU v1 has no PDE3 slot-0 branch to share RM's GPFIFO mappings across
+            // root switches; refuse switching to any different root (external or default) while
+            // channels are already bound so PBDMA cannot fault fetching GPFIFO from the new root.
+            if new != old && !channel_insts.is_empty() {
+                return status::NOT_SUPPORTED;
+            }
+        }
         let existing = self.external_pd_roots.as_slice().iter().any(|r| r.va_space == va_space);
         if external && !existing && !self.external_pd_roots.reserve_one() {
             return status::NO_MEMORY;
         }
-        let copy_pde3_src = (new.vidmem && external && new != old).then_some(default.phys);
+        let copy_pde3_src =
+            (!self.arch_mode.is_maxwell() && new.vidmem && external && new != old)
+                .then_some(default.phys);
         let st = self.uvm_set_page_directory(va_space, old, new, copy_pde3_src, recovery_pde3, channel_insts);
         if st == status::OK {
             self.external_pd_roots.retain_unordered(|r| r.va_space != va_space);
@@ -5654,6 +9478,7 @@ impl LiveEngine {
                 Err(st) => return st,
             };
         }
+        let maxwell = self.arch_mode.is_maxwell();
         let mut saved_insts = AutoKernelVec::<SavedInstPdb>::new();
         if !saved_insts.0.reserve_total(channel_insts.len()) {
             return status::NO_MEMORY;
@@ -5667,10 +9492,14 @@ impl LiveEngine {
                 Ok(_) => return status::INVALID_STATE,
                 Err(st) => return st,
             };
-            let old_2a0 = match self.pramin_read64_checked(addr_2a0) {
-                Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
-                Ok(_) => return status::INVALID_STATE,
-                Err(st) => return st,
+            let old_2a0 = if maxwell {
+                0
+            } else {
+                match self.pramin_read64_checked(addr_2a0) {
+                    Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
+                    Ok(_) => return status::INVALID_STATE,
+                    Err(st) => return st,
+                }
             };
             if saved_insts
                 .0
@@ -5698,7 +9527,7 @@ impl LiveEngine {
                 }
             }
         }
-        let pdb_val = inst_pdb_value(new);
+        let pdb_val = self.inst_pdb_value_for_root(new);
         if migration_err.is_none() {
             for (idx, saved) in saved_insts.0.as_slice().iter().enumerate() {
                 match self.pramin_write64_checked(saved.addr_200, pdb_val) {
@@ -5711,7 +9540,9 @@ impl LiveEngine {
                         break;
                     }
                 }
-                if let Err((st, _)) = self.pramin_write64_checked(saved.addr_2a0, pdb_val) {
+                if !maxwell
+                    && let Err((st, _)) = self.pramin_write64_checked(saved.addr_2a0, pdb_val)
+                {
                     migration_err = Some(st);
                     break;
                 }
@@ -5742,9 +9573,10 @@ impl LiveEngine {
                     {
                         rollback_ok = false;
                     }
-                    if self
-                        .pramin_write64_checked(saved.addr_2a0, saved.old_2a0)
-                        .is_err()
+                    if !maxwell
+                        && self
+                            .pramin_write64_checked(saved.addr_2a0, saved.old_2a0)
+                            .is_err()
                     {
                         rollback_ok = false;
                     }
@@ -5774,11 +9606,18 @@ impl LiveEngine {
             }
             return st;
         }
-        if new.vidmem && recovery_pde3 != 0 && recovery_pde3 != new.phys {
+        // PDE3 slot-0 recovery migration applies only to 5-level MMU v2 roots (where slot 0 is
+        // copied from the default root). Maxwell MMU v1 roots keep independent page tables, so
+        // failed PTE restores must stay attached to their original `pdb` until resolved.
+        if self.uses_mmu_v2() && new.vidmem && recovery_pde3 != 0 && recovery_pde3 != new.phys {
             self.migrate_pde3_recovery(recovery_pde3, new.phys);
         }
         self.unresolved_pd_migrations.retain_unordered(|m| !m.same_update(&migration));
-        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        let new_confirmed = if invalidate_new { new.phys } else { 0 };
+        let _ = self.on_root_invalidation_confirmed(
+            &[old.phys, new_confirmed],
+            PdRetirement::AbandonedOnly,
+        );
         status::OK
     }
 
@@ -5800,10 +9639,23 @@ impl LiveEngine {
                 return st;
             }
             self.unresolved_pd_migrations.retain_unordered(|m| *m != migration);
-            self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            let new_confirmed = if migration.new.vidmem && migration.old != migration.new {
+                migration.new.phys
+            } else {
+                0
+            };
+            self.on_root_invalidation_confirmed(
+                &[migration.old.phys, new_confirmed],
+                PdRetirement::AbandonedOnly,
+            );
         }
         let st = if old == default {
             status::OK
+        } else if self.arch_mode.is_maxwell() && !channel_insts.is_empty() {
+            // Maxwell MMU v1 has no PDE3 slot-0 branch to share RM's GPFIFO mappings across
+            // roots; refuse switching back from an external root while channels are bound so
+            // PBDMA cannot fault fetching GPFIFO from the default root.
+            return status::NOT_SUPPORTED;
         } else {
             self.uvm_set_page_directory(va_space, old, default, None, recovery_pde3, channel_insts)
         };
@@ -5830,11 +9682,14 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
         }
-        let pdb = inst_pdb_value(migration.old);
+        let maxwell = self.arch_mode.is_maxwell();
+        let pdb = self.inst_pdb_value_for_root(migration.old);
         for &inst in channel_insts {
             let (addr_200, addr_2a0) = inst_pdb_addrs(inst).ok_or(status::INVALID_ARGUMENT)?;
             self.pramin_write64_checked(addr_200, pdb).map_err(|(st, _)| st)?;
-            self.pramin_write64_checked(addr_2a0, pdb).map_err(|(st, _)| st)?;
+            if !maxwell {
+                self.pramin_write64_checked(addr_2a0, pdb).map_err(|(st, _)| st)?;
+            }
         }
         self.restore_migration_destination(migration)?;
         self.flush_bus_checked()?;
@@ -5871,7 +9726,26 @@ impl LiveEngine {
             return Ok(());
         }
         if !self.uses_mmu_v2() {
-            return Err(status::NOT_SUPPORTED);
+            for (va, phys, size) in globals {
+                if phys != 0 && size != 0 {
+                    let st = self.map_v1_pages_in_pdb(
+                        pde3,
+                        va,
+                        size / 0x1000,
+                        true,
+                        mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                        false,
+                        false,
+                        true,
+                        false,
+                        |p| Ok(phys + p * 0x1000),
+                    );
+                    if st != status::OK {
+                        return Err(st);
+                    }
+                }
+            }
+            return Ok(());
         }
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
@@ -6009,70 +9883,404 @@ impl LiveEngine {
         let _ = self.flush_bus_checked();
     }
 
+    /// Flushes CPU/BAR writes (`NV_UFLUSH_FB_FLUSH` `0x70000`), dirty L2 cache lines
+    /// (`NV_UFLUSH_L2_FLUSH_DIRTY` `0x70010`), and sysmem L2 lines
+    /// (`NV_UFLUSH_L2_SYSMEM_INVALIDATE` `0x70004`) using checked PCI I/O, returning an
+    /// error on transport failure, invalid PRI readback, or timeout.
+    #[inline(never)]
+    fn flush_gm200_l2_cmgmt_checked(&self) -> Result<(), NvStatus> {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        let num_ltcs = self.pci_read32_checked(0x12_006c)?;
+        if is_pri_fault_word(num_ltcs) || num_ltcs == 0 || num_ltcs > 16 {
+            return Err(status::INVALID_STATE);
+        }
+        for (cmd_reg, val, poll_base) in [
+            (0x17_e2a4u64, 0x7001_0301u32, 0x14_02a4u64),
+            (0x17_e2a0u64, 0x7000_0301u32, 0x14_02a0u64),
+        ] {
+            self.pci_write32_checked(cmd_reg, val)?;
+            for i in 0..num_ltcs {
+                let poll_reg = poll_base + u64::from(i) * 0x2000;
+                let mut done = false;
+                for _ in 0..100_000 {
+                    let v = self.pci_read32_checked(poll_reg)?;
+                    if is_pri_fault_word(v) {
+                        return Err(status::INVALID_STATE);
+                    }
+                    if (v & 1) == 0 {
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    return Err(status::TIMEOUT);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn flush_l2_and_bus_checked(&self) -> Result<(), NvStatus> {
+        let l2_mode = {
+            #[cfg(not(any(nv_rs_edu_guest, test)))]
+            {
+                unsafe extern "C" {
+                    fn nv_rs_gm200_l2_flush() -> u32;
+                }
+                if self.arch_mode.is_maxwell() {
+                    unsafe { nv_rs_gm200_l2_flush() }
+                } else {
+                    0
+                }
+            }
+            #[cfg(any(nv_rs_edu_guest, test))]
+            {
+                0u32
+            }
+        };
+        if l2_mode != 0 {
+            self.flush_gm200_l2_cmgmt_checked()?;
+        }
+        let regs: &[u64] = if l2_mode == 2 {
+            &[0x7_0000]
+        } else {
+            &[0x7_0000, 0x7_0010, 0x7_0004]
+        };
+        for &reg in regs {
+            self.pci_write32_checked(reg, 1)?;
+            let mut done = false;
+            for _ in 0..100_000 {
+                let v = self.pci_read32_checked(reg)?;
+                if v == u32::MAX || (v >> 20) == 0xbad {
+                    return Err(status::INVALID_STATE);
+                }
+                if (v & 3) == 0 {
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                return Err(status::TIMEOUT);
+            }
+        }
+        Ok(())
+    }
+
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
-    /// see a clean PFIFO state.
-    ///
-    /// On Pascal the MMU fault units are not cleared here: they are first queued for RC
-    /// ([`Self::queue_pascal_mmu_faults`], which W1C-clears exactly the units it queued), and
-    /// `0x2100` bit 28 is not acknowledged (it follows `0x259c`; stock 580.178.04 never writes it
-    /// [A]). A unit the RC ring has no room for, one that faults meanwhile, or all of them when
-    /// the bitmap read fails, stay pending for the next poll instead of being dropped unreported.
+    /// see a clean PFIFO state. On Maxwell, retries the checked PBDMA method-slot clear
+    /// before acknowledging `DEVICE` (`0x0080_0000`) and keeps `DEVICE` / `PBDMA_INTR`
+    /// pending if the slot clear fails. Returns `true` iff PBDMA cleanup succeeded.
+    /// Captures a pending Maxwell `PFIFO_INTR_SCHED_ERROR` `CTXSW_TIMEOUT` into `batch` on
+    /// the deferred poll path before `service_interrupts()` runs, matching the threaded IRQ
+    /// handler's capacity and `FECS_CURRENT_CTX` read rules. Returns `false` if bit 8 was left
+    /// pending for bounded retry because `batch` was full or a status/context read faulted.
     #[inline(never)]
-    fn clear_pfifo_pbdma_intrs(&self) {
-        self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal());
+    fn service_maxwell_ctxsw_timeout(&self, batch: &mut FatalFaultBatch) -> bool {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+            return true;
+        }
+        let Ok(fifo) = self.pci_read32_checked(0x2100) else {
+            return false;
+        };
+        if is_pri_fault_word(fifo) {
+            return false;
+        }
+        if (fifo & 0x0000_0100) == 0 {
+            return true;
+        }
+        let Ok(sched_err) = self.pci_read32_checked(u64::from(PFIFO_INTR_SCHED_ERROR)) else {
+            return false;
+        };
+        if is_pri_fault_word(sched_err) {
+            return false;
+        }
+        if (sched_err & 0xff) != PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
+            return true;
+        }
+        if !batch.can_accept() {
+            return false;
+        }
+        let Ok(cur_ctx) = self.pci_read32_checked(u64::from(FECS_CURRENT_CTX)) else {
+            return false;
+        };
+        if is_pri_fault_word(cur_ctx) {
+            return false;
+        }
+        batch.record(
+            PgraphExceptionSummary {
+                current_ctx: cur_ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            XID_FIFO_CTXSW_TIMEOUT,
+        );
+        self.pci_write32_checked(0x2100, 0x0000_0100).is_ok()
     }
 
-    /// [`Self::clear_pfifo_pbdma_intrs`] that drops pending MMU faults unreported: for teardown,
-    /// where no channel is left to notify.
     #[inline(never)]
-    fn clear_pfifo_pbdma_intrs_dropping_mmu_faults(&self) {
-        self.clear_pfifo_pbdma_intrs_inner(false);
+    fn clear_pfifo_pbdma_intrs(&self) -> bool {
+        self.clear_pfifo_pbdma_intrs_inner(true) == PfifoDrainResult::Clean
     }
 
     #[inline(never)]
-    fn clear_pfifo_pbdma_intrs_inner(&self, capture_mmu_faults: bool) {
+    fn drain_pfifo_hub_faults_checked(&self) -> bool {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        let mut ok = true;
+        let mut wrote = false;
+        // `0x10_0e60` (`NV_PFB_PRI_MMU_FAULT_STATUS`) is GV100-only in 580.196.07; reading it on
+        // Maxwell (GM200) returns a PRI fault word (`0xbadf_xxxx`).
+        if !self.arch_mode.is_maxwell() {
+            match self.pci_read32_checked(0x10_0e60) {
+                Ok(fstat) if !is_pri_fault_word(fstat) => {
+                    if fstat != 0 {
+                        wrote = true;
+                        if self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+                            ok = false;
+                        }
+                    }
+                }
+                _ => {
+                    ok = false;
+                }
+            }
+        }
+        match self.pci_read32_checked(0x259c) {
+            Ok(fid) if !is_pri_fault_word(fid) => {
+                if fid != 0 {
+                    wrote = true;
+                    if self.pci_write32_checked(0x259c, fid).is_err() {
+                        ok = false;
+                    }
+                }
+            }
+            _ => {
+                ok = false;
+            }
+        }
+        if wrote && self.flush_bus_checked().is_err() {
+            ok = false;
+        }
+        ok
+    }
+
+    #[inline(never)]
+    fn drain_pfifo_pbdma_checked(&self) -> PfifoDrainResult {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        if !self.active || self.pci.is_null() {
+            return PfifoDrainResult::Clean;
+        }
+        let Ok(fifo) = self.pci_read32_checked(0x2100) else {
+            return PfifoDrainResult::Failed;
+        };
+        if is_pri_fault_word(fifo) {
+            return PfifoDrainResult::Failed;
+        }
+        let mut ok = true;
+        if (fifo & 0x4000_0000) != 0 {
+            match self.pci_read32_checked(0x2a00) {
+                Ok(rl_evt) if !is_pri_fault_word(rl_evt) => {
+                    if rl_evt != 0 && self.pci_write32_checked(0x2a00, rl_evt).is_err() {
+                        ok = false;
+                    }
+                }
+                _ => {
+                    ok = false;
+                }
+            }
+        }
+        let inner = if (fifo & !0x4000_0000) != 0 {
+            self.clear_pfifo_pbdma_intrs_inner(true)
+        } else if self.drain_pfifo_hub_faults_checked() {
+            PfifoDrainResult::Clean
+        } else {
+            PfifoDrainResult::Failed
+        };
+        if !ok || inner == PfifoDrainResult::Failed {
+            PfifoDrainResult::Failed
+        } else {
+            inner
+        }
+    }
+
+    #[inline(never)]
+    fn clear_pfifo_pbdma_intrs_inner(
+        &self,
+        preserve_maxwell_ctxsw_timeout: bool,
+    ) -> PfifoDrainResult {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
         if self.pci.is_null() {
-            return;
+            return PfifoDrainResult::Clean;
         }
-        for p in 0..14u64 {
-            let i0 = self.rd32(0x4_0108 + p * 0x2000);
-            if i0 == u32::MAX {
-                return;
+        let mut pbdma_ok = true;
+        let mut deferred_ctxsw_timeout = false;
+        if self.arch_mode.is_maxwell() {
+            let num_pbdma = self
+                .pci_read32_checked(0x2004)
+                .ok()
+                .filter(|&cfg0| !is_pri_fault_word(cfg0))
+                .map(|cfg0| (cfg0 >> 16) & 0xff)
+                .filter(|&n| (1..=3).contains(&n))
+                .unwrap_or(3);
+            for p in 0..num_pbdma {
+                let base = 0x4_0000 + p * 0x2000;
+                let Ok(i0) = self.pci_read32_checked(u64::from(base + 0x108)) else {
+                    pbdma_ok = false;
+                    break;
+                };
+                if is_pri_fault_word(i0) {
+                    pbdma_ok = false;
+                    break;
+                }
+                let mut ack_i0 = i0;
+                if (i0 & 0x0080_0000) != 0 {
+                    let mut eng_ref = self;
+                    if !clear_maxwell_pbdma_device_slot(
+                        &mut eng_ref,
+                        |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                        |e, reg, val| e.pci_write32_checked(u64::from(reg), val).map_err(|_| ()),
+                        base,
+                    ) {
+                        ack_i0 &= !0x0080_0000;
+                        pbdma_ok = false;
+                    }
+                }
+                if ack_i0 != 0
+                    && self
+                        .pci_write32_checked(u64::from(base + 0x108), ack_i0)
+                        .is_err()
+                {
+                    pbdma_ok = false;
+                }
+                match self.pci_read32_checked(u64::from(base + 0x148)) {
+                    Ok(i1) if !is_pri_fault_word(i1) => {
+                        if i1 != 0
+                            && self
+                                .pci_write32_checked(u64::from(base + 0x148), i1)
+                                .is_err()
+                        {
+                            pbdma_ok = false;
+                        }
+                    }
+                    _ => {
+                        pbdma_ok = false;
+                    }
+                }
             }
-            if i0 != 0 {
-                self.wr32(0x4_0108 + p * 0x2000, i0);
-            }
-            let i1 = self.rd32(0x4_0148 + p * 0x2000);
-            if i1 == u32::MAX {
-                return;
-            }
-            if i1 != 0 {
-                self.wr32(0x4_0148 + p * 0x2000, i1);
+        } else {
+            for p in 0..14u64 {
+                match self.pci_read32_checked(0x4_0108 + p * 0x2000) {
+                    Ok(i0) if !is_pri_fault_word(i0) => {
+                        if i0 != 0
+                            && self
+                                .pci_write32_checked(0x4_0108 + p * 0x2000, i0)
+                                .is_err()
+                        {
+                            pbdma_ok = false;
+                        }
+                    }
+                    _ => {
+                        pbdma_ok = false;
+                        break;
+                    }
+                }
+                match self.pci_read32_checked(0x4_0148 + p * 0x2000) {
+                    Ok(i1) if !is_pri_fault_word(i1) => {
+                        if i1 != 0
+                            && self
+                                .pci_write32_checked(0x4_0148 + p * 0x2000, i1)
+                                .is_err()
+                        {
+                            pbdma_ok = false;
+                        }
+                    }
+                    _ => {
+                        pbdma_ok = false;
+                        break;
+                    }
+                }
             }
         }
-        let intr = self.rd32(0x2100);
-        if intr == u32::MAX {
-            return;
+        let Ok(intr) = self.pci_read32_checked(0x2100) else {
+            return PfifoDrainResult::Failed;
+        };
+        if is_pri_fault_word(intr) {
+            return PfifoDrainResult::Failed;
         }
+        let mut ack_intr = if pbdma_ok {
+            intr
+        } else {
+            intr & !PFIFO_INTR_0_PBDMA_INTR
+        };
+        let capture_mmu_faults = preserve_maxwell_ctxsw_timeout && self.arch_mode.is_pascal();
         if capture_mmu_faults {
             self.queue_pascal_mmu_faults();
+            ack_intr &= !(1 << 28);
         }
-        let intr_ack = if capture_mmu_faults { intr & !(1 << 28) } else { intr };
-        if intr_ack != 0 {
-            self.wr32(0x2100, intr_ack);
-        }
-        let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 && fstat != u32::MAX {
-            self.wr32(0x10_0e60, 0x8000_0000);
-        }
-        if !capture_mmu_faults {
-            let fid = self.rd32(0x259c);
-            if fid != 0 && fid != u32::MAX {
-                self.wr32(0x259c, fid);
+        if preserve_maxwell_ctxsw_timeout
+            && self.arch_mode.is_maxwell()
+            && (ack_intr & 0x0000_0100) != 0
+        {
+            match self.pci_read32_checked(u64::from(PFIFO_INTR_SCHED_ERROR)) {
+                Ok(se)
+                    if !is_pri_fault_word(se)
+                        && (se & 0xff) != PFIFO_SCHED_ERROR_CTXSW_TIMEOUT => {}
+                Ok(se) if !is_pri_fault_word(se) => {
+                    // Preserve an uncaptured Maxwell CTXSW_TIMEOUT for the caller's capture step
+                    // without marking it as an I/O failure.
+                    ack_intr &= !0x0000_0100;
+                    deferred_ctxsw_timeout = true;
+                }
+                _ => {
+                    // PRI-faulted or failed PFIFO_INTR_SCHED_ERROR read: keep bit 8 pending
+                    // and report genuine drain failure for bounded retry.
+                    ack_intr &= !0x0000_0100;
+                    pbdma_ok = false;
+                }
             }
         }
-        self.flush_bus();
+        if ack_intr != 0 && self.pci_write32_checked(0x2100, ack_intr).is_err() {
+            pbdma_ok = false;
+        }
+        // `0x10_0e60` (`NV_PFB_PRI_MMU_FAULT_STATUS`) is GV100-only in 580.196.07; reading it on
+        // Maxwell (GM200) returns a PRI fault word (`0xbadf_xxxx`).
+        if !self.arch_mode.is_maxwell() {
+            match self.pci_read32_checked(0x10_0e60) {
+                Ok(fstat) if !is_pri_fault_word(fstat) => {
+                    if fstat != 0 && self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+                        pbdma_ok = false;
+                    }
+                }
+                _ => {
+                    pbdma_ok = false;
+                }
+            }
+        }
+        if !capture_mmu_faults {
+            match self.pci_read32_checked(0x259c) {
+                Ok(fid) if !is_pri_fault_word(fid) => {
+                    if fid != 0 && self.pci_write32_checked(0x259c, fid).is_err() {
+                        pbdma_ok = false;
+                    }
+                }
+                _ => {
+                    pbdma_ok = false;
+                }
+            }
+        }
+        if self.flush_bus_checked().is_err() {
+            pbdma_ok = false;
+        }
+        if !pbdma_ok {
+            PfifoDrainResult::Failed
+        } else if deferred_ctxsw_timeout {
+            PfifoDrainResult::DeferredCtxswTimeout
+        } else {
+            PfifoDrainResult::Clean
+        }
     }
 
     /// Activates the live engine for `gpu_id` with a live PCI lease, FECS context sizes,
@@ -6100,6 +10308,7 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -6146,18 +10355,28 @@ impl LiveEngine {
         self.vram_cursor = vram_cursor;
         self.vram_cursor_init = vram_cursor;
         self.vram_floor = vram_floor;
+        self.vram_arena_top = vram_cursor;
         self.free_blocks.clear_and_free();
         self.disarm_pgraph_irq();
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
+        self.non_irq_retry_budget = 4;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
+        self.free_v1_128k.clear_and_free();
+        self.free_v1_8k.clear_and_free();
+        self.pending_v1_vas_frees.clear_and_free();
+        self.live_v1_vas_roots.clear_and_free();
         self.owned_pt_4k.clear_and_free();
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
+        self.prepared_map_v1_links.clear_and_free();
+        self.prepared_map_v1_pdb = 0;
+        self.abandoned_v1_map_links.clear_and_free();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
@@ -6172,6 +10391,8 @@ impl LiveEngine {
         };
         self.active = false;
         self.dummy_page = 0;
+        self.debug_wr_page = 0;
+        self.debug_rd_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
@@ -6199,11 +10420,18 @@ impl LiveEngine {
                 self.runlist_bufs[rl][b] = addr;
             }
         }
-        let main_sz = if main_ctx_size != 0 {
+        let valid_main_ctx = main_ctx_size != 0 && (main_ctx_size & 3) == 0;
+        let main_sz = if valid_main_ctx {
             main_ctx_size
         } else {
             0x18_0000
         };
+        // GV100 uses its 49-bit MMU v2 context VA layout (not Maxwell's 4 MiB TSG VA stride).
+        let zero = core::hint::black_box(0u64);
+        for slot in self.gr_ctx_sizes.iter_mut() {
+            slot.size = zero;
+            slot.alignment = zero;
+        }
         self.gr_ctx_sizes[0] = ContextBuffer {
             size: main_sz,
             alignment: 0x1000,
@@ -6213,7 +10441,9 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
+        self.gr_ctx_measured_mask = if valid_main_ctx { 1 << 0 } else { 0 };
         let mut golden_ok = false;
+        let mut published_scratch_inst = 0u64;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
@@ -6224,7 +10454,6 @@ impl LiveEngine {
                 if let Some(global_cbs) =
                     self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
                 {
-                    GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
                     let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
                         self,
                         scratch_inst,
@@ -6238,13 +10467,19 @@ impl LiveEngine {
                         nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
                     }
                     golden_ok = out.status == NvStatus::OK;
+                    if golden_ok {
+                        published_scratch_inst = scratch_inst;
+                    }
                 }
             }
-            self.flush_bus();
+            if golden_ok && self.flush_bus_checked().is_err() {
+                golden_ok = false;
+            }
         }
         // Fail-closed: only expose live channel scheduling if golden context creation succeeded
         // and, when dynamic BAR1 mode was selected, dynamic BAR1 initialized cleanly.
         if !golden_ok {
+            register_golden_scratch(pci, 0);
             self.active = false;
             return Err(-5);
         }
@@ -6254,10 +10489,12 @@ impl LiveEngine {
                 || unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0
                 || self.init_dynamic_bar1(aperture).is_err()
             {
+                register_golden_scratch(pci, 0);
                 self.active = false;
                 return Err(-5);
             }
         }
+        register_golden_scratch(pci, published_scratch_inst);
         self.active = true;
         self.arm_pgraph_irq();
         self.enable_replayable_fault_buffer();
@@ -6292,6 +10529,598 @@ impl LiveEngine {
                 kib(self.internal_window_used_bytes()),
             );
         }
+    }
+
+    /// Sets up a Maxwell MMU v1 golden scratch instance block, allocates global GR circular
+    /// buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`), maps them + `ctx_vram` in the v1 PDB,
+    /// and commits `RAMIN+0x200` (v1 PDB) + `RAMIN+0x210` (`GOLDEN_CTX_VA`).
+    #[inline(never)]
+    fn setup_golden_instance_block_v1(
+        &mut self,
+        scratch_inst: u64,
+        ctx_vram: u64,
+        ctx_size: u64,
+    ) -> Option<nv_rs_core::gpu::gr_golden::GlobalCtxBuffers> {
+        let pdb = self.alloc_vram(0x2_0000, 0x1000)?;
+        self.pramin_zero_checked(pdb, 0x2_0000).ok()?;
+
+        let bundle_phys = self.alloc_vram(u64::from(GOLDEN_BUNDLE_CB_SIZE), 0x1000)?;
+        self.pramin_zero_checked(bundle_phys, u64::from(GOLDEN_BUNDLE_CB_SIZE))
+            .ok()?;
+        let pagepool_phys = self.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000)?;
+        self.pramin_zero_checked(pagepool_phys, GOLDEN_PAGEPOOL_SIZE)
+            .ok()?;
+        let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
+        let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000)?;
+        self.pramin_zero_checked(attrib_phys, attrib_bytes).ok()?;
+        self.bundle_cb_phys = bundle_phys;
+        self.pagepool_phys = pagepool_phys;
+        self.attrib_cb_phys = attrib_phys;
+
+        // Map main ctx + global CBs in Maxwell MMU v1 PDB inside the reserved kernel ctx VA window.
+        let mappings = [
+            (MAXWELL_GOLDEN_CTX_VA, ctx_vram, ctx_size),
+            (MAXWELL_BUNDLE_CB_VA, bundle_phys, u64::from(GOLDEN_BUNDLE_CB_SIZE)),
+            (MAXWELL_PAGEPOOL_VA, pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
+            (MAXWELL_ATTRIB_CB_VA, attrib_phys, attrib_bytes),
+        ];
+        for (va, pa, sz) in mappings {
+            let pages = sz.div_ceil(0x1000);
+            if self.map_v1_pages_in_pdb(pdb, va, pages, true, 0, false, false, true, false, |i| {
+                Ok(pa + i * 0x1000)
+            }) != status::OK
+            {
+                return None;
+            }
+        }
+
+        // Maxwell2 (`GM200`) instance block (`_nv040836rm`): bit 11 = 64 KiB big page, NO PDB_VER2.
+        let pdb_lo = ((pdb as u32) & !0xfff) | (1 << 11);
+        let pdb_hi = ((pdb >> 32) as u32) & 0xff;
+        self.pramin_write32_checked(scratch_inst + 0x200, pdb_lo).ok()?;
+        self.pramin_write32_checked(scratch_inst + 0x204, pdb_hi).ok()?;
+        self.pramin_write32_checked(scratch_inst + 0x208, 0xffff_ffff).ok()?;
+        self.pramin_write32_checked(scratch_inst + 0x20c, 0x0000_00ff).ok()?;
+
+        let wfi_lo = ((MAXWELL_GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
+        let wfi_hi = ((MAXWELL_GOLDEN_CTX_VA >> 32) as u32) & 0xff;
+        self.pramin_write32_checked(scratch_inst + 0x210, wfi_lo).ok()?;
+        self.pramin_write32_checked(scratch_inst + 0x214, wfi_hi).ok()?;
+        self.pramin_write32_checked(scratch_inst + 0xac, 0x1_0000).ok()?;
+        self.flush_bus_checked().ok()?;
+        self.flush_tlb_checked(pdb).ok()?;
+
+        Some(nv_rs_core::gpu::gr_golden::GlobalCtxBuffers {
+            bundle_cb_va: MAXWELL_BUNDLE_CB_VA,
+            bundle_cb_size: GOLDEN_BUNDLE_CB_SIZE,
+            pagepool_va: MAXWELL_PAGEPOOL_VA,
+            attrib_cb_va: MAXWELL_ATTRIB_CB_VA,
+            attrib_cb_size: GOLDEN_ATTRIB_CB_SIZE,
+        })
+    }
+
+    /// Creates a real FECS golden GR context on Maxwell2 (`GM200`) using `golden` netlist
+    /// regions and floorsweep geometry after ACR + FECS LS boot.
+    #[inline(never)]
+    pub fn init_maxwell_golden_ctx(
+        &mut self,
+        golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
+    ) -> bool {
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() || self.gr_ctx_vram == 0
+        {
+            return false;
+        }
+        let ctx_vram = self.gr_ctx_vram;
+        let main_sz = self.gr_ctx_sizes[0].size;
+        if self.pramin_zero_checked(ctx_vram, main_sz).is_err()
+            || self.pramin_write32_checked(ctx_vram + 0x1c, 1).is_err()
+        {
+            return false;
+        }
+        let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) else {
+            return false;
+        };
+        if self.pramin_zero_checked(scratch_inst, 0x1000).is_err() {
+            return false;
+        }
+        let Some(global_cbs) = self.setup_golden_instance_block_v1(scratch_inst, ctx_vram, main_sz)
+        else {
+            return false;
+        };
+        struct CheckedGoldenIo<'a> {
+            engine: &'a mut LiveEngine,
+            first_err: Option<NvStatus>,
+            first_err_offset: u32,
+        }
+        impl nv_rs_core::gpu::gr_golden::Io for CheckedGoldenIo<'_> {
+            fn read32(&mut self, offset: u32) -> u32 {
+                match self.engine.pci_read32_checked(u64::from(offset)) {
+                    Ok(v) => {
+                        // Only fail globally on a confirmed PCIe link-drop (all-1s on both
+                        // the target register and PMC_BOOT_0); per-register PRI fault words
+                        // (`0xbadf_xxxx`) on optional/floorswept GM200 registers are handled
+                        // explicitly inside `gr_golden` (polls fail with TIMEOUT, probes fall
+                        // back, and RMWs skip writeback).
+                        if v == u32::MAX && self.first_err.is_none() {
+                            match self.engine.pci_read32_checked(0) {
+                                Ok(boot0) if boot0 != u32::MAX => {}
+                                _ => {
+                                    self.first_err = Some(status::INVALID_STATE);
+                                    self.first_err_offset = offset;
+                                }
+                            }
+                        }
+                        v
+                    }
+                    Err(st) => {
+                        if self.first_err.is_none() {
+                            self.first_err = Some(st);
+                            self.first_err_offset = offset;
+                        }
+                        u32::MAX
+                    }
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                if let Err(st) = self.engine.pci_write32_checked(u64::from(offset), value) {
+                    if self.first_err.is_none() {
+                        self.first_err = Some(st);
+                        self.first_err_offset = offset;
+                    }
+                }
+            }
+            fn read32_diag(&mut self, offset: u32) -> u32 {
+                self.engine
+                    .pci_read32_checked(u64::from(offset))
+                    .unwrap_or(u32::MAX)
+            }
+            fn delay_us(&mut self, microseconds: u32) {
+                unsafe { nv_rs_os_busy_us(microseconds) };
+            }
+        }
+        let mut checked_io = CheckedGoldenIo {
+            engine: self,
+            first_err: None,
+            first_err_offset: 0,
+        };
+        let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm200(
+            &mut checked_io,
+            scratch_inst,
+            golden,
+            &global_cbs,
+        );
+        let first_err = checked_io.first_err;
+        let first_err_offset = checked_io.first_err_offset;
+        if out.unload_failed {
+            self.golden_scratch_unretired = true;
+            self.golden_scratch_inst = scratch_inst;
+        }
+        let io_ok = first_err.is_none();
+        let flush_res = if io_ok && out.status == NvStatus::OK {
+            self.flush_l2_and_bus_checked()
+        } else {
+            Ok(())
+        };
+        unsafe {
+            nv_rs_bringup_note(self.pci, NOTE_GOLDEN, out.status.0);
+            nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STEP, out.step);
+            nv_rs_bringup_note(self.pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
+            nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STAT, out.gr_status);
+            if let Some(err) = first_err {
+                nv_rs_bringup_note(self.pci, NOTE_GOLDEN_IO_ERR, err.0);
+                nv_rs_bringup_note(self.pci, NOTE_GOLDEN_IO_OFF, first_err_offset);
+            }
+            if let Err(err) = flush_res {
+                nv_rs_bringup_note(self.pci, NOTE_GOLDEN_FLUSH_ERR, err.0);
+            }
+        }
+        // Ensure every golden MMIO access succeeded and FECS L2 writes are flushed to VRAM
+        // before PRAMIN clones the golden context.
+        io_ok && out.status == NvStatus::OK && flush_res.is_ok()
+    }
+
+    /// Maps a 2 MiB VRAM USERD pool into `evo_display`'s Maxwell BAR1 page tables at
+    /// `MAXWELL_USERD_BAR1_VA` (`0x0f00_0000`) and programs `NV_PFIFO_BAR1_BASE` (`0x2254`).
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub fn init_maxwell_uvm_pt_window(&mut self) -> Result<(), i32> {
+        #[cfg(nv_rs_edu_guest)]
+        {
+            Ok(())
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            unsafe extern "C" {
+                fn nv_rs_pci_bar1_wc_map(
+                    pci: *mut core::ffi::c_void,
+                    offset: u64,
+                    bytes: u64,
+                ) -> i32;
+            }
+            if !self.active
+                || self.pci.is_null()
+                || !self.arch_mode.is_maxwell()
+                || self.maxwell_uvm_pt_pool.is_some()
+            {
+                return Ok(());
+            }
+            let avail = self.vram_cursor.saturating_sub(self.vram_floor);
+            let slice_bytes: u64 = if avail >= 64 * 1024 * 1024 {
+                48 * 1024 * 1024
+            } else if avail >= 48 * 1024 * 1024 {
+                32 * 1024 * 1024
+            } else if avail >= 32 * 1024 * 1024 {
+                16 * 1024 * 1024
+            } else if avail >= 24 * 1024 * 1024 {
+                8 * 1024 * 1024
+            } else {
+                return Err(-12);
+            };
+            let total_pages = (slice_bytes / 4096) as usize;
+            let bitmap_words = total_pages.div_ceil(64);
+            let prev_cursor = self.vram_cursor;
+            let base = self.alloc_vram(slice_bytes, 0x2_0000).ok_or(-12)?;
+            let bitmap = crate::ga10x_gsp::alloc_zeroed(bitmap_words * 8).cast::<u64>();
+            if bitmap.is_null() {
+                if self.vram_cursor == base {
+                    self.vram_cursor = prev_cursor;
+                }
+                return Err(-12);
+            }
+            let va_base = match crate::evo_display::map_maxwell_bar1_slice(
+                self.gpu_id,
+                self.pci,
+                base,
+                slice_bytes,
+            ) {
+                Ok(va) => va,
+                Err(may_have_written_va) => {
+                    crate::ga10x_gsp::free(bitmap.cast());
+                    if may_have_written_va.is_none() && self.vram_cursor == base {
+                        self.vram_cursor = prev_cursor;
+                    }
+                    return Err(-5);
+                }
+            };
+            let rc = unsafe { nv_rs_pci_bar1_wc_map(self.pci, va_base, slice_bytes) };
+            if rc != 0 {
+                crate::ga10x_gsp::free(bitmap.cast());
+                return Err(rc);
+            }
+            if self.bar1_identity_bytes > va_base {
+                self.bar1_identity_bytes = va_base;
+            }
+            static NEXT_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+            let mut generation = NEXT_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if generation == 0 {
+                generation = NEXT_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            self.maxwell_uvm_pt_pool = Some(MaxwellUvmPtPool {
+                base,
+                bytes: slice_bytes,
+                generation,
+                bitmap,
+                bitmap_words,
+                pt_wc: true,
+                used_pages: 0,
+            });
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_0510, slice_bytes as u32);
+                nv_rs_bringup_note(self.pci, 0x4c47_0511, va_base as u32);
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub fn fini_maxwell_uvm_pt_window(&mut self) {
+        unsafe extern "C" {
+            fn nv_rs_pci_bar1_wc_unmap(pci: *mut core::ffi::c_void);
+        }
+        if let Some(pool) = self.maxwell_uvm_pt_pool.take() {
+            if pool.pt_wc && !self.pci.is_null() {
+                unsafe { nv_rs_pci_bar1_wc_unmap(self.pci) };
+            }
+            crate::ga10x_gsp::free(pool.bitmap.cast());
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn legacy_uvm_pt_alloc(
+        &mut self,
+        bytes: u32,
+        option_sys: bool,
+    ) -> Option<(u64, u32, crate::ga10x_mem::PtWindow)> {
+        unsafe extern "C" {
+            fn nv_rs_pci_bar1_wc_zero64_batch(
+                pci: *mut core::ffi::c_void,
+                rel_off: u64,
+                count: u32,
+            ) -> i32;
+        }
+        if option_sys || bytes == 0 || (bytes & 0xfff) != 0 || self.pci.is_null() {
+            return None;
+        }
+        let pool = self.maxwell_uvm_pt_pool.as_mut()?;
+        if !pool.pt_wc || pool.bitmap.is_null() {
+            return None;
+        }
+        let total_pages = (pool.bytes / 4096) as usize;
+        let need = (bytes / 4096) as usize;
+        if need == 0 || need > total_pages {
+            return None;
+        }
+        let words = unsafe { core::slice::from_raw_parts_mut(pool.bitmap, pool.bitmap_words) };
+        let mut run = 0usize;
+        let mut start = 0usize;
+        let mut found = None;
+        for pg in 0..total_pages {
+            let bit = (words[pg / 64] >> (pg % 64)) & 1;
+            if bit == 0 {
+                if run == 0 {
+                    start = pg;
+                }
+                run += 1;
+                if run == need {
+                    found = Some(start);
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        let start_pg = found?;
+        for pg in start_pg..(start_pg + need) {
+            words[pg / 64] |= 1u64 << (pg % 64);
+        }
+        let rel_off = (start_pg as u64) * 4096;
+        if unsafe { nv_rs_pci_bar1_wc_zero64_batch(self.pci, rel_off, bytes / 8) } != 0 {
+            for pg in start_pg..(start_pg + need) {
+                words[pg / 64] &= !(1u64 << (pg % 64));
+            }
+            return None;
+        }
+        pool.used_pages = pool.used_pages.saturating_add(need);
+        let pa = pool.base + rel_off;
+        Some((
+            pa,
+            pool.generation,
+            crate::ga10x_mem::PtWindow::new(self.pci, pool.base, pool.base + pool.bytes),
+        ))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn legacy_uvm_pt_generation(&self) -> Option<u32> {
+        self.maxwell_uvm_pt_pool
+            .as_ref()
+            .filter(|p| p.pt_wc)
+            .map(|p| p.generation)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn legacy_uvm_pt_free(&mut self, pa: u64, bytes: u32) {
+        if bytes == 0 || (bytes & 0xfff) != 0 {
+            return;
+        }
+        let Some(pool) = self.maxwell_uvm_pt_pool.as_mut() else {
+            return;
+        };
+        if pool.bitmap.is_null() || pa < pool.base {
+            return;
+        }
+        let rel = pa - pool.base;
+        if (rel & 0xfff) != 0
+            || rel
+                .checked_add(u64::from(bytes))
+                .is_none_or(|end| end > pool.bytes)
+        {
+            return;
+        }
+        let start_pg = (rel / 4096) as usize;
+        let count = (bytes / 4096) as usize;
+        let words = unsafe { core::slice::from_raw_parts_mut(pool.bitmap, pool.bitmap_words) };
+        for pg in start_pg..(start_pg + count) {
+            words[pg / 64] &= !(1u64 << (pg % 64));
+        }
+        pool.used_pages = pool.used_pages.saturating_sub(count);
+    }
+
+    #[inline(never)]
+    pub fn init_maxwell_userd_bar1(&mut self) -> Result<(), i32> {
+        use nv_rs_core::fifo::load::BAR1_USERD_BASE;
+
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+            return Ok(());
+        }
+        if self.pascal_userd_bar1.is_some() {
+            return Ok(());
+        }
+        let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
+            .next_multiple_of(0x2_0000);
+        if bytes == 0 || bytes > 0x0040_0000 {
+            return Err(-22);
+        }
+        let prev_cursor = self.vram_cursor;
+        let data = self.alloc_vram(bytes, 0x2_0000).ok_or(-12)?;
+        if self.pramin_zero_checked(data, bytes).is_err() || self.flush_bus_checked().is_err() {
+            if self.vram_cursor == data {
+                self.vram_cursor = prev_cursor;
+            }
+            return Err(-5);
+        }
+        let Some(previous_userd) = self.read_pri_register(BAR1_USERD_BASE) else {
+            if self.vram_cursor == data {
+                self.vram_cursor = prev_cursor;
+            }
+            return Err(-5);
+        };
+        let va_base = match crate::evo_display::map_maxwell_bar1_userd(
+            self.gpu_id,
+            self.pci,
+            data,
+            bytes,
+        ) {
+            Ok(va) => va,
+            Err(may_have_written_va) => {
+                let Some(partial_va) = may_have_written_va else {
+                    if self.vram_cursor == data {
+                        self.vram_cursor = prev_cursor;
+                    }
+                    return Err(-5);
+                };
+                // Record retirement ownership so teardown does not report retired while
+                // EVO still retains an unconfirmed BAR1 binding for these PTEs.
+                self.pascal_userd_bar1 = Some(PascalUserdBar1 {
+                    data,
+                    bytes,
+                    va_base: partial_va,
+                    previous_block: 0,
+                    previous_userd,
+                    programmed_block: 0,
+                    programmed_userd: previous_userd,
+                    keep_bar1_block: true,
+                    ready: false,
+                });
+                return Err(-5);
+            }
+        };
+        let userd = (1u32 << 28) | ((va_base >> 12) as u32 & 0x0fff_ffff);
+        self.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data,
+            bytes,
+            va_base,
+            previous_block: 0,
+            previous_userd,
+            programmed_block: 0,
+            programmed_userd: userd,
+            keep_bar1_block: true,
+            ready: false,
+        });
+        if self.bar1_identity_bytes > va_base {
+            self.bar1_identity_bytes = va_base;
+        }
+        // `_nv017752rm` (`fifo::init::initialize_bif_fifo_shadow`): program `0x12d0`
+        // from PCI config shadow BAR1 base (`0x88014`/`0x88018`) so PFIFO snoops CPU
+        // writes to BAR1 USERD (`va_base + chid*0x200 + 0x8c`). Fail activation if
+        // either read or the shadow write fails so activation rollback runs cleanly.
+        let bar1_lo = self
+            .pci_read32_checked(0x8_8014)
+            .ok()
+            .filter(|&v| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v))
+            .ok_or(-5)?;
+        let bar1_hi = self
+            .pci_read32_checked(0x8_8018)
+            .ok()
+            .filter(|&v| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v))
+            .ok_or(-5)?;
+        let bif_bar1 = (bar1_lo >> 26) | ((bar1_hi & 0xff) << 6);
+        self.pci_write32_checked(0x12d0, bif_bar1).map_err(|_| -5)?;
+        // Enable PFIFO scheduler (`0x2630 = 0`) with a checked write before publishing USERD
+        // readiness, then clear pending PFIFO/PBDMA status and configure standard timeouts.
+        self.pci_write32_checked(SCHED_DISABLE_REG, 0)
+            .map_err(|_| -5)?;
+        self.wr32(0x2100, u32::MAX);
+        let fb_to = self.rd32(0x2a04);
+        if fb_to != u32::MAX && (fb_to >> 20) != 0xbad {
+            self.wr32(0x2a04, fb_to | 0x3fff_ffff);
+        }
+        // `_nv027656rm` (`fifoSetEngCtxswTimeout_GM107`): program `NV_PFIFO_ENG_CTXSW_TIMEOUT`
+        // (`0x2a0c`) to max period (`0xffff_ffff`, ~2.1s at HOSTCLK) rather than `0x803f_ffff`
+        // (~4ms at 1 GHz) so busy multi-client 3D frames do not trip `SCHED_ERROR_CTXSW_TIMEOUT`.
+        self.pci_write32_checked(0x2a0c, 0xffff_ffff)
+            .map_err(|_| -5)?;
+        for pbdma in 0..3u64 {
+            let base = 0x4_0000 + pbdma * 0x2000;
+            let cfg = self.rd32(base + 0x13c);
+            if cfg != u32::MAX && (cfg >> 20) != 0xbad {
+                self.wr32(base + 0x13c, cfg & 0xffff_f7ff);
+            }
+            self.wr32(base + 0x108, u32::MAX);
+            self.wr32(base + 0x148, u32::MAX);
+            self.wr32(base + 0x12c, 0x000f_4240);
+        }
+        if self
+            .pci_write32_checked(u64::from(BAR1_USERD_BASE), userd)
+            .is_err()
+            || self.read_pri_register(BAR1_USERD_BASE) != Some(userd)
+        {
+            return Err(-5);
+        }
+        // Program Maxwell MMU debug dummy read/write pages (`0x100cc8`/`0x100ccc`, `_nv045794rm`)
+        // and mirror `GPCS_MMU_DEBUG_*` (`0x4188b0/b4/b8`, `gr_load_sequence::gpc_buffers`).
+        // By default (`gm200_dbg_buf=1`), use two separate zeroed 128 KiB-aligned VRAM buffers
+        // (`0x0004_0000`), matching stock 580; `gm200_dbg_buf=0` retains the legacy shared 4 KiB
+        // `dummy_page` at `0x0002_0000` solely for A/B attribution.
+        let use_128k_dbg = gm200_dbg_buf_enabled();
+        if use_128k_dbg || self.dummy_page != 0 {
+            let old_ctrl = self.read_pri_register(0x10_0cc4).ok_or(-5)?;
+            let old_gpc_ctrl = self.read_pri_register(0x41_88b0).ok_or(-5)?;
+            let (new_ctrl, dbg_wr, dbg_rd) = encode_mmu_debug_config(
+                old_ctrl,
+                self.debug_wr_page,
+                self.debug_rd_page,
+                self.dummy_page,
+                use_128k_dbg,
+            )?;
+            let new_gpc_ctrl = (old_gpc_ctrl & 0xfff9_ffff) | (new_ctrl & 0x0006_0000);
+            self.pci_write32_checked(0x10_0cc4, new_ctrl)
+                .map_err(|_| -5)?;
+            self.pci_write32_checked(0x10_0cc8, dbg_wr)
+                .map_err(|_| -5)?;
+            self.pci_write32_checked(0x10_0ccc, dbg_rd)
+                .map_err(|_| -5)?;
+            self.pci_write32_checked(0x41_88b0, new_gpc_ctrl)
+                .map_err(|_| -5)?;
+            self.pci_write32_checked(0x41_88b4, dbg_wr)
+                .map_err(|_| -5)?;
+            self.pci_write32_checked(0x41_88b8, dbg_rd)
+                .map_err(|_| -5)?;
+            self.flush_bus_checked().map_err(|_| -5)?;
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0514, new_ctrl) };
+        }
+        // Program persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR`
+        // (`0x100c10`, `kmemsysProgramSysmemFlushBuffer_GM107`) so GPU `SYS_MEMBAR` flushes
+        // never read a stale sysmem address and fault in AMD-Vi/VT-d.
+        if self.sysmem_flush_cpu.is_null() {
+            let mut phys = 0u64;
+            let mut cpu: *mut c_void = core::ptr::null_mut();
+            let mut dev: *mut c_void = core::ptr::null_mut();
+            let mut entries = 0u32;
+            let alloc_rc = unsafe {
+                nv_rs_uvm_alloc_fault_ring(self.gpu_id, &mut phys, &mut cpu, &mut dev, &mut entries)
+            };
+            if alloc_rc != 0 || phys == 0 || (phys >> 40) != 0 {
+                if !cpu.is_null() || !dev.is_null() {
+                    unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+                }
+                return Err(-12);
+            }
+            let reg_val = (phys >> 8) as u32;
+            self.sysmem_flush_phys = phys;
+            self.sysmem_flush_cpu = cpu;
+            self.sysmem_flush_dev = dev;
+            if self.pci_write32_checked(0x10_0c10, reg_val).is_err()
+                || self.pci_read32_checked(0x10_0c10).ok() != Some(reg_val)
+                || self.flush_bus_checked().is_err()
+            {
+                // Retain the coherent page whenever `0x100c10` could still reference it;
+                // only free if a valid PRI read confirms the register never named `reg_val`.
+                if self.read_pri_register(0x10_0c10).is_some_and(|v| v != reg_val) {
+                    self.sysmem_flush_phys = 0;
+                    self.sysmem_flush_cpu = core::ptr::null_mut();
+                    self.sysmem_flush_dev = core::ptr::null_mut();
+                    unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+                }
+                return Err(-5);
+            }
+        }
+        if let Some(binding) = &mut self.pascal_userd_bar1 {
+            binding.ready = true;
+        }
+        self.arm_maxwell_irq()?;
+        Ok(())
     }
 
     /// Walks the bound GV100 BAR1 instance block (`0x1704`) -> `PDE3` -> `PDE2` -> `PDE1`
@@ -6911,7 +11740,7 @@ impl LiveEngine {
                 self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
             }
             let pgraph_cleared = self.rc_clear_pgraph_exceptions();
-            self.clear_pfifo_pbdma_intrs();
+            self.clear_pfifo_pbdma_intrs_inner(false);
             let bus_ok = self.flush_bus_checked().is_ok();
             let preempt = self.rd32(TSG_PREEMPT_REG);
             let eng_rl = self.rd32(0x2284);
@@ -7110,11 +11939,27 @@ impl LiveEngine {
         if self.gr_ctx_vram == 0 || main_sz == 0 {
             return Ok((0, 0));
         }
+        // Resolve any pending ZCULL header rollback BEFORE returning an existing slot or
+        // reusing/cloning a context slot so channel-retain never receives a mixed header.
+        if self.pending_zcull_rollback.is_some() {
+            self.resolve_pending_gr0_sched_restore()?;
+        }
         for slot in self.tsg_gr_ctxs.iter() {
-            if slot.active && slot.group_id == group_id {
+            if slot.active && slot.group_id == group_id && slot.vram != 0 {
                 return Ok((slot.vram, main_sz));
             }
         }
+        let pending_pos = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| s.active && s.group_id == group_id && s.vram == 0);
+        let (zcull_mode, zcull_va) = match pending_pos {
+            Some(p) => {
+                let s = self.tsg_gr_ctxs.as_slice()[p];
+                (s.zcull_mode, s.zcull_va)
+            }
+            None => (1, 0),
+        };
         // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
         // or allocating fresh VRAM from the monotonic internal arena.
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
@@ -7134,29 +11979,59 @@ impl LiveEngine {
                     None => return Err(status::NO_MEMORY),
                 }
             };
-            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-                ScrubCeOutcome::Done => {}
-                ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
+            if self.arch_mode.is_maxwell() {
+                if let Err(st) =
+                    self.clone_maxwell_gr_ctx_checked(vram, main_sz, zcull_mode, zcull_va)
+                {
+                    if self.tsg_gr_ctxs.as_slice()[pos].vram == 0 {
+                        self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                    }
+                    return Err(st);
                 }
-                ScrubCeOutcome::RetirePending { submitted } => {
-                    // Quarantine only a destination that actually received a submitted copy
-                    // whose CE retirement failed; retain unsubmitted backings for reuse.
-                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = if submitted { 0 } else { vram };
-                    return Err(NvStatus(0x65));
+            } else {
+                match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
+                    ScrubCeOutcome::Done => {}
+                    ScrubCeOutcome::Unavailable => {
+                        self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                        self.flush_bus();
+                    }
+                    ScrubCeOutcome::RetirePending { submitted } => {
+                        // Quarantine only a destination that actually received a submitted copy
+                        // whose CE retirement failed; retain unsubmitted backings for reuse.
+                        self.tsg_gr_ctxs.as_mut_slice()[pos].vram =
+                            if submitted { 0 } else { vram };
+                        return Err(NvStatus(0x65));
+                    }
+                }
+                if zcull_mode != 1 || zcull_va != 0 {
+                    if let Err(st) = self
+                        .apply_zcull_header(vram, zcull_mode, zcull_va)
+                        .and_then(|()| self.flush_bus_checked())
+                    {
+                        if self.tsg_gr_ctxs.as_slice()[pos].vram == 0 {
+                            self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                        }
+                        return Err(st);
+                    }
                 }
             }
-            self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
-                active: true,
-                group_id,
-                vram,
-            };
+            if let Some(pp) = pending_pos {
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
+                self.tsg_gr_ctxs.as_mut_slice()[pp].vram = vram;
+            } else {
+                self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
+                    active: true,
+                    group_id,
+                    vram,
+                    zcull_mode,
+                    zcull_va,
+                };
+            }
             return Ok((vram, main_sz));
         }
-        // Reserve the context-record slot before advancing the monotonic VRAM arena so neither
-        // the `RetirePending { submitted: false }` retention path nor final insertion can drop
-        // the freshly allocated backing on heap-growth failure.
+        // Always reserve a context-record slot before advancing the monotonic VRAM arena so
+        // neither `RetirePending { submitted: false }`, ZCULL header init failure (even when
+        // `pending_pos` is set), nor final insertion can drop the freshly allocated backing.
         if !self.tsg_gr_ctxs.reserve_one() {
             return Err(status::NO_MEMORY);
         }
@@ -7164,43 +12039,138 @@ impl LiveEngine {
             Some(v) => v,
             None => return Err(status::NO_MEMORY),
         };
-        match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-            ScrubCeOutcome::Done => {}
-            ScrubCeOutcome::Unavailable => {
-                self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                self.flush_bus();
+        if self.arch_mode.is_maxwell() {
+            if let Err(st) = self.clone_maxwell_gr_ctx_checked(vram, main_sz, zcull_mode, zcull_va)
+            {
+                let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                    active: false,
+                    group_id: 0,
+                    vram,
+                    zcull_mode: 1,
+                    zcull_va: 0,
+                });
+                return Err(st);
             }
-            ScrubCeOutcome::RetirePending { submitted } => {
-                if !submitted {
+        } else {
+            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
+                ScrubCeOutcome::Done => {}
+                ScrubCeOutcome::Unavailable => {
+                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
+                    self.flush_bus();
+                }
+                ScrubCeOutcome::RetirePending { submitted } => {
+                    if !submitted {
+                        let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                            active: false,
+                            group_id: 0,
+                            vram,
+                            zcull_mode: 1,
+                            zcull_va: 0,
+                        });
+                    }
+                    return Err(NvStatus(0x65));
+                }
+            }
+            if zcull_mode != 1 || zcull_va != 0 {
+                if let Err(st) = self
+                    .apply_zcull_header(vram, zcull_mode, zcull_va)
+                    .and_then(|()| self.flush_bus_checked())
+                {
                     let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
                         active: false,
                         group_id: 0,
                         vram,
+                        zcull_mode: 1,
+                        zcull_va: 0,
                     });
+                    return Err(st);
                 }
-                return Err(NvStatus(0x65));
             }
         }
-        let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
-            active: true,
-            group_id,
-            vram,
-        });
+        if let Some(pp) = pending_pos {
+            self.tsg_gr_ctxs.as_mut_slice()[pp].vram = vram;
+        } else {
+            let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                active: true,
+                group_id,
+                vram,
+                zcull_mode,
+                zcull_va,
+            });
+        }
         Ok((vram, main_sz))
+    }
+
+    /// Maxwell checked golden-context clone used by both fresh and reused GR context slots
+    /// (`gr_context_buffer_for_group`) so a partial or failed copy is never published.
+    #[inline(never)]
+    fn clone_maxwell_gr_ctx_checked(
+        &self,
+        vram: u64,
+        main_sz: u64,
+        zcull_mode: u32,
+        zcull_va: u64,
+    ) -> Result<(), NvStatus> {
+        self.flush_l2_and_bus_checked()
+            .and_then(|()| self.pramin_copy_checked(vram, self.gr_ctx_vram, main_sz))
+            .and_then(|()| {
+                if zcull_mode != 1 || zcull_va != 0 {
+                    self.apply_zcull_header(vram, zcull_mode, zcull_va)
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| self.flush_l2_and_bus_checked())
+    }
+
+    fn apply_zcull_header(
+        &self,
+        ctx_vram: u64,
+        zcull_mode: u32,
+        v_mem_ptr: u64,
+    ) -> Result<(), NvStatus> {
+        const CTXSW_MAIN_IMAGE_ZCULL: u64 = 0x1c;
+        const CTXSW_MAIN_IMAGE_ZCULL_PTR: u64 = 0x20;
+        const CTXSW_MAIN_IMAGE_ZCULL_PTR_HI: u64 = 0x60;
+
+        let cur = self
+            .pramin_read32_checked(ctx_vram + CTXSW_MAIN_IMAGE_ZCULL)
+            .ok_or(status::INVALID_STATE)?;
+        let next = (cur & !0x7) | (zcull_mode & 0x7);
+        let (ptr_lo, ptr_hi) = if zcull_mode == 2 {
+            ((v_mem_ptr >> 8) as u32, ((v_mem_ptr >> 40) as u32) & 0x1_ffff)
+        } else {
+            (0u32, 0u32)
+        };
+        self.pramin_write32_checked(ctx_vram + CTXSW_MAIN_IMAGE_ZCULL, next)?;
+        self.pramin_write32_checked(ctx_vram + CTXSW_MAIN_IMAGE_ZCULL_PTR, ptr_lo)?;
+        if !self.arch_mode.is_maxwell() {
+            self.pramin_write32_checked(ctx_vram + CTXSW_MAIN_IMAGE_ZCULL_PTR_HI, ptr_hi)?;
+        }
+        Ok(())
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
-        [
+        let (bundle_va, pagepool_va, attrib_va) = if self.arch_mode.is_maxwell() {
+            (
+                MAXWELL_BUNDLE_CB_VA,
+                MAXWELL_PAGEPOOL_VA,
+                MAXWELL_ATTRIB_CB_VA,
+            )
+        } else {
             (
                 GOLDEN_BUNDLE_CB_VA,
-                self.bundle_cb_phys,
-                u64::from(GOLDEN_BUNDLE_CB_SIZE),
-            ),
-            (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
-            (GOLDEN_ATTRIB_CB_VA, self.attrib_cb_phys, attrib_bytes),
+                GOLDEN_PAGEPOOL_VA,
+                GOLDEN_ATTRIB_CB_VA,
+            )
+        };
+        [
+            (bundle_va, self.bundle_cb_phys, u64::from(GOLDEN_BUNDLE_CB_SIZE)),
+            (pagepool_va, self.pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
+            (attrib_va, self.attrib_cb_phys, attrib_bytes),
         ]
     }
 
@@ -7252,6 +12222,9 @@ impl LiveEngine {
         self.pt_quiescence_unconfirmed()
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
+            || self.has_retained_irq()
+            || !self.sysmem_flush_cpu.is_null()
+            || !self.sysmem_flush_dev.is_null()
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -7259,6 +12232,9 @@ impl LiveEngine {
         if !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
+            && !self.has_retained_irq()
+            && self.sysmem_flush_cpu.is_null()
+            && self.sysmem_flush_dev.is_null()
         {
             return true;
         }
@@ -7267,15 +12243,161 @@ impl LiveEngine {
         self.deactivate()
     }
 
+    /// Checks whether Maxwell PGRAPH is stuck across two snapshots taken 100 ms apart
+    /// (reading LTC registers last) before teardown touches `CCSR` (`0x80003c`), preempt,
+    /// runlists, or clock/gating restore registers. Healthy idle teardown (`0x400700 == 0`)
+    /// takes one MMIO read with zero delay.
+    #[inline(never)]
+    fn check_and_quarantine_maxwell_hang(&self) -> bool {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        #[cfg(not(any(nv_rs_edu_guest, test)))]
+        if unsafe { nv_rs_pci_is_hang_quarantined(self.pci) } {
+            return true;
+        }
+        // A long but healthy kernel also holds PGRAPH busy with no PBDMA movement for 100 ms,
+        // so require the whole window without progress before the snapshots may latch.
+        if !maxwell_stalled_for_window(
+            |reg| self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX),
+            || {
+                #[cfg(not(any(nv_rs_edu_guest, test)))]
+                unsafe {
+                    nv_rs_os_sleep_ms(MAXWELL_STALL_STEP_MS);
+                }
+            },
+        ) {
+            return false;
+        }
+        let pgraph_st = match self.pci_read32_checked(0x40_0700) {
+            Ok(0) => return false,
+            Ok(v) => v,
+            Err(_) => u32::MAX,
+        };
+        let mut s1 = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
+        let s1 = capture_maxwell_hang_snapshot_into(&mut s1, |reg| {
+            if reg == 0x40_0700 {
+                pgraph_st
+            } else {
+                self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX)
+            }
+        });
+        emit_maxwell_hang_snapshot(self.pci, 1, s1);
+        if is_pri_fault_word(pgraph_st) {
+            #[cfg(not(any(nv_rs_edu_guest, test)))]
+            unsafe {
+                nv_rs_pci_set_hang_quarantine(self.pci);
+            }
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_08bf, pgraph_st) };
+            return true;
+        }
+        // Strictly read-only, pre-quarantine GPC/SM ESR capture on pass 1 only.
+        capture_and_emit_maxwell_hang_gpc_esr(
+            s1,
+            |reg| self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX),
+            |tag, val| unsafe { nv_rs_bringup_note(self.pci, tag, val) },
+        );
+        #[cfg(not(any(nv_rs_edu_guest, test)))]
+        unsafe {
+            nv_rs_os_sleep_ms(100);
+        }
+        let mut s2 = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
+        let s2 = capture_maxwell_hang_snapshot_into(&mut s2, |reg| {
+            self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX)
+        });
+        emit_maxwell_hang_snapshot(self.pci, 2, s2);
+        if maxwell_hang_confirmed(s1, s2) {
+            #[cfg(not(any(nv_rs_edu_guest, test)))]
+            unsafe {
+                nv_rs_pci_set_hang_quarantine(self.pci);
+            }
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_08bf, s2.values[0]) };
+            return true;
+        }
+        false
+    }
+
+    /// Frees an owned IRQ with host-side calls only (no mask write), for a lost or quarantined GPU.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn close_owned_irq_lost(&mut self) -> bool {
+        if !self.irq_owned || self.irq_handle.is_null() {
+            return true;
+        }
+        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
+        if unsafe { nv_rs_irq_close_lost(self.irq_handle) } != 0 {
+            return false;
+        }
+        self.irq_handle = core::ptr::null_mut();
+        self.irq_owned = false;
+        if let Some(irq_ctx) = self.live_irq_ctx() {
+            irq_ctx.armed.store(false, Ordering::Release);
+            irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+        }
+        self.irq_armed = false;
+        true
+    }
+
+    #[cfg(nv_rs_edu_guest)]
+    fn close_owned_irq_lost(&mut self) -> bool {
+        true
+    }
+
+    /// Runtime-thread stall watch. A client that is told to exit frees channels and mappings by
+    /// ioctl before any file closes, so a wedge has to be latched while the client still waits.
+    /// Uses fresh board power < 90 W to fire at `gm200_hang_watch_s` (10 s default), while
+    /// retaining detection of high-power / invalid-power hangs at `6 * gm200_hang_watch_s` (60 s).
+    /// Returns true once the GPU is quarantined. Caller holds the RM API and node locks.
+    #[inline(never)]
+    pub(crate) fn hang_watch_tick(&mut self, now_ns: u64, power_mw: Option<u32>) -> bool {
+        let base_limit_ns = u64::from(gm200_hang_watch_s()) * 1_000_000_000;
+        let limit_ns = maxwell_hang_limit_ns(base_limit_ns, power_mw);
+        if limit_ns == 0 || self.pci.is_null() || !self.arch_mode.is_maxwell() {
+            return false;
+        }
+        let sample =
+            maxwell_stall_sample(|reg| self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX));
+        if matches!(sample, MaxwellStallSample::Unknown(reg, val) if {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_08be, (reg & 0xffff_0000) | (val & 0xffff)) };
+            true
+        }) {
+            self.hang_watch = MaxwellHangWatch::IDLE;
+            return false;
+        }
+        if !self.hang_watch.stalled(sample, now_ns, limit_ns) {
+            return false;
+        }
+        self.hang_watch = MaxwellHangWatch::IDLE;
+        self.check_and_quarantine_maxwell_hang()
+    }
+
+    /// Runs the hang check for a closing file; see `nv_rs_rmapi_quarantine_hung_engines`.
+    fn quarantine_if_hung(&self) {
+        if self.active && !self.pci.is_null() && self.arch_mode.is_maxwell() {
+            let _ = self.check_and_quarantine_maxwell_hang();
+        }
+    }
+
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
         if self.active {
             self.note_internal_window();
         }
+        register_golden_scratch(self.pci, 0);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
+        self.non_irq_retry_budget = 4;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
+        if self.active && !self.pci.is_null() && self.arch_mode.is_maxwell() {
+            if self.check_and_quarantine_maxwell_hang() {
+                register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
+                clear_gr_reset_deferred(self.gpu_id);
+                // `disarm_pgraph_irq` masks through MMIO, which is now blocked.
+                let _ = self.close_owned_irq_lost();
+                self.pt_quiescence_unconfirmed = true;
+                self.active = false;
+                return false;
+            }
+        }
         let dyn_bar1_clean = self.restore_dynamic_bar1().is_ok();
         let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
@@ -7292,19 +12414,30 @@ impl LiveEngine {
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
                 let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
-                let cur = self.rd32(reg);
-                self.wr32(reg, cur | 0x800);
+                let Ok(cur) = self.pci_read32_checked(reg) else {
+                    break;
+                };
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(cur) {
+                    break;
+                }
+                let _ = self.pci_write32_checked(reg, cur | 0x800);
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            for &entry in self.tracked_tsgs.as_slice() {
-                if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
+            //    Use the same PTOP copy-runlist rule as `preempt_group` so Maxwell
+            //    copy-engine runlists 4 and 5 get hardware TSG preempt at teardown.
+            let mut cached_copy_rl_mask = None;
+            for i in 0..self.tracked_tsgs.len() {
+                let entry = self.tracked_tsgs.as_slice()[i];
+                if self.skips_tsg_preempt_for_runlist(entry.runlist, &mut cached_copy_rl_mask) {
                     continue;
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
                 for _ in 0..50_000 {
-                    let v = self.rd32(TSG_PREEMPT_REG);
-                    if v == u32::MAX || v & (1 << 20) == 0 {
+                    let Ok(v) = self.pci_read32_checked(TSG_PREEMPT_REG) else {
+                        break;
+                    };
+                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || v & (1 << 20) == 0 {
                         break;
                     }
                     unsafe { nv_rs_os_busy_us(1) };
@@ -7381,52 +12514,67 @@ impl LiveEngine {
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
-            // PGRAPH can drain and `gr_unload` never times out.
-            let pmc0 = self.rd32(0x100);
-            if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
-                recovery_ran = true;
-                for _ in 0..10_000 {
-                    let v = self.rd32(0x10_0c80);
-                    if v == u32::MAX || (v & 0x00ff_0000) != 0 {
-                        break;
+            // PGRAPH can drain and `gr_unload` never times out. Maxwell MMU v1 has no
+            // replayable faults or `0x10_0e60`.
+            if !self.arch_mode.is_maxwell() {
+                let pmc0 = self.rd32(0x100);
+                if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+                    recovery_ran = true;
+                    for _ in 0..10_000 {
+                        let Ok(v) = self.pci_read32_checked(0x10_0c80) else {
+                            break;
+                        };
+                        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v)
+                            || (v & 0x00ff_0000) != 0
+                        {
+                            break;
+                        }
                     }
-                }
-                self.wr32(0x10_0cb8, 0);
-                self.wr32(0x10_0cec, 0);
-                // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
-                self.wr32(0x10_0cbc, 0x8000_00e3);
-                for _ in 0..10_000 {
-                    let v = self.rd32(0x10_0c80);
-                    if v == u32::MAX || (v & 0x8000) != 0 {
-                        break;
+                    self.wr32(0x10_0cb8, 0);
+                    self.wr32(0x10_0cec, 0);
+                    // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
+                    self.wr32(0x10_0cbc, 0x8000_00e3);
+                    for _ in 0..10_000 {
+                        let Ok(v) = self.pci_read32_checked(0x10_0c80) else {
+                            break;
+                        };
+                        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || (v & 0x8000) != 0 {
+                            break;
+                        }
                     }
                 }
             }
-            // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31) or a stuck TSG
-            // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
+            // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31, GV100-only) or a stuck
+            // TSG preempt (`0x2634` PENDING bit 20) is latched, reset CEs via `NV_PMC_ENABLE`
             // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
-            let fstat = self.rd32(0x10_0e60);
+            let fstat_valid = if !self.arch_mode.is_maxwell() {
+                let fstat = self.rd32(0x10_0e60);
+                !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fstat) && (fstat & 0x8000_0000) != 0
+            } else {
+                false
+            };
             let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
-            if (fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
-                || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
-            {
+            let tsg_stuck = !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(tsg_preempt)
+                && (tsg_preempt & (1 << 20)) != 0;
+            if fstat_valid || tsg_stuck {
                 recovery_ran = true;
+                let ce_mask = if self.arch_mode.is_maxwell() {
+                    (1u32 << 6) | (1u32 << 7) | (1u32 << 21)
+                } else {
+                    nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE
+                };
                 let pmc = self.rd32(0x200);
-                self.wr32(
-                    0x200,
-                    pmc & !nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
-                );
-                let _ = self.rd32(0x200);
-                unsafe { nv_rs_os_busy_us(20) };
-                self.wr32(
-                    0x200,
-                    pmc | nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
-                );
-                let _ = self.rd32(0x200);
-                unsafe { nv_rs_os_busy_us(20) };
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pmc) {
+                    self.wr32(0x200, pmc & !ce_mask);
+                    let _ = self.rd32(0x200);
+                    unsafe { nv_rs_os_busy_us(20) };
+                    self.wr32(0x200, pmc | ce_mask);
+                    let _ = self.rd32(0x200);
+                    unsafe { nv_rs_os_busy_us(20) };
+                }
             }
-            self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
+            self.clear_pfifo_pbdma_intrs_inner(false);
             // If a recovery step (fault cancel or CE reset) ran after an initial runlist
             // preempt timeout, clear the runlist failure ONLY when `RUNLIST_PREEMPT_REG`
             // independently confirms that all used runlist bits have retired. Never treat
@@ -7454,11 +12602,11 @@ impl LiveEngine {
             }
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
             let rl_evt = self.rd32(0x2a00);
-            if rl_evt != 0 {
+            if rl_evt != 0 && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(rl_evt) {
                 self.wr32(0x2a00, rl_evt);
             }
             let gr_intr = self.rd32(0x40_0100);
-            if gr_intr != 0 {
+            if gr_intr != 0 && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(gr_intr) {
                 self.wr32(0x40_0100, gr_intr);
             }
             let _ = self.rd32(0x2100);
@@ -7480,6 +12628,7 @@ impl LiveEngine {
             self.bar2_hidden_next = 0;
         }
         self.disarm_pgraph_irq();
+        let irq_clean = !self.has_retained_irq();
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
         // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
@@ -7523,6 +12672,10 @@ impl LiveEngine {
             .any(|e| e.sparse_adopt_pending);
         let mut retirement = PdRetirement::AbandonedOnly;
         if self.active && !self.pci.is_null() {
+            // Reconcile uncertain Maxwell MMU v1 PDE clears BEFORE selecting `pending_pdb`
+            // so any detached child invalidation debt recorded here is invalidated in this
+            // same quiesced stop rather than leaving `pt_clean = false`.
+            self.reconcile_uncertain_v1_detaches();
             let pending_pdb = if self.pending_unmap_invalidation_pdb != 0 {
                 self.pending_unmap_invalidation_pdb
             } else if let Some(entry) = self
@@ -7548,7 +12701,28 @@ impl LiveEngine {
                     && self.flush_bus_checked().is_ok()
                     && self.flush_tlb_checked(pending_pdb).is_ok()
                 {
-                    self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                    self.on_root_invalidation_confirmed(
+                        &[pending_pdb],
+                        PdRetirement::AbandonedOnly,
+                    );
+                }
+                if self.arch_mode.is_maxwell() {
+                    for _ in 0..64 {
+                        let next_pdb = self.pending_unmap_invalidation_pdb;
+                        if next_pdb == 0 || next_pdb == pending_pdb {
+                            break;
+                        }
+                        if self.flush_bus_checked().is_ok()
+                            && self.flush_tlb_checked(next_pdb).is_ok()
+                        {
+                            self.on_root_invalidation_confirmed(
+                                &[next_pdb],
+                                PdRetirement::AbandonedOnly,
+                            );
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 let _ = self.retry_abandoned_page_directories();
             }
@@ -7582,15 +12756,134 @@ impl LiveEngine {
                 }
             }
         }
+        if self.active && !self.pci.is_null() {
+            if self.prepared_map_v1_pdb != 0 {
+                let v1_pdb = self.prepared_map_v1_pdb;
+                self.finish_prepared_v1_tables(v1_pdb, false);
+            }
+            self.drain_abandoned_v1_map_links();
+            self.reconcile_pending_v1_pt_publishes(None);
+            self.reconcile_uncertain_v1_detaches();
+            // If final reconciliation uncovered new Maxwell v1 detach invalidation debt,
+            // run one bounded checked root-invalidation pass before retrying reclaims.
+            if self.arch_mode.is_maxwell() {
+                for _ in 0..64 {
+                    let next_pdb = self
+                        .pending_v1_reclaim_128k
+                        .as_slice()
+                        .iter()
+                        .find_map(|&(rec_pdb, _)| (rec_pdb != 0).then_some(rec_pdb))
+                        .or_else(|| {
+                            self.pending_v1_reclaim_8k
+                                .as_slice()
+                                .iter()
+                                .find_map(|&(rec_pdb, _)| (rec_pdb != 0).then_some(rec_pdb))
+                        })
+                        .or_else(|| {
+                            (self.pending_unmap_invalidation
+                                && self.pending_unmap_invalidation_pdb != 0)
+                                .then_some(self.pending_unmap_invalidation_pdb)
+                        });
+                    let Some(pdb) = next_pdb else {
+                        break;
+                    };
+                    if self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok() {
+                        let _ = self.on_root_invalidation_confirmed(&[pdb], retirement);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.retry_confirmed_v1_reclaims();
+            if quiesced {
+                self.drain_pending_promote_rollbacks();
+                let _ = self.resolve_pending_gr0_sched_restore();
+            }
+            if self.golden_scratch_unretired && quiesced {
+                use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+                let unload_ok = if self.golden_scratch_inst != 0 {
+                    nv_rs_core::gpu::gr_golden::fecs_unload_ctx(self, self.golden_scratch_inst)
+                        == NvStatus::OK
+                        && nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK
+                } else {
+                    true
+                };
+                if unload_ok
+                    && self
+                        .pci_read32_checked(u64::from(nv_rs_core::gpu::gr_golden::GR_CUR_CTX))
+                        .is_ok_and(|cur| !is_pri_fault_word(cur) && (cur & 0x8000_0000) == 0)
+                {
+                    self.golden_scratch_unretired = false;
+                    self.golden_scratch_inst = 0;
+                }
+            }
+        }
         let pt_clean = self.unresolved_pt_detaches.is_empty()
             && self.prepared_map_links.is_empty()
+            && self.prepared_map_v1_links.is_empty()
+            && self.abandoned_v1_map_links.is_empty()
             && !self.pending_unmap_invalidation
             && self.failed_pte_restores.is_empty()
             && !self.failed_pte_restores_overflow
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
+            && self.pending_v1_reclaim_128k.is_empty()
+            && self.pending_v1_reclaim_8k.is_empty()
+            && self.pending_v1_pt_publishes.is_empty()
+            && self.uncertain_v1_detaches.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
-        let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean;
+        let pbdma_clean = self.clear_pfifo_pbdma_intrs_inner(false) == PfifoDrainResult::Clean;
+        #[cfg(not(nv_rs_edu_guest))]
+        self.fini_maxwell_uvm_pt_window();
+        let bar1_clean = match self.restore_pascal_userd_bar1() {
+            Ok(()) => true,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+                false
+            }
+        };
+        // Keep the Maxwell sysmem flush page (`NV_PFB_NISO_FLUSH_SYSMEM_ADDR` `0x100c10`)
+        // installed until AFTER every flush-issuing teardown step has completed cleanly so
+        // `retry_retirement` always has a valid flush target on retry.
+        let flush_deps_clean = quiesced
+            && pt_clean
+            && gv100_bar1_clean
+            && bar2_method_bufs_clean
+            && irq_clean
+            && pbdma_clean
+            && bar1_clean
+            && !self.golden_scratch_unretired
+            && self.pending_promote_rollbacks.is_empty()
+            && self.pending_gr0_sched_restore.is_none()
+            && self.pending_zcull_rollback.is_none();
+        let mut sysmem_flush_clean = true;
+        if !self.sysmem_flush_cpu.is_null() || !self.sysmem_flush_dev.is_null() {
+            let clear_confirmed = flush_deps_clean
+                && (self.pci.is_null()
+                    || (self.pci_write32_checked(0x10_0c10, 0).is_ok()
+                        && self.pci_read32_checked(0x10_0c10).is_ok_and(|v| v == 0)));
+            if clear_confirmed {
+                let dev = self.sysmem_flush_dev;
+                let cpu = self.sysmem_flush_cpu;
+                let phys = self.sysmem_flush_phys;
+                self.sysmem_flush_dev = core::ptr::null_mut();
+                self.sysmem_flush_cpu = core::ptr::null_mut();
+                self.sysmem_flush_phys = 0;
+                unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+            } else {
+                sysmem_flush_clean = false;
+            }
+        }
+        let hw_clean = quiesced
+            && gv100_bar1_clean
+            && bar2_method_bufs_clean
+            && irq_clean
+            && pbdma_clean
+            && sysmem_flush_clean
+            && !self.golden_scratch_unretired
+            && self.pending_promote_rollbacks.is_empty()
+            && self.pending_gr0_sched_restore.is_none()
+            && self.pending_zcull_rollback.is_none();
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
             if !self.pci.is_null() {
@@ -7602,12 +12895,37 @@ impl LiveEngine {
                         .saturating_add(self.failed_pte_restores.len())
                         .saturating_add(self.unresolved_pd_migrations.len())
                         .saturating_add(self.external_pd_roots.len())
+                        .saturating_add(self.pending_v1_reclaim_128k.len())
+                        .saturating_add(self.pending_v1_reclaim_8k.len())
+                        .saturating_add(self.pending_v1_pt_publishes.len())
+                        .saturating_add(self.pending_promote_rollbacks.len())
+                        .saturating_add(usize::from(self.pending_gr0_sched_restore.is_some()))
                         .saturating_add(usize::from(!runlist_clean))
                         .saturating_add(usize::from(!gr_idle_clean))
                         .saturating_add(usize::from(!gv100_bar1_clean))
-                        .saturating_add(usize::from(!bar2_method_bufs_clean)) as u32;
+                        .saturating_add(usize::from(!bar2_method_bufs_clean))
+                        .saturating_add(usize::from(!irq_clean))
+                        .saturating_add(usize::from(!pbdma_clean))
+                        .saturating_add(usize::from(!sysmem_flush_clean)) as u32;
+                let mask = u32::from(!runlist_clean)
+                    | (u32::from(!gr_idle_clean) << 1)
+                    | (u32::from(!gv100_bar1_clean) << 2)
+                    | (u32::from(!bar2_method_bufs_clean) << 3)
+                    | (u32::from(!irq_clean) << 4)
+                    | (u32::from(!pbdma_clean) << 5)
+                    | (u32::from(!sysmem_flush_clean) << 6)
+                    | (u32::from(self.golden_scratch_unretired) << 7)
+                    | (u32::from(!pt_clean) << 8)
+                    | (u32::from(!self.pending_promote_rollbacks.is_empty()) << 9)
+                    | (u32::from(self.pending_gr0_sched_restore.is_some()) << 10)
+                    | (u32::from(self.pending_zcull_rollback.is_some()) << 11)
+                    | (u32::from(!scheduler_clean) << 12)
+                    | (u32::from(!channels_clean) << 13)
+                    | (u32::from(self.pending_unmap_invalidation) << 14)
+                    | (u32::from(!bar1_clean) << 15);
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
+                    nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_MASK, mask);
                 }
             }
         }
@@ -7623,14 +12941,6 @@ impl LiveEngine {
                 quiesced && bar2_method_bufs_clean,
             );
         }
-        self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
-        let bar1_clean = match self.restore_pascal_userd_bar1() {
-            Ok(()) => true,
-            Err(error) => {
-                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
-                false
-            }
-        };
         self.active = false;
         if gr_idle_clean {
             self.gr_ctx_vram = 0;
@@ -7676,10 +12986,28 @@ impl LiveEngine {
     }
 
     fn tlb_root(&self, pdb_phys: u64) -> UvmPageDirectoryRoot {
-        let vidmem = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
-            && pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
-        UvmPageDirectoryRoot { phys: pdb_phys, vidmem }
+        if matches!(
+            self.arch_mode,
+            EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_)
+        ) {
+            if let Some(r) = self
+                .external_pd_roots
+                .as_slice()
+                .iter()
+                .find(|r| r.root.phys == pdb_phys)
+            {
+                return r.root;
+            }
+            let vidmem = pdb_phys >= self.vram_floor && pdb_phys < self.vram_cursor_init;
+            return UvmPageDirectoryRoot {
+                phys: pdb_phys,
+                vidmem,
+            };
+        }
+        UvmPageDirectoryRoot {
+            phys: pdb_phys,
+            vidmem: false,
+        }
     }
 
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
@@ -7707,22 +13035,44 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    fn flush_tlb_for_root_checked(&mut self, pdb: UvmPageDirectoryRoot) -> Result<(), NvStatus> {
+    pub(crate) fn flush_tlb_for_root_checked(
+        &mut self,
+        pdb: UvmPageDirectoryRoot,
+    ) -> Result<(), NvStatus> {
         let pdb_phys = pdb.phys;
         if !self.active || self.pci.is_null() || pdb_phys == 0 {
             return Err(status::INVALID_STATE);
         }
+        if self.arch_mode.is_maxwell() && pdb_phys >= (1u64 << 40) {
+            return Err(status::INVALID_ARGUMENT);
+        }
         let pdb_is_sysmem = !pdb.vidmem;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.maxwell_uvm_pt_pool.as_ref().is_some_and(|p| p.pt_wc) {
+                    unsafe extern "C" {
+                        fn nv_rs_pci_bar1_wc_read64(
+                            pci: *mut core::ffi::c_void,
+                            rel_off: u64,
+                            value: *mut u64,
+                        ) -> i32;
+                    }
+                    let mut dummy = 0u64;
+                    let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.pci, 0, &mut dummy) };
+                    self.flush_bus_checked()?;
+                }
                 let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
                     pdb_phys,
                     pdb_is_sysmem,
                     all_va: true,
-                    all_pdb: true,
+                    // Stock GM200 `_nv040843rm` + `_nv040944rm` (`OBJGMMU+0x178` stub):
+                    // target `pdb_phys` (`all_pdb=false`, `0x8000_0001`); `SYS_MEMBAR`/`ACK`
+                    // bits (`0x40`/`0x80`) are Pascal+ (`_nv040946rm`) and must not be set on Maxwell.
+                    all_pdb: false,
                     hubtlb_only: false,
-                    sys_membar: true,
-                    ack_type: 1,
+                    sys_membar: false,
+                    ack_type: 0,
                 });
                 // Stock order: `_nv040639rm` (PRI FIFO space), then the writes and the
                 // `PRI_FIFO_EMPTY` wait of `_nv040663rm`.
@@ -7766,6 +13116,7 @@ impl LiveEngine {
         self.flush_tlb_checked(pdb_phys).is_ok()
     }
 
+    #[cfg(test)]
     fn flush_tlb_diagnostic(&mut self, pdb_phys: u64) {
         if !self.arch_mode.is_pascal() || unsafe { nv_rs_pascal_tlb_ack() } != 0 {
             let _ = self.flush_tlb_checked(pdb_phys);
@@ -7831,6 +13182,7 @@ impl LiveEngine {
     }
 
     /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
+    #[cfg(test)]
     fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
         self.poll_mmu_ctrl_checked(ready).is_ok()
     }
@@ -7877,6 +13229,10 @@ impl LiveEngine {
         for c in self.clock_perf.perf_counters.iter_mut() {
             unsafe { core::ptr::write_volatile(c, 0) };
         }
+        self.power_policy = match self.arch_mode {
+            EngineArchMode::Maxwell(ChipId::Gm200) => PowerPolicyState::gm200_default(),
+            _ => self.power_policy,
+        };
         self.power_policy.disabled = false;
         self.power_policy.policy_type = 1;
         self.power_policy.limit_mw = self.power_policy.default_limit_mw;
@@ -7884,6 +13240,10 @@ impl LiveEngine {
             FanPolicyState::active_default()
         } else {
             FanPolicyState::passive_board()
+        };
+        self.thermal_policy = match self.arch_mode {
+            EngineArchMode::Maxwell(ChipId::Gm200) => ThermalPolicyState::gm200_default(),
+            _ => ThermalPolicyState::gv100_default(),
         };
         self.last_throttle = ThermalThrottleLevel::Nominal;
     }
@@ -7912,12 +13272,28 @@ impl LiveEngine {
         binding.ready = false;
         let binding = *binding;
         let userd = self.write_pascal_register(u64::from(BAR1_USERD_BASE), binding.previous_userd);
-        let block = self.write_pascal_register(u64::from(BAR1_BLOCK), binding.previous_block);
+        let block = if binding.keep_bar1_block {
+            Ok(())
+        } else {
+            self.write_pascal_register(u64::from(BAR1_BLOCK), binding.previous_block)
+        };
         userd.and(block)?;
         if !self.pascal_userd_registers_restored() {
             return Err(-5);
         }
-        self.flush_pascal_bar1()?;
+        if !binding.keep_bar1_block {
+            self.flush_pascal_bar1()?;
+        } else if self.arch_mode.is_maxwell() {
+            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+            {
+                if unsafe { crate::evo_display::has_retained_bar1_binding(self.gpu_id) } {
+                    unsafe { crate::evo_display::unregister_pre_gsp_display(self.gpu_id) };
+                    if unsafe { crate::evo_display::has_retained_bar1_binding(self.gpu_id) } {
+                        return Err(-5);
+                    }
+                }
+            }
+        }
         self.pascal_userd_bar1 = None;
         Ok(())
     }
@@ -7926,8 +13302,9 @@ impl LiveEngine {
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
 
         self.pascal_userd_bar1.is_some_and(|binding| {
-            self.wait_pascal_bar1_bind()
-                && self.read_pri_register(BAR1_BLOCK) == Some(binding.previous_block)
+            (binding.keep_bar1_block
+                || (self.wait_pascal_bar1_bind()
+                    && self.read_pri_register(BAR1_BLOCK) == Some(binding.previous_block)))
                 && self.read_pri_register(BAR1_USERD_BASE) == Some(binding.previous_userd)
         })
     }
@@ -7968,17 +13345,27 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci)?;
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
             .filter(|_| self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
-        self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.write_pascal_register(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.read_pri_register(PRAMIN_WIN_REG as u32),
+        ) {
+            return None;
+        }
+        word
     }
 
     #[inline(never)]
     fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(-5)?;
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
             let mut selected = None;
@@ -7996,8 +13383,13 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
-        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.write_pascal_register(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.read_pri_register(PRAMIN_WIN_REG as u32),
+        ) {
             return Err(-5);
         }
         result
@@ -8135,10 +13527,12 @@ impl LiveEngine {
         self.pascal_userd_bar1 = Some(PascalUserdBar1 {
             data,
             bytes,
+            va_base: Span::VA,
             previous_block: previous,
             previous_userd,
             programmed_block: bind,
             programmed_userd: userd,
+            keep_bar1_block: false,
             ready: false,
         });
         let result = (|| {
@@ -8191,7 +13585,6 @@ impl LiveEngine {
         if let Some(binding) = &mut self.pascal_userd_bar1 {
             binding.ready = true;
         }
-        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0075, userd) };
         Ok(())
     }
 
@@ -8223,13 +13616,21 @@ impl LiveEngine {
         self.pascal_userd_bar1.is_some()
     }
 
+    /// True when Pascal USERD took over `BAR1_BLOCK` (no framebuffer identity window).
+    /// Maxwell2 (`GM200`) maps USERD inside `evo_display`'s BAR1 page tables (`keep_bar1_block`)
+    /// so the 240 MiB BAR1 identity window remains live alongside BAR1 USERD.
+    pub(crate) fn has_pascal_bar1_takeover(&self) -> bool {
+        self.pascal_userd_bar1.is_some_and(|b| !b.keep_bar1_block)
+    }
+
     fn live_pascal_userd(&self) -> Option<PascalUserdBar1> {
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
 
         let binding = self.pascal_userd_bar1?;
         (self.active
             && binding.ready
-            && self.read_pri_register(BAR1_BLOCK) == Some(binding.programmed_block)
+            && (binding.keep_bar1_block
+                || self.read_pri_register(BAR1_BLOCK) == Some(binding.programmed_block))
             && self.read_pri_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
             .then_some(binding)
     }
@@ -8246,7 +13647,7 @@ impl LiveEngine {
             && delta / Span::PAGE == u64::from(block)
             && length <= slot_bytes - delta % slot_bytes
             && length <= pool_bytes - delta)
-            .then_some(Span::VA + delta)
+            .then_some(binding.va_base + delta)
     }
 
     #[inline(never)]
@@ -8296,6 +13697,7 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -8312,10 +13714,36 @@ impl LiveEngine {
         self.method_bufs.clear_and_free();
         self.raw_method_bufs.clear_and_free();
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        #[cfg(not(any(nv_rs_edu_guest, test)))]
+        let legacy_reserve_mb = unsafe {
+            unsafe extern "C" {
+                fn nv_rs_legacy_internal_vram_mb() -> u32;
+            }
+            nv_rs_legacy_internal_vram_mb()
+        };
+        #[cfg(any(nv_rs_edu_guest, test))]
+        let legacy_reserve_mb = 512u32;
+        let (mut cursor, floor, _video_last) =
+            nv_rs_core::mmu::vram::legacy_vram_window_with_reserve(vram_bytes, legacy_reserve_mb);
+        #[cfg(not(any(nv_rs_edu_guest, test)))]
+        {
+            unsafe extern "C" {
+                fn nv_rs_gm200_cbc_base() -> u32;
+            }
+            if self.arch_mode.is_maxwell()
+                && vram_bytes >= 512 * 1024 * 1024
+                && (unsafe { nv_rs_gm200_cbc_base() } & 1) != 0
+            {
+                let cbc_safe_top = vram_bytes.saturating_sub(16 * 1024 * 1024);
+                if cbc_safe_top > floor {
+                    cursor = cursor.min(cbc_safe_top);
+                }
+            }
+        }
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
+        self.vram_arena_top = cursor;
         self.free_blocks.clear_and_free();
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
@@ -8333,23 +13761,39 @@ impl LiveEngine {
         }
         self.reset_mig_and_pmu_defaults(true);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
+        self.non_irq_retry_budget = 4;
+        self.hang_watch = MaxwellHangWatch::IDLE;
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
+        self.free_v1_128k.clear_and_free();
+        self.free_v1_8k.clear_and_free();
+        self.pending_v1_vas_frees.clear_and_free();
+        self.live_v1_vas_roots.clear_and_free();
         self.owned_pt_4k.clear_and_free();
         self.unresolved_pt_detaches.clear_and_free();
         self.prepared_map_links.clear_and_free();
         self.prepared_map_pdb = 0;
+        self.prepared_map_v1_links.clear_and_free();
+        self.prepared_map_v1_pdb = 0;
+        self.abandoned_v1_map_links.clear_and_free();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
         self.active = false;
-        self.dummy_page = 0;
-        if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            self.pramin_zero(dummy, 0x1000);
-            self.dummy_page = dummy;
+        if let Err(err) =
+            self.alloc_mmu_debug_pages(profile.id.is_maxwell() && gm200_dbg_buf_enabled())
+        {
+            if self.has_pascal_userd_bar1() {
+                let _ = self.restore_pascal_userd_bar1();
+            }
+            self.pci = core::ptr::null_mut();
+            if self.pascal_userd_bar1.is_none() {
+                self.gpu_id = 0;
+            }
+            return Err(err);
         }
         let runlist_saved_cursor = self.vram_cursor;
         for rl in 0..MAX_RUNLISTS {
@@ -8380,11 +13824,36 @@ impl LiveEngine {
                 self.runlist_bufs[rl][b] = addr;
             }
         }
-        let main_sz = if main_ctx_size != 0 {
+        let valid_main_ctx = main_ctx_size != 0 && (main_ctx_size & 3) == 0;
+        let main_sz = if valid_main_ctx {
             main_ctx_size
         } else {
             0x18_0000
         };
+        if profile.id.is_maxwell()
+            && main_sz.div_ceil(0x1000) > (MAXWELL_TSG_CTX_VA_STRIDE / 0x1000)
+        {
+            for clear_rl in 0..MAX_RUNLISTS {
+                for clear_b in 0..2 {
+                    self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
+                }
+            }
+            self.vram_cursor = runlist_saved_cursor;
+            if self.has_pascal_userd_bar1() {
+                let _ = self.restore_pascal_userd_bar1();
+            }
+            self.active = false;
+            self.pci = core::ptr::null_mut();
+            if self.pascal_userd_bar1.is_none() {
+                self.gpu_id = 0;
+            }
+            return Err(-22);
+        }
+        let zero = core::hint::black_box(0u64);
+        for slot in self.gr_ctx_sizes.iter_mut() {
+            slot.size = zero;
+            slot.alignment = zero;
+        }
         self.gr_ctx_sizes[0] = ContextBuffer {
             size: main_sz,
             alignment: 0x1000,
@@ -8394,6 +13863,7 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
+        self.gr_ctx_measured_mask = if valid_main_ctx { 1 << 0 } else { 0 };
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
@@ -8461,16 +13931,24 @@ impl LiveEngine {
     }
 
     /// Dynamic PMU thermal/fan/power/P-state control loop tick:
-    /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x20460`, else `0x20400`),
-    /// evaluates `ThermalPolicyState`,
+    /// reads `NV_THERM_TEMP1_SENSOR_TSENSE(0)` (`0x200f8` on Maxwell, `0x20460` else `0x20400` on
+    /// Pascal/GV100), evaluates `ThermalPolicyState`,
     /// updates `FanPolicyState` PWM curve, and steps `ClockPerfTable` P-state when throttling.
     ///
     /// Matches stock `_nv059303rm`/`_nv059099rm`: when neither sensor returns a valid
     /// reading, leaves thermal throttle, fan PWM, and P-state unchanged and returns `None` (#1469).
     #[inline(never)]
     pub fn pmu_control_tick(&mut self) -> Option<(NvTemp, ThermalThrottleLevel, u8)> {
-        let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_BASE));
-        let temp = NvTemp::from_control_sensors(raw, self.rd32(0x2_0400))?;
+        let temp = match self.arch_mode {
+            EngineArchMode::Maxwell(_) => {
+                let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_0));
+                DieSensor::Single.decode(raw)?
+            }
+            _ => {
+                let raw = self.rd32(u64::from(NV_THERM_TEMP1_SENSOR_TSENSE_BASE));
+                NvTemp::from_control_sensors(raw, self.rd32(0x2_0400))?
+            }
+        };
         let level = self.thermal_policy.evaluate(temp);
         self.last_throttle = level;
         let pct = self.fan_policy.curve_pct(
@@ -8556,15 +14034,43 @@ impl LiveEngine {
         }
         let mut ok = true;
         let mut capture_refused = false;
+        let is_maxwell = self.arch_mode.is_maxwell();
+        let self_pci = self.pci;
         if follow_up.is_none() {
             let mut summary = PgraphExceptionSummary::default();
-            ok = clear_pgraph_exceptions_into(self, force_all, &mut summary).is_ok();
+            ok = if is_maxwell {
+                clear_maxwell_pgraph_exceptions(
+                    self,
+                    force_all,
+                    !force_all,
+                    &mut summary,
+                    |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                    |e, reg, val| e.pci_write32_checked(u64::from(reg), val).map_err(|_| ()),
+                    |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                )
+                .is_ok()
+            } else {
+                clear_pgraph_exceptions_into(self, force_all, &mut summary).is_ok()
+            };
         } else if follow_up.as_deref_mut().is_some_and(|b| b.can_accept()) {
             // Strict-capture PGRAPH exception sweep: separate capture failures
             // (incomplete snapshot -> refuse destructive reset) from cleanup write
             // failures (snapshot complete -> keep GR0 reset gate available).
             let mut summary = PgraphExceptionSummary::default();
-            match clear_pgraph_exceptions_capturing(self, force_all, &mut summary) {
+            let res = if is_maxwell {
+                clear_maxwell_pgraph_exceptions(
+                    self,
+                    force_all,
+                    true,
+                    &mut summary,
+                    |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                    |e, reg, val| e.pci_write32_checked(u64::from(reg), val).map_err(|_| ()),
+                    |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                )
+            } else {
+                clear_pgraph_exceptions_capturing(self, force_all, &mut summary)
+            };
+            match res {
                 Ok(()) => {
                     if let Some(batch) = follow_up.as_deref_mut() {
                         batch.record_distinct(summary, skip_inst_ptr);
@@ -8608,7 +14114,22 @@ impl LiveEngine {
                     ok = false;
                 } else if follow_up.is_some() {
                     let mut iter_summary = PgraphExceptionSummary::default();
-                    match clear_pgraph_exceptions_capturing(self, false, &mut iter_summary) {
+                    let iter_res = if is_maxwell {
+                        clear_maxwell_pgraph_exceptions(
+                            self,
+                            false,
+                            true,
+                            &mut iter_summary,
+                            |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                            |e, reg, val| {
+                                e.pci_write32_checked(u64::from(reg), val).map_err(|_| ())
+                            },
+                            |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                        )
+                    } else {
+                        clear_pgraph_exceptions_capturing(self, false, &mut iter_summary)
+                    };
+                    match iter_res {
                         Ok(()) => {
                             if let Some(batch) = follow_up.as_deref_mut() {
                                 batch.record_distinct(iter_summary, skip_inst_ptr);
@@ -8629,7 +14150,23 @@ impl LiveEngine {
                     }
                 } else {
                     let mut iter_summary = PgraphExceptionSummary::default();
-                    if clear_pgraph_exceptions_into(self, false, &mut iter_summary).is_err() {
+                    let iter_ok = if is_maxwell {
+                        clear_maxwell_pgraph_exceptions(
+                            self,
+                            false,
+                            true,
+                            &mut iter_summary,
+                            |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                            |e, reg, val| {
+                                e.pci_write32_checked(u64::from(reg), val).map_err(|_| ())
+                            },
+                            |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                        )
+                        .is_ok()
+                    } else {
+                        clear_pgraph_exceptions_into(self, false, &mut iter_summary).is_ok()
+                    };
+                    if !iter_ok {
                         ack_mask &= !0x0020_0000;
                         ok = false;
                     }
@@ -8758,7 +14295,7 @@ impl LiveEngine {
         //    workloads' pending replayable MMU faults are not cancelled.
         if cancel_mmu_faults {
             let pmc0 = self.rd32(0x100);
-            if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+            if !self.arch_mode.is_maxwell() && pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
                 for _ in 0..10_000 {
                     let v = self.rd32(0x10_0c80);
                     if v == u32::MAX || (v & 0x00ff_0000) != 0 {
@@ -8776,9 +14313,11 @@ impl LiveEngine {
                     }
                 }
             }
-            let fstat = self.rd32(0x10_0e60);
-            if fstat != 0 && fstat != u32::MAX {
-                self.wr32(0x10_0e60, 0x8000_0000);
+            if !self.arch_mode.is_maxwell() {
+                let fstat = self.rd32(0x10_0e60);
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fstat) && fstat != 0 {
+                    self.wr32(0x10_0e60, 0x8000_0000);
+                }
             }
         }
         let pre_clear = if gr_reset_in_flight {
@@ -8870,27 +14409,69 @@ impl LiveEngine {
         //    invalidate MMU TLB. Keep Linux IRQ quiesced until recovery finishes.
         self.wr32(eng_reg, 0);
         self.wr32(0x262c, rl_bit);
-        self.wr32(MMU_INVALIDATE_PDB_REG, 0);
-        self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         if cancel_mmu_faults {
-            if self.rd32(0x10_0e60) != 0 {
-                self.wr32(0x10_0e60, 0x8000_0000);
-            }
-            // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
-            // are un-cancelled and all TLB entries are flushed.
-            self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
-            for _ in 0..10_000 {
-                let v = self.rd32(MMU_INVALIDATE_REG);
-                if v == u32::MAX || v & 0x8000_0000 == 0 {
-                    break;
+            if self.arch_mode.is_maxwell() {
+                let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+                    pdb_phys: 0,
+                    pdb_is_sysmem: false,
+                    all_va: true,
+                    all_pdb: true,
+                    hubtlb_only: false,
+                    sys_membar: false,
+                    ack_type: 0,
+                });
+                if self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space).is_ok() {
+                    self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+                    for op in ops {
+                        let _ = self.exec_legacy_mmio_checked(op);
+                    }
+                    let _ = self.flush_bus_checked();
+                }
+            } else {
+                self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+                self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+                let fstat = self.rd32(0x10_0e60);
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fstat) && fstat != 0 {
+                    self.wr32(0x10_0e60, 0x8000_0000);
+                }
+                // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
+                // are un-cancelled and all TLB entries are flushed.
+                self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
+                for _ in 0..10_000 {
+                    let v = self.rd32(MMU_INVALIDATE_REG);
+                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || v & 0x8000_0000 == 0 {
+                        break;
+                    }
                 }
             }
         }
-        self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
-        for _ in 0..10_000 {
-            let v = self.rd32(MMU_INVALIDATE_REG);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                break;
+        if !self.arch_mode.is_maxwell() {
+            if !cancel_mmu_faults {
+                self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+                self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+            }
+            self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
+            for _ in 0..10_000 {
+                let v = self.rd32(MMU_INVALIDATE_REG);
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || v & 0x8000_0000 == 0 {
+                    break;
+                }
+            }
+        } else if !cancel_mmu_faults {
+            let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+                pdb_phys: 0,
+                pdb_is_sysmem: false,
+                all_va: true,
+                all_pdb: true,
+                hubtlb_only: false,
+                sys_membar: false,
+                ack_type: 0,
+            });
+            if self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space).is_ok() {
+                self.wr32(MMU_INVALIDATE_PDB_REG, 0);
+                for op in ops {
+                    let _ = self.exec_legacy_mmio_checked(op);
+                }
             }
         }
         self.flush_bus();
@@ -9035,52 +14616,63 @@ impl LiveEngine {
                 break;
             };
             if (gr_intr & 0x10) != 0 {
-                let trap_addr = self.rd32(0x40_0704);
-                let trap_data = self.rd32(0x40_0708);
-                let method = trap_addr & 0x3ffc;
-                let ctl = self.rd32(0x40_0500);
-                self.wr32(0x40_0500, ctl | 0x1_0000);
-                match method {
-                    // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
-                    0x023c => match trap_data & 3 {
-                        1 => {
-                            let v = self.rd32(0x40_7024);
-                            self.wr32(0x40_7024, v & !0x0200_0000);
+                let sw_ack_ok = if self.arch_mode.is_maxwell() {
+                    service_maxwell_pgraph_sw_method(
+                        self,
+                        |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                        |e, reg, val| e.pci_write32_checked(u64::from(reg), val).map_err(|_| ()),
+                    )
+                } else {
+                    let trap_addr = self.rd32(0x40_0704);
+                    let trap_data = self.rd32(0x40_0708);
+                    let method = trap_addr & 0x3ffc;
+                    let ctl = self.rd32(0x40_0500);
+                    self.wr32(0x40_0500, ctl | 0x1_0000);
+                    match method {
+                        // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
+                        0x023c => match trap_data & 3 {
+                            1 => {
+                                let v = self.rd32(0x40_7024);
+                                self.wr32(0x40_7024, v & !0x0200_0000);
+                            }
+                            2 => {
+                                let v = self.rd32(0x40_7024);
+                                self.wr32(0x40_7024, v | 0x0200_0000);
+                            }
+                            _ => {}
+                        },
+                        // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
+                        0x0238 => {
+                            let mut v = self.rd32(0x41_9bf0);
+                            if (trap_data & 2) != 0 {
+                                v |= 0x20;
+                            } else {
+                                v &= !0x20;
+                            }
+                            if (trap_data & 4) != 0 {
+                                v |= 0x400;
+                            } else {
+                                v &= !0x400;
+                            }
+                            self.wr32(0x41_9bf0, v);
                         }
-                        2 => {
-                            let v = self.rd32(0x40_7024);
-                            self.wr32(0x40_7024, v | 0x0200_0000);
+                        // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
+                        0x0250 => {
+                            let v = self.rd32(0x41_9bf0);
+                            let next = if (trap_data & 1) != 0 {
+                                v | 0x1000_0000
+                            } else {
+                                v & !0x1000_0000
+                            };
+                            self.wr32(0x41_9bf0, next);
                         }
                         _ => {}
-                    },
-                    // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
-                    0x0238 => {
-                        let mut v = self.rd32(0x41_9bf0);
-                        if (trap_data & 2) != 0 {
-                            v |= 0x20;
-                        } else {
-                            v &= !0x20;
-                        }
-                        if (trap_data & 4) != 0 {
-                            v |= 0x400;
-                        } else {
-                            v &= !0x400;
-                        }
-                        self.wr32(0x41_9bf0, v);
                     }
-                    // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
-                    0x0250 => {
-                        let v = self.rd32(0x41_9bf0);
-                        let next = if (trap_data & 1) != 0 {
-                            v | 0x1000_0000
-                        } else {
-                            v & !0x1000_0000
-                        };
-                        self.wr32(0x41_9bf0, next);
-                    }
-                    _ => {}
+                    true
+                };
+                if sw_ack_ok {
+                    self.wr32(0x40_0100, 0x10);
                 }
-                self.wr32(0x40_0100, 0x10);
             }
             let mut ack_mask = gr_intr & !0x10;
             if (gr_intr & 0x0020_0000) != 0 {
@@ -9098,9 +14690,28 @@ impl LiveEngine {
                     ack_mask &= !0x0020_0000;
                 } else {
                     let mut summary = PgraphExceptionSummary::default();
-                    let clear_res = clear_pgraph_exceptions_into(self, false, &mut summary);
+                    let self_pci = self.pci;
+                    let (capture_ok, cleanup_ok) = if self.arch_mode.is_maxwell() {
+                        match clear_maxwell_pgraph_exceptions(
+                            self,
+                            false,
+                            true,
+                            &mut summary,
+                            |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                            |e, reg, val| {
+                                e.pci_write32_checked(u64::from(reg), val).map_err(|_| ())
+                            },
+                            |code, val| unsafe { nv_rs_bringup_note(self_pci, code, val) },
+                        ) {
+                            Ok(()) => (true, true),
+                            Err(PgraphClearPhaseError::CleanupFailed(_)) => (true, false),
+                            Err(PgraphClearPhaseError::CaptureFailed(_)) => (false, false),
+                        }
+                    } else {
+                        (true, clear_pgraph_exceptions_into(self, false, &mut summary).is_ok())
+                    };
                     #[cfg(not(nv_rs_edu_guest))]
-                    if let Some(xid) = summary.fatal_xid_code() {
+                    if capture_ok && let Some(xid) = summary.fatal_xid_code() {
                         unsafe {
                             nv_rs_rmapi_schedule_pgraph_rc_fault(
                                 self.gpu_id,
@@ -9116,7 +14727,7 @@ impl LiveEngine {
                     } else if res_epoch != 0 {
                         unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, res_epoch, 1) };
                     }
-                    if clear_res.is_err() {
+                    if !capture_ok || !cleanup_ok {
                         ack_mask &= !0x0020_0000;
                     }
                 }
@@ -9126,9 +14737,32 @@ impl LiveEngine {
             } else if (gr_intr & 0x10) == 0 {
                 break;
             }
-            let ctl = self.rd32(0x40_0500);
-            if (ctl & 1) == 0 {
-                self.wr32(0x40_0500, ctl | 1);
+            let fifo_en_ok = match self.pci_read32_checked(0x40_0500) {
+                Ok(ctl) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(ctl) => {
+                    if (ctl & 1) == 0 {
+                        self.pci_write32_checked(0x40_0500, ctl | 1).is_ok()
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if let Some(irq) = self.live_irq_ctx() {
+                irq.pgraph_fifo_enable_pending
+                    .store(!fifo_en_ok, Ordering::Release);
+            }
+        }
+        // Retry any deferred PGRAPH FIFO enable independently of pending GR interrupts.
+        if let Some(irq) = self.live_irq_ctx() {
+            if irq.pgraph_fifo_enable_pending.load(Ordering::Acquire) {
+                if let Ok(ctl) = self.pci_read32_checked(0x40_0500) {
+                    if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(ctl)
+                        && ((ctl & 1) != 0 || self.pci_write32_checked(0x40_0500, ctl | 1).is_ok())
+                    {
+                        irq.pgraph_fifo_enable_pending
+                            .store(false, Ordering::Release);
+                    }
+                }
             }
         }
     }
@@ -9557,6 +15191,176 @@ impl LiveEngine {
                     .any(|s| s.unmap_pending || s.inv_pending)
         }
     }
+
+    /// Directly writes and bus-flushes the saved GR0 scheduler disable bit without
+    /// re-entering ZCULL/WFI rollback recovery (safe to call from cleanup paths inside
+    /// `disable_and_preempt_gr0` without recursion).
+    #[inline(never)]
+    fn write_gr0_sched_bit_direct(&mut self, was_disabled: bool) -> Result<(), NvStatus> {
+        if !was_disabled
+            && (((self.hbm_sched_held() | self.scrub_ce.pending_sched_restore_mask) & 1) != 0
+                || self.ce_topo_gr0_sched_restore.is_some())
+        {
+            // Keep `pending_gr0_sched_restore` intact: an HBM guard can hold bit 0 without
+            // HBM owning the pause, so a subsequent resolver call must still restore GR0
+            // after the guard drops.
+            return Ok(());
+        }
+        let cur = self
+            .read_pri_register(SCHED_DISABLE_REG as u32)
+            .ok_or(status::INVALID_STATE)?;
+        let target = if was_disabled { cur | 1 } else { cur & !1 };
+        self.pci_write32_checked(SCHED_DISABLE_REG, target)?;
+        self.flush_bus_checked()?;
+        self.pending_gr0_sched_restore = None;
+        Ok(())
+    }
+
+    /// Restores the saved original GR0 scheduler disable bit (`SCHED_DISABLE_REG & 1`)
+    /// recorded by a previous failed `gr_object_alloc` / `bind_gr_ctxsw_zcull` restore.
+    #[inline(never)]
+    fn resolve_pending_gr0_sched_restore(&mut self) -> Result<(), NvStatus> {
+        self.drain_pending_promote_rollbacks();
+        if !self.pending_promote_rollbacks.is_empty() {
+            return Err(status::INVALID_STATE);
+        }
+        if let Some((ctx_vram, old_mode, old_va)) = self.pending_zcull_rollback {
+            // Confirm GR0 is disabled and preempted via the non-recovering raw helper
+            // (never re-entering `resolve_pending_gr0_sched_restore` on failure) before
+            // rewriting the context header; both pending records stay intact on error.
+            let _ = self.disable_and_preempt_gr0_raw()?;
+            self.apply_zcull_header(ctx_vram, old_mode, old_va)?;
+            self.flush_bus_checked()?;
+            self.pending_zcull_rollback = None;
+        }
+        let Some(was_disabled) = self.pending_gr0_sched_restore else {
+            return Ok(());
+        };
+        self.write_gr0_sched_bit_direct(was_disabled)
+    }
+
+    /// Non-recovering core of `disable_and_preempt_gr0`: disables and preempts GR0 while
+    /// preserving any pre-existing `pending_gr0_sched_restore`, returning errors directly
+    /// without attempting scheduler recovery (so callers like `resolve_pending_gr0_sched_restore`
+    /// can never recurse).
+    #[inline(never)]
+    fn disable_and_preempt_gr0_raw(&mut self) -> Result<bool, NvStatus> {
+        let rl_bit: u32 = 1;
+        let sched = self
+            .read_pri_register(SCHED_DISABLE_REG as u32)
+            .ok_or(status::INVALID_STATE)?;
+        // Record the true original GR0 disable state using scheduler ownership (not the
+        // broader HBM guard mask) so a guard over an already-disabled GR0 preserves its
+        // disabled state while an HBM-owned pause of an enabled GR0 restores to enabled.
+        let orig_gr0_disabled = if let Some(prev) = self.ce_topo_gr0_sched_restore {
+            prev
+        } else if (self.scrub_ce.pending_sched_restore_mask & rl_bit) != 0 {
+            (self.scrub_ce.pending_sched_orig_mask & rl_bit) != 0
+        } else if (self.hbm_sched_pause_owned() & rl_bit) != 0 {
+            false
+        } else {
+            (sched & rl_bit) != 0
+        };
+        let was_disabled = self
+            .pending_gr0_sched_restore
+            .unwrap_or(orig_gr0_disabled);
+        self.pending_gr0_sched_restore = Some(was_disabled);
+        self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit)?;
+        self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit)?;
+        let mut preempt_done = false;
+        for _ in 0..50_000 {
+            let Ok(v) = self.pci_read32_checked(RUNLIST_PREEMPT_REG) else {
+                break;
+            };
+            if v == u32::MAX || (v >> 20) == 0xbad {
+                break;
+            }
+            if (v & rl_bit) == 0 {
+                preempt_done = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        if !preempt_done {
+            return Err(status::TIMEOUT);
+        }
+        Ok(was_disabled)
+    }
+
+    /// Disables and preempts GR runlist 0 while preserving any pre-existing original
+    /// `SCHED_DISABLE_REG & 1` state across retries so a failed restore never loses it.
+    #[inline(never)]
+    fn disable_and_preempt_gr0(&mut self) -> Result<bool, NvStatus> {
+        match self.disable_and_preempt_gr0_raw() {
+            Ok(was_disabled) => Ok(was_disabled),
+            Err(st) => {
+                if self.pending_zcull_rollback.is_none() && self.pending_promote_rollbacks.is_empty()
+                {
+                    if let Some(was_disabled) = self.pending_gr0_sched_restore {
+                        if self.write_gr0_sched_bit_direct(was_disabled).is_err()
+                            && self.pending_gr0_sched_restore.is_some()
+                        {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if self.gpu_id != 0 {
+                                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                            }
+                        }
+                    }
+                }
+                Err(st)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn restore_gr0_sched(&mut self, was_disabled: bool) -> Result<(), NvStatus> {
+        self.pending_gr0_sched_restore = Some(was_disabled);
+        self.resolve_pending_gr0_sched_restore()
+    }
+
+    #[inline(never)]
+    fn try_apply_promote_rollback(&self, rec: PendingPromoteRollback) -> bool {
+        let wfi_ok = self
+            .pramin_write64_checked(rec.inst_addr + 0x210, rec.prev_wfi)
+            .is_ok();
+        let ramfc_ok = match rec.prev_ramfc_ac {
+            Some(prev) => self
+                .pramin_write32_checked(rec.inst_addr + 0xac, prev)
+                .is_ok(),
+            None => true,
+        };
+        wfi_ok && ramfc_ok && self.flush_bus_checked().is_ok()
+    }
+
+    #[inline(never)]
+    fn rollback_promote_ctx(&mut self, inst_addr: u64, prev_wfi: u64, prev_ramfc_ac: Option<u32>) {
+        let rec = PendingPromoteRollback {
+            inst_addr,
+            prev_wfi,
+            prev_ramfc_ac,
+        };
+        if !self.try_apply_promote_rollback(rec) {
+            let _ = self.pending_promote_rollbacks.push(rec);
+        }
+    }
+
+    #[inline(never)]
+    fn drain_pending_promote_rollbacks(&mut self) {
+        if !self.active || self.pci.is_null() {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.pending_promote_rollbacks.len() {
+            let rec = self.pending_promote_rollbacks.as_slice()[i];
+            if self.try_apply_promote_rollback(rec) {
+                let last = self.pending_promote_rollbacks.len() - 1;
+                self.pending_promote_rollbacks.as_mut_slice().swap(i, last);
+                let _ = self.pending_promote_rollbacks.pop();
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 impl Engine for LiveEngine {
@@ -9639,6 +15443,288 @@ impl Engine for LiveEngine {
         self.ensure_rm_default_pdb()
     }
 
+    fn alloc_vaspace_page_dir(&mut self, _gpu: u32) -> Result<Option<u64>, NvStatus> {
+        if !self.active
+            || self.pci.is_null()
+            || !self.arch_mode.is_maxwell()
+            || self.maxwell_uvm_big_page_shift().is_err()
+        {
+            return Ok(None);
+        }
+        let Some((root, prev_cursor)) = self.alloc_v1_128k_rollbackable() else {
+            return Err(status::NO_MEMORY);
+        };
+        if let Err(st) = self
+            .pramin_zero_checked(root, 0x2_0000)
+            .and_then(|()| self.flush_bus_checked())
+        {
+            self.release_unpublished_v1_128k(root, prev_cursor);
+            return Err(st);
+        }
+        Ok(Some(root))
+    }
+
+    fn free_vaspace_page_dir(&mut self, _gpu: u32, pdb: u64) -> bool {
+        if !self.arch_mode.is_maxwell() || pdb == 0 || pdb == self.rm_default_pdb {
+            return true;
+        }
+        if !self.active || self.pci.is_null() {
+            return false;
+        }
+        self.reconcile_pending_v1_pt_publishes(Some(pdb));
+        self.drain_abandoned_v1_map_links();
+        if self.pending_v1_pt_publishes.iter().any(|r| r.pdb == pdb)
+            || self.abandoned_v1_map_links.iter().any(|r| r.0 == pdb)
+        {
+            return false;
+        }
+        // Do not pool any page directory or child tables while a PTE recovery record
+        // still targets this root (prevents a later retry from zeroing a recycled table).
+        if self.failed_pte_restores_overflow
+            || self.failed_pte_restores.iter().any(|r| r.pdb == pdb)
+        {
+            return false;
+        }
+        // Probe any previously uncertain PDE clears for `pdb` without mutating state yet so
+        // an OOM or transient readback error preserves all original child addresses for retry.
+        // Compare `small_pt` and `big_pt` independently so a torn 64-bit clear that cleared
+        // only one child pointer never discards the detached child.
+        let mut small_cnt = 0usize;
+        let mut big_cnt = 0usize;
+        for &(u_pdb, u_pde, u_small, u_big) in self.uncertain_v1_detaches.as_slice() {
+            if u_pdb != pdb {
+                continue;
+            }
+            let Ok(cur_raw) = self.uvm_read_pde_checked(u_pde) else {
+                return false;
+            };
+            let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+            let cur_small = if cur_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory {
+                cur_dec.addr_small
+            } else {
+                0
+            };
+            let cur_big = if cur_dec.aperture_big == mmu_v1::PdeAperture::VideoMemory {
+                cur_dec.addr_big
+            } else {
+                0
+            };
+            if u_small != 0 && cur_small != u_small {
+                small_cnt = small_cnt.saturating_add(1);
+            }
+            if u_big != 0 && cur_big != u_big {
+                big_cnt = big_cnt.saturating_add(1);
+            }
+        }
+        // Pass 1 (read-only): scan all PDEs and collect (pde_addr, small_pt, big_pt) triples,
+        // and reserve BOTH free-pool and post-invalidation reclaim capacity BEFORE mutating any
+        // PDE so a transient read, write, or memory failure never leaks a detached page table.
+        let Ok(shift) = self.maxwell_uvm_big_page_shift() else {
+            return false;
+        };
+        let pde_count = 1u64 << u32::from(40 - (shift + 10));
+        let mut pdes: KernelVec<(u64, u64, u64)> = KernelVec::new();
+        let mut pde_idx = 0u64;
+        let mut scan_ok = true;
+        while pde_idx < pde_count {
+            let pde_addr = pdb + pde_idx * 8;
+            let Ok(raw) = self.uvm_read_pde_checked(pde_addr) else {
+                scan_ok = false;
+                break;
+            };
+            if raw != 0 {
+                let dec = mmu_v1::decode_pde_multi(raw);
+                let small_pt = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory {
+                    dec.addr_small
+                } else {
+                    0
+                };
+                let big_pt = if dec.aperture_big == mmu_v1::PdeAperture::VideoMemory {
+                    dec.addr_big
+                } else {
+                    0
+                };
+                if pdes.push((pde_addr, small_pt, big_pt)).is_none() {
+                    scan_ok = false;
+                    break;
+                }
+                if small_pt != 0 {
+                    small_cnt = small_cnt.saturating_add(1);
+                }
+                if big_pt != 0 {
+                    big_cnt = big_cnt.saturating_add(1);
+                }
+            }
+            pde_idx += 1;
+        }
+        if !scan_ok
+            || !self.free_v1_128k.reserve(small_cnt.saturating_add(1))
+            || !self.free_v1_8k.reserve(big_cnt)
+            || !self
+                .pending_v1_reclaim_128k
+                .reserve(small_cnt.saturating_add(1))
+            || !self.pending_v1_reclaim_8k.reserve(big_cnt)
+            || !self.uncertain_v1_detaches.reserve_one()
+            || !self.reserve_pending_unmap_invalidation(pdb)
+        {
+            pdes.clear_and_free();
+            return false;
+        }
+        // Pass 2: clear every non-zero PDE, recording each detached child table immediately so
+        // mid-clear or TLB-invalidation failures never lose detached tables.
+        let mut cleared_128k: KernelVec<u64> = KernelVec::new();
+        let mut cleared_8k: KernelVec<u64> = KernelVec::new();
+        if !cleared_128k.reserve(small_cnt) || !cleared_8k.reserve(big_cnt) {
+            pdes.clear_and_free();
+            cleared_128k.clear_and_free();
+            cleared_8k.clear_and_free();
+            return false;
+        }
+        // Complete all fallible uncertain-detach readbacks for `pdb` BEFORE removing any
+        // persistent `uncertain_v1_detaches` record so a mid-loop read error never drops an
+        // earlier detached child address.
+        let mut ui = 0usize;
+        while ui < self.uncertain_v1_detaches.len() {
+            let (u_pdb, u_pde, u_small, u_big) = self.uncertain_v1_detaches.as_slice()[ui];
+            ui += 1;
+            if u_pdb != pdb {
+                continue;
+            }
+            let Ok(cur_raw) = self.uvm_read_pde_checked(u_pde) else {
+                pdes.clear_and_free();
+                cleared_128k.clear_and_free();
+                cleared_8k.clear_and_free();
+                return false;
+            };
+            let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+            let cur_small = if cur_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory {
+                cur_dec.addr_small
+            } else {
+                0
+            };
+            let cur_big = if cur_dec.aperture_big == mmu_v1::PdeAperture::VideoMemory {
+                cur_dec.addr_big
+            } else {
+                0
+            };
+            if u_small != 0 && cur_small != u_small {
+                let _ = cleared_128k.push(u_small);
+            }
+            if u_big != 0 && cur_big != u_big {
+                let _ = cleared_8k.push(u_big);
+            }
+        }
+        self.uncertain_v1_detaches
+            .retain_unordered(|r| r.0 != pdb);
+        let mut clear_ok = true;
+        for &(pde_addr, small_pt, big_pt) in pdes.as_slice() {
+            match self.pramin_write64_checked(pde_addr, 0) {
+                Ok(()) => {
+                    if small_pt != 0 {
+                        let _ = cleared_128k.push(small_pt);
+                    }
+                    if big_pt != 0 {
+                        let _ = cleared_8k.push(big_pt);
+                    }
+                }
+                Err((_, wrote)) => {
+                    // If the write may have modified the PDE, check readback and compare each
+                    // child pointer independently (a torn 64-bit clear can clear one child
+                    // while leaving the other linked).
+                    if wrote {
+                        match self.uvm_read_pde_checked(pde_addr) {
+                            Ok(cur_raw) => {
+                                let cur_dec = mmu_v1::decode_pde_multi(cur_raw);
+                                let cur_small = if cur_dec.aperture_small
+                                    == mmu_v1::PdeAperture::VideoMemory
+                                {
+                                    cur_dec.addr_small
+                                } else {
+                                    0
+                                };
+                                let cur_big = if cur_dec.aperture_big
+                                    == mmu_v1::PdeAperture::VideoMemory
+                                {
+                                    cur_dec.addr_big
+                                } else {
+                                    0
+                                };
+                                if small_pt != 0 && cur_small != small_pt {
+                                    let _ = cleared_128k.push(small_pt);
+                                }
+                                if big_pt != 0 && cur_big != big_pt {
+                                    let _ = cleared_8k.push(big_pt);
+                                }
+                            }
+                            Err(_) => {
+                                if small_pt != 0 || big_pt != 0 {
+                                    let _ = self
+                                        .uncertain_v1_detaches
+                                        .push((pdb, pde_addr, small_pt, big_pt));
+                                }
+                            }
+                        }
+                    }
+                    clear_ok = false;
+                    break;
+                }
+            }
+        }
+        pdes.clear_and_free();
+        if clear_ok {
+            self.pending_v1_demote_clears
+                .retain_unordered(|r| r.0 != pdb);
+        }
+        let inv_ok = self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pdb).is_ok();
+        if clear_ok && inv_ok {
+            while let Some(pt) = cleared_128k.pop() {
+                self.free_v1_128k_block(pt);
+            }
+            while let Some(pt) = cleared_8k.pop() {
+                self.free_v1_8k_block(pt);
+            }
+            self.free_v1_128k_block(pdb);
+            self.live_v1_vas_roots.retain_unordered(|p| *p != pdb);
+            cleared_128k.clear_and_free();
+            cleared_8k.clear_and_free();
+            // Recycle current allocations before retiring earlier pending records so pending
+            // reclamation cannot consume the free-pool capacity reserved in Pass 1.
+            let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+            return true;
+        }
+        if inv_ok {
+            while let Some(pt) = cleared_128k.pop() {
+                self.free_v1_128k_block(pt);
+            }
+            while let Some(pt) = cleared_8k.pop() {
+                self.free_v1_8k_block(pt);
+            }
+            let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
+        } else {
+            while let Some(pt) = cleared_128k.pop() {
+                let _ = self.pending_v1_reclaim_128k.push((pdb, pt));
+            }
+            while let Some(pt) = cleared_8k.pop() {
+                let _ = self.pending_v1_reclaim_8k.push((pdb, pt));
+            }
+            self.record_pending_unmap_invalidation(pdb);
+        }
+        cleared_128k.clear_and_free();
+        cleared_8k.clear_and_free();
+        // Return `false` whenever either PDE clearing or final TLB invalidation failed so RM
+        // keeps `pdb` on its active-runtime retry queue (single owner: only detached child
+        // tables are queued in `pending_v1_reclaim_*`, never `pdb` itself).
+        false
+    }
+
+    fn uses_mmu_v1(&self, _gpu: u32) -> bool {
+        self.arch_mode.is_maxwell()
+    }
+
+    fn uses_mmu_v1_per_vas_big_page(&self, _gpu: u32) -> bool {
+        self.is_maxwell_per_vas_big_page()
+    }
+
     fn map_default_sysmem(
         &mut self,
         _gpu: u32,
@@ -9677,9 +15763,6 @@ impl Engine for LiveEngine {
     }
 
     fn prepare_space_map(&mut self, _gpu: u32, pdb_phys: u64, va: u64, size: u64) -> NvStatus {
-        if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
-        }
         let target_pdb = if pdb_phys != 0 {
             pdb_phys
         } else {
@@ -9691,6 +15774,21 @@ impl Engine for LiveEngine {
             };
             pdb
         };
+        if !self.uses_mmu_v2() {
+            if !self.active || self.pci.is_null() || target_pdb == 0 {
+                return status::INVALID_STATE;
+            }
+            if self.prepared_map_v1_pdb != 0 {
+                let prev = self.prepared_map_v1_pdb;
+                self.finish_prepared_v1_tables(prev, false);
+                if self.prepared_map_v1_pdb != 0 {
+                    return status::NO_MEMORY;
+                }
+            }
+            self.drain_abandoned_v1_map_links();
+            self.prepared_map_v1_pdb = target_pdb;
+            return status::OK;
+        }
         self.begin_prepared_v2_tables(target_pdb, va, size)
     }
 
@@ -9700,6 +15798,12 @@ impl Engine for LiveEngine {
         } else {
             self.rm_default_pdb
         };
+        if !self.uses_mmu_v2() {
+            if target_pdb != 0 {
+                self.finish_prepared_v1_tables(target_pdb, commit);
+            }
+            return;
+        }
         if target_pdb != 0 {
             self.finish_prepared_v2_tables(target_pdb, commit);
         }
@@ -9733,9 +15837,6 @@ impl Engine for LiveEngine {
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
-        }
         let target_pdb = if pdb_phys != 0 {
             pdb_phys
         } else {
@@ -9787,9 +15888,6 @@ impl Engine for LiveEngine {
     ) -> NvStatus {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
-        }
         let target_pdb = if pdb_phys != 0 {
             pdb_phys
         } else {
@@ -9890,10 +15988,30 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
+        let mut discarded_zcull_rollback = false;
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group {
+                if self
+                    .pending_zcull_rollback
+                    .is_some_and(|(v, _, _)| v == slot.vram && slot.vram != 0)
+                {
+                    // Retiring group's backing is now reusable: drop its stale ZCULL rollback
+                    // so a future group reusing `slot.vram` cannot receive the retired header
+                    // (while retrying any saved GR0 scheduler restore below once unblocked).
+                    self.pending_zcull_rollback = None;
+                    discarded_zcull_rollback = true;
+                }
                 slot.active = false;
+                slot.zcull_mode = 1;
+                slot.zcull_va = 0;
             }
+        }
+        if discarded_zcull_rollback
+            && self.pending_gr0_sched_restore.is_some()
+            && self.pending_zcull_rollback.is_none()
+            && self.pending_promote_rollbacks.is_empty()
+        {
+            let _ = self.resolve_pending_gr0_sched_restore();
         }
         self.unmap_bar2_method_buffers(Some(group));
         let mut i = 0;
@@ -9932,6 +16050,11 @@ impl Engine for LiveEngine {
 
     /// Called after `unbind` (the core defers it while removal from a runlist is pending).
     fn instance_free(&mut self, gpu: u32, _channel: u32, instance: Instance) {
+        self.pending_promote_rollbacks
+            .retain_unordered(|r| r.inst_addr != instance.address);
+        if self.pending_promote_rollbacks.is_empty() && self.pending_gr0_sched_restore.is_some() {
+            let _ = self.resolve_pending_gr0_sched_restore();
+        }
         if instance.aperture == Aperture::Video {
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
             // instance address before returning the block to the free pool so a late
@@ -9947,8 +16070,17 @@ impl Engine for LiveEngine {
     }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
+        if crate::gpu::pramin_is_dirty(self.pci) {
+            return status::INVALID_STATE;
+        }
         if self.pramin_depth == 0 {
-            self.saved_pramin = self.rd32(PRAMIN_WIN_REG);
+            let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+                return status::INVALID_STATE;
+            };
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+                return status::INVALID_STATE;
+            }
+            self.saved_pramin = saved;
         }
         self.pramin_depth += 1;
         status::OK
@@ -9958,7 +16090,13 @@ impl Engine for LiveEngine {
         self.flush_bus();
         self.pramin_depth = self.pramin_depth.saturating_sub(1);
         if self.pramin_depth == 0 {
-            self.wr32(PRAMIN_WIN_REG, self.saved_pramin);
+            let _ = crate::gpu::pramin_verify_restore(
+                self.pci,
+                &mut (),
+                self.saved_pramin,
+                |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+                |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+            );
         }
     }
 
@@ -9988,6 +16126,11 @@ impl Engine for LiveEngine {
         value: u64,
     ) -> NvStatus {
         let base = instance.address + u64::from(offset);
+        let value = if self.arch_mode.is_maxwell() && offset == 0x208 {
+            value & 0x00ff_ffff_ffff
+        } else {
+            value
+        };
         self.pramin_write32(base, value as u32);
         self.pramin_write32(base + 4, (value >> 32) as u32);
         status::OK
@@ -10006,13 +16149,22 @@ impl Engine for LiveEngine {
         set: u32,
     ) -> NvStatus {
         let addr = instance.address + u64::from(offset);
-        let cur = self.pramin_read32(addr);
-        self.pramin_write32(addr, (cur & !clear) | set);
-        status::OK
+        let cur = match pramin_read32_checked_pci(self.pci, addr) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        match self.pramin_write32_checked(addr, (cur & !clear) | set) {
+            Ok(()) => status::OK,
+            Err(st) => st,
+        }
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(
+            self.arch_mode,
+            EngineArchMode::Maxwell(ChipId::Gm200)
+                | EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)
+        ) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -10034,7 +16186,13 @@ impl Engine for LiveEngine {
         if page < binding.data || page - binding.data >= binding.bytes {
             return status::INVALID_ADDRESS;
         }
-        if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
+        if self.arch_mode.is_maxwell() {
+            if self.pramin_zero_checked(page, Span::PAGE).is_err()
+                || self.flush_bus_checked().is_err()
+            {
+                return status::INVALID_STATE;
+            }
+        } else if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
             || self.flush_pascal_bar1().is_err()
         {
             return status::INVALID_STATE;
@@ -10063,16 +16221,58 @@ impl Engine for LiveEngine {
             {
                 return status::INVALID_STATE;
             }
-        } else {
-            self.pramin_zero(address, u64::from(bytes));
-            self.flush_bus();
+        } else if self.pramin_zero_checked(address, u64::from(bytes)).is_err()
+            || self.flush_bus_checked().is_err()
+        {
+            return status::INVALID_STATE;
         }
         status::OK
     }
 
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         self.record_channel(channel);
-        self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
+        if self.arch_mode.is_legacy_8b_runlist() && ((word >> 28) & 3) == 0 && (word & 0x8000_0000) != 0
+        {
+            // `_nv028000rm` (`fifoChannelInitRamfcFormats_GM107`): Maxwell/Pascal PBDMA
+            // defaults to legacy G80 PB format unless `NV_RAMFC_FORMATS` (+0x9c) has
+            // `PB_EXTENDED` (`0x100`) set before CCSR bind.
+            let inst_phys = u64::from(word & 0x0fff_ffff) << 12;
+            if let Err(st) = self.pramin_write32_checked(inst_phys + 0x9c, 0x100) {
+                return st;
+            }
+            if self.arch_mode.is_maxwell() {
+                // `_nv005971rm` / `_nv028300rm` on GM200 (chip 0x1a): slots +0x560/+0x5a0/+0x5b0/+0x5b8
+                // are no-ops on Maxwell (Volta-only RAMFC +0xf4=0x1000, +0xac=0x20000, +0x218/+0x220/+0x224);
+                // keep +0xfc as initialized by `ramfc_words_maxwell` (`runqueue & 1`, `_nv028016rm`).
+                let cur_ac_pair = match self.pramin_read64_checked(inst_phys + 0xa8) {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                let cur_ac = (cur_ac_pair >> 32) as u32;
+                if is_pri_fault_word(cur_ac) {
+                    return status::INVALID_STATE;
+                }
+                let preserved_ac = cur_ac & 0x0001_0000;
+                for (off, val) in [
+                    (0xf4u64, 0u32),
+                    (0xac, preserved_ac),
+                    (0x218, 0),
+                    (0x220, 0),
+                    (0x224, 0),
+                ] {
+                    if let Err(st) = self.pramin_write32_checked(inst_phys + off, val) {
+                        return st;
+                    }
+                }
+            }
+            if let Err(st) = self.flush_bus_checked() {
+                return st;
+            }
+        }
+        if let Err(st) = self.pci_write32_checked(CCSR_BASE + 8 * u64::from(channel), word) {
+            return st;
+        }
         status::OK
     }
 
@@ -10090,12 +16290,23 @@ impl Engine for LiveEngine {
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.rd32(reg);
+        let cur = match self.pci_read32_checked(reg) {
+            Ok(v) if !is_pri_fault_word(v) => v,
+            Ok(_) => return status::INVALID_STATE,
+            Err(st) => return st,
+        };
         if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
-        } else {
-            self.wr32(reg, cur | 0x800);
+            if let Err(st) =
+                self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(channel, cur))
+            {
+                return st;
+            }
+            return status::OK;
+        }
+        if let Err(st) = self.pci_write32_checked(reg, cur | 0x800) {
+            return st;
         }
         status::OK
     }
@@ -10104,7 +16315,9 @@ impl Engine for LiveEngine {
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_unbind_mmio(channel));
+            if let Err(st) = self.exec_legacy_mmio_checked(legacy_fifo::ccsr_unbind_mmio(channel)) {
+                return st;
+            }
         } else if self
             .pci_write32_checked(CCSR_BASE + 8 * u64::from(channel), 0)
             .is_err()
@@ -10224,12 +16437,22 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn default_timeslice_us(&self, _gpu: u32) -> u64 {
+        if self.arch_mode.is_maxwell() {
+            16_384
+        } else {
+            1024
+        }
+    }
+
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
         let st = if self.arch_mode.is_legacy_8b_runlist() {
             let tsg_len = (header[1] & 0xff) as u8;
-            let ts_scale = ((header[0] >> 16) & 0xf) as u8;
-            let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
+            let (ts_scale, ts_timeout) = (
+                ((header[0] >> 16) & 0xf) as u8,
+                ((header[0] >> 24) & 0xff) as u8,
+            );
             let words = if self.arch_mode.is_pascal() {
                 let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
                     return status::INVALID_ARGUMENT;
@@ -10271,6 +16494,13 @@ impl Engine for LiveEngine {
         if rl >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
         }
+        if runlist == 0
+            && (!self.pending_promote_rollbacks.is_empty()
+                || self.pending_zcull_rollback.is_some()
+                || self.pending_gr0_sched_restore.is_some())
+        {
+            let _ = self.resolve_pending_gr0_sched_restore();
+        }
         if let Err(st) = self.flush_bus_checked() {
             return st;
         }
@@ -10286,15 +16516,7 @@ impl Engine for LiveEngine {
         }
         self.runlist_flip[rl] ^= 1;
         // Wait for PFIFO to finish parsing the new runlist before CCSR unbind.
-        let st = self.runlist_wait(gpu, runlist);
-        if st == status::TIMEOUT && self.arch_mode.is_pascal() {
-            let pending = self.rd32(0x2284u64 + 8 * u64::from(runlist));
-            unsafe {
-                nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
-                nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
-            }
-        }
-        st
+        self.runlist_wait(gpu, runlist)
     }
 
     fn timeslice_fields(&mut self, _gpu: u32, microseconds: u64) -> Result<(u8, u8), NvStatus> {
@@ -10331,39 +16553,36 @@ impl Engine for LiveEngine {
         // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
         // TSG_PREEMPT (0x2634).
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
-            let copy_runlist_mask = if matches!(rl_u8, 1..=5)
-                && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
-            {
-                self.maxwell_copy_runlist_mask()
-            } else {
-                0
-            };
-            if legacy_fifo::skips_tsg_preempt(
-                self.arch_mode.is_legacy_8b_runlist(),
-                self.arch_mode.is_maxwell(),
-                rl_u8,
-                copy_runlist_mask,
-            ) {
+            let mut cached_copy_rl_mask = None;
+            if self.skips_tsg_preempt_for_runlist(rl_u8, &mut cached_copy_rl_mask) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);
                 self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-                self.clear_pfifo_pbdma_intrs();
+                self.clear_pfifo_pbdma_intrs_inner(false);
                 let clear = rl_bit & !self.hbm_sched_held();
                 self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
                 self.flush_bus();
                 return status::OK;
             }
         }
-        self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        if let Err(st) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff)) {
+            return st;
+        }
         if wait {
+            use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
             let st = preempt_wait_loop(
                 timeout_us,
-                || self.rd32(TSG_PREEMPT_REG),
+                || match self.pci_read32_checked(TSG_PREEMPT_REG) {
+                    Ok(v) if !is_pri_fault_word(v) => v,
+                    _ => u32::MAX,
+                },
                 || unsafe { nv_rs_os_busy_us(1) },
             );
-            self.flush_bus();
-            return st;
+            if st != status::OK {
+                return st;
+            }
+            return self.flush_bus_checked().err().unwrap_or(status::OK);
         }
         status::OK
     }
@@ -10424,6 +16643,9 @@ impl Engine for LiveEngine {
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
+        }
+        if !self.uses_mmu_v2() {
+            return status::NOT_SUPPORTED;
         }
         // `_nv028382rm` -> `_nv019334rm` -> `_nv028292rm`:
         // 1. Disable & preempt the channel's runlist BEFORE allocating VRAM or modifying
@@ -10505,11 +16727,295 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn gr_object_alloc(&mut self, _gpu: u32, _object: &GrObject) -> NvStatus {
+    #[inline(never)]
+    fn gr_object_alloc(&mut self, _gpu: u32, object: &GrObject) -> NvStatus {
+        if !self.arch_mode.is_maxwell()
+            || !self.uses_mmu_v1_per_vas_big_page(0)
+            || object.external_space
+            || self.gr_ctx_vram == 0
+        {
+            return status::OK;
+        }
+        let inst = object.instance.address;
+        // Resolve any unconfirmed prior WFI rollback for this instance or pending ZCULL
+        // header rollback BEFORE checking the `prev_wfi == want_wfi` equality fast path or
+        // reusing/cloning a `tsg_gr_ctxs` slot.
+        self.drain_pending_promote_rollbacks();
+        if self
+            .pending_promote_rollbacks
+            .iter()
+            .any(|r| r.inst_addr == inst)
+        {
+            return status::INVALID_STATE;
+        }
+        if self.pending_zcull_rollback.is_some() {
+            if let Err(st) = self.resolve_pending_gr0_sched_restore() {
+                return st;
+            }
+        }
+        let tsg_ctx_va =
+            MAXWELL_TSG_CTX_VA_BASE + u64::from(object.group & 0xfff) * MAXWELL_TSG_CTX_VA_STRIDE;
+        let want_wfi_lo = ((tsg_ctx_va as u32) & !0xfff) | 0x4;
+        let want_wfi_hi = ((tsg_ctx_va >> 32) as u32) & 0xff;
+        let want_wfi = u64::from(want_wfi_lo) | (u64::from(want_wfi_hi) << 32);
+        let Ok(prev_wfi) = self.uvm_read_pde_checked(inst + 0x210) else {
+            return status::INVALID_STATE;
+        };
+        if prev_wfi == want_wfi {
+            if let Err(st) = self.resolve_pending_gr0_sched_restore() {
+                return st;
+            }
+            return status::OK;
+        }
+        if !self.pending_promote_rollbacks.reserve_one() {
+            return status::NO_MEMORY;
+        }
+        let main_sz = self.gr_ctx_sizes[0].size;
+        if main_sz == 0 {
+            if let Err(st) = self.resolve_pending_gr0_sched_restore() {
+                return st;
+            }
+            return status::OK;
+        }
+        if main_sz.div_ceil(0x1000) > (MAXWELL_TSG_CTX_VA_STRIDE / 0x1000) {
+            return status::INVALID_STATE;
+        }
+        let Ok(pdb_q) = self.uvm_read_pde_checked(inst + 0x200) else {
+            return status::INVALID_STATE;
+        };
+        let pdb_lo = pdb_q as u32;
+        let pdb_hi = (pdb_q >> 32) as u32;
+        let pdb = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+        if pdb == 0 {
+            return status::INVALID_STATE;
+        }
+        // `_nv019334rm` (`fifoCommitEngineContext`): disable & preempt GR runlist 0 before
+        // reusing/initializing a TSG context buffer or modifying `NV_RAMIN_ENGINE_WFI_PTR_LO/HI`
+        // (0x210/0x214). Require confirmed preemption and preserve the original GR0 scheduler bit
+        // until a checked restore completes.
+        let was_disabled = match self.disable_and_preempt_gr0() {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+
+        let pending_pos = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| s.active && s.group_id == object.group && s.vram == 0);
+        let (zcull_mode, zcull_va) = match pending_pos {
+            Some(p) => {
+                let s = self.tsg_gr_ctxs.as_slice()[p];
+                (s.zcull_mode, s.zcull_va)
+            }
+            None => (1, 0),
+        };
+        let ctx_vram = if let Some(slot) = self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|s| s.active && s.group_id == object.group && s.vram != 0)
+        {
+            slot.vram
+        } else if let Some(pos) = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| !s.active && s.vram != 0)
+            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
+        {
+            let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
+                self.tsg_gr_ctxs.as_slice()[pos].vram
+            } else {
+                match self.alloc_vram(main_sz, 0x1000) {
+                    Some(v) => v,
+                    None => {
+                        if self.restore_gr0_sched(was_disabled).is_err() {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                            }
+                        }
+                        return status::NO_MEMORY;
+                    }
+                }
+            };
+            let clone_res = self
+                .flush_l2_and_bus_checked()
+                .and_then(|()| self.pramin_copy_checked(vram, self.gr_ctx_vram, main_sz))
+                .and_then(|()| self.apply_zcull_header(vram, zcull_mode, zcull_va))
+                .and_then(|()| self.flush_l2_and_bus_checked());
+            if let Err(st) = clone_res {
+                if self.tsg_gr_ctxs.as_slice()[pos].vram == 0 {
+                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                }
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                }
+                return st;
+            }
+            if let Some(pp) = pending_pos {
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
+                self.tsg_gr_ctxs.as_mut_slice()[pp].vram = vram;
+            } else {
+                self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
+                    active: true,
+                    group_id: object.group,
+                    vram,
+                    zcull_mode,
+                    zcull_va,
+                };
+            }
+            vram
+        } else {
+            if !self.tsg_gr_ctxs.reserve_one() {
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                }
+                return status::NO_MEMORY;
+            }
+            let Some(vram) = self.alloc_vram(main_sz, 0x1000) else {
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                }
+                return status::NO_MEMORY;
+            };
+            let clone_res = self
+                .flush_l2_and_bus_checked()
+                .and_then(|()| self.pramin_copy_checked(vram, self.gr_ctx_vram, main_sz))
+                .and_then(|()| self.apply_zcull_header(vram, zcull_mode, zcull_va))
+                .and_then(|()| self.flush_l2_and_bus_checked());
+            if let Err(st) = clone_res {
+                let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                    active: false,
+                    group_id: 0,
+                    vram,
+                    zcull_mode: 1,
+                    zcull_va: 0,
+                });
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                }
+                return st;
+            }
+            if let Some(pp) = pending_pos {
+                self.tsg_gr_ctxs.as_mut_slice()[pp].vram = vram;
+            } else {
+                let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                    active: true,
+                    group_id: object.group,
+                    vram,
+                    zcull_mode,
+                    zcull_va,
+                });
+            }
+            vram
+        };
+
+        // Map per-TSG GR context (at a unique VA per TSG inside the kernel-reserved window so
+        // multiple TSGs sharing one VA space never clobber each other's WFI_PTR) + global CBs.
+        let globals = self.global_ctx_buffers_phys();
+        let mappings = [
+            (tsg_ctx_va, ctx_vram, main_sz),
+            globals[0],
+            globals[1],
+            globals[2],
+        ];
+        for (va, pa, sz) in mappings {
+            if pa == 0 || sz == 0 {
+                continue;
+            }
+            let pages = sz.div_ceil(0x1000);
+            let volatile = false;
+            let st = self.map_v1_pages_in_pdb(
+                pdb,
+                va,
+                pages,
+                true,
+                mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                false,
+                volatile,
+                true,
+                false,
+                |p| Ok(pa + p * 0x1000),
+            );
+            if st != status::OK {
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                }
+                return st;
+            }
+        }
+        // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214, MODE_VIRTUAL = 4) with checked
+        // writes for both words and track any unconfirmed rollback via `rollback_promote_ctx`.
+        // Only resume GR0 when WFI rollback is confirmed; if rollback remains pending, keep
+        // `pending_gr0_sched_restore = Some(was_disabled)` so GR0 stays paused until recovery.
+        if let Err((st, _)) = self.pramin_write64_checked(inst + 0x210, want_wfi) {
+            self.rollback_promote_ctx(inst, prev_wfi, None);
+            if !self
+                .pending_promote_rollbacks
+                .iter()
+                .any(|r| r.inst_addr == inst)
+            {
+                let _ = self.restore_gr0_sched(was_disabled);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0
+                && (!self.pending_promote_rollbacks.is_empty()
+                    || self.pending_gr0_sched_restore.is_some())
+            {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+            }
+            return st;
+        }
+        let flush_st = self.flush_bus_checked();
+        let tlb_st = self.flush_tlb_checked(pdb);
+        if flush_st.is_err() || tlb_st.is_err() {
+            self.rollback_promote_ctx(inst, prev_wfi, None);
+            if !self
+                .pending_promote_rollbacks
+                .iter()
+                .any(|r| r.inst_addr == inst)
+            {
+                let _ = self.restore_gr0_sched(was_disabled);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0
+                && (!self.pending_promote_rollbacks.is_empty()
+                    || self.pending_gr0_sched_restore.is_some())
+            {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+            }
+            return flush_st.and(tlb_st).err().unwrap_or(status::INVALID_STATE);
+        }
+        let restore_st = self.restore_gr0_sched(was_disabled);
+        if let Err(st) = restore_st {
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+            }
+            return st;
+        }
         status::OK
     }
 
-    fn gr_object_free(&mut self, _gpu: u32, _object: &GrObject) {}
+    fn gr_object_free(&mut self, _gpu: u32, _object: &GrObject) {
+        // Retain the TSG's `tsg_gr_ctxs` VRAM slot until `method_buffers_free()` runs
+        // after all channels in the TSG are stopped and preempted, so a new TSG never
+        // reuses and overwrites a context buffer still resident in FECS.
+    }
 
     fn gr_context_buffers(
         &mut self,
@@ -10524,6 +17030,10 @@ impl Engine for LiveEngine {
         Ok(count)
     }
 
+    fn gr_context_buffer_measured_mask(&self, _gpu: u32) -> u8 {
+        self.gr_ctx_measured_mask
+    }
+
     fn promote_ctx(
         &mut self,
         _gpu: u32,
@@ -10532,19 +17042,59 @@ impl Engine for LiveEngine {
         instance: Instance,
         entries: &[PromoteEntry],
     ) -> NvStatus {
+        self.drain_pending_promote_rollbacks();
+        if self
+            .pending_promote_rollbacks
+            .iter()
+            .any(|r| r.inst_addr == instance.address)
+        {
+            return status::INVALID_STATE;
+        }
+        let main_count = entries
+            .iter()
+            .filter(|e| e.buffer_id == 0 && e.gpu_virt_addr != 0)
+            .count();
+        if main_count > 1 {
+            return status::INVALID_ARGUMENT;
+        }
         for entry in entries {
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
+                if !self.pending_promote_rollbacks.reserve_one() {
+                    return status::NO_MEMORY;
+                }
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
                 // writes `(va & !0xfff) | 4` (VIRTUAL=4, VID_MEM=0) and `(va >> 32) & 0xff`,
                 // and `_nv028292rm` sets RAMFC +0xac bit 16 (matching `_nv019334rm`).
                 let va = entry.gpu_virt_addr;
                 let lo = ((va as u32) & !0xfff) | 0x4;
                 let hi = ((va >> 32) as u32) & 0xff;
-                self.pramin_write32(instance.address + 0x210, lo);
-                self.pramin_write32(instance.address + 0x214, hi);
-                let ramfc_ac = self.pramin_read32(instance.address + 0xac);
-                self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
-                self.flush_bus();
+                let want_wfi = u64::from(lo) | (u64::from(hi) << 32);
+                let Ok(prev_wfi) = self.uvm_read_pde_checked(instance.address + 0x210) else {
+                    return status::INVALID_STATE;
+                };
+                if let Err((st, _)) = self.pramin_write64_checked(instance.address + 0x210, want_wfi)
+                {
+                    self.rollback_promote_ctx(instance.address, prev_wfi, None);
+                    return st;
+                }
+                let mut prev_ramfc_ac: Option<u32> = None;
+                if !self.arch_mode.is_maxwell() {
+                    let Some(ramfc_ac) = self.pramin_read32_checked(instance.address + 0xac) else {
+                        self.rollback_promote_ctx(instance.address, prev_wfi, None);
+                        return status::INVALID_STATE;
+                    };
+                    if let Err(st) =
+                        self.pramin_write32_checked(instance.address + 0xac, ramfc_ac | 0x1_0000)
+                    {
+                        self.rollback_promote_ctx(instance.address, prev_wfi, Some(ramfc_ac));
+                        return st;
+                    }
+                    prev_ramfc_ac = Some(ramfc_ac);
+                }
+                if let Err(st) = self.flush_bus_checked() {
+                    self.rollback_promote_ctx(instance.address, prev_wfi, prev_ramfc_ac);
+                    return st;
+                }
             }
         }
         status::OK
@@ -10554,13 +17104,202 @@ impl Engine for LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let _ = self.disable(gpu, channel);
-        let _ = self.preempt_group(gpu, group, true, None);
-        self.flush_bus();
-        self.pramin_write32(instance.address + 0x210, 0x4);
-        self.pramin_write32(instance.address + 0x214, 0);
-        self.flush_bus();
+        let dis_st = self.disable(gpu, channel);
+        if dis_st != status::OK {
+            return dis_st;
+        }
+        let pre_st = self.preempt_group(gpu, group, true, None);
+        if pre_st != status::OK {
+            return pre_st;
+        }
+        if let Err(st) = self.flush_bus_checked() {
+            return st;
+        }
+        self.drain_pending_promote_rollbacks();
+        // Save the previous WFI pointer before clearing it so if the write may have taken
+        // effect or the subsequent bus flush fails, we restore (or record rollback for) the
+        // old pointer while the channel remains disabled and preempted.
+        let existing_prev_wfi = self
+            .pending_promote_rollbacks
+            .iter()
+            .find(|r| r.inst_addr == instance.address)
+            .map(|r| r.prev_wfi);
+        let prev_wfi = if let Some(wfi) = existing_prev_wfi {
+            wfi
+        } else {
+            let Ok(v) = self.uvm_read_pde_checked(instance.address + 0x210) else {
+                return status::INVALID_STATE;
+            };
+            if !self.pending_promote_rollbacks.reserve_one() {
+                return status::NO_MEMORY;
+            }
+            v
+        };
+        if let Err((st, may_have_stored)) =
+            self.pramin_write64_checked(instance.address + 0x210, 0x4)
+        {
+            if may_have_stored && existing_prev_wfi.is_none() {
+                self.rollback_promote_ctx(instance.address, prev_wfi, None);
+            }
+            return st;
+        }
+        if let Err(st) = self.flush_bus_checked() {
+            if existing_prev_wfi.is_none() {
+                self.rollback_promote_ctx(instance.address, prev_wfi, None);
+            }
+            return st;
+        }
+        self.pending_promote_rollbacks
+            .retain_unordered(|r| r.inst_addr != instance.address);
+        // The WFI clear and bus flush have committed in hardware; attempt any pending GR0
+        // scheduler restore without reporting eviction failure to RM (which must clear
+        // `slot.bound` to match the cleared WFI pointer). If restore remains pending,
+        // request a deferred poll so active-runtime recovery retries when MMIO recovers.
+        if self.pending_promote_rollbacks.is_empty() && self.pending_gr0_sched_restore.is_some() {
+            if self.resolve_pending_gr0_sched_restore().is_err()
+                || self.pending_gr0_sched_restore.is_some()
+            {
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.gpu_id != 0 {
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                }
+            }
+        }
         status::OK
+    }
+
+    fn bind_gr_ctxsw_zcull(
+        &mut self,
+        _gpu: u32,
+        group: u32,
+        v_mem_ptr: u64,
+        zcull_mode: u32,
+    ) -> NvStatus {
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        if self.arch_mode.is_maxwell() && (v_mem_ptr >> 40) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let existing_pos = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| s.active && s.group_id == group);
+        let ctx_vram = existing_pos.map_or(0, |p| self.tsg_gr_ctxs.as_slice()[p].vram);
+        if ctx_vram == 0 {
+            // ZCULL bind arrived before the TSG's GR context image was materialized;
+            // stash it so `gr_object_alloc` / `ensure_tsg_gr_ctx` applies it immediately.
+            if let Some(p) = existing_pos {
+                let s = &mut self.tsg_gr_ctxs.as_mut_slice()[p];
+                s.zcull_mode = zcull_mode;
+                s.zcull_va = v_mem_ptr;
+            } else if let Some(p) = self
+                .tsg_gr_ctxs
+                .iter()
+                .position(|s| !s.active && s.vram == 0)
+            {
+                self.tsg_gr_ctxs.as_mut_slice()[p] = TsgGrCtx {
+                    active: true,
+                    group_id: group,
+                    vram: 0,
+                    zcull_mode,
+                    zcull_va: v_mem_ptr,
+                };
+            } else {
+                if self
+                    .tsg_gr_ctxs
+                    .push(TsgGrCtx {
+                        active: true,
+                        group_id: group,
+                        vram: 0,
+                        zcull_mode,
+                        zcull_va: v_mem_ptr,
+                    })
+                    .is_none()
+                {
+                    return status::NO_MEMORY;
+                }
+            }
+            return status::OK;
+        }
+
+        if self.pending_zcull_rollback.is_some() {
+            if let Err(st) = self.resolve_pending_gr0_sched_restore() {
+                return st;
+            }
+        }
+        let was_disabled = match self.disable_and_preempt_gr0() {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        let (old_mode, old_va) = match existing_pos {
+            Some(p) => {
+                let s = self.tsg_gr_ctxs.as_slice()[p];
+                (s.zcull_mode, s.zcull_va)
+            }
+            None => (1, 0),
+        };
+
+        let apply_st = self.apply_zcull_header(ctx_vram, zcull_mode, v_mem_ptr);
+        let flush_st = apply_st.and_then(|()| self.flush_bus_checked());
+        match flush_st {
+            Ok(()) => match self.restore_gr0_sched(was_disabled) {
+                Ok(()) => {
+                    if let Some(p) = existing_pos {
+                        let s = &mut self.tsg_gr_ctxs.as_mut_slice()[p];
+                        s.zcull_mode = zcull_mode;
+                        s.zcull_va = v_mem_ptr;
+                    }
+                    status::OK
+                }
+                Err(st) => {
+                    // Header update + bus flush succeeded, but `restore_gr0_sched` failed
+                    // (scheduler state is unknown — the disable-clear write may have landed
+                    // before bus flush failed). Re-confirm GR0 is paused via the non-recovering
+                    // `disable_and_preempt_gr0_raw()` BEFORE rewriting the old header; if
+                    // rollback succeeds, attempt to resume GR0 cleanly, otherwise retain
+                    // `pending_zcull_rollback`.
+                    let rolled_back = self.disable_and_preempt_gr0_raw().is_ok()
+                        && self
+                            .apply_zcull_header(ctx_vram, old_mode, old_va)
+                            .and_then(|()| self.flush_bus_checked())
+                            .is_ok();
+                    if rolled_back {
+                        let _ = self.restore_gr0_sched(was_disabled);
+                    } else {
+                        self.pending_zcull_rollback = Some((ctx_vram, old_mode, old_va));
+                    }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0
+                        && (self.pending_zcull_rollback.is_some()
+                            || self.pending_gr0_sched_restore.is_some())
+                    {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                    st
+                }
+            },
+            Err(st) => {
+                if self
+                    .apply_zcull_header(ctx_vram, old_mode, old_va)
+                    .and_then(|()| self.flush_bus_checked())
+                    .is_err()
+                {
+                    self.pending_zcull_rollback = Some((ctx_vram, old_mode, old_va));
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                    return st;
+                }
+                let _ = self.restore_gr0_sched(was_disabled);
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                }
+                st
+            }
+        }
     }
 
     fn scrub_video_memory(
@@ -10622,6 +17361,274 @@ pub(crate) fn pci_read32_checked(pci: *mut c_void, offset: u64) -> Result<u32, N
         return Err(status::INVALID_STATE);
     }
     Ok(val)
+}
+
+/// Clears the first valid PBDMA method slot (`base + 0xc0 + slot * 8`) for a Maxwell
+/// `DEVICE` (`0x0080_0000`) software-method interrupt identically across both
+/// `service_maxwell_thread` and `clear_pfifo_pbdma_intrs`. Returns `false` if any slot
+/// read or clear write fails so callers keep `DEVICE` and `PFIFO_INTR_0_PBDMA_INTR` pending.
+fn clear_maxwell_pbdma_device_slot<C, R, W>(
+    ctx: &mut C,
+    mut read32: R,
+    mut write32: W,
+    base: u32,
+) -> bool
+where
+    R: FnMut(&mut C, u32) -> Result<u32, ()>,
+    W: FnMut(&mut C, u32, u32) -> Result<(), ()>,
+{
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
+    for slot in 0..4u32 {
+        let mreg = base + 0xc0 + slot * 8;
+        match read32(ctx, mreg) {
+            Ok(m) if !is_pri_fault_word(m) => {
+                if (m & 0x8000_0000) != 0 {
+                    return write32(ctx, mreg, 0).is_ok();
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Services a Maxwell PGRAPH software-method trap (`gr_intr & 0x10`) identically across
+/// both the threaded IRQ handler (`service_maxwell_thread`) and the polled handler
+/// (`LiveEngine::service_interrupts`).
+///
+/// Decodes `NV_PGRAPH_TRAPPED_ADDR.MTHD` (`bits [13:2]`, `& 0x3ffc`), handles
+/// `NVB197_SET_SHADER_EXCEPTIONS` (`0x1528`) by programming SM warp/global HWW ESR report
+/// masks (`0x419e44`/`0x419e4c`), and clears the trapped method via `0x400500 |= 0x10000`.
+pub(crate) fn service_maxwell_pgraph_sw_method<C, R, W>(
+    ctx: &mut C,
+    mut read32: R,
+    mut write32: W,
+) -> bool
+where
+    R: FnMut(&mut C, u32) -> Result<u32, ()>,
+    W: FnMut(&mut C, u32, u32) -> Result<(), ()>,
+{
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
+    let (Ok(ta), Ok(td)) = (read32(ctx, 0x40_0704), read32(ctx, 0x40_0708)) else {
+        return false;
+    };
+    if is_pri_fault_word(ta) || is_pri_fault_word(td) {
+        return false;
+    }
+    if (ta & 0x3ffc) == 0x1528 {
+        let report_mask = if (td & 1) != 0 { u32::MAX } else { 0 };
+        if write32(ctx, 0x41_9e44, report_mask).is_err()
+            || write32(ctx, 0x41_9e4c, report_mask).is_err()
+        {
+            return false;
+        }
+    }
+    read32(ctx, 0x40_0500)
+        .ok()
+        .filter(|&ctl| !is_pri_fault_word(ctl))
+        .is_some_and(|ctl| write32(ctx, 0x40_0500, ctl | 0x1_0000).is_ok())
+}
+
+/// Clears Maxwell (`GM200`) TPC SM/TEX/PE and GCC/PROP/SETUP HWW ESRs when a captured
+/// PGRAPH exception has GPC bit 24 (`0x0100_0000`) set, shared between the threaded IRQ
+/// handler and the polled `LiveEngine::service_interrupts` path.
+/// Maxwell-native PGRAPH exception capture & clear. Avoids Volta `gv100_irq_service`
+/// offsets (`0x419e4c` is `SM_HWW_GLOBAL_ESR_REPORT_MASK` on GM200, `+0x730/+0x7b0`
+/// are not Maxwell warp ESRs, and Volta overwrites `0x419c30 = 0x403f_0000`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clear_maxwell_pgraph_exceptions<C, R, W, N>(
+    ctx: &mut C,
+    force_all: bool,
+    strict_capture: bool,
+    out: &mut PgraphExceptionSummary,
+    mut read32: R,
+    mut write32: W,
+    mut note: N,
+) -> Result<(), PgraphClearPhaseError>
+where
+    R: FnMut(&mut C, u32) -> Result<u32, ()>,
+    W: FnMut(&mut C, u32, u32) -> Result<(), ()>,
+    N: FnMut(u32, u32),
+{
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    const IO_ERR: NvStatus = NvStatus(0x0000_0065);
+
+    *out = PgraphExceptionSummary::default();
+    let ex = match read32(ctx, 0x0040_0108) {
+        Ok(v) => v,
+        Err(()) if strict_capture => return Err(PgraphClearPhaseError::CaptureFailed(IO_ERR)),
+        Err(()) => 0,
+    };
+    let ex_fault = is_pri_fault_word(ex);
+    if strict_capture && ex_fault {
+        out.exception = ex;
+        return Err(PgraphClearPhaseError::CaptureFailed(IO_ERR));
+    }
+    out.exception = if ex_fault { 0 } else { ex };
+    if out.exception != 0 {
+        match read32(ctx, FECS_CURRENT_CTX) {
+            Ok(v) if !is_pri_fault_word(v) => out.current_ctx = v,
+            Ok(_) if strict_capture => return Err(PgraphClearPhaseError::CaptureFailed(IO_ERR)),
+            Err(()) if strict_capture => return Err(PgraphClearPhaseError::CaptureFailed(IO_ERR)),
+            _ => {}
+        }
+    }
+    let eff = if force_all { u32::MAX } else { out.exception };
+    let mut ok = true;
+
+    const MAXWELL_UNIT_ESRS: [(u32, u32); 7] = [
+        (1 << 0, 0x0040_4000), // FE
+        (1 << 1, 0x0040_4600), // MEMFMT
+        (1 << 2, 0x0040_6018), // PD
+        (1 << 3, 0x0040_8030), // SCC
+        (1 << 4, 0x0040_5840), // DS
+        (1 << 7, 0x0040_4490), // MME
+        (1 << 8, 0x0040_7020), // SKED
+    ];
+    for (bit, reg) in MAXWELL_UNIT_ESRS {
+        if (eff & bit) != 0 {
+            match read32(ctx, reg) {
+                Ok(v) if !is_pri_fault_word(v) => {
+                    if (v & 0x3fff_ffff) != 0 && write32(ctx, reg, v | 0x4000_0000).is_err() {
+                        ok = false;
+                    }
+                }
+                _ => ok = false,
+            }
+        }
+    }
+
+    if (eff & (1 << 24)) != 0
+        && !clear_maxwell_pgraph_gpc_esr(ctx, &mut read32, &mut write32, &mut note)
+    {
+        ok = false;
+    }
+
+    if (eff & (1 << 25)) != 0 {
+        for reg in [0x0040_8944u32, 0x0040_8870] {
+            match read32(ctx, reg) {
+                Ok(v) if !is_pri_fault_word(v) => {
+                    if (v & 0x3fff_ffff) != 0 && write32(ctx, reg, v | 0x4000_0000).is_err() {
+                        ok = false;
+                    }
+                }
+                _ => ok = false,
+            }
+        }
+    }
+
+    if ok {
+        Ok(())
+    } else {
+        Err(PgraphClearPhaseError::CleanupFailed(IO_ERR))
+    }
+}
+
+pub(crate) fn clear_maxwell_pgraph_gpc_esr<C, R, W, N>(
+    ctx: &mut C,
+    mut read32: R,
+    mut write32: W,
+    mut note: N,
+) -> bool
+where
+    R: FnMut(&mut C, u32) -> Result<u32, ()>,
+    W: FnMut(&mut C, u32, u32) -> Result<(), ()>,
+    N: FnMut(u32, u32),
+{
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    const GM200_SM_GLOBAL_ESR_W1C_MASK: u32 = 0xe000_0005;
+
+    // Exact 580.196.07 GM200 PGRAPH GPC/PPC/TPC exception status & HWW ESRs
+    // (avoids prior bug that wrote |= 0x4000_0000 to CG/config regs 0x419038, 0x418800,
+    // 0x418a00, 0x418c00, 0x41be00). Capture all before clearing.
+    for (idx, &r) in MAXWELL_GPC_ESR_SUMMARY_REGS.iter().enumerate() {
+        if let Ok(v) = read32(ctx, r) {
+            note(0x4c47_0810 + idx as u32, v);
+        }
+    }
+    let mut esr_ok = true;
+    match read32(ctx, nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR) {
+        Ok(v) if !is_pri_fault_word(v) => {
+            note(0x4c47_0800, v);
+            if v != 0
+                && write32(ctx, nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR, 0)
+                    .is_err()
+            {
+                esr_ok = false;
+            }
+        }
+        Ok(v) => {
+            note(0x4c47_0800, v);
+            esr_ok = false;
+        }
+        _ => esr_ok = false,
+    }
+    // Selectively W1C bits matching 580.196.07 `_nv032291rm` (`0x1 | 0x4 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000`).
+    // If an unhandled sticky bit (e.g. bit 5 `0x20`, handled separately by `_nv032718rm`) remains set,
+    // return `esr_ok = false` so callers stop re-acking `0x0020_0000` and spamming `0x4c47_0801`.
+    match read32(ctx, nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR) {
+        Ok(v) if !is_pri_fault_word(v) => {
+            note(0x4c47_0801, v);
+            let clear = v & GM200_SM_GLOBAL_ESR_W1C_MASK;
+            if clear != 0
+                && write32(
+                    ctx,
+                    nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR,
+                    clear,
+                )
+                .is_err()
+            {
+                esr_ok = false;
+            }
+            if (v & !GM200_SM_GLOBAL_ESR_W1C_MASK) != 0 {
+                esr_ok = false;
+            }
+        }
+        Ok(v) => {
+            note(0x4c47_0801, v);
+            esr_ok = false;
+        }
+        _ => esr_ok = false,
+    }
+    for (idx, &r) in MAXWELL_GPC_ESR_SUBUNIT_REGS.iter().enumerate() {
+        match read32(ctx, r) {
+            Ok(v) if !is_pri_fault_word(v) => {
+                note(0x4c47_0802 + idx as u32, v);
+                if (v & 0x3fff_ffff) != 0 && write32(ctx, r, v | 0x4000_0000).is_err() {
+                    esr_ok = false;
+                }
+            }
+            Ok(v) => {
+                note(0x4c47_0802 + idx as u32, v);
+                esr_ok = false;
+            }
+            _ => {
+                esr_ok = false;
+            }
+        }
+    }
+    // PPCS_PES_HWW_ESR (0x41be38): RMW `v | 0x4000_0000` only when error bits `[29:0]` are set,
+    // preserving bit 31 EN per 580.196.07 `_nv032515rm` / `_nv032399rm`.
+    match read32(ctx, MAXWELL_PPCS_PES_HWW_ESR) {
+        Ok(v) if !is_pri_fault_word(v) => {
+            note(0x4c47_080a, v);
+            if (v & 0x3fff_ffff) != 0
+                && write32(ctx, MAXWELL_PPCS_PES_HWW_ESR, v | 0x4000_0000).is_err()
+            {
+                esr_ok = false;
+            }
+        }
+        Ok(v) => {
+            note(0x4c47_080a, v);
+            esr_ok = false;
+        }
+        _ => {
+            esr_ok = false;
+        }
+    }
+    esr_ok
 }
 
 pub(crate) fn pci_write32_checked(pci: *mut c_void, offset: u64, val: u32) -> Result<(), NvStatus> {
@@ -10922,6 +17929,14 @@ impl LiveEnginePool {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn quarantine_hung_engines(&mut self) {
+        for engine in self.engines.iter() {
+            engine.quarantine_if_hung();
+        }
+    }
+
     #[inline(never)]
     pub fn deactivate_gpu(&mut self, gpu_id: u32) -> bool {
         let mut all_clean = true;
@@ -11066,9 +18081,33 @@ impl LiveEnginePool {
             if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
                 continue;
             }
+            if !engine.close_owned_irq_lost() {
+                drained = false;
+                continue;
+            }
             if !drain_dma(engine.removing_pci) {
                 drained = false;
                 continue;
+            }
+            if !engine.irq_handle.is_null() {
+                register_live_irq_handle(engine.gpu_id, core::ptr::null_mut());
+                engine.irq_handle = core::ptr::null_mut();
+            }
+            engine.bound_irq_handle = core::ptr::null_mut();
+            engine.bound_irq_gen = 0;
+            if let Some(irq_ctx) = engine.live_irq_ctx() {
+                irq_ctx.armed.store(false, Ordering::Release);
+                irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+            }
+            engine.irq_armed = false;
+            if !engine.sysmem_flush_cpu.is_null() || !engine.sysmem_flush_dev.is_null() {
+                let dev = engine.sysmem_flush_dev;
+                let cpu = engine.sysmem_flush_cpu;
+                let phys = engine.sysmem_flush_phys;
+                engine.sysmem_flush_dev = core::ptr::null_mut();
+                engine.sysmem_flush_cpu = core::ptr::null_mut();
+                engine.sysmem_flush_phys = 0;
+                unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
             }
             if let Some(mut bar1) = engine.deferred_bar1.take() {
                 bar1.retire_removed();
@@ -11080,6 +18119,8 @@ impl LiveEnginePool {
             engine.bar1_ext_bytes = 0;
             engine.pascal_userd_bar1 = None;
             engine.pt_quiescence_unconfirmed = false;
+            engine.golden_scratch_unretired = false;
+            engine.golden_scratch_inst = 0;
             engine.uvm_lifetime = 0;
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
@@ -11115,6 +18156,18 @@ impl LiveEnginePool {
             pending |= engine.retry_abandoned_page_directories() != status::OK;
         }
         pending
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn drain_pending_v1_vas_frees(
+        &mut self,
+        mut on_freed: impl FnMut(u32, u64, u64, u64),
+    ) -> bool {
+        let mut all_drained = true;
+        for engine in self.engines.iter_mut().filter(|engine| engine.active) {
+            all_drained &= engine.drain_pending_v1_vas_frees(&mut on_freed);
+        }
+        all_drained
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -11570,7 +18623,11 @@ impl LiveEnginePool {
             // Async CE runlists 6..=12 (`GV100_ASYNC_CE_RUNLIST_MASK`).
             mask |= 0x1fc0;
         }
-        if eng.ce_topo_gr0_sched_restore.is_some() {
+        if eng.ce_topo_gr0_sched_restore.is_some()
+            || eng.pending_zcull_rollback.is_some()
+            || eng.pending_gr0_sched_restore == Some(true)
+            || !eng.pending_promote_rollbacks.is_empty()
+        {
             mask |= 1;
         }
         mask
@@ -11907,6 +18964,8 @@ impl LiveEnginePool {
                                         | eng.hbm_sched_held())
                                         & 1)
                                         == 0
+                                        && eng.pending_zcull_rollback.is_none()
+                                        && eng.pending_promote_rollbacks.is_empty()
                                         && Self::restore_sched_disable_bit(
                                             eng,
                                             1,
@@ -11918,9 +18977,15 @@ impl LiveEnginePool {
                                 }
                             } else if let Some(sched0) = sched0_opt {
                                 // Preempt or disable confirmation failed: restore prior scheduling
-                                // bits not currently held by channel RC recovery and verify before
-                                // treating hardware as clean.
-                                let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
+                                // bits not currently held by channel RC recovery or pending GR0
+                                // ZCULL/promote rollbacks and verify before treating hardware clean.
+                                let gr0_rollback_hold = u32::from(
+                                    eng.pending_zcull_rollback.is_some()
+                                        || !eng.pending_promote_rollbacks.is_empty(),
+                                );
+                                let rc_held = eng.scrub_ce.pending_sched_restore_mask
+                                    | eng.hbm_sched_held()
+                                    | gr0_rollback_hold;
                                 let restore_target = sched0 | rc_held;
                                 let verify_mask = disable_mask & !rc_held;
                                 let restore_after = if eng
@@ -11971,6 +19036,8 @@ impl LiveEnginePool {
                 // dirty so a failed CE reset does not leave graphics stalled.
                 if let Some(orig_gr0_disabled) = eng.ce_topo_gr0_sched_restore {
                     if ((eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held()) & 1) == 0
+                        && eng.pending_zcull_rollback.is_none()
+                        && eng.pending_promote_rollbacks.is_empty()
                         && Self::restore_sched_disable_bit(eng, 1, orig_gr0_disabled)
                     {
                         Self::finish_gr0_sched_restore(eng, orig_gr0_disabled);
@@ -12132,9 +19199,91 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn service_interrupts_for_gpu(&mut self, gpu_id: u32) {
+    /// Re-drives any pending promote rollbacks and GR0 scheduler restores unblocked after
+    /// another subsystem (e.g. HBM clock guard/pause) releases its hold; queues one bounded
+    /// deferred poll if rollback or restore fails transiently.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub fn resolve_deferred_sched_restores(&mut self, gpu_id: u32) {
+        let Some(eng) = self.by_gpu_mut(gpu_id) else {
+            return;
+        };
+        if !eng.active || eng.pci.is_null() {
+            return;
+        }
+        if (!eng.pending_promote_rollbacks.is_empty()
+            || eng.pending_zcull_rollback.is_some()
+            || eng.pending_gr0_sched_restore.is_some())
+            && eng.resolve_pending_gr0_sched_restore().is_err()
+            && eng.gpu_id != 0
+        {
+            unsafe { nv_rs_rmapi_pgraph_rc_request_poll(eng.gpu_id) };
+        }
+    }
+
+    pub fn service_interrupts_for_gpu_with_batch(
+        &mut self,
+        gpu_id: u32,
+        batch: &mut FatalFaultBatch,
+        _irq_quiesced: bool,
+    ) -> (bool, bool) {
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
+            let mut sched_restore_ok = true;
+            if eng.active
+                && !eng.pci.is_null()
+                && (!eng.pending_promote_rollbacks.is_empty()
+                    || eng.pending_zcull_rollback.is_some()
+                    || eng.pending_gr0_sched_restore.is_some())
+                && eng.resolve_pending_gr0_sched_restore().is_err()
+                && (eng.hbm_sched_held() & 1) == 0
+            {
+                sched_restore_ok = false;
+            }
+            let mut ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
+            let mut pbdma_res = eng.drain_pfifo_pbdma_checked();
             eng.service_interrupts();
+            if pbdma_res != PfifoDrainResult::Failed {
+                let post = eng.drain_pfifo_pbdma_checked();
+                if post == PfifoDrainResult::Failed
+                    || (pbdma_res == PfifoDrainResult::Clean
+                        && post == PfifoDrainResult::DeferredCtxswTimeout)
+                {
+                    pbdma_res = post;
+                }
+            }
+            let pgraph_ok = if eng.active && !eng.pci.is_null() {
+                eng.read_pri_register(0x40_0100) == Some(0)
+            } else {
+                true
+            };
+            if ctxsw_ok && eng.active && !eng.pci.is_null() && eng.arch_mode.is_maxwell() {
+                // If a Maxwell CTXSW_TIMEOUT arrived after the initial check and was
+                // preserved by clear_pfifo_pbdma_intrs(), capture it now or propagate
+                // ctxsw_ok = false so the bounded non-IRQ retry schedules another poll.
+                ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
+                if ctxsw_ok && pbdma_res == PfifoDrainResult::DeferredCtxswTimeout {
+                    // Timeout was captured and acknowledged in this pass; confirm PFIFO/PBDMA
+                    // is clean without spending a poll retry on the already-serviced timeout.
+                    pbdma_res = eng.drain_pfifo_pbdma_checked();
+                }
+            }
+            let pbdma_ok = pbdma_res == PfifoDrainResult::Clean;
+            let pgraph_fifo_pending = eng
+                .live_irq_ctx()
+                .is_some_and(|irq| irq.pgraph_fifo_enable_pending.load(Ordering::Acquire));
+            let poll_clean =
+                ctxsw_ok && pbdma_ok && pgraph_ok && sched_restore_ok && !pgraph_fifo_pending;
+            let non_irq_poll_allowed = if poll_clean {
+                eng.non_irq_retry_budget = 4;
+                false
+            } else if eng.non_irq_retry_budget > 0 {
+                eng.non_irq_retry_budget -= 1;
+                true
+            } else {
+                false
+            };
+            (poll_clean, non_irq_poll_allowed)
+        } else {
+            (true, false)
         }
     }
 
@@ -12700,6 +19849,11 @@ impl Engine for LiveEnginePool {
             .map_or(0x2_0000 / 16, |e| e.runlist_max_entries(gpu))
     }
 
+    fn default_timeslice_us(&self, gpu: u32) -> u64 {
+        self.by_gpu(gpu)
+            .map_or(1024, |e| e.default_timeslice_us(gpu))
+    }
+
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
@@ -12837,6 +19991,13 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn gr_context_buffer_measured_mask(&self, gpu: u32) -> u8 {
+        match self.by_gpu(gpu) {
+            Some(e) => e.gr_context_buffer_measured_mask(gpu),
+            None => 0,
+        }
+    }
+
     fn promote_ctx(
         &mut self,
         gpu: u32,
@@ -12854,6 +20015,19 @@ impl Engine for LiveEnginePool {
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.evict_ctx(gpu, group, channel, instance),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn bind_gr_ctxsw_zcull(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        v_mem_ptr: u64,
+        zcull_mode: u32,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.bind_gr_ctxsw_zcull(gpu, group, v_mem_ptr, zcull_mode),
             None => status::INVALID_STATE,
         }
     }
@@ -13119,6 +20293,29 @@ impl Engine for LiveEnginePool {
 
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
+    }
+
+    fn alloc_vaspace_page_dir(&mut self, gpu: u32) -> Result<Option<u64>, NvStatus> {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.alloc_vaspace_page_dir(gpu),
+            None => Ok(None),
+        }
+    }
+
+    fn free_vaspace_page_dir(&mut self, gpu: u32, pdb: u64) -> bool {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.free_vaspace_page_dir(gpu, pdb),
+            None => true,
+        }
+    }
+
+    fn uses_mmu_v1(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|e| e.uses_mmu_v1(gpu))
+    }
+
+    fn uses_mmu_v1_per_vas_big_page(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|e| e.uses_mmu_v1_per_vas_big_page(gpu))
     }
 
     fn map_default_sysmem(
@@ -13669,6 +20866,9 @@ mod tests {
         fail_runlist_preempt_write: bool,
         tsg_preempt_read: Result<u32, NvStatus>,
         fail_tsg_preempt_write: bool,
+        tsg_preempt_writes: Vec<u32>,
+        pramin_win_writes: usize,
+        pramin_win_read_mismatch: Option<u32>,
         clear_runlist_preempt_on_ce_reset: bool,
         hub_fault_status: u32,
         gr_busy_forever: bool,
@@ -13741,6 +20941,9 @@ mod tests {
                 fail_runlist_preempt_write: false,
                 tsg_preempt_read: Ok(0),
                 fail_tsg_preempt_write: false,
+                tsg_preempt_writes: Vec::new(),
+                pramin_win_writes: 0,
+                pramin_win_read_mismatch: None,
                 clear_runlist_preempt_on_ce_reset: false,
                 hub_fault_status: 0,
                 gr_busy_forever: false,
@@ -13771,6 +20974,11 @@ mod tests {
             if offset == PRAMIN_WIN_REG {
                 if self.fail_pramin_win_read_armed {
                     return Err(status::INVALID_STATE);
+                }
+                if self.pramin_win_writes >= 2
+                    && let Some(bad) = self.pramin_win_read_mismatch
+                {
+                    return Ok(bad);
                 }
                 return Ok(self.win);
             }
@@ -13903,6 +21111,7 @@ mod tests {
                 return Ok(());
             }
             if offset == PRAMIN_WIN_REG {
+                self.pramin_win_writes += 1;
                 if core::mem::take(&mut self.fail_window_restore_armed) {
                     return Err(status::INVALID_STATE);
                 }
@@ -13942,8 +21151,11 @@ mod tests {
             if offset == RUNLIST_PREEMPT_REG && self.fail_runlist_preempt_write {
                 return Err(status::INVALID_STATE);
             }
-            if offset == TSG_PREEMPT_REG && core::mem::take(&mut self.fail_tsg_preempt_write) {
-                return Err(status::INVALID_STATE);
+            if offset == TSG_PREEMPT_REG {
+                self.tsg_preempt_writes.push(val);
+                if core::mem::take(&mut self.fail_tsg_preempt_write) {
+                    return Err(status::INVALID_STATE);
+                }
             }
             if offset == 0x1704 {
                 if self.fail_bar1_write {
@@ -14092,6 +21304,7 @@ mod tests {
 
     impl Drop for MockPraminGuard {
         fn drop(&mut self) {
+            crate::gpu::pramin_set_dirty(self.0, false);
             ACTIVE_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = None);
         }
@@ -15369,23 +22582,23 @@ mod tests {
 
         assert_eq!(
             eng.prepare_space_map(0, 0x2000, 0x1000, 0x1000),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.map_space_vram(0, 0x2000, 0x1000, 0x4000, 0x1000, 0),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.map_space_sysmem(0, 0x2000, 0x1000, 1, 0, 1),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.unmap_space(0, 0x2000, 0x1000, 0x1000),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
         assert_eq!(
             eng.unmap_space_checked(0, 0x2000, 1, 0x1000, 0x1000, true),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
 
         eng.last_map_unconfirmed = true;
@@ -15466,53 +22679,194 @@ mod tests {
         eng.vram_floor = 0x1000_0000;
         eng.vram_cursor = 0x1200_0000;
 
-        // Active Maxwell engine with VRAM returns a 16 KiB zeroed MMU v1 default root.
+        // Active Maxwell engine with VRAM returns a 128 KiB zeroed MMU v1 default root.
         let root = eng.default_page_dir(0).expect("maxwell default root");
-        assert_eq!(root, 0x11ff_c000);
+        assert_eq!(root, 0x11fe_0000);
         assert_eq!(root & 0xfff, 0);
         assert_eq!(eng.vram_cursor, root);
         // Repeated lookup returns the cached root without reallocating.
         assert_eq!(eng.default_page_dir(0), Some(root));
         assert_eq!(eng.vram_cursor, root);
 
-        // MMU v2 operations still reject Maxwell without modifying the default root.
-        assert_eq!(
-            eng.prepare_space_map(0, 0, 0x1_0000, 0x1000),
-            status::NOT_SUPPORTED
-        );
+        // MMU v1 operations succeed on Maxwell default/space page directories when valid,
+        // and reject invalid/unmapped arguments cleanly without corrupting the default root.
+        assert_eq!(eng.prepare_space_map(0, 0, 0x1_0000, 0x1000), status::OK);
         assert_eq!(
             eng.map_default_vram(0, 0x1_0000, 0x40_0000, 0x1000, 0),
-            status::NOT_SUPPORTED
-        );
-        assert_eq!(
-            eng.map_default_sysmem(0, 0x1_0000, 1, 0, 1, false),
-            status::NOT_SUPPORTED
-        );
-        assert_eq!(
-            eng.map_space_vram_with_flags(
-                0, 0, 0x1_0000, 0x40_0000, 0x1000, 0, false, false, false
-            ),
-            status::NOT_SUPPORTED
-        );
-        assert_eq!(
-            eng.map_space_sysmem_with_flags(0, 0, 0x1_0000, 1, 0, 1, 0, false, true, false),
-            status::NOT_SUPPORTED
+            status::OK
         );
         assert_eq!(
             eng.unmap_default_vram_checked(0, 0x1_0000, 0x1000, false),
-            status::NOT_SUPPORTED
+            status::OK
         );
-        assert_eq!(eng.vram_cursor, root);
 
-        // Insufficient VRAM for the 16 KiB Maxwell root fails cleanly with None.
+        // Insufficient VRAM for the 128 KiB Maxwell root fails cleanly with None.
         let mut oom_eng = LiveEngine::new();
         oom_eng.active = true;
         oom_eng.pci = mock.pci();
         oom_eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
         oom_eng.vram_floor = 0x1000_0000;
-        oom_eng.vram_cursor = 0x1000_3000;
+        oom_eng.vram_cursor = 0x1001_f000;
         assert_eq!(oom_eng.default_page_dir(0), None);
-        assert_eq!(oom_eng.vram_cursor, 0x1000_3000);
+        assert_eq!(oom_eng.vram_cursor, 0x1001_f000);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_v1_big_pages_map_unmap_fallback_and_reclaim_cleanly() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+
+        let pdb = eng.alloc_vaspace_page_dir(0).unwrap().expect("v1 PDB");
+        let cursor_after_pdb = eng.vram_cursor;
+
+        // 1. 64 KiB-aligned VRAM mapping installs into the 8 KiB big-page table without
+        // allocating a 128 KiB small-page table.
+        let va_big = 0x0010_0000;
+        let phys_big = 0x0040_0000;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va_big, phys_big, 0x2_0000, 0xfe, false, false, false),
+            status::OK
+        );
+        assert_eq!(cursor_after_pdb - eng.vram_cursor, 0x2000);
+        let (pt_big, pte_big0, pte_big1) = mock.with(|m| {
+            let dec = mmu_v1::decode_pde_multi(m.read64(pdb));
+            assert_eq!(dec.aperture_big, mmu_v1::PdeAperture::VideoMemory);
+            assert_eq!(dec.aperture_small, mmu_v1::PdeAperture::Invalid);
+            let p0 = dec.addr_big + ((va_big >> 16) & 0x3ff) * 8;
+            let p1 = p0 + 8;
+            assert_ne!(m.read64(p0) & 1, 0);
+            assert_ne!(m.read64(p1) & 1, 0);
+            (dec.addr_big, p0, p1)
+        });
+
+        // 2. Unmap write failure on a big PTE records recovery state, flushes touched PTEs,
+        // and retries cleanly once the PRAMIN fault clears.
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_big1);
+            m.tlb_commands.clear();
+        });
+        assert_eq!(
+            eng.unmap_v1_in_pdb(pdb, va_big, 0x2_0000, false),
+            status::INVALID_STATE
+        );
+        assert!(!eng.failed_pte_restores.is_empty());
+        mock.with(|m| {
+            assert_eq!(m.read64(pte_big0), 0);
+            assert_ne!(m.read64(pte_big1), 0);
+            assert_eq!(m.tlb_commands.len(), 1);
+            m.fail_write_phys = None;
+        });
+        assert_eq!(eng.unmap_v1_in_pdb(pdb, va_big, 0x2_0000, false), status::OK);
+        assert!(eng.failed_pte_restores.is_empty());
+        mock.with(|m| {
+            assert_eq!((m.read64(pte_big0), m.read64(pte_big1)), (0, 0));
+        });
+
+        // 2b. Pending TLB invalidation retry: if a whole-page unmap clears the big PTE but
+        // TLB flush fails, retrying the unmap must still execute TLB flush even though the
+        // big PTE is already 0.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va_big, phys_big, 0x1_0000, 0xfe, false, false, false),
+            status::OK
+        );
+        mock.with(|m| {
+            m.fail_tlb_after = Some(0);
+            m.tlb_commands.clear();
+        });
+        assert_ne!(eng.unmap_v1_in_pdb(pdb, va_big, 0x1_0000, false), status::OK);
+        assert!(eng.has_pending_unmap_invalidation_for(pdb));
+        mock.with(|m| {
+            assert_eq!(m.read64(pte_big0), 0);
+            m.fail_tlb_after = None;
+            m.tlb_commands.clear();
+        });
+        assert_eq!(eng.unmap_v1_in_pdb(pdb, va_big, 0x1_0000, false), status::OK);
+        assert!(!eng.has_pending_unmap_invalidation_for(pdb));
+        mock.with(|m| {
+            // One TLB flush for the unmapped big PTE, plus one after detaching the now-empty big PT.
+            assert_eq!(m.tlb_commands.len(), 2);
+            let dec = mmu_v1::decode_pde_multi(m.read64(pdb));
+            assert_eq!(dec.aperture_big, mmu_v1::PdeAperture::Invalid);
+        });
+        assert_eq!(eng.free_v1_8k.as_slice(), &[pt_big]);
+
+        // 2c. Partial 4 KiB prefix unmap of a 64 KiB big page demotes the big PTE into 4 KiB
+        // small PTEs, clearing only the requested prefix while preserving the other 15 pages.
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va_big, phys_big, 0x1_0000, 0xfe, false, false, false),
+            status::OK
+        );
+        assert_eq!(eng.unmap_v1_in_pdb(pdb, va_big, 0x1000, false), status::OK);
+        mock.with(|m| {
+            let dec = mmu_v1::decode_pde_multi(m.read64(pdb));
+            assert_eq!(m.read64(pte_big0), 0);
+            assert_eq!(dec.aperture_small, mmu_v1::PdeAperture::VideoMemory);
+            let small_base = dec.addr_small + ((va_big >> 12) & 0x3fff) * 8;
+            assert_eq!(m.read64(small_base), 0);
+            for sub in 1..16u64 {
+                let pte = mmu_v1::decode_pte(m.read64(small_base + sub * 8));
+                assert!(pte.valid);
+                assert_eq!(pte.phys_addr, phys_big + sub * 0x1000);
+                assert_eq!(pte.kind, 0xfe);
+            }
+        });
+        assert_eq!(
+            eng.unmap_v1_in_pdb(pdb, va_big + 0x1000, 0xf000, false),
+            status::OK
+        );
+        // Empty small PT is also reclaimed immediately on non-sparse unmap.
+        mock.with(|m| {
+            let dec = mmu_v1::decode_pde_multi(m.read64(pdb));
+            assert_eq!(dec.aperture_small, mmu_v1::PdeAperture::Invalid);
+        });
+
+        // 3. A 4 KiB small mapping in a different 64 KiB slot allocates the 128 KiB small PT;
+        // an overlapping 64 KiB mapping over that occupied small slot falls back to 4 KiB PTEs
+        // instead of installing a shadowing big PTE, while a disjoint 64 KiB mapping uses the big PT.
+        let va_small = 0x0020_0000;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va_big, phys_big, 0x1_0000, 0xfe, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va_small, 0x0080_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb, va_small, 0x0090_0000, 0x1_0000, 0, false, false, false),
+            status::OK
+        );
+        let pt_small = mock.with(|m| {
+            let dec = mmu_v1::decode_pde_multi(m.read64(pdb));
+            assert_eq!(dec.aperture_big, mmu_v1::PdeAperture::VideoMemory);
+            assert_eq!(dec.aperture_small, mmu_v1::PdeAperture::VideoMemory);
+            let big_slot = dec.addr_big + ((va_small >> 16) & 0x3ff) * 8;
+            assert_eq!(m.read64(big_slot), 0);
+            dec.addr_small
+        });
+
+        // 4. Freeing the VA space PDB reclaims both 128 KiB small PTs (+ PDB) and 8 KiB big PTs.
+        eng.free_vaspace_page_dir(0, pdb);
+        assert_eq!(eng.free_v1_8k.as_slice(), &[pt_big]);
+        assert!(eng.free_v1_128k.as_slice().contains(&pt_small));
+        assert!(eng.free_v1_128k.as_slice().contains(&pdb));
+
+        // Subsequent big-page table allocation reuses the reclaimed 8 KiB block.
+        let cursor_before_reuse = eng.vram_cursor;
+        let pdb2 = eng.alloc_vaspace_page_dir(0).unwrap().expect("reused v1 PDB");
+        assert_eq!(
+            eng.map_vram_in_pdb_full(pdb2, va_big, phys_big, 0x1_0000, 0, false, false, false),
+            status::OK
+        );
+        assert_eq!(eng.vram_cursor, cursor_before_reuse);
+        assert!(eng.free_v1_8k.is_empty());
         eng.clear_and_free();
     }
 
@@ -16459,12 +23813,24 @@ mod tests {
 
         // Retry #1: PRAMIN reads succeed (reading `slot1 == 0`), but TLB invalidation fails ->
         // `predicted_pte4k_1` MUST NOT be recycled yet and the record must stay queued.
+        // Because rollback's `0x1700` restore readback failed, the per-GPU dirty latch stays
+        // set until a verified window write recovers `0x1700`.
+        assert!(crate::gpu::pramin_is_dirty(mock.pci()));
         mock.with(|m| {
             m.fail_write_phys = None;
             m.fail_pramin_win_read_after_write_fail = false;
             m.fail_pramin_win_read_armed = false;
             m.fail_tlb_flush = true;
         });
+        let recover_win = mock.with(|m| m.win);
+        assert!(crate::gpu::pramin_recover_window(
+            mock.pci(),
+            &mut (),
+            recover_win,
+            |(), w| pci_write32_checked(mock.pci(), PRAMIN_WIN_REG, w).is_ok(),
+            |()| pci_read32_checked(mock.pci(), PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(mock.pci()));
         eng.retry_unresolved_pt_detaches_for_pdb(pde3);
         assert!(eng.free_pt_4k.is_empty());
         assert_eq!(eng.unresolved_pt_detaches.len(), 1);
@@ -17028,10 +24394,12 @@ mod tests {
         engine.pascal_userd_bar1 = Some(PascalUserdBar1 {
             data: 0x4000,
             bytes: 0x1000,
+            va_base: 0,
             previous_block: 0,
             previous_userd: 0,
             programmed_block: 0x8000_0004,
             programmed_userd: 1,
+            keep_bar1_block: false,
             ready: false,
         });
 
@@ -17181,10 +24549,12 @@ mod tests {
         engine.pascal_userd_bar1 = Some(PascalUserdBar1 {
             data: 0x4000,
             bytes: 0x1000,
+            va_base: 0,
             previous_block: 0,
             previous_userd: 0,
             programmed_block: 0x8000_0004,
             programmed_userd: 1,
+            keep_bar1_block: false,
             ready: false,
         });
         let (lifetime, engine) = pool.uvm_engine(gpu_id).unwrap();
@@ -18729,6 +26099,22 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(next_pte)), 0);
         assert_eq!(eng.failed_pte_restores.len(), 1);
         assert_eq!(eng.failed_pte_restores.as_slice()[0].va, va + 0x1000);
+        // The failed `0x1700` restore latches the per-GPU dirty flag and refuses
+        // further PRAMIN use until a window write is verified by readback.
+        assert!(crate::gpu::pramin_is_dirty(mock.pci()));
+        assert_eq!(
+            eng.unmap_space_checked(0, pdb, 0, va, 0x1000, false),
+            status::INVALID_STATE
+        );
+        let recover_win = mock.with(|m| m.win);
+        assert!(crate::gpu::pramin_recover_window(
+            mock.pci(),
+            &mut (),
+            recover_win,
+            |(), w| pci_write32_checked(mock.pci(), PRAMIN_WIN_REG, w).is_ok(),
+            |()| pci_read32_checked(mock.pci(), PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(mock.pci()));
 
         assert_eq!(
             eng.unmap_space_checked(0, pdb, 0, va, 0x1000, false),
@@ -24091,11 +31477,11 @@ mod tests {
         eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
         assert_eq!(
             eng.map_rm_default_sysmem_with_flags(PAGE, 1, 0, 1, false, true, false),
-            Err(status::NOT_SUPPORTED)
+            Err(status::INVALID_STATE)
         );
         assert_eq!(
             eng.map_rm_default_sysmem(PAGE, 1, 0, 1, false),
-            status::NOT_SUPPORTED
+            status::INVALID_STATE
         );
     }
 
@@ -24128,7 +31514,1096 @@ mod tests {
         eng.vram_cursor = leg_cursor;
         eng.vram_cursor_init = leg_cursor;
         eng.vram_floor = leg_floor;
-        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
+        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 508 << 20);
         assert_eq!(eng.internal_window_used_bytes(), 0);
     }
+
+    #[test]
+    fn maxwell_uvm_set_page_directory_uses_v1_pdb_and_skips_subcontext_slot() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+
+        let inst = 0x10_0000u64;
+        let old = video_root(0x20_0000);
+        let new = system_root(0x1_2345_6000);
+        let sentinel_2a0 = 0xdead_beef_cafe_babeu64;
+        mock.with(|m| {
+            m.write64(inst + 0x200, inst_pdb_value_v1(old, true));
+            m.write64(inst + 0x2a0, sentinel_2a0);
+        });
+
+        assert_eq!(
+            eng.uvm_set_page_directory(1, old, new, None, old.phys, &[inst]),
+            status::OK
+        );
+        // GM200 sysmem PDB: bit 11 (per-VAS 64K) | bit 2 (VOL) | bit 1 (SYS_COH), NO bit 10 (VER2).
+        assert_eq!(
+            mock.with(|m| m.read64(inst + 0x200)),
+            0x0000_0001_2345_6806
+        );
+        // Maxwell RAMIN has no Volta subcontext table at +0x2a0.
+        assert_eq!(mock.with(|m| m.read64(inst + 0x2a0)), sentinel_2a0);
+
+        // GM10x omits bit 11 (128 KiB big-page mode).
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        assert_eq!(
+            eng.inst_pdb_value_for_root(new),
+            0x0000_0001_2345_6006
+        );
+        assert_eq!(
+            eng.inst_pdb_value_for_root(old),
+            0x0000_0000_0020_0000
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_uvm_unset_page_directory_refuses_bound_channels_on_external_root() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+
+        let default = video_root(0x20_0000);
+        let ext = video_root(0x40_0000);
+        let inst = 0x10_0000u64;
+        let ext_pdb = inst_pdb_value_v1(ext, true);
+        mock.with(|m| m.write64(inst + 0x200, ext_pdb));
+
+        assert_eq!(
+            eng.uvm_set_registered_page_directory(1, default, ext, default, default.phys, &[]),
+            status::OK
+        );
+        assert_eq!(eng.external_pd_roots.len(), 1);
+
+        // Switching away from an external root while a channel is bound must be refused
+        // via BOTH unset and set(default) without rewriting the channel's instance PDB or
+        // dropping the external root record.
+        assert_eq!(
+            eng.uvm_unset_page_directory(1, ext, default, ext.phys, &[inst]),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(mock.with(|m| m.read64(inst + 0x200)), ext_pdb);
+        assert_eq!(eng.external_pd_roots.len(), 1);
+
+        assert_eq!(
+            eng.uvm_set_registered_page_directory(1, ext, default, default, ext.phys, &[inst]),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(mock.with(|m| m.read64(inst + 0x200)), ext_pdb);
+        assert_eq!(eng.external_pd_roots.len(), 1);
+
+        // Once no channels are bound, unset succeeds and retires the external root record.
+        assert_eq!(
+            eng.uvm_unset_page_directory(1, ext, default, ext.phys, &[]),
+            status::OK
+        );
+        assert!(eng.external_pd_roots.is_empty());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_uvm_free_vas_recycles_root_and_defers_while_pte_restore_pending() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.uvm_lifetime = 99;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1040_0000;
+
+        let (pdb1, _) = eng.uvm_create_vas().expect("first Maxwell UVM VAS");
+        let cursor_after_first = eng.vram_cursor;
+
+        // With a failed PTE restore still targeting `pdb1`, free must defer instead of
+        // returning `pdb1` to `free_v1_128k`.
+        assert!(eng
+            .failed_pte_restores
+            .push(FailedPteRestore {
+                pdb: pdb1,
+                pde0: pdb1,
+                va: 0x1000,
+                pte_addr: 0,
+                state: PteRecoveryState::AwaitingInvalidation,
+            })
+            .is_some());
+        assert_eq!(eng.uvm_free_vas(42, pdb1), UvmVasFreeOutcome::Deferred);
+        assert!(!eng.free_v1_128k.as_slice().contains(&pdb1));
+        assert_eq!(eng.pending_v1_vas_frees.as_slice(), &[(42, pdb1)]);
+
+        // Once the pending PTE restore clears, draining frees `pdb1` back to `free_v1_128k`,
+        // notifies the callback with `(gpu_id, lifetime, va_space, pdb)`, and the next
+        // `uvm_create_vas` reuses it without advancing `vram_cursor`.
+        eng.failed_pte_restores.clear_len();
+        let mut freed = None;
+        assert!(eng.drain_pending_v1_vas_frees(|gpu, lt, vas, pdb| {
+            freed = Some((gpu, lt, vas, pdb));
+        }));
+        assert_eq!(freed, Some((7, 99, 42, pdb1)));
+        assert!(eng.pending_v1_vas_frees.is_empty());
+        assert!(eng.free_v1_128k.as_slice().contains(&pdb1));
+
+        let (pdb2, _) = eng.uvm_create_vas().expect("second Maxwell UVM VAS");
+        assert_eq!(pdb2, pdb1);
+        assert_eq!(eng.vram_cursor, cursor_after_first);
+        eng.clear_and_free();
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn maxwell_uvm_late_sysmem_free_after_vas_destroy_does_not_walk_recycled_root() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_memory_alloc_sys,
+            nv_rs_uvm_iface_memory_free,
+        };
+        use nv_rs_core::uvm::interface_abi::UvmGpuAllocInfo;
+
+        const GPU_ID: u32 = UvmFfiFixture::GPU_ID;
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let (pdb1, _lifetime) = unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            eng.active = true;
+            eng.gpu_id = GPU_ID;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+            eng.vram_floor = 0x1000_0000;
+            eng.vram_cursor = 0x1040_0000;
+            let (pde3, _, lt) = crate::rmapi_node::uvm_hw_create_vas(GPU_ID).unwrap();
+            (pde3, lt)
+        };
+        let vas = fixture.create_vas(pdb1, pdb1);
+
+        let page_phys: [u64; 1] = [0x2000_0000];
+        let mut gpu_va = 0u64;
+        let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_iface_memory_alloc_sys(
+                    vas,
+                    0x1000,
+                    page_phys.as_ptr(),
+                    1,
+                    &mut gpu_va,
+                    &mut info,
+                    0,
+                )
+            },
+            status::OK.0
+        );
+        assert_ne!(gpu_va, 0);
+
+        // Destroy the VAS while the owned sysmem allocation is still live.
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_address_space_destroy(vas) },
+            status::OK.0
+        );
+        assert!(unsafe { (*fixture.pool).engines[0].free_v1_128k.as_slice().contains(&pdb1) });
+
+        // Simulate `pdb1` being recycled as another owner's page table populated with a
+        // sentinel VRAM entry; a late `memory_free` must NOT walk or modify `pdb1`.
+        let pde_idx = mmu_v1::walk_va(gpu_va, 16).unwrap().pde_index;
+        let sentinel_addr = pdb1 + u64::from(pde_idx) * 8;
+        let sentinel_val = 0x0000_0010_2000_0007u64;
+        mock.with(|m| m.write64(sentinel_addr, sentinel_val));
+
+        unsafe { nv_rs_uvm_iface_memory_free(vas, gpu_va) };
+        assert_eq!(mock.with(|m| m.read64(sentinel_addr)), sentinel_val);
+    }
+
+    #[test]
+    fn userd_clear_non_internal_returns_invalid_state_on_pramin_write_error() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        eng.active = true;
+        let userd_addr = 0x0010_0000u64;
+        mock.with(|m| m.fail_write_phys = Some(userd_addr));
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_bus_flush_after = Some(m.bus_flushes);
+        });
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
+        mock.with(|m| m.fail_bus_flush_after = None);
+        assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
+    }
+
+    #[test]
+    fn maxwell_clear_pgraph_exceptions_never_touches_volta_regs() {
+        let mut regs: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        regs.insert(0x0040_0108, 1 << 24); // PGRAPH_EX_GPC
+        regs.insert(FECS_CURRENT_CTX, 0x8000_1234);
+        regs.insert(0x0041_9e48, 0);
+        regs.insert(0x0041_9e50, 0x2000_0015); // bits 29, 4, 2, 0 -> mask 0xe000_0005 selects 0x2000_0005
+        regs.insert(0x0041_9c30, 0x8000_0003); // EN bit 31 + error bits
+        regs.insert(0x0041_be38, 0x8000_0000); // EN bit 31 only -> must NOT be rewritten
+        regs.insert(0x0041_8420, 0x8000_0002); // EN bit 31 + error bit -> RMW |= 0x4000_0000
+
+        let regs = core::cell::RefCell::new(regs);
+        let mut reads = std::vec::Vec::new();
+        let mut writes = std::vec::Vec::new();
+        let mut summary = PgraphExceptionSummary::default();
+        let mut ctx = ();
+        let res = clear_maxwell_pgraph_exceptions(
+            &mut ctx,
+            false,
+            true,
+            &mut summary,
+            |_, r| {
+                reads.push(r);
+                Ok(*regs.borrow().get(&r).unwrap_or(&0))
+            },
+            |_, r, v| {
+                writes.push((r, v));
+                regs.borrow_mut().insert(r, v);
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert!(matches!(res, Err(PgraphClearPhaseError::CleanupFailed(_))));
+        assert_eq!(summary.exception, 1 << 24);
+        assert_eq!(summary.current_ctx, 0x8000_1234);
+        // Never touch Volta SM_HWW_GLOBAL_ESR_REPORT_MASK (0x419e4c) or Volta SM/ECC regs.
+        for forbidden in [0x0041_9e4cu32, 0x0041_9f30, 0x0041_9fb0, 0x0041_9b58, 0x0040_9678] {
+            assert!(!reads.contains(&forbidden), "read forbidden reg {forbidden:#x}");
+            assert!(!writes.iter().any(|&(r, _)| r == forbidden), "wrote forbidden reg {forbidden:#x}");
+        }
+        assert!(!reads.iter().any(|&r| r >= 0x0050_4000 && r < 0x0053_8000));
+        // 0x419e48 was 0 -> skipped; 0x419e50 selectively W1C (bit 4 stays unhandled -> CleanupFailed); 0x419c30 preserves EN bit 31; 0x41be38 untouched.
+        assert!(!writes.iter().any(|&(r, _)| r == 0x0041_9e48));
+        assert!(writes.contains(&(0x0041_9e50, 0x2000_0005)));
+        assert!(writes.contains(&(0x0041_9c30, 0xc000_0003)));
+        assert!(!writes.iter().any(|&(r, _)| r == 0x0041_be38));
+        assert!(writes.contains(&(0x0041_8420, 0xc000_0002)));
+    }
+
+    #[test]
+    fn failed_pramin_restore_latches_dirty_across_reopen_until_verified_write() {
+        let gpu_a = 0x2000 as *mut c_void;
+        let gpu_b = 0x3000 as *mut c_void;
+        crate::gpu::pramin_set_dirty(gpu_a, false);
+        crate::gpu::pramin_set_dirty(gpu_b, false);
+
+        let mock = MockPraminGuard::install_for(gpu_a);
+        let mut eng = LiveEngine::new();
+        eng.pci = gpu_a;
+
+        // Corrupt the 0x1700 restore readback during a PRAMIN write.
+        mock.with(|m| {
+            m.win = 0x10;
+            m.pramin_win_read_mismatch = Some(0x99);
+            m.pramin_win_writes = 0;
+        });
+        assert_eq!(
+            eng.pramin_write32_checked(0x2_0000, 0xdead_beef),
+            Err(status::INVALID_STATE)
+        );
+        assert!(crate::gpu::pramin_is_dirty(gpu_a));
+        assert!(
+            !crate::gpu::pramin_is_dirty(gpu_b),
+            "dirty PRAMIN latch must stay scoped per GPU"
+        );
+
+        // Simulate close and reopen on the same GPU PCI device object.
+        drop(eng);
+        let mut reopened = LiveEngine::new();
+        reopened.pci = gpu_a;
+        let writes_before = mock.with(|m| m.pramin_win_writes);
+        assert_eq!(
+            reopened.pramin_write32_checked(0x2_0000, 0x1111_2222),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            reopened.pramin_zero_checked(0x2_0000, 4),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            reopened.pramin_copy_checked(0x3_0000, 0x2_0000, 4),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            reopened.pramin_table_first_nonzero_checked(0x2_0000, 4),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(reopened.pramin_read32(0x2_0000), u32::MAX);
+        assert_eq!(reopened.pramin_read32_checked(0x2_0000), None);
+        assert_eq!(reopened.pramin_zero_pascal_checked(0x2_0000, 4), Err(-5));
+        assert_eq!(
+            pramin_read64_checked_pci(gpu_a, 0x2_0000),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            pramin_write_pair_checked_pci(gpu_a, (0x2_0000, 1), (0x2_0004, 2)),
+            Err((status::INVALID_STATE, false))
+        );
+        assert_eq!(
+            reopened.instance_begin(
+                0,
+                Instance {
+                    address: 0x2_0000,
+                    aperture: nv_rs_core::mmu::ramin::Aperture::Video,
+                },
+                Phase::Directory,
+            ),
+            status::INVALID_STATE
+        );
+        assert!(crate::gpu::pramin_try_lock(gpu_a).is_none());
+        assert_eq!(
+            mock.with(|m| m.pramin_win_writes),
+            writes_before,
+            "refused PRAMIN operations must not touch 0x1700"
+        );
+
+        // Unverified recovery write (mismatched readback) keeps dirty latched.
+        assert!(!crate::gpu::pramin_recover_window(
+            gpu_a,
+            &mut (),
+            0x10,
+            |(), w| pci_write32_checked(gpu_a, PRAMIN_WIN_REG, w).is_ok(),
+            |()| pci_read32_checked(gpu_a, PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(crate::gpu::pramin_is_dirty(gpu_a));
+
+        // Verified recovery write clears dirty and re-enables PRAMIN use.
+        mock.with(|m| m.pramin_win_read_mismatch = None);
+        assert!(crate::gpu::pramin_recover_window(
+            gpu_a,
+            &mut (),
+            0x10,
+            |(), w| pci_write32_checked(gpu_a, PRAMIN_WIN_REG, w).is_ok(),
+            |()| pci_read32_checked(gpu_a, PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(gpu_a));
+        assert_eq!(reopened.pramin_write32_checked(0x2_0000, 0x5566_7788), Ok(()));
+        assert_eq!(reopened.pramin_read32(0x2_0000), 0x5566_7788);
+
+        crate::gpu::pramin_set_dirty(gpu_a, false);
+        crate::gpu::pramin_set_dirty(gpu_b, false);
+    }
+
+    #[test]
+    fn deactivate_preempts_maxwell_copy_runlists_4_and_5() {
+        let mock = MockPraminGuard::install_for(0x4000 as *mut c_void);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 77;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200);
+        eng.ptop_copy = Some([Some(0), Some(4), Some(5), None, None, None, None, None, None]);
+        eng.record_tsg(10, 0);
+        eng.record_tsg(11, 1);
+        eng.record_tsg(14, 4);
+        eng.record_tsg(15, 5);
+
+        let _ = eng.deactivate();
+        let writes = mock.with(|m| m.tsg_preempt_writes.clone());
+        assert!(writes.contains(&(0x0100_0000 | 10)), "GR0 runlist 0 must preempt");
+        assert!(
+            !writes.contains(&(0x0100_0000 | 11)),
+            "NVDEC runlist 1 must skip TSG preempt"
+        );
+        assert!(
+            writes.contains(&(0x0100_0000 | 14)),
+            "Maxwell copy runlist 4 must preempt at teardown"
+        );
+        assert!(
+            writes.contains(&(0x0100_0000 | 15)),
+            "Maxwell copy runlist 5 must preempt at teardown"
+        );
+    }
+
+    #[test]
+    fn maxwell_clear_pgraph_exceptions_flags_unhandled_sm_esr_bit_5() {
+        let mut regs: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        regs.insert(0x0040_0108, 1 << 24);
+        regs.insert(0x0041_9e50, 0x0000_0020); // sticky unhandled bit 5 (seen as 4c470801=0x20)
+        let regs = core::cell::RefCell::new(regs);
+        let mut writes = std::vec::Vec::new();
+        let mut summary = PgraphExceptionSummary::default();
+        let mut ctx = ();
+        let res = clear_maxwell_pgraph_exceptions(
+            &mut ctx,
+            false,
+            true,
+            &mut summary,
+            |_, r| Ok(*regs.borrow().get(&r).unwrap_or(&0)),
+            |_, r, v| {
+                writes.push((r, v));
+                regs.borrow_mut().insert(r, v);
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert!(matches!(res, Err(PgraphClearPhaseError::CleanupFailed(_))));
+        assert!(!writes.iter().any(|&(r, _)| r == 0x0041_9e50));
+    }
+
+    #[test]
+    fn maxwell_gm200_reset_sets_250w_power_policy() {
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+        eng.reset_mig_and_pmu_defaults(false);
+        assert_eq!(eng.power_policy.limit_mw, 250_000);
+        assert_eq!(eng.power_policy.min_limit_mw, 180_000);
+        assert_eq!(eng.power_policy.default_limit_mw, 250_000);
+        assert_eq!(eng.power_policy.max_limit_mw, 250_000);
+    }
+
+    #[test]
+    fn maxwell_mmu_debug_config_enforces_distinct_128k_buffers() {
+        // Stock 580 layout: two distinct 128 KiB-aligned buffers disjoint from dummy_page.
+        let (ctrl, wr, rd) = encode_mmu_debug_config(
+            0x0000_0000,
+            0x5_ff3c_0000,
+            0x5_ff3a_0000,
+            0x5_ff3f_f000,
+            true,
+        )
+        .expect("valid 128 KiB pair");
+        assert_eq!(ctrl, 0x0004_0000);
+        assert_eq!(wr, 0x05ff_3c00);
+        assert_eq!(rd, 0x05ff_3a00);
+        assert_ne!(wr, rd);
+
+        // Old buggy config (4 KiB shared dummy_page, unaligned, aliased WR==RD) must be rejected.
+        assert_eq!(
+            encode_mmu_debug_config(
+                0x0002_0000,
+                0x5_ff3f_f000,
+                0x5_ff3f_f000,
+                0x5_ff3f_f000,
+                true,
+            ),
+            Err(-22)
+        );
+        assert_eq!(
+            encode_mmu_debug_config(0, 0x5_ff3c_0000, 0x5_ff3c_0000, 0x5_ff3f_f000, true),
+            Err(-22)
+        );
+        assert_eq!(
+            encode_mmu_debug_config(0, 0, 0x5_ff3a_0000, 0x5_ff3f_f000, true),
+            Err(-22)
+        );
+        // Overlapping dummy_page inside WR/RD 128 KiB span must be rejected.
+        assert_eq!(
+            encode_mmu_debug_config(0, 0x5_ff3c_0000, 0x5_ff3a_0000, 0x5_ff3c_f000, true),
+            Err(-22)
+        );
+        // Preserves unrelated bits in 0x100cc4.
+        let (ctrl2, _, _) = encode_mmu_debug_config(
+            0x0010_0005,
+            0x5_ff3c_0000,
+            0x5_ff3a_0000,
+            0x5_ff3f_f000,
+            true,
+        )
+        .expect("preserve bits");
+        assert_eq!(ctrl2, 0x0014_0005);
+        // Opt-out legacy A/B mode (`gm200_dbg_buf=0`) stays explicitly selectable.
+        let (leg_ctrl, leg_wr, leg_rd) =
+            encode_mmu_debug_config(0x0004_0001, 0, 0, 0x5_ff3f_f000, false).expect("legacy");
+        assert_eq!((leg_ctrl, leg_wr, leg_rd), (0x0002_0001, 0x05ff_3ff0, 0x05ff_3ff0));
+    }
+
+    #[test]
+    fn maxwell_stall_window_needs_two_seconds_without_progress() {
+        let run = |f: &dyn Fn(u32, u32) -> u32| {
+            let steps = core::cell::Cell::new(0u32);
+            let hung = maxwell_stalled_for_window(
+                |reg| f(reg, steps.get()),
+                || steps.set(steps.get() + 1),
+            );
+            (hung, steps.get())
+        };
+        let busy = |reg: u32| match reg {
+            0x40_0700 => 0x0124_2001,
+            0x40_9b00 => 0x805f_c376,
+            _ => reg,
+        };
+        // Idle: one read, no delay.
+        assert_eq!(run(&|_, _| 0), (false, 0));
+        // The captured wedge: busy with valid FECS ctx, nothing moves for the whole window.
+        let (hung, steps) = run(&|reg, _| busy(reg));
+        assert!(hung);
+        assert!(steps * MAXWELL_STALL_STEP_MS >= 2_000);
+        // A 1.5 s kernel that then finishes or moves on is not a hang.
+        assert!(!run(&|reg, n| if n >= 150 && reg == 0x40_0700 { 0 } else { busy(reg) }).0);
+        assert!(!run(&|reg, n| if n >= 150 && reg == 0x04_0018 { 4 } else { busy(reg) }).0);
+        // A dead bus on 0x40_0700 is reported at once.
+        assert_eq!(run(&|_, _| u32::MAX), (true, 0));
+        // A2: stale 0x40_0700 with no resident GR ctx (0x40_9b00 bit 31 clear) or bit 0 clear is Idle.
+        assert_eq!(run(&|reg, _| if reg == 0x40_0700 { 0x0040_0081 } else { 0 }), (false, 0));
+        assert_eq!(run(&|reg, _| if reg == 0x40_0700 { 0x0124_2000 } else { busy(reg) }), (false, 0));
+        // A3: invalid PRI read on regs[1..9] is Unknown (not Fault, not hang).
+        assert_eq!(
+            run(&|reg, _| if reg == 0x50_0700 { 0xbadf_5040 } else { busy(reg) }),
+            (false, 0)
+        );
+    }
+
+    #[test]
+    fn maxwell_hang_watch_needs_the_whole_limit_without_progress() {
+        use MaxwellStallSample::{Busy, Fault, Idle, Unknown};
+        const S: u64 = 1_000_000_000;
+        let limit = 10 * S;
+        let mut watch = MaxwellHangWatch::IDLE;
+        assert!(!watch.stalled(Busy(7), 100 * S, limit));
+        assert!(!watch.stalled(Busy(7), 110 * S - 1, limit));
+        assert!(watch.stalled(Busy(7), 110 * S, limit));
+        // limit == 0 disables the watch even if called directly.
+        assert!(!watch.stalled(Busy(7), 200 * S, 0));
+        // Progress, idle, unknown, and a faulting read each restart the count.
+        for other in [Busy(8), Idle, Unknown(0x50_0700, 0xbadf_5040), Fault] {
+            let mut watch = MaxwellHangWatch::IDLE;
+            assert!(!watch.stalled(Busy(7), 100 * S, limit));
+            assert!(!watch.stalled(other, 109 * S, limit));
+            assert!(!watch.stalled(Busy(7), 111 * S, limit));
+            assert!(!watch.stalled(Busy(7), 120 * S, limit));
+            assert!(watch.stalled(Busy(7), 121 * S, limit));
+        }
+        // Backwards now_ns re-anchors without firing early.
+        let mut watch = MaxwellHangWatch::IDLE;
+        assert!(!watch.stalled(Busy(7), 100 * S, limit));
+        assert!(!watch.stalled(Busy(7), 50 * S, limit));
+        assert!(!watch.stalled(Busy(7), 59 * S, limit));
+        assert!(watch.stalled(Busy(7), 60 * S, limit));
+        // Every watched register counts as progress when 0x40_0700 bit 0 and 0x40_9b00 bit 31 are set.
+        let base = |reg: u32| match reg {
+            0x40_0700 => 0x0124_2001,
+            0x40_9b00 => 0x805f_c376,
+            _ => reg,
+        };
+        for &moved in MAXWELL_STALL_REGS.iter() {
+            assert_ne!(
+                maxwell_stall_sample(base),
+                maxwell_stall_sample(|reg| if reg == moved { base(reg) ^ 4 } else { base(reg) })
+            );
+        }
+        assert_eq!(maxwell_stall_sample(|_| 0), Idle);
+        assert_eq!(maxwell_stall_sample(|_| u32::MAX), Fault);
+        assert_eq!(
+            maxwell_stall_sample(|reg| if reg == 0x40_0700 { 0x0040_0081 } else { 0 }),
+            Idle
+        );
+        assert_eq!(
+            maxwell_stall_sample(|reg| if reg == 0x40_9b00 { 0xbadf_5040 } else { base(reg) }),
+            Unknown(0x40_9b00, 0xbadf_5040)
+        );
+        assert_eq!(
+            maxwell_stall_sample(|reg| if reg == 0x50_4600 { u32::MAX } else { base(reg) }),
+            Unknown(0x50_4600, u32::MAX)
+        );
+        // A4 + high-power retention: <90 W uses 10 s; >=90 W or invalid uses 60 s (still detected).
+        assert_eq!(maxwell_hang_limit_ns(limit, Some(75_200)), 10 * S);
+        assert_eq!(maxwell_hang_limit_ns(limit, Some(89_999)), 10 * S);
+        assert_eq!(maxwell_hang_limit_ns(limit, Some(90_000)), 60 * S);
+        assert_eq!(maxwell_hang_limit_ns(limit, Some(183_000)), 60 * S);
+        assert_eq!(maxwell_hang_limit_ns(limit, None), 60 * S);
+        assert_eq!(maxwell_hang_limit_ns(0, Some(75_200)), 0);
+        let mut hi = MaxwellHangWatch::IDLE;
+        let hi_lim = maxwell_hang_limit_ns(limit, Some(183_000));
+        assert!(!hi.stalled(Busy(9), 100 * S, hi_lim));
+        assert!(!hi.stalled(Busy(9), 159 * S, hi_lim));
+        assert!(hi.stalled(Busy(9), 160 * S, hi_lim));
+    }
+
+    #[test]
+    fn maxwell_hang_snapshot_orders_ltc_last_and_detects_progress() {
+        let mut order = std::vec::Vec::new();
+        let mut s1_buf = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
+        let s1 = *capture_maxwell_hang_snapshot_into(&mut s1_buf, |reg| {
+            order.push(reg);
+            if reg == 0x40_0700 { 0x0124_2001 } else { reg }
+        });
+        assert_eq!(&order[order.len() - 3..], &[0x17_e244, 0x17_e264, 0x12_006c]);
+        assert!(order.contains(&0x41_8880));
+        assert!(maxwell_hang_confirmed(&s1, &s1));
+
+        // PBDMA0 progress clears hang confirmation.
+        let mut s_prog = s1;
+        s_prog.values[11] = s1.values[11].wrapping_add(4);
+        assert!(!maxwell_hang_confirmed(&s1, &s_prog));
+
+        // PGRAPH draining to 0 clears hang confirmation.
+        let mut s_idle = s1;
+        s_idle.values[0] = 0;
+        assert!(!maxwell_hang_confirmed(&s1, &s_idle));
+
+        // PRI fault on second snapshot confirms hang/loss.
+        let mut s_lost = s1;
+        s_lost.values[0] = u32::MAX;
+        assert!(maxwell_hang_confirmed(&s1, &s_lost));
+    }
+
+    #[test]
+    fn maxwell_hang_gpc_esr_snapshot_conditional_and_readonly() {
+        assert_eq!(MAXWELL_HANG_REGS[MAXWELL_HANG_IDX_STATUS], 0x40_0700);
+        assert_eq!(MAXWELL_HANG_REGS[MAXWELL_HANG_IDX_INTR], 0x40_0100);
+        assert_eq!(MAXWELL_HANG_REGS[MAXWELL_HANG_IDX_EXCEPTION], 0x40_0108);
+
+        let esr_end = MAXWELL_HANG_GPC_ESR_NOTE_BASE + MAXWELL_HANG_GPC_ESR_REGS.len() as u32 - 1;
+        assert!(esr_end >= MAXWELL_HANG_GPC_ESR_NOTE_BASE);
+        // Must not collide with hang pass tags (0x4c47_0880..=0x4c47_08a1),
+        // watch/quarantine tags (0x4c47_08be..=0x4c47_08bf), or
+        // adapter_start::gm200_log_fbhub_snap (0x4c47_08c0..=0x4c47_08c9).
+        assert!(MAXWELL_HANG_GPC_ESR_NOTE_BASE > 0x4c47_08c9);
+
+        let make_snap = |status: u32, intr: u32, exc: u32| -> MaxwellHangSnapshot {
+            let mut buf = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
+            *capture_maxwell_hang_snapshot_into(&mut buf, |reg| match reg {
+                0x40_0700 => status,
+                0x40_0100 => intr,
+                0x40_0108 => exc,
+                _ => 0,
+            })
+        };
+
+        // Wave 9 stall shape: 0x400100 = 0x0020_0000 (EXCEPTION), 0x400108 = 0x0100_0000 (GPC).
+        let w9 = make_snap(0x0124_2001, 0x0020_0000, 1 << 24);
+        let mut reads = std::vec::Vec::new();
+        let mut notes = std::vec::Vec::new();
+        let emitted = capture_and_emit_maxwell_hang_gpc_esr(
+            &w9,
+            |reg| {
+                reads.push(reg);
+                reg ^ 0x1234
+            },
+            |tag, val| notes.push((tag, val)),
+        );
+        assert_eq!(emitted, MAXWELL_HANG_GPC_ESR_REGS.len());
+        assert_eq!(reads.as_slice(), &MAXWELL_HANG_GPC_ESR_REGS);
+        assert_eq!(
+            notes,
+            MAXWELL_HANG_GPC_ESR_REGS
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| (MAXWELL_HANG_GPC_ESR_NOTE_BASE + i as u32, r ^ 0x1234))
+                .collect::<std::vec::Vec<_>>()
+        );
+        assert!(reads.contains(&0x40_0118));
+        assert!(reads.contains(&0x41_ac90));
+        assert!(reads.contains(&0x41_9d08));
+        assert!(reads.contains(&nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR));
+        assert!(reads.contains(&nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR));
+        assert!(reads.contains(&0x41_be38));
+
+        // Still fires if 0x40_0108 bit 24 is latched with other exception bits or 0x40_0100 == 0.
+        let gpc_only = make_snap(0x0124_2001, 0, (1 << 24) | 1);
+        let mut count = 0usize;
+        assert_eq!(
+            capture_and_emit_maxwell_hang_gpc_esr(&gpc_only, |_| 7, |_, _| count += 1),
+            MAXWELL_HANG_GPC_ESR_REGS.len()
+        );
+        assert_eq!(count, MAXWELL_HANG_GPC_ESR_REGS.len());
+
+        // Skips cleanly when 0x40_0108 == 0 or only non-GPC exception bits are set.
+        for exc in [0u32, 1 << 0, 1 << 25] {
+            let snap = make_snap(0x0124_2001, 0x0020_0000, exc);
+            let mut r = 0usize;
+            let mut n = 0usize;
+            assert_eq!(
+                capture_and_emit_maxwell_hang_gpc_esr(
+                    &snap,
+                    |_| {
+                        r += 1;
+                        0
+                    },
+                    |_, _| n += 1,
+                ),
+                0
+            );
+            assert_eq!((r, n), (0, 0));
+        }
+
+        // Skips cleanly when pass-1 header regs indicate bar0_lost / PRI fault.
+        for (st, intr, exc) in [
+            (u32::MAX, 0x0020_0000, 1 << 24),
+            (0x0124_2001, u32::MAX, 1 << 24),
+            (0x0124_2001, 0x0020_0000, u32::MAX),
+            (0xbadf_5040, 0x0020_0000, 1 << 24),
+            (0x0124_2001, 0xbadf_5040, 1 << 24),
+            (0x0124_2001, 0x0020_0000, 0xbadf_5040),
+        ] {
+            let snap = make_snap(st, intr, exc);
+            let mut r = 0usize;
+            let mut n = 0usize;
+            assert_eq!(
+                capture_and_emit_maxwell_hang_gpc_esr(
+                    &snap,
+                    |_| {
+                        r += 1;
+                        0
+                    },
+                    |_, _| n += 1,
+                ),
+                0
+            );
+            assert_eq!((r, n), (0, 0));
+        }
+
+        // Stops immediately on first 0xffff_ffff / PRI fault read during capture.
+        for (fault_idx, fault_val) in [(0usize, u32::MAX), (3usize, u32::MAX), (4usize, 0xbadf_5040)]
+        {
+            let mut reads = std::vec::Vec::new();
+            let mut notes = std::vec::Vec::new();
+            let emitted = capture_and_emit_maxwell_hang_gpc_esr(
+                &w9,
+                |reg| {
+                    reads.push(reg);
+                    if reg == MAXWELL_HANG_GPC_ESR_REGS[fault_idx] {
+                        fault_val
+                    } else {
+                        0xaa55_0000 | (reads.len() as u32)
+                    }
+                },
+                |tag, val| notes.push((tag, val)),
+            );
+            assert_eq!(emitted, fault_idx + 1);
+            assert_eq!(reads.as_slice(), &MAXWELL_HANG_GPC_ESR_REGS[..=fault_idx]);
+            assert_eq!(notes.len(), fault_idx + 1);
+            assert_eq!(
+                notes[fault_idx],
+                (MAXWELL_HANG_GPC_ESR_NOTE_BASE + fault_idx as u32, fault_val)
+            );
+        }
+    }
+}
+
+#[inline]
+fn gm200_hang_watch_s() -> u32 {
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_gm200_hang_watch_s() -> u32;
+        }
+        unsafe { nv_rs_gm200_hang_watch_s() }
+    }
+    #[cfg(any(nv_rs_edu_guest, test))]
+    {
+        10
+    }
+}
+
+#[inline]
+fn gm200_dbg_buf_enabled() -> bool {
+    #[cfg(not(any(nv_rs_edu_guest, test)))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_gm200_dbg_buf() -> u32;
+        }
+        unsafe { nv_rs_gm200_dbg_buf() != 0 }
+    }
+    #[cfg(any(nv_rs_edu_guest, test))]
+    {
+        true
+    }
+}
+
+/// Encodes `(0x100cc4, 0x100cc8, 0x100ccc)` for Maxwell MMU debug write/read sink buffers.
+/// When `use_128k` is true, enforces distinct 128 KiB-aligned VRAM ranges (`0x2_0000`) disjoint
+/// from `dummy_page` and programs `bits[18:17] = 2` (`0x0004_0000`, matching stock 580).
+fn encode_mmu_debug_config(
+    old_ctrl: u32,
+    wr_page: u64,
+    rd_page: u64,
+    dummy_page: u64,
+    use_128k: bool,
+) -> Result<(u32, u32, u32), i32> {
+    const DBG_128K_BYTES: u64 = 0x2_0000;
+    if use_128k {
+        if wr_page == 0
+            || rd_page == 0
+            || (wr_page & (DBG_128K_BYTES - 1)) != 0
+            || (rd_page & (DBG_128K_BYTES - 1)) != 0
+            || (wr_page >> 12) > 0x0fff_ffff
+            || (rd_page >> 12) > 0x0fff_ffff
+            || wr_page == rd_page
+            || (dummy_page != 0
+                && ((dummy_page >= wr_page && dummy_page < wr_page + DBG_128K_BYTES)
+                    || (dummy_page >= rd_page && dummy_page < rd_page + DBG_128K_BYTES)))
+        {
+            return Err(-22);
+        }
+        Ok((
+            (old_ctrl & 0xfff9_ffff) | 0x0004_0000,
+            ((wr_page >> 12) as u32) << 4,
+            ((rd_page >> 12) as u32) << 4,
+        ))
+    } else {
+        if dummy_page == 0 || (dummy_page >> 12) > 0x0fff_ffff {
+            return Err(-22);
+        }
+        let val = ((dummy_page >> 12) as u32) << 4;
+        Ok(((old_ctrl & 0xfff9_ffff) | 0x0002_0000, val, val))
+    }
+}
+
+/// Safe Maxwell hang-diagnostic register capture order: PGRAPH/MMU/PBDMA0/PFIFO/FECS/GPCCS/GPC
+/// first, and LTC registers strictly last so a wedged LTC read cannot mask earlier state.
+const MAXWELL_HANG_REGS: [u32; 33] = [
+    // PGRAPH / MMU (0..9)
+    0x40_0700, 0x40_0704, 0x40_0708, 0x40_0100, 0x40_0108, 0x40_0110, 0x10_0c90, 0x10_0c80,
+    0x41_8880,
+    // PBDMA0 progress (9..17)
+    0x04_0014, 0x04_0018, 0x04_001c, 0x04_005c, 0x04_0060, 0x04_0084, 0x04_00c0, 0x04_00c4,
+    // PFIFO / fences (17..21)
+    0x00_2630, 0x00_2634, 0x00_2638, 0x00_2640,
+    // FECS / GPCCS (21..26)
+    0x40_9b00, 0x40_9614, 0x40_9c24, 0x41_a048, 0x41_a88c,
+    // Active GPCs (26..30)
+    0x50_0700, 0x50_0704, 0x50_4600, 0x50_4610,
+    // LTC registers strictly last (30..33)
+    0x17_e244, 0x17_e264, 0x12_006c,
+];
+
+const MAXWELL_STALL_STEP_MS: u32 = 10;
+/// 2 s without any progress; a healthy busy GPU leaves at its first change.
+const MAXWELL_STALL_STEPS: u32 = 200;
+const MAXWELL_STALL_REGS: [u32; 9] = [
+    0x40_0700, 0x40_0704, 0x40_0708, 0x04_0014, 0x04_0018, 0x04_005c, 0x40_9b00, 0x50_0700,
+    0x50_4600,
+];
+
+const MAXWELL_HANG_LOW_PWR_MW: u32 = 90_000;
+const MAXWELL_HANG_HIGH_PWR_MULT: u64 = 6;
+
+fn maxwell_hang_limit_ns(base_limit_ns: u64, power_mw: Option<u32>) -> u64 {
+    if base_limit_ns == 0 {
+        return 0;
+    }
+    match power_mw {
+        Some(mw) if mw < MAXWELL_HANG_LOW_PWR_MW => base_limit_ns,
+        _ => base_limit_ns.saturating_mul(MAXWELL_HANG_HIGH_PWR_MULT),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaxwellStallSample {
+    Idle,
+    /// One of the secondary diagnostic registers returned a PRI fault / invalid word.
+    /// Never treated as a confirmed hang or dead bus; restarts the stall count.
+    Unknown(u32, u32),
+    /// Only `0x40_0700` (NV_PGRAPH_STATUS) faulted — treated as a dead bus / PGRAPH fault.
+    Fault,
+    /// PGRAPH busy (`0x40_0700` bit 0 and `0x40_9b00` bit 31 both set); changes when any watched reg moves.
+    Busy(u64),
+}
+
+fn maxwell_stall_sample(mut read_reg: impl FnMut(u32) -> u32) -> MaxwellStallSample {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let status = read_reg(MAXWELL_STALL_REGS[0]);
+    if status == 0 {
+        return MaxwellStallSample::Idle;
+    }
+    if is_pri_fault_word(status) {
+        return MaxwellStallSample::Fault;
+    }
+    if (status & 1) == 0 {
+        return MaxwellStallSample::Idle;
+    }
+    let fecs_ctx = read_reg(0x40_9b00);
+    if is_pri_fault_word(fecs_ctx) {
+        return MaxwellStallSample::Unknown(0x40_9b00, fecs_ctx);
+    }
+    if (fecs_ctx & 0x8000_0000) == 0 {
+        return MaxwellStallSample::Idle;
+    }
+    // Order-sensitive mix instead of a stack buffer the kernel build would memset.
+    let mut mix = u64::from(status);
+    for &reg in MAXWELL_STALL_REGS.iter().skip(1) {
+        let val = if reg == 0x40_9b00 { fecs_ctx } else { read_reg(reg) };
+        if is_pri_fault_word(val) {
+            return MaxwellStallSample::Unknown(reg, val);
+        }
+        mix = mix.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(val);
+    }
+    MaxwellStallSample::Busy(mix)
+}
+
+/// Returns true only when PGRAPH is busy with a valid GR context and none of `MAXWELL_STALL_REGS`
+/// changes for the whole window, or when `0x40_0700` itself faults. Idle or Unknown returns false.
+fn maxwell_stalled_for_window(mut read_reg: impl FnMut(u32) -> u32, mut step: impl FnMut()) -> bool {
+    let mut first: Option<u64> = None;
+    for _ in 0..=MAXWELL_STALL_STEPS {
+        match (maxwell_stall_sample(&mut read_reg), first) {
+            (MaxwellStallSample::Idle | MaxwellStallSample::Unknown(_, _), _) => return false,
+            (MaxwellStallSample::Fault, _) => return true,
+            (MaxwellStallSample::Busy(mix), None) => first = Some(mix),
+            (MaxwellStallSample::Busy(mix), Some(seen)) if seen != mix => return false,
+            (MaxwellStallSample::Busy(_), Some(_)) => {}
+        }
+        step();
+    }
+    true
+}
+
+/// How long PGRAPH has been busy with an unchanged sample, across runtime-thread ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaxwellHangWatch {
+    busy: bool,
+    mix: u64,
+    since_ns: u64,
+}
+
+impl MaxwellHangWatch {
+    const IDLE: Self = Self { busy: false, mix: 0, since_ns: 0 };
+
+    /// Idle, Unknown, or Fault restarts the count; `limit_ns == 0` disables detection.
+    fn stalled(&mut self, sample: MaxwellStallSample, now_ns: u64, limit_ns: u64) -> bool {
+        if limit_ns == 0 {
+            *self = Self::IDLE;
+            return false;
+        }
+        let MaxwellStallSample::Busy(mix) = sample else {
+            *self = Self::IDLE;
+            return false;
+        };
+        if !self.busy || self.mix != mix || now_ns < self.since_ns {
+            *self = Self { busy: true, mix, since_ns: now_ns };
+            return false;
+        }
+        now_ns.saturating_sub(self.since_ns) >= limit_ns
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaxwellHangSnapshot {
+    values: [u32; MAXWELL_HANG_REGS.len()],
+}
+
+#[inline(never)]
+fn capture_maxwell_hang_snapshot_into<R: FnMut(u32) -> u32>(
+    out: &mut core::mem::MaybeUninit<MaxwellHangSnapshot>,
+    mut read_reg: R,
+) -> &MaxwellHangSnapshot {
+    let base = out.as_mut_ptr().cast::<u32>();
+    let mut i = 0usize;
+    while i < MAXWELL_HANG_REGS.len() {
+        let val = read_reg(MAXWELL_HANG_REGS[i]);
+        // SAFETY: `MaxwellHangSnapshot` contains only `[u32; MAXWELL_HANG_REGS.len()]` at offset 0
+        // and `i < MAXWELL_HANG_REGS.len()`; volatile write prevents `memset`/`memcpy` lowering.
+        unsafe { core::ptr::write_volatile(base.add(i), val) };
+        i += 1;
+    }
+    // SAFETY: Every element `0..MAXWELL_HANG_REGS.len()` was initialized above.
+    unsafe { out.assume_init_ref() }
+}
+
+fn emit_maxwell_hang_snapshot(pci: *mut c_void, pass: u32, snap: &MaxwellHangSnapshot) {
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0880, pass) };
+    for (idx, &val) in snap.values.iter().enumerate() {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0881 + idx as u32, val) };
+    }
+}
+
+const MAXWELL_HANG_IDX_STATUS: usize = 0; // 0x40_0700 (NV_PGRAPH_STATUS)
+const MAXWELL_HANG_IDX_INTR: usize = 3; // 0x40_0100 (NV_PGRAPH_INTR)
+const MAXWELL_HANG_IDX_EXCEPTION: usize = 4; // 0x40_0108 (NV_PGRAPH_EXCEPTION)
+const MAXWELL_PGRAPH_EX_GPC: u32 = 1 << 24;
+
+/// GM200 GPC/PPC/TPC exception summary registers shared by `clear_maxwell_pgraph_gpc_esr`
+/// and the pre-quarantine read-only hang snapshot (`0x40_0118` is `PGRAPH_EXCEPTION1`).
+const MAXWELL_GPC_ESR_SUMMARY_REGS: [u32; 3] = [0x40_0118, 0x41_ac90, 0x41_9d08];
+/// GM200 broadcast GPC/TPC HWW ESR registers shared by `clear_maxwell_pgraph_gpc_esr`
+/// and the pre-quarantine read-only hang snapshot.
+const MAXWELL_GPC_ESR_SUBUNIT_REGS: [u32; 8] = [
+    0x41_8420, 0x41_8900, 0x41_8824, 0x41_9028, 0x41_9884, 0x41_9a24, 0x41_9c30, 0x41_9c8c,
+];
+const MAXWELL_PPCS_PES_HWW_ESR: u32 = 0x41_be38;
+
+/// Pre-quarantine, strictly read-only GPC/SM ESR capture tags (`0x4c47_08d0..=0x4c47_08dd`).
+/// `0x4c47_08c0..=0x4c47_08c9` is already used by `adapter_start::gm200_log_fbhub_snap`.
+const MAXWELL_HANG_GPC_ESR_NOTE_BASE: u32 = 0x4c47_08d0;
+const MAXWELL_HANG_GPC_ESR_REGS: [u32; 14] = [
+    MAXWELL_GPC_ESR_SUMMARY_REGS[0],
+    MAXWELL_GPC_ESR_SUMMARY_REGS[1],
+    MAXWELL_GPC_ESR_SUMMARY_REGS[2],
+    nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR,
+    nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR,
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[0],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[1],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[2],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[3],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[4],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[5],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[6],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[7],
+    MAXWELL_PPCS_PES_HWW_ESR,
+];
+
+fn maxwell_hang_needs_gpc_esr_snap(snap: &MaxwellHangSnapshot) -> bool {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let pgraph_st = snap.values[MAXWELL_HANG_IDX_STATUS];
+    let pgraph_intr = snap.values[MAXWELL_HANG_IDX_INTR];
+    let pgraph_exc = snap.values[MAXWELL_HANG_IDX_EXCEPTION];
+    if is_pri_fault_word(pgraph_st)
+        || is_pri_fault_word(pgraph_intr)
+        || is_pri_fault_word(pgraph_exc)
+    {
+        return false;
+    }
+    (pgraph_exc & MAXWELL_PGRAPH_EX_GPC) != 0
+}
+
+/// Strictly read-only pre-quarantine GPC/SM ESR capture for Maxwell hang pass 1.
+/// Runs only when `0x40_0108` has bit 24 (`GPC`) set and none of
+/// `0x40_0700`/`0x40_0100`/`0x40_0108` returned a PRI fault / bus-loss word.
+/// Emits `MAXWELL_HANG_GPC_ESR_NOTE_BASE + idx` (`0x4c47_08d0..=0x4c47_08dd`) and stops
+/// immediately after emitting the first PRI fault / bus-loss word.
+fn capture_and_emit_maxwell_hang_gpc_esr(
+    snap: &MaxwellHangSnapshot,
+    mut read_reg: impl FnMut(u32) -> u32,
+    mut note: impl FnMut(u32, u32),
+) -> usize {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    if !maxwell_hang_needs_gpc_esr_snap(snap) {
+        return 0;
+    }
+    let mut emitted = 0usize;
+    for (idx, &reg) in MAXWELL_HANG_GPC_ESR_REGS.iter().enumerate() {
+        let val = read_reg(reg);
+        note(MAXWELL_HANG_GPC_ESR_NOTE_BASE + idx as u32, val);
+        emitted += 1;
+        if is_pri_fault_word(val) {
+            break;
+        }
+    }
+    emitted
+}
+
+/// Returns true when PGRAPH remains busy across both snapshots with no progress in PBDMA,
+/// FECS context, PGRAPH trap/status, or active GPC state (or if snapshot 2 hit a PRI fault).
+fn maxwell_hang_confirmed(s1: &MaxwellHangSnapshot, s2: &MaxwellHangSnapshot) -> bool {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let st1 = s1.values[0];
+    let st2 = s2.values[0];
+    if is_pri_fault_word(st2) {
+        return true;
+    }
+    if is_pri_fault_word(st1) || st1 == 0 || st2 == 0 {
+        return false;
+    }
+    const PROGRESS_IDXS: [usize; 15] = [
+        0, 1, 2, // 0x400700/704/708
+        9, 10, 11, 12, 13, 14, 15, 16, // PBDMA0 0x40014..0x400c4
+        21, // FECS current ctx 0x409b00
+        26, 28, 29, // GPC 0x500700/0x504600/0x504610
+    ];
+    PROGRESS_IDXS
+        .iter()
+        .all(|&idx| s1.values[idx] == s2.values[idx])
 }

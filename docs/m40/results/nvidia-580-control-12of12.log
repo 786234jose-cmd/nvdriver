@@ -1,0 +1,17 @@
+CTRL580 t=1797763400.60 01/6 R8K dt=26.1s needle=True ptok=8290 pf=365.1 dec=47.6 h=68695625
+CTRL580 t=1797763448.75 01/6 P15K dt=48.2s needle=True ptok=15024 pf=333.6 dec=53.1 h=4b518d41
+CTRL580 t=1797763475.06 02/6 R8K dt=26.3s needle=True ptok=8290 pf=364.2 dec=47.7 h=68695625
+CTRL580 t=1797763523.28 02/6 P15K dt=48.2s needle=True ptok=15024 pf=333.4 dec=53.3 h=4b518d41
+CTRL580 t=1797763549.60 03/6 R8K dt=26.3s needle=True ptok=8290 pf=363.8 dec=47.6 h=68695625
+CTRL580 t=1797763597.85 03/6 P15K dt=48.3s needle=True ptok=15024 pf=333.2 dec=53.3 h=4b518d41
+CTRL580 t=1797763624.16 04/6 R8K dt=26.3s needle=True ptok=8290 pf=364.0 dec=47.6 h=68695625
+CTRL580 t=1797763672.39 04/6 P15K dt=48.2s needle=True ptok=15024 pf=333.3 dec=53.3 h=4b518d41
+CTRL580 t=1797763698.71 05/6 R8K dt=26.3s needle=True ptok=8290 pf=363.8 dec=47.6 h=68695625
+CTRL580 t=1797763747.14 05/6 P15K dt=48.4s needle=True ptok=15024 pf=331.9 dec=53.3 h=4b518d41
+CTRL580 t=1797763773.44 06/6 R8K dt=26.3s needle=True ptok=8290 pf=364.2 dec=47.7 h=68695625
+CTRL580 t=1797763821.70 06/6 P15K dt=48.3s needle=True ptok=15024 pf=333.1 dec=53.3 h=4b518d41
+CTRL580_SUMMARY ok=12 fail=0 h8k=['68695625'] h15k=['4b518d41']
+=== CTRL580_PHASE_STATS (configured clocks from read-only regs; nvidia-smi from separate thread) ===
+PROMPT_SMI n=485 at_3505=485 (100.0%) mem_mhz={3505: 485} gpc_mhz={1113: 485} maxT=64C maxW=221.84W
+=== CTRL580_DONE ===
+CTRL580_CLEANUP rc=0

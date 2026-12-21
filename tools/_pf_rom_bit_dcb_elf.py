@@ -171,8 +171,13 @@ def link_rom_functions(
     text_base: int,
     rodata_base: int,
     thunk_rax_addr: int,
+    thunks: dict[str, int] | None = None,
 ) -> tuple[bytearray, bytes]:
-    """Relocate selected .text spans with .text/.rodata/indirect_thunk_rax targets."""
+    """Relocate selected .text spans with .text/.rodata/indirect_thunk_rax targets.
+
+    `thunks` places further indirect-call thunks (e.g. `__x86_indirect_thunk_r10`) by name.
+    """
+    thunks = {"__x86_indirect_thunk_rax": thunk_rax_addr, **(thunks or {})}
     symbols = parsed["symbols"]
     syms = parsed["defined"]
     text = bytearray(parsed["section_bytes"](".text"))
@@ -185,8 +190,8 @@ def link_rom_functions(
         if not any(a <= off < a + size for a, size in spans):
             continue
         sym = symbols[sym_idx]
-        if sym["name"] == "__x86_indirect_thunk_rax":
-            value = thunk_rax_addr + addend
+        if sym["name"] in thunks:
+            value = thunks[sym["name"]] + addend
         else:
             require(
                 sym["st_shndx"] in (tx, rd),

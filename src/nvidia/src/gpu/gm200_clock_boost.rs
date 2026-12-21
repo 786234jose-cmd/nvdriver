@@ -1955,9 +1955,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                         u32::MAX
                     }
                 });
-                let Some(live_uv) = live_uv.filter(|_| !volt_fault) else {
-                    return None;
-                };
+                let live_uv = live_uv.filter(|_| !volt_fault)?;
                 // Enforce VBIOS VF minimum (at least 1012.5 MHz for NAPLL/DFS, 1112 MHz for OC).
                 let check_khz = if oc_coeff.is_some() {
                     1_112_000
@@ -2004,9 +2002,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                         u32::MAX
                     }
                 });
-                let Some(live_uv) = live_uv.filter(|_| !volt_fault) else {
-                    return None;
-                };
+                let live_uv = live_uv.filter(|_| !volt_fault)?;
                 match read_prom_gpc_vf_min_volt_uv_checked(
                     |addr| rd(io, addr as u32).unwrap_or(u32::MAX),
                     plan.out_1x_khz,

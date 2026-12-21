@@ -1492,7 +1492,10 @@ fn m40_napll_dfs_sequence_and_fail_closed() {
     )
     .expect("OC_N=55 must succeed at approved VID0=0x68");
     assert_eq!(hi_ok.regs.get(&GPC_COEFF), Some(&0x0001_3708));
-    assert_eq!(restore_gm200_clocks(&mut hi_ok, &mut saved_hi, |_| {}), Ok(()));
+    assert_eq!(
+        restore_gm200_clocks(&mut hi_ok, &mut saved_hi, |_| {}),
+        Ok(())
+    );
 
     let mut dv_ov = MockNapllRegs::new(0x50);
     dv_ov.regs.insert(GPC_DVFS0, 0x4000_0024);
@@ -1512,7 +1515,10 @@ fn m40_napll_dfs_sequence_and_fail_closed() {
     )
     .expect("NAPLL=2 N=39 dvfs0_ov=0x101e must succeed");
     assert_eq!(dv_ov.regs.get(&GPC_DVFS0), Some(&0x4000_101e));
-    assert_eq!(restore_gm200_clocks(&mut dv_ov, &mut saved_dv, |_| {}), Ok(()));
+    assert_eq!(
+        restore_gm200_clocks(&mut dv_ov, &mut saved_dv, |_| {}),
+        Ok(())
+    );
 
     // 2. Refuse boot voltage (0x3c) for NAPLL/DFS with zero writes.
     let mut low_v = MockNapllRegs::new(0x3c);

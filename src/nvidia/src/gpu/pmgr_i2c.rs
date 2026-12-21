@@ -1603,10 +1603,8 @@ mod tests {
                     }
                     0x00d044 => self.addr = value,
                     0x00d048 => self.timing = value,
-                    0x00d054 => {
-                        if !self.ovr_locked {
-                            self.ovr = (self.ovr & 0x30) | (value & 0x0f);
-                        }
+                    0x00d054 if !self.ovr_locked => {
+                        self.ovr = (self.ovr & 0x30) | (value & 0x0f);
                     }
                     _ => {}
                 }

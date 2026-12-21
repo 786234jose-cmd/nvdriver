@@ -1111,13 +1111,9 @@ mod tests {
         let t0 = encode_up_with_tweak(t, 0, &mut |_| Some(0), &mut tw).unwrap();
         assert_eq!(ref_s, t0);
         assert!(encode_up_with_tweak(t, 9, &mut |_| Some(0), &mut tw).is_err());
-        assert!(encode_up_with_tweak(
-            M40MemclkTarget::Stock3004,
-            1,
-            &mut |_| Some(0),
-            &mut tw
-        )
-        .is_err());
+        assert!(
+            encode_up_with_tweak(M40MemclkTarget::Stock3004, 1, &mut |_| Some(0), &mut tw).is_err()
+        );
 
         let has = |s: &[u32], r: u32, v: u32| s.windows(2).any(|w| w[0] == r && w[1] == v);
         let t1 = encode_up_with_tweak(t, 1, &mut |_| Some(0), &mut tw).unwrap();

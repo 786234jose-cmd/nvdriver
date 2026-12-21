@@ -12281,6 +12281,12 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, 0x4c47_08bf, pgraph_st) };
             return true;
         }
+        // Strictly read-only, pre-quarantine GPC/SM ESR capture on pass 1 only.
+        capture_and_emit_maxwell_hang_gpc_esr(
+            s1,
+            |reg| self.pci_read32_checked(u64::from(reg)).unwrap_or(u32::MAX),
+            |tag, val| unsafe { nv_rs_bringup_note(self.pci, tag, val) },
+        );
         #[cfg(not(any(nv_rs_edu_guest, test)))]
         unsafe {
             nv_rs_os_sleep_ms(100);
@@ -17419,16 +17425,19 @@ where
     // Exact 580.196.07 GM200 PGRAPH GPC/PPC/TPC exception status & HWW ESRs
     // (avoids prior bug that wrote |= 0x4000_0000 to CG/config regs 0x419038, 0x418800,
     // 0x418a00, 0x418c00, 0x41be00). Capture all before clearing.
-    for (idx, &r) in [0x40_0118u32, 0x41_ac90, 0x41_9d08].iter().enumerate() {
+    for (idx, &r) in MAXWELL_GPC_ESR_SUMMARY_REGS.iter().enumerate() {
         if let Ok(v) = read32(ctx, r) {
             note(0x4c47_0810 + idx as u32, v);
         }
     }
     let mut esr_ok = true;
-    match read32(ctx, 0x41_9e48) {
+    match read32(ctx, nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR) {
         Ok(v) if !is_pri_fault_word(v) => {
             note(0x4c47_0800, v);
-            if v != 0 && write32(ctx, 0x41_9e48, 0).is_err() {
+            if v != 0
+                && write32(ctx, nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR, 0)
+                    .is_err()
+            {
                 esr_ok = false;
             }
         }
@@ -17441,11 +17450,18 @@ where
     // Selectively W1C bits matching 580.196.07 `_nv032291rm` (`0x1 | 0x4 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000`).
     // If an unhandled sticky bit (e.g. bit 5 `0x20`, handled separately by `_nv032718rm`) remains set,
     // return `esr_ok = false` so callers stop re-acking `0x0020_0000` and spamming `0x4c47_0801`.
-    match read32(ctx, 0x41_9e50) {
+    match read32(ctx, nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR) {
         Ok(v) if !is_pri_fault_word(v) => {
             note(0x4c47_0801, v);
             let clear = v & GM200_SM_GLOBAL_ESR_W1C_MASK;
-            if clear != 0 && write32(ctx, 0x41_9e50, clear).is_err() {
+            if clear != 0
+                && write32(
+                    ctx,
+                    nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR,
+                    clear,
+                )
+                .is_err()
+            {
                 esr_ok = false;
             }
             if (v & !GM200_SM_GLOBAL_ESR_W1C_MASK) != 0 {
@@ -17458,19 +17474,7 @@ where
         }
         _ => esr_ok = false,
     }
-    for (idx, &r) in [
-        0x41_8420u32,
-        0x41_8900,
-        0x41_8824,
-        0x41_9028,
-        0x41_9884,
-        0x41_9a24,
-        0x41_9c30,
-        0x41_9c8c,
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (idx, &r) in MAXWELL_GPC_ESR_SUBUNIT_REGS.iter().enumerate() {
         match read32(ctx, r) {
             Ok(v) if !is_pri_fault_word(v) => {
                 note(0x4c47_0802 + idx as u32, v);
@@ -17489,10 +17493,12 @@ where
     }
     // PPCS_PES_HWW_ESR (0x41be38): RMW `v | 0x4000_0000` only when error bits `[29:0]` are set,
     // preserving bit 31 EN per 580.196.07 `_nv032515rm` / `_nv032399rm`.
-    match read32(ctx, 0x41_be38) {
+    match read32(ctx, MAXWELL_PPCS_PES_HWW_ESR) {
         Ok(v) if !is_pri_fault_word(v) => {
             note(0x4c47_080a, v);
-            if (v & 0x3fff_ffff) != 0 && write32(ctx, 0x41_be38, v | 0x4000_0000).is_err() {
+            if (v & 0x3fff_ffff) != 0
+                && write32(ctx, MAXWELL_PPCS_PES_HWW_ESR, v | 0x4000_0000).is_err()
+            {
                 esr_ok = false;
             }
         }
@@ -31837,6 +31843,139 @@ mod tests {
         s_lost.values[0] = u32::MAX;
         assert!(maxwell_hang_confirmed(&s1, &s_lost));
     }
+
+    #[test]
+    fn maxwell_hang_gpc_esr_snapshot_conditional_and_readonly() {
+        assert_eq!(MAXWELL_HANG_REGS[MAXWELL_HANG_IDX_STATUS], 0x40_0700);
+        assert_eq!(MAXWELL_HANG_REGS[MAXWELL_HANG_IDX_INTR], 0x40_0100);
+        assert_eq!(MAXWELL_HANG_REGS[MAXWELL_HANG_IDX_EXCEPTION], 0x40_0108);
+
+        let esr_end = MAXWELL_HANG_GPC_ESR_NOTE_BASE + MAXWELL_HANG_GPC_ESR_REGS.len() as u32 - 1;
+        assert!(esr_end >= MAXWELL_HANG_GPC_ESR_NOTE_BASE);
+        // Must not collide with hang pass tags (0x4c47_0880..=0x4c47_08a1),
+        // watch/quarantine tags (0x4c47_08be..=0x4c47_08bf), or
+        // adapter_start::gm200_log_fbhub_snap (0x4c47_08c0..=0x4c47_08c9).
+        assert!(MAXWELL_HANG_GPC_ESR_NOTE_BASE > 0x4c47_08c9);
+
+        let make_snap = |status: u32, intr: u32, exc: u32| -> MaxwellHangSnapshot {
+            let mut buf = core::mem::MaybeUninit::<MaxwellHangSnapshot>::uninit();
+            *capture_maxwell_hang_snapshot_into(&mut buf, |reg| match reg {
+                0x40_0700 => status,
+                0x40_0100 => intr,
+                0x40_0108 => exc,
+                _ => 0,
+            })
+        };
+
+        // Wave 9 stall shape: 0x400100 = 0x0020_0000 (EXCEPTION), 0x400108 = 0x0100_0000 (GPC).
+        let w9 = make_snap(0x0124_2001, 0x0020_0000, 1 << 24);
+        let mut reads = std::vec::Vec::new();
+        let mut notes = std::vec::Vec::new();
+        let emitted = capture_and_emit_maxwell_hang_gpc_esr(
+            &w9,
+            |reg| {
+                reads.push(reg);
+                reg ^ 0x1234
+            },
+            |tag, val| notes.push((tag, val)),
+        );
+        assert_eq!(emitted, MAXWELL_HANG_GPC_ESR_REGS.len());
+        assert_eq!(reads.as_slice(), &MAXWELL_HANG_GPC_ESR_REGS);
+        assert_eq!(
+            notes,
+            MAXWELL_HANG_GPC_ESR_REGS
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| (MAXWELL_HANG_GPC_ESR_NOTE_BASE + i as u32, r ^ 0x1234))
+                .collect::<std::vec::Vec<_>>()
+        );
+        assert!(reads.contains(&0x40_0118));
+        assert!(reads.contains(&0x41_ac90));
+        assert!(reads.contains(&0x41_9d08));
+        assert!(reads.contains(&nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR));
+        assert!(reads.contains(&nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR));
+        assert!(reads.contains(&0x41_be38));
+
+        // Still fires if 0x40_0108 bit 24 is latched with other exception bits or 0x40_0100 == 0.
+        let gpc_only = make_snap(0x0124_2001, 0, (1 << 24) | 1);
+        let mut count = 0usize;
+        assert_eq!(
+            capture_and_emit_maxwell_hang_gpc_esr(&gpc_only, |_| 7, |_, _| count += 1),
+            MAXWELL_HANG_GPC_ESR_REGS.len()
+        );
+        assert_eq!(count, MAXWELL_HANG_GPC_ESR_REGS.len());
+
+        // Skips cleanly when 0x40_0108 == 0 or only non-GPC exception bits are set.
+        for exc in [0u32, 1 << 0, 1 << 25] {
+            let snap = make_snap(0x0124_2001, 0x0020_0000, exc);
+            let mut r = 0usize;
+            let mut n = 0usize;
+            assert_eq!(
+                capture_and_emit_maxwell_hang_gpc_esr(
+                    &snap,
+                    |_| {
+                        r += 1;
+                        0
+                    },
+                    |_, _| n += 1,
+                ),
+                0
+            );
+            assert_eq!((r, n), (0, 0));
+        }
+
+        // Skips cleanly when pass-1 header regs indicate bar0_lost / PRI fault.
+        for (st, intr, exc) in [
+            (u32::MAX, 0x0020_0000, 1 << 24),
+            (0x0124_2001, u32::MAX, 1 << 24),
+            (0x0124_2001, 0x0020_0000, u32::MAX),
+            (0xbadf_5040, 0x0020_0000, 1 << 24),
+            (0x0124_2001, 0xbadf_5040, 1 << 24),
+            (0x0124_2001, 0x0020_0000, 0xbadf_5040),
+        ] {
+            let snap = make_snap(st, intr, exc);
+            let mut r = 0usize;
+            let mut n = 0usize;
+            assert_eq!(
+                capture_and_emit_maxwell_hang_gpc_esr(
+                    &snap,
+                    |_| {
+                        r += 1;
+                        0
+                    },
+                    |_, _| n += 1,
+                ),
+                0
+            );
+            assert_eq!((r, n), (0, 0));
+        }
+
+        // Stops immediately on first 0xffff_ffff / PRI fault read during capture.
+        for (fault_idx, fault_val) in [(0usize, u32::MAX), (3usize, u32::MAX), (4usize, 0xbadf_5040)]
+        {
+            let mut reads = std::vec::Vec::new();
+            let mut notes = std::vec::Vec::new();
+            let emitted = capture_and_emit_maxwell_hang_gpc_esr(
+                &w9,
+                |reg| {
+                    reads.push(reg);
+                    if reg == MAXWELL_HANG_GPC_ESR_REGS[fault_idx] {
+                        fault_val
+                    } else {
+                        0xaa55_0000 | (reads.len() as u32)
+                    }
+                },
+                |tag, val| notes.push((tag, val)),
+            );
+            assert_eq!(emitted, fault_idx + 1);
+            assert_eq!(reads.as_slice(), &MAXWELL_HANG_GPC_ESR_REGS[..=fault_idx]);
+            assert_eq!(notes.len(), fault_idx + 1);
+            assert_eq!(
+                notes[fault_idx],
+                (MAXWELL_HANG_GPC_ESR_NOTE_BASE + fault_idx as u32, fault_val)
+            );
+        }
+    }
 }
 
 #[inline]
@@ -32065,6 +32204,81 @@ fn emit_maxwell_hang_snapshot(pci: *mut c_void, pass: u32, snap: &MaxwellHangSna
     for (idx, &val) in snap.values.iter().enumerate() {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0881 + idx as u32, val) };
     }
+}
+
+const MAXWELL_HANG_IDX_STATUS: usize = 0; // 0x40_0700 (NV_PGRAPH_STATUS)
+const MAXWELL_HANG_IDX_INTR: usize = 3; // 0x40_0100 (NV_PGRAPH_INTR)
+const MAXWELL_HANG_IDX_EXCEPTION: usize = 4; // 0x40_0108 (NV_PGRAPH_EXCEPTION)
+const MAXWELL_PGRAPH_EX_GPC: u32 = 1 << 24;
+
+/// GM200 GPC/PPC/TPC exception summary registers shared by `clear_maxwell_pgraph_gpc_esr`
+/// and the pre-quarantine read-only hang snapshot (`0x40_0118` is `PGRAPH_EXCEPTION1`).
+const MAXWELL_GPC_ESR_SUMMARY_REGS: [u32; 3] = [0x40_0118, 0x41_ac90, 0x41_9d08];
+/// GM200 broadcast GPC/TPC HWW ESR registers shared by `clear_maxwell_pgraph_gpc_esr`
+/// and the pre-quarantine read-only hang snapshot.
+const MAXWELL_GPC_ESR_SUBUNIT_REGS: [u32; 8] = [
+    0x41_8420, 0x41_8900, 0x41_8824, 0x41_9028, 0x41_9884, 0x41_9a24, 0x41_9c30, 0x41_9c8c,
+];
+const MAXWELL_PPCS_PES_HWW_ESR: u32 = 0x41_be38;
+
+/// Pre-quarantine, strictly read-only GPC/SM ESR capture tags (`0x4c47_08d0..=0x4c47_08dd`).
+/// `0x4c47_08c0..=0x4c47_08c9` is already used by `adapter_start::gm200_log_fbhub_snap`.
+const MAXWELL_HANG_GPC_ESR_NOTE_BASE: u32 = 0x4c47_08d0;
+const MAXWELL_HANG_GPC_ESR_REGS: [u32; 14] = [
+    MAXWELL_GPC_ESR_SUMMARY_REGS[0],
+    MAXWELL_GPC_ESR_SUMMARY_REGS[1],
+    MAXWELL_GPC_ESR_SUMMARY_REGS[2],
+    nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR,
+    nv_rs_core::gpu::hwpm::NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR,
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[0],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[1],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[2],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[3],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[4],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[5],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[6],
+    MAXWELL_GPC_ESR_SUBUNIT_REGS[7],
+    MAXWELL_PPCS_PES_HWW_ESR,
+];
+
+fn maxwell_hang_needs_gpc_esr_snap(snap: &MaxwellHangSnapshot) -> bool {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let pgraph_st = snap.values[MAXWELL_HANG_IDX_STATUS];
+    let pgraph_intr = snap.values[MAXWELL_HANG_IDX_INTR];
+    let pgraph_exc = snap.values[MAXWELL_HANG_IDX_EXCEPTION];
+    if is_pri_fault_word(pgraph_st)
+        || is_pri_fault_word(pgraph_intr)
+        || is_pri_fault_word(pgraph_exc)
+    {
+        return false;
+    }
+    (pgraph_exc & MAXWELL_PGRAPH_EX_GPC) != 0
+}
+
+/// Strictly read-only pre-quarantine GPC/SM ESR capture for Maxwell hang pass 1.
+/// Runs only when `0x40_0108` has bit 24 (`GPC`) set and none of
+/// `0x40_0700`/`0x40_0100`/`0x40_0108` returned a PRI fault / bus-loss word.
+/// Emits `MAXWELL_HANG_GPC_ESR_NOTE_BASE + idx` (`0x4c47_08d0..=0x4c47_08dd`) and stops
+/// immediately after emitting the first PRI fault / bus-loss word.
+fn capture_and_emit_maxwell_hang_gpc_esr(
+    snap: &MaxwellHangSnapshot,
+    mut read_reg: impl FnMut(u32) -> u32,
+    mut note: impl FnMut(u32, u32),
+) -> usize {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    if !maxwell_hang_needs_gpc_esr_snap(snap) {
+        return 0;
+    }
+    let mut emitted = 0usize;
+    for (idx, &reg) in MAXWELL_HANG_GPC_ESR_REGS.iter().enumerate() {
+        let val = read_reg(reg);
+        note(MAXWELL_HANG_GPC_ESR_NOTE_BASE + idx as u32, val);
+        emitted += 1;
+        if is_pri_fault_word(val) {
+            break;
+        }
+    }
+    emitted
 }
 
 /// Returns true when PGRAPH remains busy across both snapshots with no progress in PBDMA,

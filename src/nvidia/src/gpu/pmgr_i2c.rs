@@ -244,10 +244,25 @@ pub const INA3221_REG_CH2_SHUNT: u8 = 0x03;
 pub const INA3221_REG_CH2_BUS: u8 = 0x04;
 pub const INA3221_REG_CH3_SHUNT: u8 = 0x05;
 pub const INA3221_REG_CH3_BUS: u8 = 0x06;
+pub const INA3221_REG_CRIT1: u8 = 0x07;
+pub const INA3221_REG_SUM: u8 = 0x0d;
+pub const INA3221_REG_SUMLIM: u8 = 0x0e;
+pub const INA3221_REG_MASK_ENABLE: u8 = 0x0f;
 pub const INA3221_REG_MFG_ID: u8 = 0xfe;
 pub const INA3221_REG_DIE_ID: u8 = 0xff;
 pub const INA3221_MFG_ID_TI: u16 = 0x5449;
 pub const INA3221_DIE_ID_3221: u16 = 0x3220;
+
+pub const INA3221_MASK_CF1: u16 = 1 << 9;
+pub const INA3221_MASK_CF2: u16 = 1 << 8;
+pub const INA3221_MASK_CF3: u16 = 1 << 7;
+pub const INA3221_MASK_SF: u16 = 1 << 6;
+pub const INA3221_MASK_WF1: u16 = 1 << 5;
+pub const INA3221_MASK_WF2: u16 = 1 << 4;
+pub const INA3221_MASK_WF3: u16 = 1 << 3;
+pub const INA3221_MASK_PVF: u16 = 1 << 2;
+pub const INA3221_MASK_TCF: u16 = 1 << 1;
+pub const INA3221_MASK_CVRF: u16 = 1 << 0;
 
 /// Live 3-channel INA3221 reading from PMGR HW I2C.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +271,79 @@ pub struct Ina3221Reading {
     pub die_id: u16,
     pub ch_mw: [u32; 3],
     pub total_mw: u32,
+}
+
+/// Full read-only INA3221 telemetry snapshot (`0x01..=0x07`, `0x0d..=0x0f`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ina3221Telemetry {
+    pub shunt_raw: [u16; 3],
+    pub bus_raw: [u16; 3],
+    pub ch_ma: [i32; 3],
+    pub ch_mv: [u32; 3],
+    pub ch_mw: [u32; 3],
+    pub total_mw: u32,
+    pub crit1_raw: u16,
+    pub sum_raw: u16,
+    pub sumlim_raw: u16,
+    pub mask_enable: u16,
+}
+
+/// Converts a 13-bit signed INA3221 shunt register (`[15:3]`, 40 uV/LSB) to milliamps.
+pub const fn ina3221_shunt_ma_fxp8_8(shunt_raw: u16, shunt_fxp8_8: u32) -> i32 {
+    if shunt_fxp8_8 == 0 {
+        return 0;
+    }
+    let shunt_signed = ((shunt_raw as i16) >> 3) as i64;
+    let shunt_uv = shunt_signed * 40;
+    ((shunt_uv * 256) / (shunt_fxp8_8 as i64)) as i32
+}
+
+/// Converts a 15-bit signed INA3221 shunt-voltage sum/limit register (`[15:1]`, 40 uV/LSB) to
+/// milliamps assuming equal shunt resistance across summed channels.
+pub const fn ina3221_sum_ma_fxp8_8(sum_raw: u16, shunt_fxp8_8: u32) -> i32 {
+    if shunt_fxp8_8 == 0 {
+        return 0;
+    }
+    let sum_signed = ((sum_raw as i16) >> 1) as i64;
+    let sum_uv = sum_signed * 40;
+    ((sum_uv * 256) / (shunt_fxp8_8 as i64)) as i32
+}
+
+/// Decodes `[ch1_shunt, ch1_bus, ch2_shunt, ch2_bus, ch3_shunt, ch3_bus, crit1, sum, sumlim, mask_en]`.
+pub const fn decode_ina3221_telemetry(
+    raw: &[u16; 10],
+    shunts_fxp8_8: [u32; 3],
+) -> Ina3221Telemetry {
+    let shunt_raw = [raw[0], raw[2], raw[4]];
+    let bus_raw = [raw[1], raw[3], raw[5]];
+    let ch_ma = [
+        ina3221_shunt_ma_fxp8_8(shunt_raw[0], shunts_fxp8_8[0]),
+        ina3221_shunt_ma_fxp8_8(shunt_raw[1], shunts_fxp8_8[1]),
+        ina3221_shunt_ma_fxp8_8(shunt_raw[2], shunts_fxp8_8[2]),
+    ];
+    let ch_mv = [
+        ((bus_raw[0] >> 3) as u32) * 8,
+        ((bus_raw[1] >> 3) as u32) * 8,
+        ((bus_raw[2] >> 3) as u32) * 8,
+    ];
+    let ch_mw = [
+        ina3221_channel_mw_fxp8_8(shunt_raw[0], bus_raw[0], shunts_fxp8_8[0]),
+        ina3221_channel_mw_fxp8_8(shunt_raw[1], bus_raw[1], shunts_fxp8_8[1]),
+        ina3221_channel_mw_fxp8_8(shunt_raw[2], bus_raw[2], shunts_fxp8_8[2]),
+    ];
+    let total_mw = ch_mw[0].saturating_add(ch_mw[1]).saturating_add(ch_mw[2]);
+    Ina3221Telemetry {
+        shunt_raw,
+        bus_raw,
+        ch_ma,
+        ch_mv,
+        ch_mw,
+        total_mw,
+        crit1_raw: raw[6],
+        sum_raw: raw[7],
+        sumlim_raw: raw[8],
+        mask_enable: raw[9],
+    }
 }
 
 /// Standard-mode (~100 kHz) I2C bit-bang half-period delay (5 us).
@@ -378,6 +466,71 @@ fn bb_read_byte<R: RegisterIo, D: FnMut(u32)>(
     bb_wait_scl_high(regs, ovr_reg, delay_us)?;
     bb_set(regs, ovr_reg, false, true, delay_us)?;
     Ok(val)
+}
+
+/// Outcome of a lightweight I2C address-only presence probe (`i2c_probe_addr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I2cProbeOutcome {
+    /// Sink ACKed the 7-bit address byte and STOP/override release succeeded.
+    Ack,
+    /// Sink NACKed the address byte and STOP/override release succeeded.
+    NoAck,
+    /// Sink NACKed the address byte, and STOP/override release also failed.
+    /// Callers can invalidate stale cached EDID while still treating the probe as failed.
+    NoAckCleanupFailed,
+    /// Bus/MMIO/timeout failure during probe or cleanup.
+    Failed(I2cError),
+}
+
+/// Sends a lightweight I2C address-only probe (START, 7-bit address write, ACK check, STOP)
+/// to check sink presence on `port` without holding the lock for a full multi-block EDID read.
+/// Preserves a validly sampled NACK even if the trailing SCL-low write or STOP/override release
+/// fails (`I2cProbeOutcome::NoAckCleanupFailed`).
+pub fn i2c_probe_addr<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    port: u32,
+    addr_7bit: u8,
+    mut delay_us: D,
+) -> I2cProbeOutcome {
+    let Some(ovr_reg) = port_reg(port, OFF_OVERRIDE) else {
+        return I2cProbeOutcome::Failed(I2cError::InvalidPort);
+    };
+    let Ok(init) = regs.read32(ovr_reg) else {
+        return I2cProbeOutcome::Failed(I2cError::BusError);
+    };
+    if is_bad_read(init) {
+        return I2cProbeOutcome::Failed(I2cError::BusError);
+    }
+    let mut sampled_ack: Option<bool> = None;
+    let res = (|| {
+        bb_start(regs, ovr_reg, &mut delay_us)?;
+        let byte = addr_7bit << 1;
+        for bit in (0..8).rev() {
+            let sda = ((byte >> bit) & 1) != 0;
+            bb_set(regs, ovr_reg, false, sda, &mut delay_us)?;
+            bb_set(regs, ovr_reg, true, sda, &mut delay_us)?;
+            bb_wait_scl_high(regs, ovr_reg, &mut delay_us)?;
+            bb_set(regs, ovr_reg, false, sda, &mut delay_us)?;
+        }
+        bb_set(regs, ovr_reg, false, true, &mut delay_us)?;
+        bb_set(regs, ovr_reg, true, true, &mut delay_us)?;
+        bb_wait_scl_high(regs, ovr_reg, &mut delay_us)?;
+        let ack = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+        if is_bad_read(ack) {
+            return Err(I2cError::BusError);
+        }
+        sampled_ack = Some((ack & OVERRIDE_SDA_IN) == 0);
+        bb_set(regs, ovr_reg, false, true, &mut delay_us)?;
+        Ok(())
+    })();
+    let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
+    match (sampled_ack, res, stop_res) {
+        (Some(true), Ok(()), Ok(())) => I2cProbeOutcome::Ack,
+        (Some(false), Ok(()), Ok(())) => I2cProbeOutcome::NoAck,
+        (Some(false), _, _) => I2cProbeOutcome::NoAckCleanupFailed,
+        (_, _, Err(e)) | (_, Err(e), Ok(())) => I2cProbeOutcome::Failed(e),
+        (None, Ok(()), Ok(())) => I2cProbeOutcome::Failed(I2cError::BusError),
+    }
 }
 
 /// Reads `out.len()` bytes starting at 8-bit `offset` from 7-bit I2C device `addr_7bit`
@@ -581,6 +734,14 @@ pub fn ina3221_read_board_power_fxp8_8<R: RegisterIo, D: FnMut(u32)>(
         i2c_bitbang_read_reg16_be(regs, port, addr_7bit, INA3221_REG_MFG_ID, &mut delay_us)?;
     let die_id =
         i2c_bitbang_read_reg16_be(regs, port, addr_7bit, INA3221_REG_DIE_ID, &mut delay_us)?;
+    if mfg_id != INA3221_MFG_ID_TI || die_id != INA3221_DIE_ID_3221 {
+        return Ok(Ina3221Reading {
+            mfg_id,
+            die_id,
+            ch_mw: [0; 3],
+            total_mw: 0,
+        });
+    }
     let mut ch_mw = [0u32; 3];
     let mut total_mw = 0u32;
     let regs_pair = [
@@ -605,6 +766,184 @@ pub fn ina3221_read_board_power_fxp8_8<R: RegisterIo, D: FnMut(u32)>(
         ch_mw,
         total_mw,
     })
+}
+
+/// GM200 PMGR HW I2C controller flags verified on Tesla M40 (`nv-kernel.o` `_nv048191rm`,
+/// `_nv014310rm`, `_nv014322rm`) and live BAR0 readback (`0x00d040=0xb0`, `0x00d048=0x0168_0050`).
+pub const CNTL_GM200_HW_ENABLE: u32 = 1 << 5;
+pub const CNTL_GM200_BUSY: u32 = 1 << 31;
+pub const CNTL_GM200_STATUS_SHIFT: u32 = 29;
+pub const CNTL_GM200_STATUS_MASK: u32 = 0x03 << CNTL_GM200_STATUS_SHIFT;
+pub const GM200_I2C_TIMING_100KHZ: u32 = 0x0168_0050;
+
+fn wait_gm200_hw_idle<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    cntl_reg: u32,
+    delay_us: &mut D,
+) -> Result<u32, I2cError> {
+    poll_reg_until(
+        regs,
+        cntl_reg,
+        500,
+        10,
+        |v| (v & CNTL_GM200_BUSY) == 0,
+        delay_us,
+    )
+}
+
+/// Reads a big-endian 16-bit register via GM200 PMGR HW I2C (`0x00d040..0x00d04c`).
+/// Uses bit 5 (`0x20`), bit-31 busy polling, `[30:29]` status, and raw BE `DATA[15:0]`.
+pub fn i2c_hw_read_reg16_be_gm200<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    port: u32,
+    addr_7bit: u8,
+    reg: u8,
+    delay_us: &mut D,
+) -> Result<u16, I2cError> {
+    let cntl_reg = port_reg(port, OFF_CNTL).ok_or(I2cError::InvalidPort)?;
+    let addr_reg = port_reg(port, OFF_ADDR).ok_or(I2cError::InvalidPort)?;
+    let data_reg = port_reg(port, OFF_DATA).ok_or(I2cError::InvalidPort)?;
+
+    wait_gm200_hw_idle(regs, cntl_reg, delay_us)?;
+    let addr_val = (u32::from(addr_7bit) & ADDR_DAB_MASK) | (u32::from(reg) << ADDR_RAB_SHIFT);
+    regs.write32(addr_reg, addr_val)
+        .map_err(|_| I2cError::BusError)?;
+    let cmd = CNTL_GEN_START
+        | CNTL_GEN_STOP
+        | CNTL_CMD_READ
+        | CNTL_GEN_RAB
+        | CNTL_GM200_HW_ENABLE
+        | (2u32 << CNTL_BURST_SIZE_SHIFT);
+    regs.write32(cntl_reg, cmd)
+        .map_err(|_| I2cError::BusError)?;
+    let status_word = wait_gm200_hw_idle(regs, cntl_reg, delay_us)?;
+    match (status_word & CNTL_GM200_STATUS_MASK) >> CNTL_GM200_STATUS_SHIFT {
+        CNTL_STATUS_OKAY => {}
+        CNTL_STATUS_NO_ACK => return Err(I2cError::NoAck),
+        CNTL_STATUS_TIMEOUT => return Err(I2cError::Timeout),
+        CNTL_STATUS_BUS_BUSY => return Err(I2cError::BusBusy),
+        _ => return Err(I2cError::BusError),
+    }
+    let raw = regs.read32(data_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(raw) {
+        return Err(I2cError::BusError);
+    }
+    Ok(raw as u16)
+}
+
+/// Probes and reads a TI INA3221 via GM200 PMGR HW I2C (`0x00d048=0x0168_0050`,
+/// `CMD_RESET=0x0c`, `CMD=0xb7`). Fails fast if `OVERRIDE_SIGNALS_ENABLE` stays stuck set
+/// (e.g., locked by a prior proprietary driver session) instead of overwriting live state.
+pub fn ina3221_read_board_power_hw_fxp8_8<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    port: u32,
+    addr_7bit: u8,
+    shunt_fxp8_8: [u32; 3],
+    mut delay_us: D,
+) -> Result<Ina3221Reading, I2cError> {
+    let cntl_reg = port_reg(port, OFF_CNTL).ok_or(I2cError::InvalidPort)?;
+    let timing_reg = port_reg(port, OFF_TIMING).ok_or(I2cError::InvalidPort)?;
+    let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
+
+    let ovr = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(ovr) {
+        return Err(I2cError::BusError);
+    }
+    if (ovr & OVERRIDE_SIGNALS_ENABLE) != 0 {
+        regs.write32(ovr_reg, ovr & !OVERRIDE_SIGNALS_ENABLE)
+            .map_err(|_| I2cError::BusError)?;
+        let ovr_rb = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
+        if is_bad_read(ovr_rb) || (ovr_rb & OVERRIDE_SIGNALS_ENABLE) != 0 {
+            return Err(I2cError::BusBusy);
+        }
+    }
+    let timing = regs.read32(timing_reg).map_err(|_| I2cError::BusError)?;
+    if is_bad_read(timing) {
+        return Err(I2cError::BusError);
+    }
+    if timing != GM200_I2C_TIMING_100KHZ {
+        // Reset controller to idle before re-programming TIMING.
+        regs.write32(cntl_reg, CNTL_CMD_RESET)
+            .map_err(|_| I2cError::BusError)?;
+        wait_gm200_hw_idle(regs, cntl_reg, &mut delay_us)?;
+        regs.write32(timing_reg, GM200_I2C_TIMING_100KHZ)
+            .map_err(|_| I2cError::BusError)?;
+    }
+
+    let mfg_id =
+        i2c_hw_read_reg16_be_gm200(regs, port, addr_7bit, INA3221_REG_MFG_ID, &mut delay_us)?;
+    let die_id =
+        i2c_hw_read_reg16_be_gm200(regs, port, addr_7bit, INA3221_REG_DIE_ID, &mut delay_us)?;
+    if mfg_id != INA3221_MFG_ID_TI || die_id != INA3221_DIE_ID_3221 {
+        return Ok(Ina3221Reading {
+            mfg_id,
+            die_id,
+            ch_mw: [0; 3],
+            total_mw: 0,
+        });
+    }
+    let mut ch_mw = [0u32; 3];
+    let mut total_mw = 0u32;
+    let regs_pair = [
+        (INA3221_REG_CH1_SHUNT, INA3221_REG_CH1_BUS),
+        (INA3221_REG_CH2_SHUNT, INA3221_REG_CH2_BUS),
+        (INA3221_REG_CH3_SHUNT, INA3221_REG_CH3_BUS),
+    ];
+    for i in 0..3 {
+        if shunt_fxp8_8[i] == 0 {
+            continue;
+        }
+        let shunt =
+            i2c_hw_read_reg16_be_gm200(regs, port, addr_7bit, regs_pair[i].0, &mut delay_us)?;
+        let bus = i2c_hw_read_reg16_be_gm200(regs, port, addr_7bit, regs_pair[i].1, &mut delay_us)?;
+        let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
+        ch_mw[i] = mw;
+        total_mw = total_mw.saturating_add(mw);
+    }
+    Ok(Ina3221Reading {
+        mfg_id,
+        die_id,
+        ch_mw,
+        total_mw,
+    })
+}
+
+/// Candidate PMGR I2C ports for INA3221 fallback discovery (matches GV100 probe order).
+pub const INA3221_PROBE_PORTS: [u32; 10] = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
+/// Standard 7-bit TI INA3221 strap addresses (`A0 = GND/VS/SDA/SCL`).
+pub const INA3221_PROBE_ADDRS: [u8; 4] = [0x40, 0x41, 0x42, 0x43];
+
+/// Scans idle-high PMGR I2C ports (`INA3221_PROBE_PORTS`) and addresses (`0x40..=0x43`)
+/// for a TI INA3221 (`mfg_id == 0x5449`, `die_id == 0x3220`), skipping `(preferred_port, preferred_addr)`
+/// which the caller already probed. Preserves caller's VBIOS shunt resistances.
+pub fn ina3221_find_fxp8_8<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    preferred_port: u32,
+    preferred_addr: u8,
+    shunt_fxp8_8: [u32; 3],
+    mut delay_us: D,
+) -> Option<(u32, u8, Ina3221Reading)> {
+    for &port in &INA3221_PROBE_PORTS {
+        let Ok(snap) = snapshot_port(regs, port) else {
+            continue;
+        };
+        if !snap.lines_idle_high() {
+            continue;
+        }
+        for &addr in &INA3221_PROBE_ADDRS {
+            if port == preferred_port && addr == preferred_addr {
+                continue;
+            }
+            if let Ok(reading) =
+                ina3221_read_board_power_fxp8_8(regs, port, addr, shunt_fxp8_8, &mut delay_us)
+            {
+                if reading.mfg_id == INA3221_MFG_ID_TI && reading.die_id == INA3221_DIE_ID_3221 {
+                    return Some((port, addr, reading));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Converts INA3221 raw shunt/bus registers to channel power in milliwatts.
@@ -674,6 +1013,24 @@ mod tests {
         assert_eq!(
             ina3221_channel_mw_fxp8_8(shunt_raw, bus_raw, 0x0280),
             192_000
+        );
+    }
+
+    #[test]
+    fn ina3221_telemetry_decodes_m40_snapshot() {
+        let raw = [
+            0x0540, 0x2f78, 0x0100, 0x2fe8, 0x0158, 0x2ff0, 0x1f40, 0x00ee, 0x186a, 0x3007,
+        ];
+        let t = decode_ina3221_telemetry(&raw, [0x0500; 3]);
+        assert_eq!(t.ch_ma, [1344, 256, 344]);
+        assert_eq!(t.ch_mv, [12_152, 12_264, 12_272]);
+        assert_eq!(ina3221_shunt_ma_fxp8_8(t.crit1_raw, 0x0500), 8_000);
+        assert_eq!(ina3221_sum_ma_fxp8_8(t.sum_raw, 0x0500), 952);
+        assert_eq!(ina3221_sum_ma_fxp8_8(t.sumlim_raw, 0x0500), 25_000);
+        assert_eq!(t.mask_enable & (INA3221_MASK_CF1 | INA3221_MASK_SF), 0);
+        assert_eq!(
+            t.mask_enable & (INA3221_MASK_PVF | INA3221_MASK_TCF | INA3221_MASK_CVRF),
+            7
         );
     }
 
@@ -991,5 +1348,313 @@ mod tests {
             Err(I2cError::NoAck)
         );
         assert_eq!(bus.release_attempts, 3);
+    }
+
+    struct MockIna3221Bus {
+        ovr_reg: u32,
+        other_port_ovr: Option<u32>,
+        addr7: u8,
+        mfg_id: u16,
+        die_id: u16,
+        regs16: [u16; 7],
+        reads: std::vec::Vec<u8>,
+        prev_scl: bool,
+        prev_sda: bool,
+        sda_drive_low: bool,
+        phase: u8, // 0=idle, 1=addr, 2=reg, 3=rx_msb, 4=rx_lsb
+        bit_idx: u8,
+        shift: u8,
+        cur_reg: u8,
+        tx_byte: u8,
+        ack_pending: bool,
+        sending_ack: bool,
+    }
+
+    impl MockIna3221Bus {
+        fn new(port: u32, addr7: u8, mfg_id: u16, die_id: u16) -> Self {
+            Self {
+                ovr_reg: port_reg(port, OFF_OVERRIDE).unwrap(),
+                other_port_ovr: None,
+                addr7,
+                mfg_id,
+                die_id,
+                regs16: [
+                    0x7127,
+                    (1000u16) << 3,
+                    (1500u16) << 3,
+                    (500u16) << 3,
+                    (1500u16) << 3,
+                    (250u16) << 3,
+                    (1500u16) << 3,
+                ],
+                reads: std::vec::Vec::new(),
+                prev_scl: true,
+                prev_sda: true,
+                sda_drive_low: false,
+                phase: 0,
+                bit_idx: 0,
+                shift: 0,
+                cur_reg: 0,
+                tx_byte: 0,
+                ack_pending: false,
+                sending_ack: false,
+            }
+        }
+
+        fn reg_val(&mut self, reg: u8, record: bool) -> u16 {
+            if record {
+                self.reads.push(reg);
+            }
+            match reg {
+                INA3221_REG_MFG_ID => self.mfg_id,
+                INA3221_REG_DIE_ID => self.die_id,
+                r if (r as usize) < self.regs16.len() => self.regs16[r as usize],
+                _ => 0,
+            }
+        }
+    }
+
+    impl RegisterIo for MockIna3221Bus {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == self.ovr_reg {
+                let sda = if self.sda_drive_low || !self.prev_sda {
+                    0
+                } else {
+                    OVERRIDE_SDA_IN
+                };
+                let scl = if self.prev_scl { OVERRIDE_SCL_IN } else { 0 };
+                return Ok(scl | sda);
+            }
+            if self.other_port_ovr == Some(offset) {
+                return Ok(OVERRIDE_SCL_IN | OVERRIDE_SDA_IN);
+            }
+            Ok(0)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset != self.ovr_reg {
+                return Ok(());
+            }
+            let enabled = (value & OVERRIDE_SIGNALS_ENABLE) != 0;
+            let scl = !enabled || (value & OVERRIDE_SCL_OUT) != 0;
+            let sda = !enabled || (value & OVERRIDE_SDA_OUT) != 0;
+
+            if self.prev_scl && scl {
+                if self.prev_sda && !sda {
+                    // START / repeated START
+                    self.phase = 1;
+                    self.bit_idx = 0;
+                    self.shift = 0;
+                    self.ack_pending = false;
+                    self.sending_ack = false;
+                    self.sda_drive_low = false;
+                } else if !self.prev_sda && sda {
+                    // STOP
+                    self.phase = 0;
+                    self.ack_pending = false;
+                    self.sending_ack = false;
+                    self.sda_drive_low = false;
+                }
+            } else if !self.prev_scl && scl {
+                if self.ack_pending {
+                    self.ack_pending = false;
+                } else if self.phase == 1 || self.phase == 2 {
+                    self.shift = (self.shift << 1) | u8::from(sda);
+                    self.bit_idx += 1;
+                } else if self.phase == 3 || self.phase == 4 {
+                    self.bit_idx += 1;
+                }
+            } else if self.prev_scl && !scl {
+                if self.sending_ack {
+                    self.sending_ack = false;
+                    self.sda_drive_low = false;
+                    if self.phase == 3 {
+                        self.tx_byte = (self.reg_val(self.cur_reg, true) >> 8) as u8;
+                        self.bit_idx = 0;
+                        self.sda_drive_low = (self.tx_byte & 0x80) == 0;
+                    }
+                } else if self.phase == 1 && self.bit_idx == 8 {
+                    let addr = self.shift >> 1;
+                    let rw = (self.shift & 1) != 0;
+                    self.bit_idx = 0;
+                    self.shift = 0;
+                    if addr == self.addr7 {
+                        self.sda_drive_low = true;
+                        self.sending_ack = true;
+                        self.ack_pending = true;
+                        self.phase = if rw { 3 } else { 2 };
+                    } else {
+                        self.sda_drive_low = false;
+                        self.phase = 0;
+                    }
+                } else if self.phase == 2 && self.bit_idx == 8 {
+                    self.cur_reg = self.shift;
+                    self.bit_idx = 0;
+                    self.shift = 0;
+                    self.sda_drive_low = true;
+                    self.sending_ack = true;
+                    self.ack_pending = true;
+                } else if self.phase == 3 || self.phase == 4 {
+                    if self.bit_idx == 8 {
+                        self.sda_drive_low = false;
+                        self.ack_pending = true;
+                        if self.phase == 3 {
+                            self.phase = 4;
+                            self.tx_byte = (self.reg_val(self.cur_reg, false) & 0xff) as u8;
+                            self.bit_idx = 0;
+                        } else {
+                            self.phase = 0;
+                            self.bit_idx = 0;
+                        }
+                    } else {
+                        let bit = (self.tx_byte >> (7 - self.bit_idx)) & 1;
+                        self.sda_drive_low = bit == 0;
+                    }
+                }
+            }
+            self.prev_scl = scl;
+            self.prev_sda = sda;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ina3221_checks_ids_before_reading_shunts_and_find_skips_preferred() {
+        // 1. Valid TI INA3221 reads MFG/DIE then enabled channels only (ch2 shunt = 0 skipped).
+        let mut bus = MockIna3221Bus::new(2, 0x40, INA3221_MFG_ID_TI, INA3221_DIE_ID_3221);
+        let reading =
+            ina3221_read_board_power_fxp8_8(&mut bus, 2, 0x40, [0x0500, 0, 0x0500], |_| {})
+                .unwrap();
+        assert_eq!(reading.mfg_id, INA3221_MFG_ID_TI);
+        assert_eq!(reading.die_id, INA3221_DIE_ID_3221);
+        assert_eq!(reading.ch_mw, [96_000, 0, 24_000]);
+        assert_eq!(reading.total_mw, 120_000);
+        assert_eq!(bus.reads, std::vec![0xfe, 0xff, 0x01, 0x02, 0x05, 0x06]);
+
+        // 2. Bad MFG ID or DIE ID returns zeros with ZERO reads to shunt/bus regs 0x01..=0x06.
+        for (mfg, die) in [(0x1234, INA3221_DIE_ID_3221), (INA3221_MFG_ID_TI, 0x9999)] {
+            let mut bad = MockIna3221Bus::new(2, 0x40, mfg, die);
+            let r =
+                ina3221_read_board_power_fxp8_8(&mut bad, 2, 0x40, [0x0500; 3], |_| {}).unwrap();
+            assert_eq!(r.ch_mw, [0; 3]);
+            assert_eq!(r.total_mw, 0);
+            assert_eq!(bad.reads, std::vec![0xfe, 0xff]);
+        }
+
+        // 3. Fallback discovery skips (preferred_port, preferred_addr) and finds valid INA3221.
+        let mut alt = MockIna3221Bus::new(2, 0x41, INA3221_MFG_ID_TI, INA3221_DIE_ID_3221);
+        alt.other_port_ovr = port_reg(2, OFF_OVERRIDE);
+        let (found_port, found_addr, found) =
+            ina3221_find_fxp8_8(&mut alt, 2, 0x40, [0x0500, 0, 0], |_| {}).unwrap();
+        assert_eq!((found_port, found_addr, found.total_mw), (2, 0x41, 96_000));
+    }
+
+    #[test]
+    fn gm200_hw_i2c_uses_bit5_timing_reset_status_and_raw_be() {
+        struct MockGm200Hw {
+            cntl: u32,
+            addr: u32,
+            timing: u32,
+            ovr: u32,
+            ovr_locked: bool,
+            status_bits: u32,
+            saw_reset: bool,
+            saw_cmd_b7: bool,
+            reads: std::vec::Vec<u8>,
+        }
+        impl RegisterIo for MockGm200Hw {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    0x00d040 => self.cntl,
+                    0x00d044 => self.addr,
+                    0x00d048 => self.timing,
+                    0x00d04c => {
+                        let reg = ((self.addr & ADDR_RAB_MASK) >> ADDR_RAB_SHIFT) as u8;
+                        self.reads.push(reg);
+                        match reg {
+                            INA3221_REG_MFG_ID => 0x0000_5449,
+                            INA3221_REG_DIE_ID => 0x0000_3220,
+                            INA3221_REG_CH1_SHUNT => 0x0000_0380,
+                            INA3221_REG_CH1_BUS => 0x0000_2f88,
+                            INA3221_REG_CH2_SHUNT => 0x0000_0060,
+                            INA3221_REG_CH2_BUS => 0x0000_2ff0,
+                            INA3221_REG_CH3_SHUNT => 0x0000_0210,
+                            INA3221_REG_CH3_BUS => 0x0000_2ff0,
+                            _ => 0,
+                        }
+                    }
+                    0x00d054 => self.ovr,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    0x00d040 => {
+                        if value == CNTL_CMD_RESET {
+                            self.saw_reset = true;
+                            self.cntl = 0;
+                        } else {
+                            if value == 0x0000_00b7 {
+                                self.saw_cmd_b7 = true;
+                            }
+                            self.cntl = (value & !CNTL_GM200_STATUS_MASK)
+                                | (self.status_bits << CNTL_GM200_STATUS_SHIFT);
+                        }
+                    }
+                    0x00d044 => self.addr = value,
+                    0x00d048 => self.timing = value,
+                    0x00d054 if !self.ovr_locked => {
+                        self.ovr = (self.ovr & 0x30) | (value & 0x0f);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        // Exact M40 live idle values verified on hardware (10.90 + 1.18 + 6.48 = 18.56 W).
+        let mut hw = MockGm200Hw {
+            cntl: 0x1000_0000,
+            addr: 0,
+            timing: 0x0001_010e,
+            ovr: 0x33,
+            ovr_locked: false,
+            status_bits: CNTL_STATUS_OKAY,
+            saw_reset: false,
+            saw_cmd_b7: false,
+            reads: std::vec::Vec::new(),
+        };
+        let r = ina3221_read_board_power_hw_fxp8_8(&mut hw, 2, 0x40, [0x0500; 3], |_| {}).unwrap();
+        assert!(hw.saw_reset && hw.saw_cmd_b7 && hw.timing == GM200_I2C_TIMING_100KHZ);
+        assert_eq!((r.mfg_id, r.die_id), (0x5449, 0x3220));
+        assert_eq!(r.ch_mw, [10_902, 1_178, 6_479]);
+        assert_eq!(r.total_mw, 18_559);
+        assert_eq!(
+            hw.reads,
+            std::vec![0xfe, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]
+        );
+
+        // Locked OVERRIDE bit 2 (0x37 post-580) returns BusBusy immediately.
+        hw.ovr = 0x37;
+        hw.ovr_locked = true;
+        assert_eq!(
+            ina3221_read_board_power_hw_fxp8_8(&mut hw, 2, 0x40, [0x0500; 3], |_| {}),
+            Err(I2cError::BusBusy)
+        );
+
+        // Status bits [30:29] map to NoAck / Timeout / BusBusy.
+        hw.ovr = 0x33;
+        hw.ovr_locked = false;
+        for (st, want) in [
+            (CNTL_STATUS_NO_ACK, I2cError::NoAck),
+            (CNTL_STATUS_TIMEOUT, I2cError::Timeout),
+            (CNTL_STATUS_BUS_BUSY, I2cError::BusBusy),
+        ] {
+            hw.status_bits = st;
+            assert_eq!(
+                i2c_hw_read_reg16_be_gm200(&mut hw, 2, 0x40, 0xfe, &mut |_| {}),
+                Err(want)
+            );
+        }
     }
 }

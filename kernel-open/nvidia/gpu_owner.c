@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
+#include <linux/ratelimit.h>
 #include <linux/interrupt.h>
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
@@ -676,6 +677,10 @@ static unsigned int v100_internal_vram_mb = 512;
 module_param(v100_internal_vram_mb, uint, 0444);
 MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 192..1024, rounded up to an even MiB, 0=default; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
 u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
+static unsigned int legacy_internal_vram_mb = 512;
+module_param(legacy_internal_vram_mb, uint, 0444);
+MODULE_PARM_DESC(legacy_internal_vram_mb, "Maxwell/Pascal top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 48..1024, rounded up to an even MiB, 0=default; includes 4 MiB top guard)");
+u32 nv_rs_legacy_internal_vram_mb(void) { return legacy_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
 MODULE_PARM_DESC(vram_limit_mb_map, "Optional per-PCI-BDF downward VRAM ceiling in MiB, e.g. '0000:41:00.0=40960,42:00.0=0' (0=full detected hardware VRAM, #174)");
@@ -691,6 +696,114 @@ size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap)
         out[i] = (u8)vram_limit_mb_map[i];
     return n;
 }
+static unsigned int maxwell_devinit = 0;
+module_param(maxwell_devinit, uint, 0444);
+MODULE_PARM_DESC(maxwell_devinit, "Opt-in GM200 cold start at first open, nouveau-derived (0=off default, 1=dry run: parse PROM and log, 2=run VBIOS DEVINIT on the PMU if not posted, 3=also start the VBIOS PRE_OS app)");
+u32 nv_rs_maxwell_devinit(void) { return maxwell_devinit; }
+static unsigned int gm200_core_clock = 0;
+module_param(gm200_core_clock, uint, 0444);
+MODULE_PARM_DESC(gm200_core_clock, "Opt-in GM200 clock boost with VBIOS limits and teardown restore (0=off default, 1=OneSrc bypass dividers only, 2=OneSrc + VBIOS-checked integer GPCPLL without MCLK, 3=legacy GTX 980 Ti full boost incl. REFMPLL 486 MHz, refused on M40 0x17fd)");
+u32 nv_rs_gm200_core_clock(void) { return gm200_core_clock; }
+static unsigned int gm200_gpc_khz = 0;
+module_param(gm200_gpc_khz, uint, 0444);
+MODULE_PARM_DESC(gm200_gpc_khz, "Target 1x GPC clock in kHz for gm200_core_clock=2 (0=safe default 1012500 kHz, clamped to VBIOS limits)");
+u32 nv_rs_gm200_gpc_khz(void) { return gm200_gpc_khz; }
+static unsigned int gm200_gpc_allow_vf_max = 0;
+module_param(gm200_gpc_allow_vf_max, uint, 0444);
+MODULE_PARM_DESC(gm200_gpc_allow_vf_max, "Opt-in for gm200_core_clock=2: allow capping at VBIOS VF ent[1] last_sub (1114 MHz on M40, enabling N=44 1113.75 MHz with VID0=0x50) instead of VPSTATE row 0 (1112 MHz); 0=off default, fails closed if VF table is absent/malformed");
+u32 nv_rs_gm200_gpc_allow_vf_max(void) { return gm200_gpc_allow_vf_max; }
+static unsigned int gm200_pmu_script_test = 0;
+module_param(gm200_pmu_script_test, uint, 0444);
+MODULE_PARM_DESC(gm200_pmu_script_test, "Opt-in GM200 PMU sequencer smoke test at first open after PMU start (0=off default, 1=delay+END script, 2=GATE(1,0)->delay(1 ms)->GATE(0,0)->END with 20 ms blind wait, 3=PMU LS INA3221 probe on port 2)");
+u32 nv_rs_gm200_pmu_script_test(void) { return gm200_pmu_script_test; }
+static unsigned int gm200_memclk_mhz = 0;
+module_param(gm200_memclk_mhz, uint, 0444);
+MODULE_PARM_DESC(gm200_memclk_mhz, "Opt-in Tesla M40 PMU sequencer memory clock switch (0=off default, 3004=stock P0, 3505=+1000, or wall steps 3525/3540/3548/3557/3570/3580/3591/3600/3620/3650/3676/3700/3762/3800/3847/3900/3933/4000/4018; all other values refused)");
+u32 nv_rs_gm200_memclk_mhz(void) { return gm200_memclk_mhz; }
+static unsigned int gm200_memclk_probe = 0;
+module_param(gm200_memclk_probe, uint, 0444);
+MODULE_PARM_DESC(gm200_memclk_probe, "Diagnostic probe for gm200_memclk_mhz (0=normal boot, 1=BAR0-only up+down skip runtime, 2=single-dword PRAMIN r/w/flush + down skip runtime, 3=RO dual PRAMIN pre-warmed vs L2-cold +1MiB + down skip runtime)");
+u32 nv_rs_gm200_memclk_probe(void) { return gm200_memclk_probe; }
+static unsigned int gm200_p0_vid = 0;
+module_param(gm200_p0_vid, uint, 0444);
+MODULE_PARM_DESC(gm200_p0_vid, "Opt-in Tesla M40 stock P0 VID0 PWM (0=off default, 1=request gm200_vid_duty or default P0 0x50 before gm200_memclk_mhz switch, restore after clean DOWN)");
+u32 nv_rs_gm200_p0_vid(void) { return gm200_p0_vid; }
+static unsigned int gm200_p0_hub = 0;
+module_param(gm200_p0_hub, uint, 0444);
+MODULE_PARM_DESC(gm200_p0_hub, "Opt-in Tesla M40 P0 XBARPLL/LTCPLL/SYSPLL (0=off default, 1=XBAR=1002.9/LTC=979.8/SYS=1025.2 MHz, 5=explicit LTC=864.0 MHz fallback, 11=exact stock 580 LTC=980.5 MHz; reverse-restore before unload)");
+u32 nv_rs_gm200_p0_hub(void) { return gm200_p0_hub; }
+static unsigned int gm200_cg = 0;
+module_param(gm200_cg, uint, 0444);
+MODULE_PARM_DESC(gm200_cg, "Opt-in GM200 active-engine BLCG/SLCG from clock_gating_gm200_tables (0=off default, 1=15 active BLCG+SLCG, 2=BLCG only, 3=SLCG only, 4=19 powered BLCG+SLCG)");
+u32 nv_rs_gm200_cg(void) { return gm200_cg; }
+static unsigned int gm200_elcg = 0;
+module_param(gm200_elcg, uint, 0444);
+MODULE_PARM_DESC(gm200_elcg, "Opt-in GM200 ELCG (0x20200..0x2025c + 0x20288/8c) per 580 _nv019188rm/_nv019186rm (0=off default, 1=init+enable all 24 slots, 2=dump-only + speedo/NAPLL, 3=init only bit4, 4=stock 580 match: enable 0..7 + init-only 8..23)");
+u32 nv_rs_gm200_elcg(void) { return gm200_elcg; }
+static unsigned int gm200_hub2 = 0;
+module_param(gm200_hub2, uint, 0444);
+MODULE_PARM_DESC(gm200_hub2, "Opt-in GM200 HUB2CLK (0x137270) + HW freq counter probe (0=off default, 1=set 0x87100001 1080/540MHz per 580 P0 + measure, 2=measure/dump-only, restore on teardown)");
+u32 nv_rs_gm200_hub2(void) { return gm200_hub2; }
+static unsigned int gm200_ltc244 = 0;
+module_param(gm200_ltc244, uint, 0444);
+MODULE_PARM_DESC(gm200_ltc244, "Opt-in GM200 LTC 0x17e244 |= 0x180000 per 580 _nv045438rm (0=off default, 1=apply + restore on teardown, 2=0x100c80/0x418880 bit12, 3=both)");
+u32 nv_rs_gm200_ltc244(void) { return gm200_ltc244; }
+static unsigned int gm200_l2_flush = 0;
+module_param(gm200_l2_flush, uint, 0444);
+MODULE_PARM_DESC(gm200_l2_flush, "Opt-in GM200 L2 CMGMT_0/1 flush/invalidate 0x17e2a4=0x70010301 + 0x17e2a0=0x70000301 per 580 _nv045424rm(0x31) (0=off default, 1=init+augment flush_l2_and_bus_checked, 2=init+replace 0x70010/0x70004)");
+u32 nv_rs_gm200_l2_flush(void) { return gm200_l2_flush; }
+static unsigned int gm200_fbpa_fix = 0;
+module_param(gm200_fbpa_fix, uint, 0444);
+MODULE_PARM_DESC(gm200_fbpa_fix, "Opt-in GM200 missing 580 RM writes bitmask (0=off default, 1=0x10f584 _nv045894rm, 2=0x10f160 _nv050388rm, 4=0x1371c8/cc _nv020161rm; restored on teardown)");
+u32 nv_rs_gm200_fbpa_fix(void) { return gm200_fbpa_fix; }
+static unsigned int gm200_cbc_base = 0;
+module_param(gm200_cbc_base, uint, 0444);
+MODULE_PARM_DESC(gm200_cbc_base, "Opt-in GM200 LTC CBC backing-store base & ZBC clear table (0=off default, 1=reserve top 16 MiB + 0x17e278=0x000ffe20 per _nv045718rm, 2=zero ZBC 0x17e33c..34c & set 0x17e338=0xf, 3=both; restored on teardown)");
+u32 nv_rs_gm200_cbc_base(void) { return gm200_cbc_base; }
+static unsigned int gm200_dbg_buf = 1;
+module_param(gm200_dbg_buf, uint, 0444);
+MODULE_PARM_DESC(gm200_dbg_buf, "Maxwell MMU debug WR/RD buffer sizing (1=default: two separate 128 KiB-aligned VRAM buffers matching 580 0x100cc4=0x40000, 0=legacy shared 4 KiB dummy_page at 0x20000 for A/B attribution)");
+u32 nv_rs_gm200_dbg_buf(void) { return gm200_dbg_buf; }
+static unsigned int gm200_hang_watch_s = 10;
+module_param(gm200_hang_watch_s, uint, 0444);
+MODULE_PARM_DESC(gm200_hang_watch_s, "Quarantine a Maxwell GPU whose PGRAPH stays busy without any progress for this many seconds (10=default, 0=off; raise it for single kernels that run longer)");
+u32 nv_rs_gm200_hang_watch_s(void) { return gm200_hang_watch_s; }
+static unsigned int gm200_gpio6 = 0;
+module_param(gm200_gpio6, uint, 0444);
+MODULE_PARM_DESC(gm200_gpio6, "Opt-in M40 GPIO 6/10 boot-time test (0=off default, 1=control: 0x00d638=0x2000 + 0x00d604=1, 2=test: 0x00d638=0x2000 + 0x00d628=0x3000 + 0x00d604=1; verifies all 32 pins, 20us settle, restores GPIO 6 w/ GPIO 10 low then stages 0x3000 unlatched)");
+u32 nv_rs_gm200_gpio6(void) { return gm200_gpio6; }
+static unsigned int gm200_pwr_cap = 0;
+module_param(gm200_pwr_cap, uint, 0444);
+MODULE_PARM_DESC(gm200_pwr_cap, "Opt-in M40 complementary SW PWR_POLICY cap via glitchless GPC mux flip to OneSrc (0=off default, 1=enforce CH1<=66W, CH2<=87W, CH3<=113W, TOT<=240W SW headroom below 250W VBIOS board policy w/ 90% hysteresis; INA3221 AVG=16 nominal 13.44ms window; HW alarms untouched; independent of gm200_napll)");
+u32 nv_rs_gm200_pwr_cap(void) { return gm200_pwr_cap; }
+static unsigned int gm200_park_ms = 0;
+module_param(gm200_park_ms, uint, 0444);
+MODULE_PARM_DESC(gm200_park_ms, "Opt-in runtime park poll interval in ms (0=default 200ms, clamped 50..500ms; also polls GM200 INA3221 every tick with 6-reg fast reads)");
+u32 nv_rs_gm200_park_ms(void) { return gm200_park_ms; }
+static unsigned int gm200_napll = 0;
+module_param(gm200_napll, uint, 0444);
+MODULE_PARM_DESC(gm200_napll, "Opt-in M40 580-faithful NAPLL/DFS adaptive clocking on GPCPLL (0=off default, 1=legacy cal+DVFS1 without DVFS0, 2=mode1 + strobed 0x137010=0x40001321 per _nv012776rm/_nv020806rm at VID0=0x50 N=36, 3=mode2 + _nv020810rm 0x13701c/0x1328a0 commit)");
+u32 nv_rs_gm200_napll(void) { return gm200_napll; }
+static unsigned int gm200_napll_n = 0;
+module_param(gm200_napll_n, uint, 0444);
+MODULE_PARM_DESC(gm200_napll_n, "Opt-in integer NDIV override for NAPLL (0=default N=36, valid range 36..44)");
+u32 nv_rs_gm200_napll_n(void) { return gm200_napll_n; }
+static unsigned int gm200_oc_n = 0;
+module_param(gm200_oc_n, uint, 0444);
+MODULE_PARM_DESC(gm200_oc_n, "Opt-in non-NAPLL integer NDIV step above 1114 MHz for M40 (0=off default, experimental range 45..55, subject to VID checks)");
+u32 nv_rs_gm200_oc_n(void) { return gm200_oc_n; }
+static unsigned int gm200_mclk_tweak = 0;
+module_param(gm200_mclk_tweak, uint, 0444);
+MODULE_PARM_DESC(gm200_mclk_tweak, "Opt-in M40 GDDR5 timing/SSC profile for >=3505 MHz (0=stock timing[5] default, 1=timing[11] 0x10f290, 2=3004ns 0x10f290, 3=+RCD_WR20/RD29, 4=+tFAW42, 5=stock+zeroSSC, 6=4+zeroSSC, 7=tRFC, 8=RCD_RD)");
+u32 nv_rs_gm200_mclk_tweak(void) { return gm200_mclk_tweak; }
+static unsigned int gm200_vid_duty = 0;
+module_param(gm200_vid_duty, uint, 0444);
+MODULE_PARM_DESC(gm200_vid_duty, "Opt-in M40 VID0 PWM duty when gm200_p0_vid=1 (0=stock P0 0x50/1099.6mV; experimental range 0x50..0x68, other nonzero values rejected, restore after clean DOWN)");
+u32 nv_rs_gm200_vid_duty(void) { return gm200_vid_duty; }
+static unsigned int gm200_dvfs0_ov = 0;
+module_param(gm200_dvfs0_ov, uint, 0444);
+MODULE_PARM_DESC(gm200_dvfs0_ov, "Opt-in M40 GPC_DVFS0 0x137010 override for NAPLL=2/3 (0=stock P0 0x1321; non-zero=(det_max<<8)|coeff masked 0x7f7f)");
+u32 nv_rs_gm200_dvfs0_ov(void) { return gm200_dvfs0_ov; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
@@ -1547,14 +1660,18 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
     }
-    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
-     * live power-cap enforcement (#853) converges within <= 2 s while idle
-     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
-    wait_event_idle_timeout(owner->runtime_wq,
-                            READ_ONCE(owner->runtime_stop_req) ||
-                                atomic_read(&owner->runtime_gr_reset_state) == 1 ||
-                                READ_ONCE(owner->runtime_hshub_req),
-                            msecs_to_jiffies(200));
+    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) by default
+     * (or gm200_park_ms clamped 50..500 ms when set) so live power-cap enforcement (#853)
+     * converges quickly while idle nvidia_rs_rtN workers do not inflate load average. */
+    {
+        unsigned int pms = gm200_park_ms;
+        unsigned int eff_ms = (pms >= 50 && pms <= 500) ? pms : 200;
+        wait_event_idle_timeout(owner->runtime_wq,
+                                READ_ONCE(owner->runtime_stop_req) ||
+                                    atomic_read(&owner->runtime_gr_reset_state) == 1 ||
+                                    READ_ONCE(owner->runtime_hshub_req),
+                                msecs_to_jiffies(eff_ms));
+    }
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -1941,8 +2058,8 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
              * until it retires and join via kthread_stop() before returning. */
             while (!wait_for_completion_timeout(&owner->runtime_stopped,
                                                 msecs_to_jiffies(10000))) {
-                dev_warn(nv_rs_pci_device(owner->pci),
-                         "nvidia_rs: runtime stop still waiting for worker exit\n");
+                dev_warn_ratelimited(nv_rs_pci_device(owner->pci),
+                                     "nvidia_rs: runtime stop still waiting for worker exit\n");
             }
         } else {
             unsigned long rem = time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
@@ -1998,11 +2115,24 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
         return;
     smp_store_release(&owner->aer_recovering, recovering);
 }
-void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
+void nv_rs_stage_mark(struct nv_rs_pci *pci, u32 stage, u32 detail)
 {
     if (!pci)
         return;
-    dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+    dev_alert(nv_rs_pci_device(pci), "MAXWELL-STAGE %u detail=%08x\n", stage, detail);
+}
+void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
+{
+    static DEFINE_RATELIMIT_STATE(note_rl, 5 * HZ, 512);
+
+    if (!pci)
+        return;
+    if (nv_rs_pci_is_removed(pci)) {
+        dev_info_ratelimited(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+        return;
+    }
+    if (__ratelimit(&note_rl))
+        dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
 {

@@ -1,0 +1,26 @@
+{
+  "artifact_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "functions": [
+    "_nv045648rm",
+    "_nv045046rm",
+    "_nv045028rm",
+    "_nv045791rm",
+    "_nv045737rm",
+    "_nv044273rm",
+    "_nv045583rm"
+  ],
+  "gm200_fb_hal_slots": {
+    "0x6d0": "_nv045583rm",
+    "0x748": "_nv045046rm",
+    "0x778": "_nv045737rm"
+  },
+  "scripted": [
+    "_nv053907rm (register read)",
+    "_nv056272rm (script write)",
+    "loggers",
+    "fb HAL 0x630 (logged only)"
+  ],
+  "config_cases": 48,
+  "lane_cases": 16,
+  "register_cases": 163
+}

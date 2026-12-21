@@ -1,0 +1,69 @@
+2026-12-19 09:50:52 === stock 3004 MHz baseline under NVIDIA 580.196.07
+2026-12-19 09:50:52 before: 580.196.07, P0, 949 MHz, 3505 MHz, 37, 23897 MiB
+2026-12-19 09:50:55 offset=0 (requested 0)
+2026-12-19 09:50:56 stock idle: 580.196.07, P0, 1113 MHz, 3004 MHz, 38, 7 MiB
+2026-12-19 09:50:56 ######## ./cuda_bw_bench --host
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 sms=24 driver_api=13000 runtime_api=12040
+vram_total_mib=24465.75 vram_free_mib=24356.50 buffer_mib=512 blocks=768 threads=256 warmup=5 iters=20 verify=1
+write    bytes=536870912 median_ms=2.132 mean_ms=2.129 GB/s(min/med/mean/max)=250.27/251.85/252.12/255.14 GiB/s(med)=234.56
+read     bytes=536870912 median_ms=2.040 mean_ms=2.041 GB/s(min/med/mean/max)=262.69/263.12/263.08/263.49 GiB/s(med)=245.05
+copy     bytes=1073741824 median_ms=4.563 mean_ms=4.566 GB/s(min/med/mean/max)=233.95/235.33/235.17/236.06 GiB/s(med)=219.16
+h2d      bytes=536870912 median_ms=43.933 mean_ms=43.911 GB/s(min/med/mean/max)=12.11/12.22/12.23/12.35 GiB/s(med)=11.38
+d2h      bytes=536870912 median_ms=44.461 mean_ms=44.400 GB/s(min/med/mean/max)=11.93/12.08/12.09/12.29 GiB/s(med)=11.25
+RESULT PASS
+2026-12-19 09:50:59 exit 0, 3 s
+2026-12-19 09:50:59 ######## ./cuda_launch_latency
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 driver_api=13000 runtime_api=12040 stream=non-blocking
+warmup=500 batches=5 iters=10000 sync_iters=2000
+batch_host_enqueue           n=5 min=1.639 p50=1.641 mean=1.644 p95=1.656 p99=1.656 max=1.656 us
+batch_amortized_e2e          n=5 min=1.827 p50=1.828 mean=1.831 p95=1.842 p99=1.842 max=1.842 us
+batch_gpu_event_per_launch   n=5 min=1.829 p50=1.846 mean=1.856 p95=1.908 p99=1.908 max=1.908 us
+sync_host_roundtrip          n=2000 min=4.890 p50=5.217 mean=5.399 p95=5.771 p99=11.474 max=19.197 us
+sync_gpu_event_single        n=2000 min=2.944 p50=3.040 mean=3.129 p95=3.392 p99=4.896 max=11.136 us
+RESULT PASS
+2026-12-19 09:51:00 exit 0, 1 s
+2026-12-19 09:51:00 ######## ./cuda_memcheck --passes 1
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 sms=24 driver_api=13000 runtime_api=12040
+vram_total_mib=24465.75 vram_free_before_mib=24356.50 reserve_mib=256
+allocated_chunks=24 allocated_bytes=25267535872 (24097.00 MiB) free_remaining_mib=256.50
+  chunk[0]: base=0x0000000d06b60000 size=1073741824 (1024.00 MiB)
+  chunk[1]: base=0x0000000d46b60000 size=1073741824 (1024.00 MiB)
+  chunk[2]: base=0x0000000d86b60000 size=1073741824 (1024.00 MiB)
+  chunk[3]: base=0x0000000dc6b60000 size=1073741824 (1024.00 MiB)
+  chunk[4]: base=0x0000000e06b60000 size=1073741824 (1024.00 MiB)
+  chunk[5]: base=0x0000000e46b60000 size=1073741824 (1024.00 MiB)
+  chunk[6]: base=0x0000000e86b60000 size=1073741824 (1024.00 MiB)
+  chunk[7]: base=0x0000000ec6b60000 size=1073741824 (1024.00 MiB)
+  chunk[8]: base=0x0000000f06b60000 size=1073741824 (1024.00 MiB)
+  chunk[9]: base=0x0000000f46b60000 size=1073741824 (1024.00 MiB)
+  chunk[10]: base=0x0000000f86b60000 size=1073741824 (1024.00 MiB)
+  chunk[11]: base=0x0000000fc6b60000 size=1073741824 (1024.00 MiB)
+  chunk[12]: base=0x0000001006b60000 size=1073741824 (1024.00 MiB)
+  chunk[13]: base=0x0000001046b60000 size=1073741824 (1024.00 MiB)
+  chunk[14]: base=0x0000001086b60000 size=1073741824 (1024.00 MiB)
+  chunk[15]: base=0x00000010c6b60000 size=1073741824 (1024.00 MiB)
+  chunk[16]: base=0x0000001106b60000 size=1073741824 (1024.00 MiB)
+  chunk[17]: base=0x0000001146b60000 size=1073741824 (1024.00 MiB)
+  chunk[18]: base=0x0000001186b60000 size=1073741824 (1024.00 MiB)
+  chunk[19]: base=0x00000011c6b60000 size=1073741824 (1024.00 MiB)
+  chunk[20]: base=0x0000001206b60000 size=1073741824 (1024.00 MiB)
+  chunk[21]: base=0x0000001246b60000 size=1073741824 (1024.00 MiB)
+  chunk[22]: base=0x0000001286b60000 size=1073741824 (1024.00 MiB)
+  chunk[23]: base=0x00000012c6b60000 size=571473920 (545.00 MiB)
+passes=1 patterns_per_pass=7 delay_ms=0 max_errors_per_pattern=1024
+PASS pass=1/1 pattern=all-0 errors=0
+PASS pass=1/1 pattern=all-1 errors=0
+PASS pass=1/1 pattern=checker-55 errors=0
+PASS pass=1/1 pattern=checker-AA errors=0
+PASS pass=1/1 pattern=addr-xor errors=0
+PASS pass=1/1 pattern=addr-inv errors=0
+PASS pass=1/1 pattern=splitmix64 errors=0
+RESULT PASS total_errors=0 checked_mib=24097.00
+2026-12-19 09:51:02 clocks under memcheck load: 580.196.07, P0, 1113 MHz, 3004 MHz, 40, 7 MiB
+2026-12-19 09:51:02 exit 0, 2 s
+2026-12-19 09:51:02 after tools (still offset 0): 580.196.07, P0, 1113 MHz, 3004 MHz, 40, 7 MiB
+2026-12-19 09:51:02 restoring offset=1000 and Qwen4
+2026-12-19 09:51:02 offset=1000 (requested 1000)
+2026-12-19 09:51:19 model server back: {"status": "ok", "loaded": "qwen4-35b-a3b-vision"}
+2026-12-19 09:51:20 after restore: 580.196.07, P0, 1113 MHz, 3505 MHz, 39, 23897 MiB
+2026-12-19 09:51:20 RESULT 0: stock 3004 MHz baseline complete, restored 3505 MHz and Qwen4

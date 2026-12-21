@@ -148,6 +148,17 @@ pub fn receive_init(
     receiver.receive(&mut BootstrapPort(registers), dmem_bytes, scratch)
 }
 
+/// `pmu_init::locate_consumed` over the bootstrap port: finds the INIT frame a
+/// previous open consumed. Reads only; the message tail is not written.
+pub fn locate_consumed_init(
+    registers: &mut impl RegisterIo,
+    dmem_bytes: u32,
+    window: u32,
+    scratch: &mut [u8; MAX_FRAME],
+) -> Result<Init, Error> {
+    super::pmu_init::locate_consumed(&mut BootstrapPort(registers), dmem_bytes, window, scratch)
+}
+
 /// Snapshot the DMEM message queue after closing the active read transaction.
 pub fn messages_queued(registers: &mut impl RegisterIo) -> Result<bool, NvStatus> {
     let head = registers.read32(MESSAGE_HEAD)?;

@@ -26,6 +26,8 @@ void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+void nv_rs_pci_set_hang_quarantine(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_hang_quarantined(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address.
@@ -90,6 +92,8 @@ int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *pci, u64 rel_off, u64 *value);
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *pci, u64 rel_off, u64 value);
+int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *pci, u64 rel_off, const u64 *values, u32 count);
+int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *pci, u64 rel_off, u32 count);
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *pci, u64 rel_off, const u32 *words, u32 count);
 int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *pci, u64 rel_off, u32 value, u32 count);
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *pci, u64 rel_off, u64 phys_start,
@@ -137,5 +141,10 @@ unsigned long nv_rs_pci_pmu_mutex_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_pmu_mutex_unlock(struct nv_rs_pci *pci, unsigned long flags);
 unsigned long nv_rs_pci_pmu_dmem_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *pci, unsigned long flags);
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *pci);
+bool nv_rs_pci_pramin_lock_checked(struct nv_rs_pci *pci);
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *pci);
+void nv_rs_pci_pramin_set_dirty(struct nv_rs_pci *pci, bool dirty);
+bool nv_rs_pci_pramin_is_dirty(struct nv_rs_pci *pci);
 int nv_rs_pci_flush32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 #endif

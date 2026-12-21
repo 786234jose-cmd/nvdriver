@@ -1,5 +1,46 @@
 # nvdriver
 
+## Tesla M40 fork: Qwen4-35B on a 2015 GPU
+
+This fork runs **Qwen4-35B-A3B with all its weights on one Tesla M40 24 GB** and the KV cache in system RAM, using custom CUDA kernels
+and an open-source Rust driver.
+
+**At full clocks it passed 60 of 60 long prompts and is slightly faster than NVIDIA's own driver** on the same card and engine:
+
+| 1113.75 / 3505 MHz, total time per prompt | This driver | NVIDIA 580 |
+|---|---:|---:|
+| 8,290-token prompt | **25.9 s** | 26.3 s |
+| 15,024-token prompt | **47.3 s** | 48.2 s |
+| Five-text writing speed, 3 drafts | 76.0 tok/s | not measured with this engine |
+
+Those runs used engine v21, which is still in testing and not published yet. The published v19 engine writes 74.7 tok/s on NVIDIA's driver.
+
+### The Qwen4 engine
+
+- **[Engine: build, run and benchmark](contrib/m40-llm/README.md)**, a patch for `llama.cpp` that also works on NVIDIA's own driver
+- **[The CUDA kernels, as readable source](contrib/m40-llm/src/README.md)**, with one line on what each file does
+
+| Kernel | What it does |
+|---|---|
+| [`mx_mmv.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_mmv.cuh) | Main matrix kernels: each weight is decoded once and used for every drafted token |
+| [`mx_moe.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_moe.cu) | All experts of a prompt batch in one launch |
+| [`mx_rp.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_rp.cu) | Small matrix products on weights laid out for the hardware |
+| [`fattn.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/fattn.cu) | Sparse attention with the KV cache in system RAM, for the 1M-token setting |
+| [`gdn_pre.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/gdn_pre.cuh), [`gdn_post.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/gdn_post.cuh) | Recurrent layers: 15 launches become 2 |
+
+### The driver
+
+- **[Status, load settings and known problems](docs/m40/README.md)**
+- **[All benchmarks, with raw logs](docs/m40/BENCHMARKS.md)**
+- **[What was broken and how it was fixed](docs/m40/FINDINGS.md)**: memory training, the half-speed alarm, page tables, clock gating
+
+Experimental: one card, one machine. Built on work by [nvdriver](https://github.com/nvdriver/nvdriver), `sithglan`, `Tom-Neverwinter`,
+`h4rm0n1c` and [`feveromo`](https://github.com/feveromo/qwen4-3090); [full credits](docs/m40/README.md#credits).
+
+---
+
+**Everything below is the upstream nvdriver README.**
+
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
 > **Platform:** This is the **Linux** driver repository. For Windows, see **[`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows)**.

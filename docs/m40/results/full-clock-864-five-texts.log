@@ -1,0 +1,10 @@
+=== SAFE3 MODE=hub5_widths cg=4 rows_min_kv=2560 r=80 sha=fb48b4c0d05a008c ===
+RESULT PASS total_errors=0 checked_mib=24130.00
+1_baseline               ev=  2.536 ms uniq_sms=24 max_b=1 cyc=[2813585..2813608] gt_us=[2526..2526] eff_mhz=1113.8
+10_after_free16G         ev=  2.535 ms uniq_sms=24 max_b=1 cyc=[2813443..2813466] gt_us=[2526..2526] eff_mhz=1113.7
+WIDTHS hub5_widths | code 81.9 42.3ms | prose 56.7 45.0ms | json 77.4 45.4ms | math 76.6 42.6ms | edit 87.3 43.2ms | mean 76.0 tok/s, 43.7 ms | peak=24061 | h=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49']
+REP8K hub5_widths r1 needle=True dec=47.6 pf=375.2 ctok=160 ptok=8290 draft=219 h=68695625
+REP8K hub5_widths r2 needle=True dec=48.0 pf=372.1 ctok=160 ptok=8290 draft=219 h=68695625
+REP8K hub5_widths r3 needle=True dec=47.9 pf=374.2 ctok=160 ptok=8290 draft=219 h=68695625
+PREFILL15K hub5_widths needle=True ptok=15024 pf=342.3 dec=53.3 h=4b518d41
+CLEANUP rc=0 lsmod_rs=GONE

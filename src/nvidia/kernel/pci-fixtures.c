@@ -291,5 +291,54 @@ int main(void){
  p.disconnected=true;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ /* Hang quarantine stops every BAR0 access, but DMA can still be switched off. */
+ p=initial();CHECK(!nv_rs_pci_open(&p,&lease));
+ {
+  u32 word=0;u64 wide=0;bool zero=false;
+  CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);
+  CHECK(!nv_rs_pci_read32(lease,0,&word)&&!nv_rs_pci_is_hang_quarantined(lease));
+  unsigned int clears_before=p.master_clears;
+  nv_rs_pci_set_hang_quarantine(lease);
+  CHECK(nv_rs_pci_is_hang_quarantined(lease)&&!nv_rs_pci_is_removed(lease));
+  CHECK(!p.master&&p.master_clears==clears_before+1);
+  /* Second call is idempotent; bus mastering must not be re-enabled on a quarantined GPU. */
+  nv_rs_pci_set_hang_quarantine(lease);
+  CHECK(p.master_clears==clears_before+1);
+  CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV&&!p.master);
+  unsigned long reads=mmio_reads,writes=mmio_writes;
+  CHECK(nv_rs_pci_read32(lease,0,&word)==-ENODEV&&nv_rs_pci_write32(lease,0,1)==-ENODEV);
+  CHECK(nv_rs_pci_read32_irq(lease,0,&word)==-ENODEV&&nv_rs_pci_write32_irq(lease,0,1)==-ENODEV);
+  CHECK(nv_rs_pci_bar0_read64(lease,0,&wide)==-ENODEV&&nv_rs_pci_bar0_write64(lease,0,1)==-ENODEV);
+  CHECK(nv_rs_pci_bar0_fill32(lease,0,0,4)==-ENODEV&&nv_rs_pci_bar0_is_zero64(lease,0,1,&zero)==-ENODEV);
+  CHECK(mmio_reads==reads&&mmio_writes==writes);
+  CHECK(!nv_rs_pci_bus_master(lease,false)&&!p.master);
+ }
+ nv_rs_pci_put(lease);
+ CHECK(p.references==1&&p.enables==1&&p.region==0&&p.mappings==0&&allocations==0);
+ /* Quarantined GPU removal/drain/release must skip pending-transaction wait and pci_disable_device. */
+ p=initial();CHECK(!nv_rs_pci_open(&p,&lease));
+ {
+  nv_rs_pci_retain_removed_dma(lease);
+  nv_rs_pci_put(lease);
+  nv_rs_pci_set_hang_quarantine(lease);
+  unsigned int clears_before=p.master_clears,waits_before=p.pending_waits;
+  CHECK(nv_rs_pci_quiesce_retained_dma(lease)==-EBUSY);
+  nv_rs_pci_mark_removed(lease);
+  CHECK(nv_rs_pci_drain_removed_dma(lease)==-EBUSY);
+  CHECK(p.master_clears==clears_before&&p.pending_waits==waits_before);
+  nv_rs_pci_put(lease);
+  CHECK(p.references==1&&p.enables==1&&p.region==0&&p.mappings==0&&allocations==0);
+  CHECK(p.master_clears==clears_before&&p.pending_waits==waits_before);
+ }
+ /* Quarantining an already-removed device must not call pci_clear_master. */
+ p=initial();CHECK(!nv_rs_pci_open(&p,&lease));
+ {
+  p.disconnected=true;
+  unsigned int clears_before=p.master_clears;
+  nv_rs_pci_set_hang_quarantine(lease);
+  CHECK(nv_rs_pci_is_hang_quarantined(lease)&&p.master_clears==clears_before);
+ }
+ nv_rs_pci_put(lease);
+ CHECK(p.references==1&&p.enables==1&&p.region==0&&p.mappings==0&&allocations==0);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

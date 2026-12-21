@@ -450,8 +450,9 @@ impl<S: PmaStorage> PmaRanges<S> {
         let capacity = self.storage.free_batch().len();
         for batch in pages.chunks(capacity) {
             let ordered = &mut self.storage.free_batch_mut()[..batch.len()];
+            // `black_box` prevents LLVM loop-idiom lowering to `memcpy` in kernel builds.
             for (dst, &src) in ordered.iter_mut().zip(batch) {
-                *dst = src;
+                *dst = core::hint::black_box(src);
             }
             if !ordered.is_sorted() {
                 heapsort_by_key(ordered, |&page| page);
@@ -2149,11 +2150,21 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         while idx < caps.copy_engine_caps.len() {
             if idx < num_ces {
                 let mut flags = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
-                if idx < 2 {
-                    flags |= ce_cap_bits::GRCE;
-                }
-                if idx == 2 {
-                    flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
+                if matches!(g.family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2) {
+                    // On Maxwell (GM10x/GM20x), CE0/CE1 are async SYSMEM engines and CE2 is GRCE,
+                    // matching `rmapi::gpu::ce_all_caps_for_arch`.
+                    if idx < 2 {
+                        flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
+                    } else if idx == 2 {
+                        flags |= ce_cap_bits::GRCE;
+                    }
+                } else {
+                    if idx < 2 {
+                        flags |= ce_cap_bits::GRCE;
+                    }
+                    if idx == 2 {
+                        flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
+                    }
                 }
                 if idx >= 3
                     && !integrated_volta
@@ -3111,6 +3122,42 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     pub fn check_address_space_active(&self, va_space: u64) -> Result<(), NvStatus> {
         self.active_address_space_slot(va_space).map(|_| ())
+    }
+
+    pub fn has_address_space(&self, va_space: u64) -> bool {
+        self.address_space_slot(va_space).is_some()
+    }
+
+    /// Detaches any owned sysmem allocations still referencing a Maxwell default VAS root
+    /// (`pde3`) that has already been cleared, TLB-invalidated, and returned to the engine
+    /// pool so a late `memory_free` or `reclaim_sysmem` cannot walk a recycled root.
+    pub fn detach_freed_sysmem_root(
+        &mut self,
+        va_space: u64,
+        gpu_id: u32,
+        lifetime: u64,
+        pde3: u64,
+    ) {
+        if gpu_id == 0 || lifetime == 0 || pde3 == 0 {
+            return;
+        }
+        for alloc in self.allocs.iter_mut().flatten() {
+            if alloc.va_space_handle == va_space {
+                if let Some(backing) = alloc.sysmem.as_mut() {
+                    if backing.gpu_id == gpu_id
+                        && backing.lifetime == lifetime
+                        && backing.pde3 == pde3
+                    {
+                        backing.pde3 = 0;
+                        backing.pde0 = 0;
+                        backing.lifetime = 0;
+                    }
+                }
+                if alloc.sysmem_unmap_pde3 == pde3 {
+                    alloc.sysmem_unmap_pde3 = 0;
+                }
+            }
+        }
     }
 
     pub fn vas_hw_lifetime(&self, va_space: u64) -> u64 {

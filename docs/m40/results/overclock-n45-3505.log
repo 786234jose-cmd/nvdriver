@@ -1,0 +1,25 @@
+=== SUITE oc45_3505 (sha=3c9f57023b3f5bce) ===
+OPTS: runtime_engines=1 maxwell_devinit=2 live_pci_irq=0 pci_target=0000:01:00.0 driver_version=580.196.07 legacy_internal_vram_mb=48 force_pcie_gen=3 gm200_gpio6=2 gm200_core_clock=2 gm200_gpc_khz=0 gm200_p0_hub=1 gm200_p0_vid=1 gm200_memclk_mhz=3505 gm200_cg=4 gm200_elcg=1 gm200_hub2=1 gm200_oc_n=45 gm200_pwr_cap=0
+RESULT PASS total_errors=0 checked_mib=24162.00
+1_baseline               ev=  2.493 ms uniq_sms=24 max_b=1 cyc=[2813580..2813608] gt_us=[2469..2469] eff_mhz=1139.2
+10_after_free16G         ev=  2.481 ms uniq_sms=24 max_b=1 cyc=[2813442..2813465] gt_us=[2469..2469] eff_mhz=1139.1
+=== SUB rep2926 (drafts=2 mode=len lens=3000) ===
+ptok=2926 decode=[57.2] ms_step=[37.3] prefill=[394.3] h=['19e56a79'] peak=24105
+ALARM_rep2926 span=0.0ms lo=0.0ms (0.00%)
+PWR_rep2926 n=56 gl=0 TOT_avg=125.0W TOT_max=222.9W CH1_max=5.33A CH2_max=4.33A CH3_max=9.05A
+MAX_TEMP_rep2926_C=54.0
+HASH_rep2926=['19e56a79'] EXP=['19e56a79']
+=== SUB w2 (drafts=2 mode=widths lens=) ===
+drafts 2 | code 79.0 tok/s 2.86/step 36.2 ms | prose 64.5 tok/s 2.33/step 36.2 ms | json 75.7 tok/s 2.72/step 36.0 ms | math 74.0 tok/s 2.65/step 35.9 ms | edit 79.7 tok/s 2.92/step 36.7 ms | mean 74.6 tok/s, 36.2 ms | peak 24047
+ALARM_w2 span=0.0ms lo=0.0ms (0.00%)
+PWR_w2 n=84 gl=0 TOT_avg=127.9W TOT_max=209.2W CH1_max=5.26A CH2_max=3.87A CH3_max=8.34A
+MAX_TEMP_w2_C=55.8
+HASH_w2=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49'] EXP=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49']
+=== SUB w3 (drafts=3 mode=widths lens=) ===
+drafts 3 | code 82.2 tok/s 3.47/step 42.2 ms | prose 60.3 tok/s 2.55/step 42.3 ms | json 83.5 tok/s 3.51/step 42.1 ms | math 76.5 tok/s 3.26/step 42.7 ms | edit 87.8 tok/s 3.77/step 42.9 ms | mean 78.1 tok/s, 42.4 ms | peak 24050
+ALARM_w3 span=0.0ms lo=0.0ms (0.00%)
+PWR_w3 n=83 gl=0 TOT_avg=132.6W TOT_max=222.6W CH1_max=5.35A CH2_max=4.33A CH3_max=8.98A
+MAX_TEMP_w3_C=56.9
+HASH_w3=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49'] EXP=['89533770', '626cd86e', '3b8af686', '244a9201', 'afc02a49']
+=== SUITE oc45_3505 COMPLETE ===
+CLEANUP driver=unbound

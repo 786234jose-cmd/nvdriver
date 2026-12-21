@@ -87,17 +87,26 @@ MINION_BUNDLES = (0x1143968,)
 
 # Maxwell & Pascal pre-GSP firmware bundles recovered via REA from 580.178.04 nv-kernel.o_binary:
 #   GM20x (gm20x.fw): _nv016827rm (0x11432b8 ACR HS), _nv016823rm/_nv016824rm (0x1143200/0x1143248 ACR sigs),
+#                     _nv016814rm (0x1140bb8 ACR unload), _nv016811rm (0x1140b70 GM200/GM204 unload sig),
 #                     _nv052064rm (0x1143330 PMU HS bl), _nv052095rm/_nv052096rm (0x11437b8/0x1143790 PMU LS)
 #   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
 #                     _nv052098rm (0x1143768 PMU LS)
 LEGACY_FAMILY_BUNDLES = {
-    "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
+    "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790, 0x1140bb8, 0x1140b70),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
     # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader.
     "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
+}
+# Direct descriptors appended to legacy family packs (GR netlist + FECS/GPCCS/PMU LS sigs & bootloaders):
+#   GM200: _nv032818rm (0x11482b8 netlist), _nv027445rm (0x1148ac8 FECS sig),
+#          _nv027386rm/_nv027375rm (0x11492f0/0x11493f8 FECS BL img/desc),
+#          _nv029707rm (0x1149c80 GPCCS sig), _nv029649rm/_nv029639rm (0x114a478/0x114a568 GPCCS BL img/desc),
+#          _nv052121rm (0x114b0d8 GM200/GM204 PMU LS sig)
+LEGACY_FAMILY_DIRECT = {
+    "gm20x": (0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8, 0x1149c80, 0x114a478, 0x114a568, 0x114b0d8),
 }
 
 # Direct descriptors used by the GP104 protected-region image writer.
@@ -375,6 +384,12 @@ def main(argv=None) -> int:
                 fam_seen[desc_addr] = rec
         if family_name == "gp104-runtime":
             fam_records.extend(descriptor(address) for address in GP104_WPR_DESCRIPTORS)
+        for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if desc_addr in fam_seen:
+                continue
+            rec = descriptor(desc_addr)
+            fam_records.append(rec)
+            fam_seen[desc_addr] = rec
         blob = pack_container(fam_records)
         if arguments.check:
             if not out_path.exists() or out_path.read_bytes() != blob:

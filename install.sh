@@ -281,7 +281,7 @@ if sb_enabled; then
   done
 fi
 
-if [ "$EXTRACT_FIRMWARE" = "1" ]; then
+if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/stage_ad102_firmware.sh ]; then
   source tools/stage_ad102_firmware.sh
   stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "$MODPROBE_ARGS"
 fi
@@ -296,12 +296,30 @@ fi
 # so the wait never covers the current-boot driver state.
 POLICY_LOCK=${NVDRIVER_POLICY_LOCK:-/run/lock/nvdriver-policy.lock}
 POLICY_LOCK_HELD=0
+STAGED_GM20X_SNAPSHOT=""
+PUBLISHED_GM20X_PRE_UNLOAD=0
+STAGED_KOS=()
 release_policy_lock() {
   if [ "$POLICY_LOCK_HELD" = "1" ]; then
     POLICY_LOCK_HELD=0
     sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null || true
   fi
 }
+cleanup_install_state() {
+  if [ -n "$STAGED_GM20X_SNAPSHOT" ]; then
+    sudo rm -f -- "$STAGED_GM20X_SNAPSHOT" 2>/dev/null || true
+    STAGED_GM20X_SNAPSHOT=""
+  fi
+  if [ "${#STAGED_KOS[@]}" -gt 0 ]; then
+    local entry
+    for entry in "${STAGED_KOS[@]}"; do
+      sudo rm -f -- "${entry%%:*}" 2>/dev/null || true
+    done
+    STAGED_KOS=()
+  fi
+  release_policy_lock
+}
+trap cleanup_install_state EXIT
 acquire_policy_lock() {
   local tries=${NVDRIVER_POLICY_LOCK_TRIES:-60}
   # /run/lock is not guaranteed to exist (minimal images, hosts without systemd), and a
@@ -317,17 +335,745 @@ acquire_policy_lock() {
     sleep 1
   done
   POLICY_LOCK_HELD=1
-  trap release_policy_lock EXIT
 }
+# Fail closed when kernel config cannot be read: only count .zst/.xz firmware when the
+# running kernel config explicitly confirms CONFIG_FW_LOADER_COMPRESS_ZSTD / _XZ.
+# Upstream Linux firmware_loader does not support .gz compression.
+GM20X_FW_ZST=0
+GM20X_FW_XZ=0
+gm20x_detect_fw_compress() {
+  local kcfg="" kcfg_file="${NVDRIVER_KCONFIG:-/boot/config-$KREL}"
+  if [ -r "$kcfg_file" ]; then
+    kcfg=$(<"$kcfg_file")
+  elif [ -z "${NVDRIVER_KCONFIG:-}" ] && [ "$KREL" = "$(uname -r)" ] && [ -r /proc/config.gz ] && command -v gzip >/dev/null 2>&1; then
+    kcfg=$(gzip -dc /proc/config.gz 2>/dev/null || true)
+  fi
+  if [ -n "$kcfg" ]; then
+    if [[ "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS_ZSTD=y"* ]]; then
+      GM20X_FW_ZST=1
+    fi
+    if [[ "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS_XZ=y"* || ( "$kcfg" == *"CONFIG_FW_LOADER_COMPRESS=y"* && "$kcfg" != *"CONFIG_FW_LOADER_COMPRESS_XZ"* ) ]]; then
+      GM20X_FW_XZ=1
+    fi
+  fi
+  return 0
+}
+
+# Print the Linux request_firmware() search directories in exact precedence order.
+gm20x_fw_search_dirs() {
+  local fw_override=""
+  if [ -r /sys/module/firmware_class/parameters/path ]; then
+    fw_override=$(tr -d '\r\n' </sys/module/firmware_class/parameters/path 2>/dev/null || true)
+  fi
+  [ -n "$fw_override" ] && printf '%s\n' "$fw_override"
+  printf '%s\n' "/lib/firmware/updates/$KREL" "/lib/firmware/updates" "/lib/firmware/$KREL" "/lib/firmware"
+}
+
+# Resolve the exact candidate Linux _request_firmware() will load for $rel:
+# search ALL directories for plain "" first, then ALL directories for ".zst" (if enabled),
+# then ALL directories for ".xz" (if enabled).
+gm20x_find_effective_installed_fw() {
+  local rel="$1" suf dir cand dirs_out pass_nonregular
+  local -a dirs=() suffixes=("")
+  dirs_out=$(gm20x_fw_search_dirs)
+  mapfile -t dirs <<<"$dirs_out"
+  [ "$GM20X_FW_ZST" = "1" ] && suffixes+=(".zst")
+  [ "$GM20X_FW_XZ" = "1" ] && suffixes+=(".xz")
+  for suf in "${suffixes[@]}"; do
+    pass_nonregular=""
+    for dir in "${dirs[@]}"; do
+      [ -n "$dir" ] || continue
+      cand="$dir/$rel$suf"
+      pass_nonregular=""
+      if [ -f "$cand" ]; then
+        printf '%s\n' "$cand"
+        return 0
+      elif [ -e "$cand" ]; then
+        pass_nonregular="$cand"
+      fi
+    done
+    # Linux fw_get_filesystem_firmware() overwrites rc on every directory attempt;
+    # only a terminal non-regular final attempt (-EINVAL) blocks compressed fallback.
+    if [ -n "$pass_nonregular" ]; then
+      return 1
+    fi
+  done
+  return 1
+}
+
+# Inspect a GM20x firmware pack (plain or kernel-supported .zst/.xz) and classify it into:
+#   full       = valid GM200 cold-boot pack (legacy ACR + GM200 netlist/PMU LS/ACR load)
+#   legacy     = valid GM204/GM206 ACR pack only (missing GM200 cold-boot records)
+#   invalid    = missing, corrupt, unsupported kernel compression header, or SHA-256 mismatch
+#   unreadable = present on disk but unreadable (or .zst without zstd decompressor)
+gm20x_pack_tier() {
+  local path="$1" py_script
+  [ -f "$path" ] || { printf 'invalid\n'; return 0; }
+  py_script='
+import hashlib, lzma, struct, subprocess, sys, zlib
+path, mode = sys.argv[1], sys.argv[2]
+try:
+    raw = open(path, "rb").read() if mode == "file" else sys.stdin.buffer.read()
+except OSError:
+    print("unreadable")
+    sys.exit(0)
+if path.endswith(".xz"):
+    # Linux CONFIG_FW_LOADER_COMPRESS_XZ (lib/xz) supports only CHECK_NONE (0) and CHECK_CRC32 (1).
+    if len(raw) < 12 or raw[:6] != b"\xfd7zXZ\x00" or raw[6] != 0 or (raw[7] & 0x0f) not in (0, 1):
+        print("invalid")
+        sys.exit(0)
+    try:
+        dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+        data = dec.decompress(raw)
+        if not dec.eof or dec.unused_data:
+            print("invalid")
+            sys.exit(0)
+    except Exception:
+        print("invalid")
+        sys.exit(0)
+elif path.endswith(".zst"):
+    # Linux fw_decompress_zstd() rejects frames without a declared frame content size.
+    if len(raw) < 5 or raw[:4] != b"\x28\xb5\x2f\xfd":
+        print("invalid")
+        sys.exit(0)
+    fhd = raw[4]
+    fcs_flag = (fhd >> 6) & 3
+    single_seg = (fhd >> 5) & 1
+    if fcs_flag == 0 and single_seg == 0:
+        print("invalid")
+        sys.exit(0)
+    dict_id_flag = fhd & 3
+    dict_id_sz = (0, 1, 2, 4)[dict_id_flag]
+    fcs_off = 5 + (0 if single_seg else 1) + dict_id_sz
+    fcs_sz = 1 if fcs_flag == 0 else (2, 4, 8)[fcs_flag - 1]
+    if len(raw) < fcs_off + fcs_sz:
+        print("invalid")
+        sys.exit(0)
+    if fcs_sz == 1:
+        declared_fcs = raw[fcs_off]
+    elif fcs_sz == 2:
+        declared_fcs = struct.unpack_from("<H", raw, fcs_off)[0] + 256
+    elif fcs_sz == 4:
+        declared_fcs = struct.unpack_from("<I", raw, fcs_off)[0]
+    else:
+        declared_fcs = struct.unpack_from("<Q", raw, fcs_off)[0]
+    try:
+        from compression import zstd as _py_zstd
+        try:
+            data = _py_zstd.decompress(raw)
+        except Exception:
+            print("invalid")
+            sys.exit(0)
+    except ImportError:
+        try:
+            res = subprocess.run(["zstd", "-dc"], input=raw, capture_output=True)
+        except FileNotFoundError:
+            print("unreadable")
+            sys.exit(0)
+        if res.returncode != 0:
+            print("invalid")
+            sys.exit(0)
+        data = res.stdout
+    if len(data) != declared_fcs:
+        print("invalid")
+        sys.exit(0)
+else:
+    data = raw
+if len(data) < 48 or not data.startswith(b"NVRSFW01"):
+    print("invalid")
+    sys.exit(0)
+version, count = struct.unpack_from("<II", data, 8)
+table_end = 48 + count * 64
+if version != 1 or count == 0 or count > 4096 or table_end > len(data):
+    print("invalid")
+    sys.exit(0)
+descs = set()
+nonempty_descs = set()
+first_tagged = {}
+first_tagged_stored = {}
+first_tagged_decoded_bytes = {}
+first_tagged_stored_bytes = {}
+acr_hdr_keys = {(0x1140bb8, 0x18), (0x11432b8, 0x18)}
+for i in range(count):
+    off = 48 + i * 64
+    desc, bundle, tag, decoded, stored, flags, rec_off = struct.unpack_from("<IIIIIII", data, off)
+    if rec_off < table_end or rec_off + stored > len(data):
+        print("invalid")
+        sys.exit(0)
+    payload = data[rec_off : rec_off + stored]
+    if (flags & 1) == 0:
+        if decoded != stored:
+            print("invalid")
+            sys.exit(0)
+        decoded_bytes = payload
+    else:
+        try:
+            decoded_bytes = zlib.decompress(payload, -15)
+        except zlib.error:
+            print("invalid")
+            sys.exit(0)
+        if len(decoded_bytes) != decoded:
+            print("invalid")
+            sys.exit(0)
+    if desc in descs:
+        print("invalid")
+        sys.exit(0)
+    expected_sha = data[off + 32 : off + 64]
+    if hashlib.sha256(payload).digest() != expected_sha:
+        print("invalid")
+        sys.exit(0)
+    descs.add(desc)
+    nonempty = decoded > 0 and stored > 0
+    if nonempty:
+        nonempty_descs.add(desc)
+    # Match driver first-match selection by bundle/tag: a leading empty or undersized record
+    # must not be masked by a later record with a different descriptor ID. Track stored
+    # lengths separately for raw unload metadata that the driver reads without decompression.
+    if (bundle, tag) not in first_tagged:
+        first_tagged[(bundle, tag)] = decoded if nonempty else 0
+        first_tagged_stored[(bundle, tag)] = stored if nonempty else 0
+        if (bundle, tag) in acr_hdr_keys:
+            first_tagged_decoded_bytes[(bundle, tag)] = decoded_bytes if nonempty else b""
+        if (bundle, tag) == (0x1140b70, 0x3b):
+            first_tagged_stored_bytes[(bundle, tag)] = payload if nonempty else b""
+nonempty_tagged = {k for k, sz in first_tagged.items() if sz > 0}
+legacy_acr_tagged = {
+    (0x1140bb8, 0x23), (0x1140bb8, 0x18), (0x1140b70, 0x3b),
+    (0x11432b8, 0x23), (0x11432b8, 0x18),
+}
+def valid_acr_sections(hdr_bytes, img_len):
+    if not (36 <= len(hdr_bytes) <= 64) or img_len <= 0:
+        return None
+    os_code_off, os_code_sz, os_data_off, os_data_sz = struct.unpack_from("<4I", hdr_bytes, 0)
+    app_code_off, app_code_sz = struct.unpack_from("<2I", hdr_bytes, 20)
+    secs = ((os_code_off, os_code_sz), (app_code_off, app_code_sz), (os_data_off, os_data_sz))
+    for sec_off, sec_sz in secs:
+        if (sec_off & 3) != 0 or (sec_sz & 3) != 0 or sec_off + sec_sz > img_len:
+            return None
+    return secs
+unload_img_len = first_tagged.get((0x1140bb8, 0x23), 0)
+load_img_len = first_tagged.get((0x11432b8, 0x23), 0)
+unload_secs = valid_acr_sections(first_tagged_decoded_bytes.get((0x1140bb8, 0x18), b""), unload_img_len)
+load_secs = valid_acr_sections(first_tagged_decoded_bytes.get((0x11432b8, 0x18), b""), load_img_len)
+acr_hdrs_ok = (unload_secs is not None) and (load_secs is not None)
+loc_bytes = first_tagged_stored_bytes.get((0x1140b70, 0x3b), b"")
+has_unload_loc = False
+if unload_secs is not None and len(loc_bytes) >= 4:
+    patch_loc = struct.unpack_from("<I", loc_bytes, 0)[0]
+    patch_end = patch_loc + 16
+    if patch_end <= unload_img_len and any(
+        sec_off <= patch_loc and patch_end <= sec_off + sec_sz
+        for sec_off, sec_sz in unload_secs
+    ):
+        has_unload_loc = True
+sig_prod = first_tagged_stored.get((0x1140b70, 0x3d))
+sig_dbg = first_tagged_stored.get((0x1140b70, 0x39))
+has_unload_sig = (
+    (sig_prod is not None or sig_dbg is not None)
+    and (sig_prod is None or sig_prod >= 16)
+    and (sig_dbg is None or sig_dbg >= 16)
+)
+legacy_ok = legacy_acr_tagged.issubset(nonempty_tagged) and acr_hdrs_ok and has_unload_loc and has_unload_sig
+gm200_descs = {
+    0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8,
+    0x1149c80, 0x114a478, 0x114a568, 0x114b0d8,
+}
+gm200_tagged = {
+    (0x1143790, 0x12), (0x1143790, 0x23),
+}
+full_ok = legacy_ok and gm200_descs.issubset(nonempty_descs) and gm200_tagged.issubset(nonempty_tagged)
+if full_ok:
+    print("full")
+elif legacy_ok:
+    print("legacy")
+else:
+    print("invalid")
+'
+  if [ -r "$path" ]; then
+    python3 -c "$py_script" "$path" "file"
+  else
+    local tier="" cat_rc=0
+    tier=$(sudo cat -- "$path" 2>/dev/null | python3 -c "$py_script" "$path" "stdin"; exit "${PIPESTATUS[0]}") || cat_rc=$?
+    if [ "$cat_rc" -ne 0 ] || [ -z "$tier" ]; then
+      printf 'unreadable\n'
+    else
+      printf '%s\n' "$tier"
+    fi
+  fi
+}
+
+is_valid_gm20x_pack() {
+  [ "$(gm20x_pack_tier "$1")" = "full" ]
+}
+
+strip_modprobe_quotes() {
+  local v="$1"
+  if [[ "$v" == \"* ]]; then
+    v="${v#\"}"
+    [[ "$v" == *\" ]] && v="${v%\"}"
+  elif [[ "$v" == \'* && "$v" == *\' && ${#v} -ge 2 ]]; then
+    v="${v:1:${#v}-2}"
+  fi
+  printf '%s' "$v"
+}
+
+NV_EFF_RT_ENABLED=1
+NV_EFF_BRINGUP_REQ=0
+NV_EFF_PCI_TARGET="*"
+parse_nvidia_rs_effective_options() {
+  local tok rval bval raw_bval conf_out
+  local -a tokens=() line_toks=()
+  NV_EFF_RT_ENABLED=1
+  NV_EFF_BRINGUP_REQ=0
+  NV_EFF_PCI_TARGET="*"
+  # Resolve modprobe.d options using kmod modprobe.d(5) semantics: search config
+  # directories in priority order with same-basename shadowing, global lexical sort,
+  # and backslash-newline line continuations (skipping nvdriver.conf when
+  # CONFIGURE_MODPROBE=1 since this run will overwrite it with MODPROBE_ARGS).
+  conf_out=$(python3 -c '
+import os, subprocess, sys
+skip_managed = (sys.argv[1] == "1")
+dirs = [
+    "/etc/modprobe.d",
+    "/run/modprobe.d",
+    "/usr/local/lib/modprobe.d",
+    "/usr/lib/modprobe.d",
+    "/lib/modprobe.d",
+]
+chosen = {}
+for d in dirs:
+    if not os.path.isdir(d):
+        continue
+    try:
+        entries = os.listdir(d)
+    except OSError:
+        continue
+    for name in entries:
+        if not name.endswith(".conf") or name in chosen:
+            continue
+        chosen[name] = os.path.join(d, name)
+for name in sorted(chosen):
+    if skip_managed and name == "nvdriver.conf":
+        continue
+    path = chosen[name]
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            raw_lines = fh.readlines()
+    except PermissionError:
+        res = subprocess.run(["sudo", "cat", "--", path], capture_output=True)
+        if res.returncode != 0:
+            sys.stderr.write(f"ABORT: cannot read modprobe config {path} even via sudo.\n")
+            sys.exit(2)
+        raw_lines = res.stdout.decode("utf-8", errors="replace").splitlines(True)
+    except OSError:
+        continue
+    logical = []
+    buf = ""
+    for line in raw_lines:
+        stripped = line.rstrip("\r\n")
+        if stripped.endswith("\\"):
+            buf += stripped[:-1]
+        else:
+            logical.append(buf + stripped)
+            buf = ""
+    if buf:
+        logical.append(buf)
+    for line in logical:
+        s = line.lstrip()
+        if not s or s.startswith("#"):
+            continue
+        # Tokenize with Linux modprobe double-quote rules so quoted values such as
+        # pci_target="0000:01:00.0, 0000:02:00.0" stay intact as one token.
+        parts = []
+        cur = []
+        in_quote = False
+        for ch in s:
+            if ch == "#" and not in_quote:
+                break
+            if ch == "\"":
+                in_quote = not in_quote
+                cur.append(ch)
+                continue
+            if ch.isspace() and not in_quote:
+                if cur:
+                    parts.append("".join(cur))
+                    cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            parts.append("".join(cur))
+        if len(parts) >= 3 and parts[0] == "options" and parts[1].strip("\"").replace("-", "_") == "nvidia_rs":
+            for tok in parts[2:]:
+                print(tok)
+' "$CONFIGURE_MODPROBE") || exit 1
+  if [ -n "$conf_out" ]; then
+    mapfile -t tokens <<<"$conf_out"
+  fi
+  modprobe_arg_tokens=$(python3 -c '
+import sys
+s = sys.argv[1].replace("\n", " ")
+parts, cur, in_quote = [], [], False
+for ch in s:
+    if ch == "\"":
+        in_quote = not in_quote
+        cur.append(ch)
+        continue
+    if ch.isspace() and not in_quote:
+        if cur:
+            parts.append("".join(cur))
+            cur = []
+    else:
+        cur.append(ch)
+if cur:
+    parts.append("".join(cur))
+for tok in parts:
+    print(tok)
+' "$MODPROBE_ARGS") || exit 1
+  if [ -n "$modprobe_arg_tokens" ]; then
+    mapfile -t line_toks <<<"$modprobe_arg_tokens"
+    tokens+=("${line_toks[@]}")
+  fi
+  for tok in "${tokens[@]}"; do
+    [ -n "$tok" ] || continue
+    tok=$(strip_modprobe_quotes "$tok")
+    case "$tok" in
+      runtime[-_]engines)
+        NV_EFF_RT_ENABLED=1 ;;
+      runtime[-_]engines=*)
+        rval=$(strip_modprobe_quotes "${tok#*=}")
+        case "${rval,,}" in
+          0*|n*|f*|of*) NV_EFF_RT_ENABLED=0 ;;
+          1*|y*|t*|on*) NV_EFF_RT_ENABLED=1 ;;
+          *)
+            echo "ABORT: invalid runtime_engines value '$rval' in module options (expected Linux kstrtobool: 0/1/y/n/t/f/yes/no/true/false/on/off)." >&2
+            exit 1 ;;
+        esac ;;
+      bringup=*)
+        raw_bval=$(strip_modprobe_quotes "${tok#bringup=}")
+        bval="${raw_bval#+}"
+        if [[ "$bval" =~ ^0[xX]([0-9a-fA-F]+)$ ]]; then
+          bval="${BASH_REMATCH[1]}"
+          bval="${bval#"${bval%%[!0]*}"}"
+          [ -n "$bval" ] || bval="0"
+          if [ "${#bval}" -gt 8 ]; then
+            echo "ABORT: invalid bringup value '$raw_bval' in module options (exceeds kernel uint range 0..4294967295)." >&2
+            exit 1
+          fi
+          NV_EFF_BRINGUP_REQ=$((16#$bval))
+        elif [[ "$bval" =~ ^0([0-7]*)$ ]]; then
+          bval="${BASH_REMATCH[1]}"
+          bval="${bval#"${bval%%[!0]*}"}"
+          [ -n "$bval" ] || bval="0"
+          if [ "${#bval}" -gt 11 ]; then
+            echo "ABORT: invalid bringup value '$raw_bval' in module options (exceeds kernel uint range 0..4294967295)." >&2
+            exit 1
+          fi
+          NV_EFF_BRINGUP_REQ=$((8#$bval))
+        elif [[ "$bval" =~ ^[1-9][0-9]*$ ]]; then
+          if [ "${#bval}" -gt 10 ]; then
+            echo "ABORT: invalid bringup value '$raw_bval' in module options (exceeds kernel uint range 0..4294967295)." >&2
+            exit 1
+          fi
+          NV_EFF_BRINGUP_REQ=$((10#$bval))
+        else
+          echo "ABORT: invalid bringup value '$raw_bval' in module options (expected kernel base-0 uint: decimal, leading-zero octal, or 0x hex)." >&2
+          exit 1
+        fi
+        if [ "$NV_EFF_BRINGUP_REQ" -lt 0 ] || [ "$NV_EFF_BRINGUP_REQ" -gt 4294967295 ]; then
+          echo "ABORT: invalid bringup value '$raw_bval' in module options (exceeds kernel uint range 0..4294967295)." >&2
+          exit 1
+        fi ;;
+      pci[-_]target=*)
+        NV_EFF_PCI_TARGET=$(strip_modprobe_quotes "${tok#*=}") ;;
+    esac
+  done
+}
+
+# Returns 0 when this host has a GM200 GPU targeted by active runtime mode in effective
+# module options (/etc/modprobe.d/*.conf + MODPROBE_ARGS).
+# Matches production module defaults in gpu_owner.c / pci_driver.c / adapter_start.rs:
+#   - runtime_engines defaults to 1 (true) when omitted; explicit 0/n/no/false/off disables it.
+#   - bringup=N with N > 0 disables runtime mode (`resolve_bringup_mode()`).
+#   - pci_target defaults to "*" when omitted; empty pci_target="" acquires NO GPUs;
+#     non-wildcard pci_target is a comma-separated list of exact PCI BDFs.
+gm200_runtime_target_present() {
+  local dev vendor id bdf item matched
+  [ "$NV_EFF_RT_ENABLED" = "1" ] && [ "$NV_EFF_BRINGUP_REQ" -eq 0 ] && [ -n "$NV_EFF_PCI_TARGET" ] || return 1
+  for dev in /sys/bus/pci/devices/*; do
+    [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+    vendor=$(<"$dev/vendor")
+    [ "${vendor,,}" = "0x10de" ] || continue
+    id=$(<"$dev/device")
+    case "${id,,}" in
+      0x17c2|0x17c8|0x17f0|0x17f1|0x17fd) ;;
+      *) continue ;;
+    esac
+    bdf=$(basename "$dev")
+    matched=0
+    if [ "$NV_EFF_PCI_TARGET" = "*" ]; then
+      matched=1
+    else
+      local IFS=,
+      for item in $NV_EFF_PCI_TARGET; do
+        if [ "$item" = "$bdf" ]; then
+          matched=1
+          break
+        fi
+      done
+    fi
+    if [ "$matched" = "1" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Validate and publish a staged gm20x.fw snapshot into /lib/firmware so a stale/incomplete
+# cached pack cannot overwrite or shadow a known-good installed pack (plain or compressed).
+publish_gm20x_pack_snapshot() {
+  local src_label="$1" tmp_file="$2" dst_dir="$3" dst_file="$4" staged_tier existing_cand installed_tier fw_rel
+  staged_tier=$(gm20x_pack_tier "$tmp_file")
+  if [ "$staged_tier" = "invalid" ] || [ "$staged_tier" = "unreadable" ]; then
+    echo "WARN: skipping corrupt/empty staged $src_label; leaving any existing /lib/firmware copy intact." >&2
+    sudo rm -f -- "$tmp_file" 2>/dev/null || true
+    return 0
+  elif [ "$staged_tier" = "legacy" ]; then
+    fw_rel="${dst_file#/lib/firmware/}"
+    existing_cand=$(gm20x_find_effective_installed_fw "$fw_rel" || true)
+    if [ -n "$existing_cand" ]; then
+      installed_tier=$(gm20x_pack_tier "$existing_cand")
+      if [ "$installed_tier" = "full" ] || [ "$installed_tier" = "unreadable" ]; then
+        echo "WARN: skipping legacy-only staged $src_label; preserving existing $existing_cand." >&2
+        sudo rm -f -- "$tmp_file" 2>/dev/null || true
+        return 0
+      fi
+    fi
+    if [ -f "$dst_file" ] && [ "$dst_file" != "$existing_cand" ]; then
+      installed_tier=$(gm20x_pack_tier "$dst_file")
+      if [ "$installed_tier" = "full" ] || [ "$installed_tier" = "unreadable" ]; then
+        echo "WARN: skipping legacy-only staged $src_label; preserving existing $dst_file." >&2
+        sudo rm -f -- "$tmp_file" 2>/dev/null || true
+        return 0
+      fi
+    fi
+    echo "WARN: installing legacy-only $src_label (usable for GM204/GM206 ACR, missing GM200 cold-boot records)." >&2
+  fi
+  if ! sudo install -d -m 0755 "$dst_dir"; then
+    sudo rm -f -- "$tmp_file" 2>/dev/null || true
+    exit 1
+  fi
+  if ! sudo mv -fT -- "$tmp_file" "$dst_file"; then
+    sudo rm -f -- "$tmp_file" 2>/dev/null || true
+    exit 1
+  fi
+}
+
+# Qualify the exact nvidia-rs/580.178.04/gm20x.fw pack (matching Linux _request_firmware()
+# suffix-first, then directory-precedence search) BEFORE publishing or unloading/unbinding.
+qualify_gm200_runtime_firmware() {
+  gm200_runtime_target_present || return 0
+  local fw_rel="nvidia-rs/580.178.04/gm20x.fw"
+  local staged_tier="missing" cand="" cand_tier="missing" dir suf dirs_out pass_nonregular=""
+  local -a dirs=() suffixes=()
+  if [ -n "$STAGED_GM20X_SNAPSHOT" ] && [ -e "$STAGED_GM20X_SNAPSHOT" ]; then
+    staged_tier=$(gm20x_pack_tier "$STAGED_GM20X_SNAPSHOT")
+  fi
+  dirs_out=$(gm20x_fw_search_dirs)
+  mapfile -t dirs <<<"$dirs_out"
+  # Pass 1: plain uncompressed filename across ALL search directories (Linux checks plain
+  # in every directory before trying compressed variants in any directory). Linux overwrites
+  # the lookup rc on each directory attempt, so only a non-regular FINAL candidate (-EINVAL)
+  # terminates lookup before .zst/.xz fallback.
+  for dir in "${dirs[@]}"; do
+    [ -n "$dir" ] || continue
+    cand="$dir/$fw_rel"
+    pass_nonregular=""
+    if [ "$dir" = "/lib/firmware" ]; then
+      if [ -e "$cand" ] && [ ! -f "$cand" ]; then
+        pass_nonregular="$cand"
+        continue
+      fi
+      # If a verified full staged snapshot will be published at /lib/firmware/$fw_rel, it
+      # becomes the plain file Linux loads (beating compressed variants in higher dirs).
+      if [ "$staged_tier" = "full" ]; then
+        return 0
+      fi
+      if [ -f "$cand" ]; then
+        cand_tier=$(gm20x_pack_tier "$cand")
+        if [ "$cand_tier" = "full" ]; then
+          return 0
+        fi
+        echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified full GM200 firmware pack" >&2
+        echo "       ($fw_rel) is available (staged=$staged_tier, installed=$cand_tier)." >&2
+        echo "       Leaving the running driver untouched. Extract gm20x.fw from 580.178.04 nv-kernel.o_binary" >&2
+        echo "       or pass MODPROBE_ARGS=\"runtime_engines=0 pci_target=*\" for display/probe-only mode." >&2
+        exit 1
+      fi
+    elif [ -f "$cand" ]; then
+      cand_tier=$(gm20x_pack_tier "$cand")
+      if [ "$cand_tier" != "full" ]; then
+        echo "ABORT: GM200 GPU detected with runtime_engines=1, and higher-precedence firmware path" >&2
+        echo "       $cand shadows /lib/firmware/$fw_rel with tier=$cand_tier (need full)." >&2
+        echo "       Leaving the running driver untouched. Replace or remove $cand and rerun." >&2
+        exit 1
+      fi
+      return 0
+    elif [ -e "$cand" ]; then
+      pass_nonregular="$cand"
+    fi
+  done
+  if [ -n "$pass_nonregular" ]; then
+    echo "ABORT: GM200 GPU detected with runtime_engines=1, and non-regular firmware path" >&2
+    echo "       $pass_nonregular terminates plain lookup before compressed firmware fallback." >&2
+    echo "       Leaving the running driver untouched. Remove $pass_nonregular and rerun." >&2
+    exit 1
+  fi
+  # Pass 2+: kernel-supported compressed suffixes (.zst, then .xz), each across all dirs.
+  [ "$GM20X_FW_ZST" = "1" ] && suffixes+=(".zst")
+  [ "$GM20X_FW_XZ" = "1" ] && suffixes+=(".xz")
+  for suf in "${suffixes[@]}"; do
+    pass_nonregular=""
+    for dir in "${dirs[@]}"; do
+      [ -n "$dir" ] || continue
+      cand="$dir/$fw_rel$suf"
+      pass_nonregular=""
+      if [ -f "$cand" ]; then
+        cand_tier=$(gm20x_pack_tier "$cand")
+        if [ "$cand_tier" != "full" ]; then
+          if [ "$dir" != "/lib/firmware" ]; then
+            echo "ABORT: GM200 GPU detected with runtime_engines=1, and higher-precedence firmware path" >&2
+            echo "       $cand shadows /lib/firmware/$fw_rel with tier=$cand_tier (need full)." >&2
+            echo "       Leaving the running driver untouched. Replace or remove $cand and rerun." >&2
+          else
+            echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified full GM200 firmware pack" >&2
+            echo "       ($fw_rel) is available (staged=$staged_tier, installed=$cand_tier)." >&2
+            echo "       Leaving the running driver untouched. Extract gm20x.fw from 580.178.04 nv-kernel.o_binary" >&2
+            echo "       or pass MODPROBE_ARGS=\"runtime_engines=0 pci_target=*\" for display/probe-only mode." >&2
+          fi
+          exit 1
+        fi
+        return 0
+      elif [ -e "$cand" ]; then
+        pass_nonregular="$cand"
+      fi
+    done
+    if [ -n "$pass_nonregular" ]; then
+      echo "ABORT: GM200 GPU detected with runtime_engines=1, and non-regular firmware path" >&2
+      echo "       $pass_nonregular terminates $suf lookup before further firmware fallback." >&2
+      echo "       Leaving the running driver untouched. Remove $pass_nonregular and rerun." >&2
+      exit 1
+    fi
+  done
+  echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified full GM200 firmware pack" >&2
+  echo "       ($fw_rel) is available (staged=$staged_tier, installed=missing)." >&2
+  echo "       Leaving the running driver untouched. Extract gm20x.fw from 580.178.04 nv-kernel.o_binary" >&2
+  echo "       or pass MODPROBE_ARGS=\"runtime_engines=0 pci_target=*\" for display/probe-only mode." >&2
+  exit 1
+}
+
+gm20x_detect_fw_compress
+parse_nvidia_rs_effective_options
+
 if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
-   [ "$AUTO_TUNE" = "1" ] || [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
+   [ "$AUTO_TUNE" = "1" ] || [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ "$EXTRACT_FIRMWARE" = "1" ] ||
+   [ -d target/firmware/nvidia-rs ] || gm200_runtime_target_present ||
+   [ -e /etc/modprobe.d/nvdriver.conf ] ||
+   [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
    [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; then
   # The binder reconcile below writes systemd state even when every configuration
-  # switch is off, so an existing unit puts that run in the same lock domain as an
-  # install that enables it: without the lock an all-off rerun could disable the
-  # unit right after a concurrent opt-in install enabled it.
+  # switch is off, and firmware publication under /lib/firmware/nvidia-rs shares the
+  # same single policy lock acquired before unloading the running driver so concurrent
+  # installs cannot interleave tier checks or leave a second undocumented lock behind.
   acquire_policy_lock
+  # Re-read effective modprobe options under the policy lock so a waiting installer
+  # sees any /etc/modprobe.d/nvdriver.conf update made by the previous lock holder.
+  parse_nvidia_rs_effective_options
 fi
+
+# Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
+# 580.178.04 nv-kernel.o_binary BEFORE unloading the running driver so GM200 pack
+# qualification can fail safely without disrupting a working host.
+if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
+  pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
+  pre_gsp_families=(gv100 gm20x gp100 gp10x)
+  missing_families=()
+  for family in "${pre_gsp_families[@]}"; do
+    if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
+      missing_families+=("$family")
+    elif [ "$family" = "gm20x" ] && ! is_valid_gm20x_pack "$pre_gsp_dir/$family.fw"; then
+      missing_families+=("$family")
+    fi
+  done
+  if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
+    missing_families=(all)
+  fi
+  if [ "${#missing_families[@]}" -gt 0 ]; then
+    tried_cands=()
+    for cand in \
+      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
+      if [ -r "$cand" ]; then
+        seen=0
+        for prev in "${tried_cands[@]}"; do
+          if [ "$prev" = "$cand" ]; then
+            seen=1
+            break
+          fi
+        done
+        [ "$seen" = "0" ] || continue
+        tried_cands+=("$cand")
+        for family in "${missing_families[@]}"; do
+          echo "Extracting pre-GSP firmware ($family) from $cand ..."
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
+            echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
+        done
+        still_missing=()
+        for family in "${pre_gsp_families[@]}"; do
+          if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
+            still_missing+=("$family")
+          elif [ "$family" = "gm20x" ] && ! is_valid_gm20x_pack "$pre_gsp_dir/$family.fw"; then
+            still_missing+=("$family")
+          fi
+        done
+        if [ "${#still_missing[@]}" -eq 0 ]; then
+          break
+        fi
+        missing_families=("${still_missing[@]}")
+      fi
+    done
+  fi
+fi
+# Snapshot staged gm20x.fw into a root-owned temp file under /lib/firmware BEFORE qualifying,
+# then publish it atomically under the policy lock BEFORE unloading the running driver so any
+# destination mkdir/mv failure aborts safely without disrupting the active display driver.
+if [ -f target/firmware/nvidia-rs/580.178.04/gm20x.fw ]; then
+  STAGED_GM20X_SNAPSHOT="/lib/firmware/.nvdriver-gm20x.fw.tmp.$$"
+  if ! sudo install -D -m 0644 target/firmware/nvidia-rs/580.178.04/gm20x.fw "$STAGED_GM20X_SNAPSHOT"; then
+    exit 1
+  fi
+fi
+qualify_gm200_runtime_firmware
+if [ -n "$STAGED_GM20X_SNAPSHOT" ] && [ -f "$STAGED_GM20X_SNAPSHOT" ]; then
+  tmp_file="$STAGED_GM20X_SNAPSHOT"
+  STAGED_GM20X_SNAPSHOT=""
+  publish_gm20x_pack_snapshot "target/firmware/nvidia-rs/580.178.04/gm20x.fw" "$tmp_file" \
+    "/lib/firmware/nvidia-rs/580.178.04" "/lib/firmware/nvidia-rs/580.178.04/gm20x.fw"
+  PUBLISHED_GM20X_PRE_UNLOAD=1
+  # Re-verify the now-published target on GM200 hosts so any skipped/shadowed publish fails before unload.
+  qualify_gm200_runtime_firmware
+fi
+
+# Stage replacement kernel modules in $INSTALL_DIR BEFORE stopping services or unloading
+# the running driver so out-of-space / write failures abort safely without losing display.
+sudo install -d -m 0755 "$INSTALL_DIR"
+STAGED_KOS=()
+for ko in "${KO_FILES[@]}"; do
+  base=$(basename "$ko")
+  tmp_ko="$INSTALL_DIR/.${base}.tmp.$$"
+  STAGED_KOS+=("$tmp_ko:$INSTALL_DIR/$base")
+  sudo install -m 0644 "$ko" "$tmp_ko"
+done
 
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
@@ -376,44 +1122,33 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
 fi
 
 echo "== install =="
-# Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
-# 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
-if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
-  pre_gsp_families=(gv100 gm20x gp100 gp10x)
-  missing_families=()
-  for family in "${pre_gsp_families[@]}"; do
-    if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
-      missing_families+=("$family")
-    fi
-  done
-  if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
-    missing_families=(all)
-  fi
-  if [ "${#missing_families[@]}" -gt 0 ]; then
-    for cand in \
-      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
-      if [ -r "$cand" ]; then
-        for family in "${missing_families[@]}"; do
-          echo "Extracting pre-GSP firmware ($family) from $cand ..."
-          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
-            echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
-        done
-        break
-      fi
-    done
-  fi
-fi
 # Install any extracted ROM/firmware packs (tools/extract_gv100_firmware.py writes
 # under target/firmware) so first-open PMU/SEC2 bring-up finds them.
+# Validate gm20x.fw before installing so a stale/incomplete cached pack cannot overwrite a
+# known-good manually staged /lib/firmware copy when regeneration fails or has no source.
 if [ -d target/firmware/nvidia-rs ]; then
   for fw in target/firmware/nvidia-rs/*/*.fw; do
     [ -e "$fw" ] || continue
     rel=${fw#target/firmware/}
-    sudo install -d -m 0755 "/lib/firmware/$(dirname "$rel")"
-    sudo install -m 0644 "$fw" "/lib/firmware/$rel"
+    dst_dir="/lib/firmware/$(dirname "$rel")"
+    dst_file="/lib/firmware/$rel"
+    if [ "$rel" = "nvidia-rs/580.178.04/gm20x.fw" ] && [ "$PUBLISHED_GM20X_PRE_UNLOAD" = "1" ]; then
+      continue
+    fi
+    sudo install -d -m 0755 "$dst_dir"
+    tmp_file="${dst_file}.tmp.$$"
+    if ! sudo install -m 0644 "$fw" "$tmp_file"; then
+      sudo rm -f -- "$tmp_file" 2>/dev/null || true
+      exit 1
+    fi
+    if [ "$(basename "$fw")" = "gm20x.fw" ]; then
+      publish_gm20x_pack_snapshot "$fw" "$tmp_file" "$dst_dir" "$dst_file"
+      continue
+    fi
+    if ! sudo mv -fT -- "$tmp_file" "$dst_file"; then
+      sudo rm -f -- "$tmp_file" 2>/dev/null || true
+      exit 1
+    fi
   done
 fi
 # Copy GSP firmware blobs into /lib/firmware/nvidia/<ver>/ if found under /usr/src/nvidia*
@@ -503,10 +1238,10 @@ check_userspace_version_mismatch() {
   fi
 }
 check_userspace_version_mismatch
-sudo install -d -m 0755 "$INSTALL_DIR"
-for ko in "${KO_FILES[@]}"; do
-  sudo install -m 0644 "$ko" "$INSTALL_DIR/"
+for entry in "${STAGED_KOS[@]}"; do
+  sudo mv -fT -- "${entry%%:*}" "${entry#*:}"
 done
+STAGED_KOS=()
 sudo depmod -a "$KREL"
 
 # Module options are the same in both modes; only the file that carries them differs.

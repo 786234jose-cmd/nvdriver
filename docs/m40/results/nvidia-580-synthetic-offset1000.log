@@ -1,0 +1,61 @@
+before: 580.196.07, 1113 MHz, 3505 MHz, 38, 7 MiB
+######## ./cuda_bw_bench --host
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 sms=24 driver_api=13000 runtime_api=12040
+vram_total_mib=24465.75 vram_free_mib=24356.50 buffer_mib=512 blocks=768 threads=256 warmup=5 iters=20 verify=1
+write    bytes=536870912 median_ms=1.800 mean_ms=1.801 GB/s(min/med/mean/max)=295.84/298.27/298.06/299.94 GiB/s(med)=277.79
+read     bytes=536870912 median_ms=1.728 mean_ms=1.729 GB/s(min/med/mean/max)=309.18/310.68/310.60/310.86 GiB/s(med)=289.35
+copy     bytes=1073741824 median_ms=3.878 mean_ms=3.879 GB/s(min/med/mean/max)=275.30/276.86/276.81/277.67 GiB/s(med)=257.85
+h2d      bytes=536870912 median_ms=43.714 mean_ms=43.774 GB/s(min/med/mean/max)=12.08/12.28/12.26/12.38 GiB/s(med)=11.44
+d2h      bytes=536870912 median_ms=44.237 mean_ms=44.193 GB/s(min/med/mean/max)=12.00/12.14/12.15/12.30 GiB/s(med)=11.30
+RESULT PASS
+exit 0, 3 s
+######## ./cuda_launch_latency
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 driver_api=13000 runtime_api=12040 stream=non-blocking
+warmup=500 batches=5 iters=10000 sync_iters=2000
+batch_host_enqueue           n=5 min=1.665 p50=1.667 mean=1.677 p95=1.694 p99=1.694 max=1.694 us
+batch_amortized_e2e          n=5 min=1.852 p50=1.859 mean=1.865 p95=1.881 p99=1.881 max=1.881 us
+batch_gpu_event_per_launch   n=5 min=1.848 p50=1.878 mean=1.880 p95=1.903 p99=1.903 max=1.903 us
+sync_host_roundtrip          n=2000 min=4.817 p50=4.949 mean=5.305 p95=5.818 p99=16.374 max=19.067 us
+sync_gpu_event_single        n=2000 min=2.944 p50=3.168 mean=3.429 p95=3.648 p99=12.096 max=18.368 us
+RESULT PASS
+exit 0, 0 s
+######## ./cuda_memcheck --passes 1
+device=Tesla M40 24GB pci_bdf=0000:01:00.0 cc=5.2 sms=24 driver_api=13000 runtime_api=12040
+vram_total_mib=24465.75 vram_free_before_mib=24356.50 reserve_mib=256
+allocated_chunks=24 allocated_bytes=25267535872 (24097.00 MiB) free_remaining_mib=256.50
+  chunk[0]: base=0x0000000d06b60000 size=1073741824 (1024.00 MiB)
+  chunk[1]: base=0x0000000d46b60000 size=1073741824 (1024.00 MiB)
+  chunk[2]: base=0x0000000d86b60000 size=1073741824 (1024.00 MiB)
+  chunk[3]: base=0x0000000dc6b60000 size=1073741824 (1024.00 MiB)
+  chunk[4]: base=0x0000000e06b60000 size=1073741824 (1024.00 MiB)
+  chunk[5]: base=0x0000000e46b60000 size=1073741824 (1024.00 MiB)
+  chunk[6]: base=0x0000000e86b60000 size=1073741824 (1024.00 MiB)
+  chunk[7]: base=0x0000000ec6b60000 size=1073741824 (1024.00 MiB)
+  chunk[8]: base=0x0000000f06b60000 size=1073741824 (1024.00 MiB)
+  chunk[9]: base=0x0000000f46b60000 size=1073741824 (1024.00 MiB)
+  chunk[10]: base=0x0000000f86b60000 size=1073741824 (1024.00 MiB)
+  chunk[11]: base=0x0000000fc6b60000 size=1073741824 (1024.00 MiB)
+  chunk[12]: base=0x0000001006b60000 size=1073741824 (1024.00 MiB)
+  chunk[13]: base=0x0000001046b60000 size=1073741824 (1024.00 MiB)
+  chunk[14]: base=0x0000001086b60000 size=1073741824 (1024.00 MiB)
+  chunk[15]: base=0x00000010c6b60000 size=1073741824 (1024.00 MiB)
+  chunk[16]: base=0x0000001106b60000 size=1073741824 (1024.00 MiB)
+  chunk[17]: base=0x0000001146b60000 size=1073741824 (1024.00 MiB)
+  chunk[18]: base=0x0000001186b60000 size=1073741824 (1024.00 MiB)
+  chunk[19]: base=0x00000011c6b60000 size=1073741824 (1024.00 MiB)
+  chunk[20]: base=0x0000001206b60000 size=1073741824 (1024.00 MiB)
+  chunk[21]: base=0x0000001246b60000 size=1073741824 (1024.00 MiB)
+  chunk[22]: base=0x0000001286b60000 size=1073741824 (1024.00 MiB)
+  chunk[23]: base=0x00000012c6b60000 size=571473920 (545.00 MiB)
+passes=1 patterns_per_pass=7 delay_ms=0 max_errors_per_pattern=1024
+PASS pass=1/1 pattern=all-0 errors=0
+PASS pass=1/1 pattern=all-1 errors=0
+PASS pass=1/1 pattern=checker-55 errors=0
+PASS pass=1/1 pattern=checker-AA errors=0
+PASS pass=1/1 pattern=addr-xor errors=0
+PASS pass=1/1 pattern=addr-inv errors=0
+PASS pass=1/1 pattern=splitmix64 errors=0
+RESULT PASS total_errors=0 checked_mib=24097.00
+exit 0, 2 s
+clocks under load: 580.196.07, 324 MHz, 405 MHz, 37, 7 MiB
+model server back: {"status": "ok", "loaded": "qwen4-35b-a3b-vision"}

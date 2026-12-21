@@ -45,6 +45,10 @@ impl DisplayOutput {
         self.entry.device_type()
     }
 
+    pub const fn is_crt(&self) -> bool {
+        matches!(self.entry.device_type(), Some(DcbDeviceType::Crt))
+    }
+
     pub const fn is_dp(&self) -> bool {
         matches!(self.entry.device_type(), Some(DcbDeviceType::Dp))
     }
@@ -68,6 +72,7 @@ pub struct BoardOutputs {
     outputs: [Option<DisplayOutput>; MAX_BOARD_OUTPUTS],
     count: usize,
     distinct_connectors: usize,
+    pub dcb_version: u8,
 }
 
 impl BoardOutputs {
@@ -77,6 +82,7 @@ impl BoardOutputs {
             outputs: [None; MAX_BOARD_OUTPUTS],
             count: 0,
             distinct_connectors: 0,
+            dcb_version: 0,
         }
     }
 
@@ -152,6 +158,7 @@ impl BoardOutputs {
             .ok_or(NV_ERR_INVALID_OFFSET)?;
 
         let mut out = Self::headless();
+        out.dcb_version = image[dcb_offset as usize];
         let mut seen_conn_mask: u16 = 0;
 
         for i in 0..entry_count {
@@ -247,6 +254,7 @@ impl BoardDisplayInfo {
     pub fn reset_empty(&mut self) {
         self.outputs.count = 0;
         self.outputs.distinct_connectors = 0;
+        self.outputs.dcb_version = 0;
         self.ccb_present = false;
         let mut i = 0usize;
         while i < MAX_BOARD_OUTPUTS {
@@ -275,6 +283,21 @@ impl BoardDisplayInfo {
         } else {
             (1u32 << count) - 1
         }
+    }
+
+    /// Bitmask of physical connector display IDs (`1 << i`), excluding virtual WFD writeback outputs.
+    pub fn physical_display_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut i = 0usize;
+        while i < self.outputs.output_count() && i < 32 {
+            if let Some(out) = self.outputs.get(i) {
+                if !out.is_wfd() {
+                    mask |= 1u32 << i;
+                }
+            }
+            i += 1;
+        }
+        mask
     }
 
     /// Bitmask of enumerated displays with a valid DDC/AUX port in DCB.
@@ -425,7 +448,8 @@ impl BoardDisplayInfo {
         (idx as u8).min(5)
     }
 
-    /// Returns the bitmask of outputs flagged as boot devices in DCB 4.x.
+    /// Returns the bitmask of outputs with DCB 4.x bit 22 (`boot_device`: "boot device removed",
+    /// not active boot displays; `GET_BOOT_DISPLAYS` uses `active_mask & sup_mask` instead).
     pub fn boot_display_mask(&self) -> u32 {
         let mut mask = 0u32;
         let mut i = 0usize;
@@ -530,6 +554,7 @@ where
     let i2c_ptr = le::idx::u32(&hdr, 8) as usize;
     let gpio_ptr = le::idx::u32(&hdr, 16) as usize;
     let conn_ptr = le::idx::u32(&hdr, 36) as usize;
+    info.outputs.dcb_version = raw_hdr[0];
 
     // Parse connector table (`conn_ptr`): absent (`0`) or disabled (`ver == 0`) is valid;
     // any present table whose header or advertised extent does not fit fails cleanly (`None`).

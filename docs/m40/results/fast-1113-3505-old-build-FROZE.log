@@ -1,0 +1,8 @@
+=== BENCH phase_ab clock=1113_3505 r=48 sha=1dc309b882545fc9 ===
+RESULT PASS total_errors=0 checked_mib=24162.00
+1_baseline               ev=  2.535 ms uniq_sms=24 max_b=1 cyc=[2813573..2813601] gt_us=[2526..2526] eff_mhz=1113.8
+10_after_free16G         ev=  2.539 ms uniq_sms=24 max_b=1 cyc=[2813432..2813459] gt_us=[2526..2526] eff_mhz=1113.7
+=== PHASE A: v19 BASELINE ===
+--- START_SRV bin=v19 ub=512 d=2 mm_off=0 env=[GGML_CUDA_RP=79] ---
+REP ptok=2901 n=3 decode=[64.6, 64.5, 64.7] ms_step=[39.31, 39.37, 39.25] prefill=[388.6, 389.4, 391.0] h=['fe7d414a', 'fe7d414a', 'fe7d414a'] peak=24023
+(log ends here: the 8,652-token request stalled, and the host stopped responding when the server was stopped)

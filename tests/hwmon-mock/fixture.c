@@ -1386,6 +1386,92 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
     mock_set_hwmon_12vhpwr_pins(0);
 }
 
+static void test_zero_power_invalidation_and_recovery(void)
+{
+    struct nv_rs_hwmon_sample m;
+
+    memset(&mock_hwmon, 0, sizeof(mock_hwmon));
+    memset(&mock_sample, 0, sizeof(mock_sample));
+    mock_jiffies = 50000;
+    mock_poll_rc = -ENODEV;
+    mock_poll_calls = 0;
+    mock_poll_publishes = 0;
+    mock_poll_publishes_limits = 0;
+    mock_poll_publishes_power = 0;
+    mock_fail_with_data = 0;
+    mock_set_hwmon_poll_ms(500);
+
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 33) == 0,
+          "zero-power test registers dev");
+
+    /* 1. Publish positive power and temperature, confirm both read back. */
+    memset(&m, 0, sizeof(m));
+    m.temp_mc = 41000;
+    m.power_uw = 45000000;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER;
+    nv_rs_hwmon_update_sample(33, &m);
+    CHECK(read_temp() == 41000 && read_power() == 45000000,
+          "positive power and temp published");
+
+    /* 2. Zero-power sample must strip VALID_POWER without touching temp or clearing stale cache. */
+    memset(&m, 0, sizeof(m));
+    m.temp_mc = 42000;
+    m.power_uw = 0;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER;
+    nv_rs_hwmon_update_sample(33, &m);
+    CHECK(read_temp() == 42000 && read_power() == 45000000,
+          "zero-power mirror strips VALID_POWER bit without corrupting temp");
+
+    /* 3. Explicit invalidation clears stale positive power immediately while preserving temp. */
+    nv_rs_hwmon_invalidate_power(33);
+    CHECK(read_power() == -ENODATA,
+          "invalidate_power clears stale power immediately");
+    CHECK(read_temp() == 42000,
+          "invalidate_power preserves unrelated temp channel");
+
+    /* 4. Zero-only and negative-only samples must not re-enable power. */
+    memset(&m, 0, sizeof(m));
+    m.power_uw = 0;
+    m.valid_mask = NV_RS_HWMON_VALID_POWER;
+    nv_rs_hwmon_update_sample(33, &m);
+    CHECK(read_power() == -ENODATA,
+          "zero-only power sample stays -ENODATA");
+    m.power_uw = -5000;
+    nv_rs_hwmon_update_sample(33, &m);
+    CHECK(read_power() == -ENODATA,
+          "negative power sample stays -ENODATA");
+
+    /* 5. Subsequent valid positive power restores power reporting cleanly. */
+    memset(&m, 0, sizeof(m));
+    m.power_uw = 52000000;
+    m.valid_mask = NV_RS_HWMON_VALID_POWER;
+    nv_rs_hwmon_update_sample(33, &m);
+    CHECK(read_power() == 52000000,
+          "subsequent positive power restores reporting");
+
+    /* 6. Poll returning power_uw <= 0 with VALID_POWER must reject power (-ENODATA). */
+    mock_poll_rc = 0;
+    memset(&mock_sample, 0, sizeof(mock_sample));
+    mock_sample.temp_mc = 43000;
+    mock_sample.power_uw = 0;
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER;
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 43000 && read_power() == -ENODATA,
+          "poll with power_uw=0 does not report zero as valid power");
+
+    /* 7. Stale reading past TTL returns -ENODATA until restored. */
+    mock_sample.power_uw = 61000000;
+    mock_jiffies += 1000;
+    CHECK(read_power() == 61000000,
+          "poll restores positive power after zero-power poll");
+    mock_poll_rc = -ENODEV;
+    mock_jiffies += 10000;
+    CHECK(read_power() == -ENODATA,
+          "stale power reading expires cleanly to -ENODATA");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -1412,6 +1498,7 @@ static void test_disabled_hwmon_stubs(void)
           "disabled register_dev_poll succeeds as no-op");
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_update_sample(77, &m);
+    nv_rs_hwmon_invalidate_power(77);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_unregister_dev(&mock_dev);
@@ -1461,6 +1548,7 @@ int main(void)
     test_temp1_label_selection();
     test_hotspot_and_vram_temp_channels();
     test_12vhpwr_pin_and_pmgr_rail_channels();
+    test_zero_power_invalidation_and_recovery();
 #else
     test_disabled_hwmon_stubs();
 #endif

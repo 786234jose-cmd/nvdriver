@@ -405,9 +405,19 @@ fn maxwell_devinit_attempt_guards_pri_faults_like_run() {
         src.contains("is_pri_fault_word(shadow)"),
         "maxwell_devinit::attempt must not write back a faulted PCI_ROM_SHADOW_REG value"
     );
+    let run_body = &src[src.find("pub(crate) fn run(").expect("run() present")..];
+    let guard_at = run_body
+        .find("if mode > 3")
+        .expect("mode > 3 guard present in run()");
+    let attempt_at = run_body
+        .find("attempt(guard, mode)")
+        .expect("attempt() call in run()");
+    let read_at = run_body
+        .find("guard.read(")
+        .expect("register read in run()");
     assert!(
-        src.contains("if mode > 3"),
-        "maxwell_devinit::run must reject unsupported modes above 3 before hardware access"
+        guard_at < attempt_at && guard_at < read_at,
+        "maxwell_devinit::run must reject modes above 3 before attempt() or any register access"
     );
 }
 

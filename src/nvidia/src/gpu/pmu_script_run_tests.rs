@@ -332,6 +332,23 @@ fn unsafe_or_malformed_scripts_are_refused_before_submit() {
     }
 }
 
+#[test]
+fn gate_release_uses_only_the_low_byte() {
+    // GATE(1,0) holds and GATE(0x100,0) releases (firmware tests imm0 & 0xff), so the pair is
+    // balanced even though the release word has upper bits set.
+    let script: &[u32] = &[
+        pmu_seq_script::header(op::GATE, 3),
+        1,
+        0,
+        pmu_seq_script::header(op::GATE, 3),
+        0x100,
+        0,
+        pmu_seq_script::header(op::END, 2),
+        0,
+    ];
+    validate_script(script).unwrap();
+}
+
 /// Simulated GM200 host view with `PMC_ENABLE`, `CPUCTL`, HPQ/LPQ/MSGQ registers, and optional
 /// GM200 `DMEM_BOUNDARY` normalization (checking bit 28 `PROTECTED` is never set on `0x10a1c0`).
 struct HostPmu {

@@ -489,7 +489,7 @@ pub fn encode_up_with_tweak<'a>(
             Some(0x2200_55ee),
             false,
         ),
-        // 5: stock timing[5] + zero-spread REFMPLL SSC (0x132034 = 0x1000_1000)
+        // 5: stock timing[5] + zero-spread REFMPLL SSC (0x132034 = SSC_MIN = SDM, e.g. 0x1000_1000)
         5 => (None, None, None, None, true),
         // 6: tweak=4 + zero-spread REFMPLL SSC
         6 => (
@@ -504,6 +504,13 @@ pub fn encode_up_with_tweak<'a>(
         // 8: minimal single-field RCD_RD tweak (timing[5] -> RCD_RD 25->29 only)
         8 => (None, Some(0x2407_4295), Some(0x2507_4295), None, false),
         _ => return Err(Error::Unbalanced),
+    };
+    // Zero spread: SSC_MIN == SDM, so SSD1 = (SDM << 16) | SDM from the target's own triplet
+    // (`0x1000_1000` only for the integer-N targets with SDM = 0x1000).
+    let zero_ssc_ssd1 = {
+        let (_ssd0, ssd1, _coeff) = target.refmpll_triplet();
+        let sdm = ssd1 & 0xffff;
+        (sdm << 16) | sdm
     };
     let mut cfg0_hits = 0u32;
     let mut cfg1_trig_hits = 0u32;
@@ -529,7 +536,7 @@ pub fn encode_up_with_tweak<'a>(
                 cfg3_hits += 1;
             }
             (0x13_2034, _) if zero_ssc => {
-                out[i + 1] = 0x1000_1000;
+                out[i + 1] = zero_ssc_ssd1;
                 ssc_hits += 1;
             }
             _ => {}
@@ -684,7 +691,11 @@ pub fn init_train_patterns_from_prom(
     };
     let m05 = prom_u32(rd32_prom, mtok + 5);
     let m09 = prom_u32(rd32_prom, mtok + 9);
-    if m05 == 0 || m09 == 0 || m05 + 6 > 0x1_0000 || m09 + 5 > 0x1_0000 {
+    if m05 == 0
+        || m09 == 0
+        || m05.checked_add(6).is_none_or(|end| end > 0x1_0000)
+        || m09.checked_add(5).is_none_or(|end| end > 0x1_0000)
+    {
         return Err(TrainInitError::BadTable);
     }
     let h05 = u32::from(prom_u8(rd32_prom, m05 + 1));
@@ -1145,5 +1156,73 @@ mod tests {
         assert!(has(t6, 0x10_f290, 0x1d78_d657));
         assert!(has(t6, 0x10_f29c, 0x2200_55ee));
         assert!(has(t6, 0x13_2034, 0x1000_1000));
+    }
+
+    #[test]
+    fn init_train_patterns_rejects_overflowing_m05_m09_pointers() {
+        extern crate std;
+        let mut prom = std::vec![0u8; 0x1000];
+        // Checksummed BIT header at 0 (hdr 12, 8-byte tokens, one 'M' token -> 0x100).
+        prom[0..6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+        prom[8] = 12;
+        prom[9] = 8;
+        prom[10] = 1;
+        let sum = prom[..12].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        prom[11] = 0u8.wrapping_sub(sum);
+        prom[12] = b'M';
+        prom[13] = 1;
+        prom[16..20].copy_from_slice(&0x100u32.to_le_bytes());
+        for (m05, m09) in [
+            (u32::MAX - 2, 0x200),
+            (0x200, u32::MAX - 1),
+            (u32::MAX, u32::MAX),
+        ] {
+            prom[0x105..0x109].copy_from_slice(&m05.to_le_bytes());
+            prom[0x109..0x10d].copy_from_slice(&m09.to_le_bytes());
+            let mut writes = 0u32;
+            let r = init_train_patterns_from_prom(
+                7,
+                &mut |addr| {
+                    let off = addr.saturating_sub(0x0030_0000) as usize;
+                    if off + 4 <= prom.len() {
+                        u32::from_le_bytes(prom[off..off + 4].try_into().unwrap())
+                    } else {
+                        u32::MAX
+                    }
+                },
+                &mut |_, _| {
+                    writes += 1;
+                    true
+                },
+            );
+            assert_eq!(
+                r,
+                Err(TrainInitError::BadTable),
+                "m05={m05:#x} m09={m09:#x}"
+            );
+            assert_eq!(writes, 0);
+        }
+    }
+
+    #[test]
+    fn zero_ssc_tweaks_use_the_target_sdm() {
+        let mut tw = [0u32; MAX_WORDS];
+        let has = |s: &[u32], r: u32, v: u32| s.windows(2).any(|w| w[0] == r && w[1] == v);
+        // 3800 MHz has a fractional SDM (0x1e39): zero spread must keep SDM, not force 0x1000.
+        let t = M40MemclkTarget::from_mhz(3800).unwrap();
+        for tweak in [5, 6] {
+            let s = encode_up_with_tweak(t, tweak, &mut |_| Some(0), &mut tw).unwrap();
+            validate_script(s).unwrap();
+            assert!(has(s, 0x13_2030, 0x1e39_1007), "tweak={tweak}");
+            assert!(has(s, 0x13_2034, 0x1e39_1e39), "tweak={tweak}");
+            assert!(!has(s, 0x13_2034, 0x1000_1000), "tweak={tweak}");
+        }
+        // Negative-SSC_MIN fractional target (0xfe07_0346 stock) and the integer 3505 target.
+        let t = M40MemclkTarget::from_mhz(3557).unwrap();
+        let s = encode_up_with_tweak(t, 5, &mut |_| Some(0), &mut tw).unwrap();
+        assert!(has(s, 0x13_2034, 0x0346_0346));
+        let s =
+            encode_up_with_tweak(M40MemclkTarget::Oc3505, 5, &mut |_| Some(0), &mut tw).unwrap();
+        assert!(has(s, 0x13_2034, 0x1000_1000));
     }
 }

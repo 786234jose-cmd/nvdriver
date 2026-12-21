@@ -3096,6 +3096,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         crate::gp100_devinit::post_if_cold(&mut guard)?;
     }
 
+    // A GM200 that no firmware has started (a Tesla M40 passed through to a VM) has no memory yet:
+    // opt-in cold start before anything is sized (`maxwell_devinit` module parameter, off).
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && profile.id == ChipId::Gm200 {
+        unsafe extern "C" {
+            fn nv_rs_maxwell_devinit() -> u32;
+        }
+        crate::maxwell_devinit::run(&mut guard, unsafe { nv_rs_maxwell_devinit() })?;
+    }
+
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.

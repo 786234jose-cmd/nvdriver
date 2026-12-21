@@ -121,6 +121,7 @@ u32 nv_rs_idle_pstate_gpc_khz(void);
 bool nv_rs_idle_pcie_gen(void);
 u32 nv_rs_pascal_tlb_ack(void);
 bool nv_rs_ri_inforom(void);
+u32 nv_rs_maxwell_devinit(void);
 u32 nv_rs_vram_limit_mb(void);
 u32 nv_rs_v100_internal_vram_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);

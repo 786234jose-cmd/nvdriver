@@ -38,6 +38,7 @@
 //! OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 use super::registers::RegisterIo;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use nv_rs_abi::NvStatus;
 
 /// `NV_PGC6_SCI_SW_INTR0_STATUS_CURR`; bit 1 is set by devinit (`gf100_devinit_preinit`).
@@ -56,6 +57,11 @@ pub const PROM_WINDOW: u32 = 0x10_0000;
 pub const PCI_ROM_SHADOW_REG: u32 = 0x8_8050;
 /// IFR header signature "NVGI" (`NV_PBUS_IFR_FMT_FIXED0_SIGNATURE_VALUE`).
 pub const IFR_SIGNATURE: u32 = 0x4947_564e;
+/// FBPA register that reads a PRI fault word (`0xbadf3000`) while the memory controller is
+/// untrained; logged after DEVINIT.
+pub const REG_FBPA_PROBE: u32 = 0x10_f20c;
+/// `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE`; reads 0 while the memory controller is untrained.
+pub const REG_LOCAL_MEMORY_RANGE: u32 = 0x10_0ce0;
 
 const PMC_ENABLE: u32 = 0x200;
 const PMC_ENABLE_PMU: u32 = 0x2000;
@@ -75,6 +81,8 @@ pub enum Error {
     Io(NvStatus),
     ScrubTimeout,
     DevinitTimeout,
+    /// `PCI_ROM_SHADOW_REG` did not read back the saved value after two writes.
+    RomShadowRestore,
 }
 
 impl Error {
@@ -89,6 +97,7 @@ impl Error {
             Self::Io(_) => 6,
             Self::ScrubTimeout => 7,
             Self::DevinitTimeout => 8,
+            Self::RomShadowRestore => 9,
         }
     }
 }
@@ -422,6 +431,96 @@ pub fn plan(rom: &Rom<'_>) -> Result<Plan, Error> {
     })
 }
 
+/// Writes `saved` back to `PCI_ROM_SHADOW_REG` and reads it back; one retry. A write that is
+/// reported as issued is not proof that the device took it, and a PRI fault word never equals a
+/// valid `saved` (the caller rejects a faulted baseline before clearing bit 0).
+pub fn restore_rom_shadow<I: RegisterIo>(io: &mut I, saved: u32) -> Result<(), Error> {
+    for _ in 0..2 {
+        if io.write32(PCI_ROM_SHADOW_REG, saved).is_ok()
+            && io.read32(PCI_ROM_SHADOW_REG) == Ok(saved)
+        {
+            return Ok(());
+        }
+    }
+    Err(Error::RomShadowRestore)
+}
+
+/// True when the memory controller looks trained: `REG_FBPA_PROBE` is not a PRI fault word and
+/// `REG_LOCAL_MEMORY_RANGE` is neither 0 nor a fault word. Used when a DEVINIT launch on this
+/// device was never acknowledged and the GPU now reports POSTED.
+pub fn memory_controller_ready<I: RegisterIo>(io: &mut I) -> bool {
+    let fbpa = io.read32(REG_FBPA_PROBE);
+    let range = io.read32(REG_LOCAL_MEMORY_RANGE);
+    matches!((fbpa, range), (Ok(f), Ok(r))
+        if !super::bar0_poll::is_pri_fault_word(f)
+            && r != 0
+            && !super::bar0_poll::is_pri_fault_word(r))
+}
+
+/// Number of devices [`DeviceNotes`] can track at once.
+pub const DEVICE_NOTE_SLOTS: usize = 16;
+
+/// Per-device notes that outlive one open (keyed by a nonzero device token such as the PCI
+/// device pointer), each with a `u32` payload. Callers serialize access per key; distinct keys
+/// claim distinct slots atomically.
+pub struct DeviceNotes {
+    keys: [AtomicUsize; DEVICE_NOTE_SLOTS],
+    values: [AtomicU32; DEVICE_NOTE_SLOTS],
+}
+
+impl Default for DeviceNotes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeviceNotes {
+    pub const fn new() -> Self {
+        Self {
+            keys: [const { AtomicUsize::new(0) }; DEVICE_NOTE_SLOTS],
+            values: [const { AtomicU32::new(0) }; DEVICE_NOTE_SLOTS],
+        }
+    }
+
+    fn slot(&self, key: usize) -> Option<usize> {
+        self.keys
+            .iter()
+            .position(|k| key != 0 && k.load(Ordering::Acquire) == key)
+    }
+
+    /// Records `value` for `key`; false when `key` is 0 or every slot is taken.
+    pub fn set(&self, key: usize, value: u32) -> bool {
+        if key == 0 {
+            return false;
+        }
+        if let Some(i) = self.slot(key) {
+            self.values[i].store(value, Ordering::Release);
+            return true;
+        }
+        for (i, k) in self.keys.iter().enumerate() {
+            if k.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // Only this key's caller reads the slot until it is cleared again.
+                self.values[i].store(value, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn get(&self, key: usize) -> Option<u32> {
+        self.slot(key)
+            .map(|i| self.values[i].load(Ordering::Acquire))
+    }
+
+    pub fn clear(&self, key: usize) {
+        if let Some(i) = self.slot(key) {
+            self.keys[i].store(0, Ordering::Release);
+        }
+    }
+}
+
 fn mask<I: RegisterIo>(io: &mut I, reg: u32, clear: u32, set: u32) -> Result<(), Error> {
     let v = io.read32(reg)?;
     if super::bar0_poll::is_pri_fault_word(v) {
@@ -584,16 +683,31 @@ fn preflight_app(rom: &Rom<'_>, app: &PmuApp) -> Result<(), Error> {
     preflight_span(rom, app.data_addr, app.data_size)
 }
 
+/// What happened to the optional PRE_OS application once DEVINIT had completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreOs {
+    /// Not requested, or the VBIOS has no PRE_OS application.
+    NotRun,
+    /// Started and left running (nouveau does not wait for it either).
+    Started,
+    /// The PMU reset, upload or start failed. DEVINIT had already completed, so this is
+    /// reported separately; the PMU is left in an unknown state for its next owner to reset.
+    Failed(Error),
+}
+
 /// `gm200_devinit_post(init, post = true)`: upload DEVINIT + tables + scripts to the PMU,
 /// run it, and wait up to 2 s for `0x10a040` bit 13. With `run_preos`, also start the
 /// PRE_OS application afterwards (`gm200_devinit_preos`), without waiting.
+///
+/// `Err` means DEVINIT did not complete (or a requested PRE_OS failed preflight before any
+/// write). A PRE_OS failure after DEVINIT completed is `Ok(PreOs::Failed(_))`.
 pub fn post<I: RegisterIo, D: FnMut(u32)>(
     rom: &Rom<'_>,
     plan: &Plan,
     io: &mut I,
     delay_us: &mut D,
     run_preos: bool,
-) -> Result<(), Error> {
+) -> Result<PreOs, Error> {
     // A requested PRE_OS is checked before the first PMU write; an unused one is not.
     if run_preos {
         if let Some(preos) = &plan.preos {
@@ -628,14 +742,16 @@ pub fn post<I: RegisterIo, D: FnMut(u32)>(
         return Err(Error::DevinitTimeout);
     }
 
-    if run_preos {
-        if let Some(preos) = plan.preos {
-            pmu_falcon_reset(io, delay_us)?;
-            pmu_upload(rom, io, &preos)?;
-            pmu_exec(io, preos.init_addr_pmu)?;
-        }
-    }
-    Ok(())
+    let Some(preos) = plan.preos.filter(|_| run_preos) else {
+        return Ok(PreOs::NotRun);
+    };
+    let started = pmu_falcon_reset(io, delay_us)
+        .and_then(|()| pmu_upload(rom, io, &preos))
+        .and_then(|()| pmu_exec(io, preos.init_addr_pmu));
+    Ok(match started {
+        Ok(()) => PreOs::Started,
+        Err(e) => PreOs::Failed(e),
+    })
 }
 
 #[cfg(test)]

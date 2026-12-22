@@ -3295,7 +3295,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-                if let Ok(loaded) = &legacy_fw {
+                // `maxwell_devinit` mode 3 leaves PRE_OS on the PMU; reset it first, as nouveau
+                // does before any falcon firmware boot. No-op unless PRE_OS was given the PMU.
+                #[cfg(not(nv_rs_edu_guest))]
+                let pmu_free = profile.id != ChipId::Gm200
+                    || crate::maxwell_devinit::reset_pmu_before_acr(&mut guard).is_ok();
+                #[cfg(nv_rs_edu_guest)]
+                let pmu_free = true;
+                if let (true, Ok(loaded)) = (pmu_free, &legacy_fw) {
                     if let Ok(pack) = loaded.pack() {
                         let result = run_legacy_acr_hs_falcon(
                             &mut guard,

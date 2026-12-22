@@ -419,10 +419,19 @@ fn maxwell_devinit_attempt_guards_pri_faults_like_run() {
         guard_at < attempt_at && guard_at < read_at,
         "maxwell_devinit::run must reject modes above 3 before attempt() or any register access"
     );
+    // The guard opens unconditionally (`if mode > 3 {`, no `&&` / `||`) and its whole body is
+    // the -EINVAL return.
     let guard_block = &run_body[guard_at..];
     let guard_block = &guard_block[..guard_block.find('}').expect("guard block closes")];
-    assert!(
-        guard_block.contains("return Err(-22)"),
+    let (head, body) = guard_block.split_once('{').expect("guard block opens");
+    assert_eq!(
+        head.trim(),
+        "if mode > 3",
+        "mode > 3 guard must not be conditional"
+    );
+    assert_eq!(
+        body.trim(),
+        "return Err(-22);",
         "mode > 3 guard in run() must return -EINVAL before attempt()"
     );
 }
@@ -565,6 +574,207 @@ fn devinit_rejects_pri_fault_words_on_scrub_and_done_polls() {
             "faulted scrub must not launch devinit"
         );
     }
+}
+
+/// Scripted `PCI_ROM_SHADOW_REG` readbacks for `restore_rom_shadow`.
+struct Shadow {
+    reads: std::vec::Vec<u32>,
+    writes: std::vec::Vec<(u32, u32)>,
+    fail_writes: bool,
+}
+
+impl RegisterIo for Shadow {
+    fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+        assert_eq!(o, PCI_ROM_SHADOW_REG);
+        Ok(self.reads.remove(0))
+    }
+    fn write32(&mut self, o: u32, v: u32) -> Result<(), NvStatus> {
+        assert_eq!(o, PCI_ROM_SHADOW_REG);
+        self.writes.push((o, v));
+        if self.fail_writes {
+            Err(NvStatus(0xffff))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn rom_shadow_restore_is_read_back_and_retried_once() {
+    let saved = 0x0000_0001;
+    let shadow = |reads: &[u32], fail_writes| Shadow {
+        reads: reads.to_vec(),
+        writes: std::vec::Vec::new(),
+        fail_writes,
+    };
+    // Sticks on the first write.
+    let mut io = shadow(&[saved], false);
+    assert_eq!(restore_rom_shadow(&mut io, saved), Ok(()));
+    assert_eq!(io.writes.len(), 1);
+    // First readback still shows bit 0 clear; the retry sticks.
+    let mut io = shadow(&[0, saved], false);
+    assert_eq!(restore_rom_shadow(&mut io, saved), Ok(()));
+    assert_eq!(io.writes, std::vec![(PCI_ROM_SHADOW_REG, saved); 2]);
+    // Never sticks, or reads a PRI fault word: two writes, then an error.
+    for bad in [0, 0xbadf_1100, u32::MAX] {
+        let mut io = shadow(&[bad, bad], false);
+        assert_eq!(
+            restore_rom_shadow(&mut io, saved),
+            Err(Error::RomShadowRestore)
+        );
+        assert_eq!(io.writes.len(), 2);
+    }
+    // A failed write is retried and never read back as success.
+    let mut io = shadow(&[], true);
+    assert_eq!(
+        restore_rom_shadow(&mut io, saved),
+        Err(Error::RomShadowRestore)
+    );
+    assert_eq!(io.writes.len(), 2);
+}
+
+#[test]
+fn memory_controller_ready_needs_trained_fbpa_and_memory_range() {
+    struct Mc(Result<u32, NvStatus>, Result<u32, NvStatus>);
+    impl RegisterIo for Mc {
+        fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+            match o {
+                REG_FBPA_PROBE => self.0,
+                REG_LOCAL_MEMORY_RANGE => self.1,
+                _ => panic!("unexpected read {o:#x}"),
+            }
+        }
+        fn write32(&mut self, o: u32, _: u32) -> Result<(), NvStatus> {
+            panic!("unexpected write {o:#x}")
+        }
+    }
+    let err = Err(NvStatus(0xffff));
+    for (fbpa, range, ready) in [
+        (Ok(0xbadf_3000), Ok(0), false),
+        (Ok(0x0000_0010), Ok(0), false),
+        (Ok(0xbadf_3000), Ok(0x0000_5a00), false),
+        (Ok(0x0000_0010), Ok(0xbadf_1000), false),
+        (Ok(u32::MAX), Ok(0x0000_5a00), false),
+        (err, Ok(0x0000_5a00), false),
+        (Ok(0x0000_0010), err, false),
+        (Ok(0x0000_0010), Ok(0x0000_5a00), true),
+    ] {
+        assert_eq!(
+            memory_controller_ready(&mut Mc(fbpa, range)),
+            ready,
+            "fbpa={fbpa:?} range={range:?}"
+        );
+    }
+}
+
+#[test]
+fn device_notes_track_devices_independently() {
+    let notes = DeviceNotes::new();
+    assert!(!notes.set(0, 1), "key 0 is never recorded");
+    assert_eq!(notes.get(0), None);
+    assert!(notes.set(0x1000, 7));
+    assert!(notes.set(0x2000, 9));
+    assert_eq!(notes.get(0x1000), Some(7));
+    assert!(
+        notes.set(0x1000, 8),
+        "updating a recorded key reuses its slot"
+    );
+    assert_eq!((notes.get(0x1000), notes.get(0x2000)), (Some(8), Some(9)));
+    notes.clear(0x1000);
+    assert_eq!((notes.get(0x1000), notes.get(0x2000)), (None, Some(9)));
+    // Full table: the extra device is refused, and clearing one frees a slot.
+    let full = DeviceNotes::new();
+    for k in 1..=DEVICE_NOTE_SLOTS {
+        assert!(full.set(k, k as u32));
+    }
+    assert!(!full.set(DEVICE_NOTE_SLOTS + 1, 0));
+    full.clear(3);
+    assert!(full.set(DEVICE_NOTE_SLOTS + 1, 42));
+    assert_eq!(full.get(DEVICE_NOTE_SLOTS + 1), Some(42));
+    assert_eq!(full.get(4), Some(4));
+}
+
+/// DEVINIT completed, so a PRE_OS reset/upload/start failure is reported as such, not as a
+/// failed POST; a working PRE_OS is reported as started, and mode 2 does not run it.
+#[test]
+fn preos_failure_after_devinit_is_reported_separately() {
+    /// Scrub reads a fault word once DEVINIT has been started (the PRE_OS falcon reset).
+    struct ScrubFailsAfterStart(Mock);
+    impl RegisterIo for ScrubFailsAfterStart {
+        fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+            if o == 0x10_a10c && self.0.started {
+                return Ok(0xbad0_0000);
+            }
+            self.0.read32(o)
+        }
+        fn write32(&mut self, o: u32, v: u32) -> Result<(), NvStatus> {
+            self.0.write32(o, v)
+        }
+    }
+    let b = synthetic_rom();
+    let rom = Rom::new(&b).unwrap();
+    let p = plan(&rom).unwrap();
+    let mut io = ScrubFailsAfterStart(Mock::default());
+    assert_eq!(
+        post(&rom, &p, &mut io, &mut |_| {}, true),
+        Ok(PreOs::Failed(Error::ScrubTimeout))
+    );
+    let starts = io.0.writes.iter().filter(|w| **w == (0x10_a100, 2)).count();
+    assert_eq!(starts, 1, "only DEVINIT was started");
+
+    let mut io = Mock::default();
+    assert_eq!(
+        post(&rom, &p, &mut io, &mut |_| {}, true),
+        Ok(PreOs::Started)
+    );
+    let starts = io.writes.iter().filter(|w| **w == (0x10_a100, 2)).count();
+    assert_eq!(starts, 2, "DEVINIT, then PRE_OS");
+    assert_eq!(
+        post(&rom, &p, &mut Mock::default(), &mut |_| {}, false),
+        Ok(PreOs::NotRun)
+    );
+}
+
+/// The kernel side (not unit-testable on the host) keeps the three review fixes in place.
+#[test]
+fn maxwell_devinit_kernel_keeps_restore_retry_and_preos_handoff() {
+    let src = include_str!("../../kernel/maxwell_devinit.rs");
+    // ROM shadow: every restore is verified; no raw write-back of the saved value remains.
+    assert!(!src.contains("guard.write(dv::PCI_ROM_SHADOW_REG, shadow)"));
+    assert_eq!(src.matches("dv::restore_rom_shadow(").count(), 2);
+    assert!(src.contains("SHADOW_PENDING.set(pci as usize, shadow)"));
+    // Unacknowledged DEVINIT: recorded before the launch, cleared only after post() succeeds,
+    // and a posted retry is gated on the memory controller.
+    let set_at = src.find("DEVINIT_UNACKED.set(").expect("recorded");
+    let post_at = src.find("dv::post(").expect("post call");
+    assert!(
+        set_at < post_at,
+        "DEVINIT must be recorded before it is launched"
+    );
+    let run_body = &src[src.find("pub(crate) fn run(").unwrap()..src.find("fn attempt(").unwrap()];
+    let gate = run_body
+        .find("DEVINIT_UNACKED.get(")
+        .expect("retry gate in run()");
+    let ready = run_body
+        .find("dv::memory_controller_ready(")
+        .expect("memory check");
+    let refuse = run_body[ready..].find("return Err(-5)").expect("refusal") + ready;
+    let clear = run_body.find("DEVINIT_UNACKED.clear(").expect("clear");
+    assert!(gate < ready && ready < refuse && refuse < clear);
+    // PRE_OS: a failure is logged, not returned, and the PMU is reset before ACR reuses it.
+    let failed = &src[src
+        .find("dv::PreOs::Failed(e) =>")
+        .expect("PRE_OS failure arm")..];
+    assert!(failed[..failed.find('\n').unwrap()].contains("ST_PREOS_FAILED"));
+    assert!(src.contains("PMU_HELD_BY_PREOS.set(pci as usize, 1)"));
+    let adapter = include_str!("../../kernel/adapter_start.rs");
+    let reset_at = adapter
+        .find("maxwell_devinit::reset_pmu_before_acr(")
+        .expect("PMU reset before ACR");
+    let acr_at = adapter
+        .find("= run_legacy_acr_hs_falcon(")
+        .expect("ACR call");
+    assert!(reset_at < acr_at, "PMU reset must precede the ACR upload");
 }
 
 /// Real-ROM check (skipped unless `NV_RS_GM200_ROM` points at a PROM dump).

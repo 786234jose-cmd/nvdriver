@@ -6,10 +6,29 @@
 //!   except toggling the ROM-shadow bit off and back (`0x88050` bit 0), as nouveau does.
 //! - 2: as 1, then if the GPU is not posted, run the VBIOS DEVINIT app on the PMU and
 //!   log `0x2240c`, `0x10f20c` and `0x100ce0` afterwards.
-//! - 3: as 2, plus start the VBIOS PRE_OS app on the PMU (nouveau `gm200_devinit_preos`).
+//! - 3 (experimental): as 2, plus start the VBIOS PRE_OS app on the PMU (nouveau
+//!   `gm200_devinit_preos`).
 //!
 //! In modes 2 and 3 a GPU that is still not posted afterwards fails the open: nothing that needs its
 //! memory can work. A dry run never fails it.
+//!
+//! ROM shadow: the restore of `0x88050` is read back and retried once. If it still does not
+//! read back, the original value is logged (`MAXWELL-STAGE 106`) and kept for this device; the
+//! next nonzero-mode open restores it before anything else instead of saving the cleared value as
+//! a new baseline. Mode 1 logs and carries on; modes 2 and 3 fail the open (`-EIO`).
+//!
+//! Unacknowledged DEVINIT: if a DEVINIT launch times out or faults, the device is remembered
+//! until the module is unloaded. A later open in mode 2 or 3 that finds the GPU POSTED goes on
+//! only if the memory controller looks trained (`0x10f20c` not a PRI fault word, `0x100ce0`
+//! nonzero and not a fault word); otherwise it fails with `-EIO` instead of sizing VRAM.
+//!
+//! PRE_OS (mode 3) is fire-and-forget, as in nouveau: it is started once DEVINIT has completed
+//! and never waited for. A PRE_OS reset/upload/start failure is logged (`MAXWELL-STAGE 108`) but
+//! does not fail the open, because DEVINIT already completed and a retry would find the GPU
+//! POSTED and skip PRE_OS anyway. Either way the PMU is left owned by PRE_OS, so the device is
+//! remembered and [`reset_pmu_before_acr`] resets the PMU falcon before the legacy ACR upload
+//! reuses it (nouveau does the same: `nvkm_falcon_fw_boot` -> `gm200_flcn_fw_reset` ->
+//! `nvkm_falcon_reset`); the ACR loader in `adapter_start.rs` otherwise only waits for scrubbing.
 //!
 //! Every step logs `MAXWELL-STAGE <decimal> detail=...` through `nv_rs_stage_mark` (dev_alert).
 use core::ffi::c_void;
@@ -33,7 +52,23 @@ const ST_EXEC: u32 = 0x66;
 const ST_AFTER_2240C: u32 = 0x67;
 const ST_AFTER_10F20C: u32 = 0x68;
 const ST_AFTER_100CE0: u32 = 0x69;
+/// `0x88050` did not read back after the restore; detail = the original value to restore.
+const ST_SHADOW_PENDING: u32 = 0x6a;
+const ST_PREOS_STARTED: u32 = 0x6b;
+/// PRE_OS failed after DEVINIT completed (not fatal); detail = error code.
+const ST_PREOS_FAILED: u32 = 0x6c;
+/// The PMU was reset before the legacy ACR upload because PRE_OS had it.
+const ST_PMU_RESET_FOR_ACR: u32 = 0x6d;
+/// A posted GPU after an unacknowledged DEVINIT launch; detail 1 = memory ready, 0 = refused.
+const ST_UNACKED_DEVINIT: u32 = 0x6e;
 const ST_ERROR: u32 = 0x6f;
+
+/// Devices with a ROM-shadow restore that did not read back (value = original `0x88050`).
+static SHADOW_PENDING: dv::DeviceNotes = dv::DeviceNotes::new();
+/// Devices whose DEVINIT launch was never acknowledged.
+static DEVINIT_UNACKED: dv::DeviceNotes = dv::DeviceNotes::new();
+/// Devices whose PMU was handed to PRE_OS (started or failed) and not reset since.
+static PMU_HELD_BY_PREOS: dv::DeviceNotes = dv::DeviceNotes::new();
 
 struct Io<'a> {
     guard: &'a mut LockedGpuRegisters,
@@ -72,6 +107,38 @@ pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> 
     if mode >= 2 && !posted {
         return Err(-5);
     }
+    let pci = guard.pci_token();
+    if mode >= 2 && DEVINIT_UNACKED.get(pci as usize).is_some() {
+        // An earlier DEVINIT launch on this device never completed; POSTED alone is not enough.
+        let ready = dv::memory_controller_ready(&mut Io { guard });
+        mark(pci, ST_UNACKED_DEVINIT, u32::from(ready));
+        if !ready {
+            fail(pci, 8, dv::Error::DevinitTimeout);
+            return Err(-5);
+        }
+        DEVINIT_UNACKED.clear(pci as usize);
+    }
+    Ok(())
+}
+
+/// Resets the PMU falcon before the legacy ACR upload if PRE_OS was given it on this device
+/// (nouveau `gm200_flcn_fw_reset`). Does nothing otherwise, so modes 0 to 2 are unaffected.
+/// `Err` means the PMU could not be reset and must not be reused.
+#[inline(never)]
+pub(crate) fn reset_pmu_before_acr(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    let pci = guard.pci_token();
+    if PMU_HELD_BY_PREOS.get(pci as usize).is_none() {
+        return Ok(());
+    }
+    let result = dv::pmu_falcon_reset(&mut Io { guard }, &mut |us| unsafe {
+        nv_rs_os_busy_us(us)
+    });
+    if let Err(e) = result {
+        fail(pci, 9, e);
+        return Err(-5);
+    }
+    PMU_HELD_BY_PREOS.clear(pci as usize);
+    mark(pci, ST_PMU_RESET_FOR_ACR, 1);
     Ok(())
 }
 
@@ -87,6 +154,15 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
     if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(posted_reg) {
         fail(pci, 1, dv::Error::Io(NvStatus(0xffff)));
         return Ok(());
+    }
+    // A restore that did not read back on an earlier open: put the original value back first.
+    if let Some(orig) = SHADOW_PENDING.get(pci as usize) {
+        if let Err(e) = dv::restore_rom_shadow(&mut Io { guard }, orig) {
+            fail(pci, 7, e);
+            mark(pci, ST_SHADOW_PENDING, orig);
+            return if mode >= 2 { Err(-5) } else { Ok(()) };
+        }
+        SHADOW_PENDING.clear(pci as usize);
     }
     let posted = dv::is_posted(posted_reg);
     if posted {
@@ -110,10 +186,17 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
         return Ok(());
     }
     let rom = read_prom(guard, pci);
-    // Restored whatever the PROM read gave; a failed restore stops the startup.
-    if guard.write(dv::PCI_ROM_SHADOW_REG, shadow).is_err() {
-        fail(pci, 3, dv::Error::Io(NvStatus(0xffff)));
-        return Err(-5);
+    // Restored and read back whatever the PROM read gave. If it does not stick, keep the
+    // original for the next open; only modes 2 and 3 stop the startup.
+    if let Err(e) = dv::restore_rom_shadow(&mut Io { guard }, shadow) {
+        fail(pci, 7, e);
+        mark(pci, ST_SHADOW_PENDING, shadow);
+        if !SHADOW_PENDING.set(pci as usize, shadow) {
+            fail(pci, 10, e);
+        }
+        if mode >= 2 {
+            return Err(-5);
+        }
     }
     let Some(rom_buf) = rom else {
         return Ok(());
@@ -140,6 +223,11 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
         return Ok(());
     }
 
+    // Remembered until DEVINIT acknowledges completion, so a retry cannot skip the check.
+    if !DEVINIT_UNACKED.set(pci as usize, 1) {
+        fail(pci, 10, dv::Error::DevinitTimeout);
+        return Err(-5);
+    }
     mark(pci, ST_EXEC, plan.devinit.init_addr_pmu);
     let result = {
         let mut io = Io { guard };
@@ -151,8 +239,22 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
             mode >= 3,
         )
     };
-    if let Err(e) = result {
-        fail(pci, 6, e);
+    let preos = match result {
+        Ok(p) => p,
+        Err(e) => {
+            fail(pci, 6, e);
+            return Err(-5);
+        }
+    };
+    DEVINIT_UNACKED.clear(pci as usize);
+    match preos {
+        dv::PreOs::NotRun => {}
+        dv::PreOs::Started => mark(pci, ST_PREOS_STARTED, plan.preos.map_or(0, |p| p.init_addr_pmu)),
+        dv::PreOs::Failed(e) => mark(pci, ST_PREOS_FAILED, e.code()),
+    }
+    if preos != dv::PreOs::NotRun && !PMU_HELD_BY_PREOS.set(pci as usize, 1) {
+        // Cannot remember it: the ACR upload would reuse a running PMU, so stop here.
+        fail(pci, 10, dv::Error::Io(NvStatus(0xffff)));
         return Err(-5);
     }
     mark(
@@ -163,12 +265,12 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
     mark(
         pci,
         ST_AFTER_10F20C,
-        guard.read(0x10_f20c).unwrap_or(u32::MAX),
+        guard.read(dv::REG_FBPA_PROBE).unwrap_or(u32::MAX),
     );
     mark(
         pci,
         ST_AFTER_100CE0,
-        guard.read(0x10_0ce0).unwrap_or(u32::MAX),
+        guard.read(dv::REG_LOCAL_MEMORY_RANGE).unwrap_or(u32::MAX),
     );
     Ok(())
 }

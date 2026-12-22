@@ -3099,11 +3099,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // A GM200 that no firmware has started (a Tesla M40 passed through to a VM) has no memory yet:
     // opt-in cold start before anything is sized (`maxwell_devinit` module parameter, off).
     #[cfg(not(nv_rs_edu_guest))]
+    let gm200_dev_key = if profile.id == ChipId::Gm200 {
+        crate::maxwell_devinit::device_key(lease.pci_identity()?)
+    } else {
+        0
+    };
+    #[cfg(not(nv_rs_edu_guest))]
     if runtime && profile.id == ChipId::Gm200 {
         unsafe extern "C" {
             fn nv_rs_maxwell_devinit() -> u32;
         }
-        crate::maxwell_devinit::run(&mut guard, unsafe { nv_rs_maxwell_devinit() })?;
+        crate::maxwell_devinit::run(&mut guard, gm200_dev_key, unsafe {
+            nv_rs_maxwell_devinit()
+        })?;
     }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
@@ -3295,25 +3303,31 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-                // `maxwell_devinit` mode 3 leaves PRE_OS on the PMU; reset it first, as nouveau
-                // does before any falcon firmware boot. No-op unless PRE_OS was given the PMU.
-                #[cfg(not(nv_rs_edu_guest))]
-                let pmu_free = profile.id != ChipId::Gm200
-                    || crate::maxwell_devinit::reset_pmu_before_acr(&mut guard).is_ok();
-                #[cfg(nv_rs_edu_guest)]
-                let pmu_free = true;
-                if let (true, Ok(loaded)) = (pmu_free, &legacy_fw) {
+                if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        let result = run_legacy_acr_hs_falcon(
-                            &mut guard,
-                            &pack,
-                            profile.id,
-                            plan.falcon_base,
-                        );
-                        if let Ok(mb0) = result {
-                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                        // `maxwell_devinit` mode 3 leaves PRE_OS on the PMU; reset it only once
+                        // an ACR firmware pack is actually decoded and ready to run.
+                        #[cfg(not(nv_rs_edu_guest))]
+                        let pmu_free = profile.id != ChipId::Gm200
+                            || crate::maxwell_devinit::reset_pmu_before_acr(
+                                &mut guard,
+                                gm200_dev_key,
+                            )
+                            .is_ok();
+                        #[cfg(nv_rs_edu_guest)]
+                        let pmu_free = true;
+                        if pmu_free {
+                            let result = run_legacy_acr_hs_falcon(
+                                &mut guard,
+                                &pack,
+                                profile.id,
+                                plan.falcon_base,
+                            );
+                            if let Ok(mb0) = result {
+                                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                            }
+                            acr = Some(result);
                         }
-                        acr = Some(result);
                     }
                 }
             }

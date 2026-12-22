@@ -35,7 +35,10 @@ use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{gm200_devinit as dv, registers::RegisterIo};
 
-use crate::{devinit_bringup::HeapBuf, gpu::LockedGpuRegisters};
+use crate::{
+    devinit_bringup::HeapBuf,
+    gpu::{LockedGpuRegisters, PciIdentity},
+};
 
 unsafe extern "C" {
     fn nv_rs_stage_mark(pci: *mut c_void, stage: u32, detail: u32);
@@ -93,22 +96,28 @@ fn fail(pci: *mut c_void, step: u32, err: dv::Error) {
     mark(pci, ST_ERROR, (step << 16) | (err.code() & 0xffff));
 }
 
+/// Stable nonzero device key derived from PCI domain/bus/slot/function (survives unbind/rebind
+/// and never aliases a freed adapter pointer).
+pub(crate) const fn device_key(id: PciIdentity) -> usize {
+    (((id.gpu_id() as usize) << 3) | ((id.function as usize) & 0x7)) | (1usize << 35)
+}
+
 #[inline(never)]
-pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
+pub(crate) fn run(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> Result<(), i32> {
     if mode == 0 {
         return Ok(());
     }
     if mode > 3 {
         return Err(-22);
     }
-    attempt(guard, mode)?;
+    attempt(guard, dev_key, mode)?;
     // All ones or a PRI error word also has the posted bit set.
     let posted = guard.read(dv::REG_POSTED).is_ok_and(dv::is_posted);
     if mode >= 2 && !posted {
         return Err(-5);
     }
     let pci = guard.pci_token();
-    if mode >= 2 && DEVINIT_UNACKED.get(pci as usize).is_some() {
+    if mode >= 2 && DEVINIT_UNACKED.get(dev_key).is_some() {
         // An earlier DEVINIT launch on this device never completed; POSTED alone is not enough.
         let ready = dv::memory_controller_ready(&mut Io { guard });
         mark(pci, ST_UNACKED_DEVINIT, u32::from(ready));
@@ -116,7 +125,7 @@ pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> 
             fail(pci, 8, dv::Error::DevinitTimeout);
             return Err(-5);
         }
-        DEVINIT_UNACKED.clear(pci as usize);
+        DEVINIT_UNACKED.clear(dev_key);
     }
     Ok(())
 }
@@ -125,9 +134,12 @@ pub(crate) fn run(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> 
 /// (nouveau `gm200_flcn_fw_reset`). Does nothing otherwise, so modes 0 to 2 are unaffected.
 /// `Err` means the PMU could not be reset and must not be reused.
 #[inline(never)]
-pub(crate) fn reset_pmu_before_acr(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+pub(crate) fn reset_pmu_before_acr(
+    guard: &mut LockedGpuRegisters,
+    dev_key: usize,
+) -> Result<(), i32> {
     let pci = guard.pci_token();
-    if PMU_HELD_BY_PREOS.get(pci as usize).is_none() {
+    if PMU_HELD_BY_PREOS.get(dev_key).is_none() {
         return Ok(());
     }
     let result = dv::pmu_falcon_reset(&mut Io { guard }, &mut |us| unsafe {
@@ -137,14 +149,24 @@ pub(crate) fn reset_pmu_before_acr(guard: &mut LockedGpuRegisters) -> Result<(),
         fail(pci, 9, e);
         return Err(-5);
     }
-    PMU_HELD_BY_PREOS.clear(pci as usize);
+    PMU_HELD_BY_PREOS.clear(dev_key);
     mark(pci, ST_PMU_RESET_FOR_ACR, 1);
     Ok(())
 }
 
 #[inline(never)]
-fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
+fn attempt(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> Result<(), i32> {
     let pci = guard.pci_token();
+    // Retry any pending ROM-shadow restore before reading REG_POSTED, so a faulted POSTED read
+    // cannot starve a prior shadow-restore obligation.
+    if let Some(orig) = SHADOW_PENDING.get(dev_key) {
+        if let Err(e) = dv::restore_rom_shadow(&mut Io { guard }, orig) {
+            fail(pci, 7, e);
+            mark(pci, ST_SHADOW_PENDING, orig);
+            return if mode >= 2 { Err(-5) } else { Ok(()) };
+        }
+        SHADOW_PENDING.clear(dev_key);
+    }
     let Ok(posted_reg) = guard.read(dv::REG_POSTED) else {
         fail(pci, 1, dv::Error::Io(NvStatus(0xffff)));
         return Ok(());
@@ -154,15 +176,6 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
     if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(posted_reg) {
         fail(pci, 1, dv::Error::Io(NvStatus(0xffff)));
         return Ok(());
-    }
-    // A restore that did not read back on an earlier open: put the original value back first.
-    if let Some(orig) = SHADOW_PENDING.get(pci as usize) {
-        if let Err(e) = dv::restore_rom_shadow(&mut Io { guard }, orig) {
-            fail(pci, 7, e);
-            mark(pci, ST_SHADOW_PENDING, orig);
-            return if mode >= 2 { Err(-5) } else { Ok(()) };
-        }
-        SHADOW_PENDING.clear(pci as usize);
     }
     let posted = dv::is_posted(posted_reg);
     if posted {
@@ -181,22 +194,27 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
         fail(pci, 2, dv::Error::Io(NvStatus(0xffff)));
         return Ok(());
     }
+    // Reserve recovery storage before disabling ROM shadow so a failed restore always keeps `shadow`.
+    if !SHADOW_PENDING.set(dev_key, shadow) {
+        fail(pci, 10, dv::Error::Io(NvStatus(0xffff)));
+        return if mode >= 2 { Err(-5) } else { Ok(()) };
+    }
     if guard.write(dv::PCI_ROM_SHADOW_REG, shadow & !1).is_err() {
+        SHADOW_PENDING.clear(dev_key);
         fail(pci, 2, dv::Error::Io(NvStatus(0xffff)));
         return Ok(());
     }
     let rom = read_prom(guard, pci);
     // Restored and read back whatever the PROM read gave. If it does not stick, keep the
-    // original for the next open; only modes 2 and 3 stop the startup.
+    // already-reserved original for the next open; only modes 2 and 3 stop the startup.
     if let Err(e) = dv::restore_rom_shadow(&mut Io { guard }, shadow) {
         fail(pci, 7, e);
         mark(pci, ST_SHADOW_PENDING, shadow);
-        if !SHADOW_PENDING.set(pci as usize, shadow) {
-            fail(pci, 10, e);
-        }
         if mode >= 2 {
             return Err(-5);
         }
+    } else {
+        SHADOW_PENDING.clear(dev_key);
     }
     let Some(rom_buf) = rom else {
         return Ok(());
@@ -223,9 +241,16 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
         return Ok(());
     }
 
-    // Remembered until DEVINIT acknowledges completion, so a retry cannot skip the check.
-    if !DEVINIT_UNACKED.set(pci as usize, 1) {
+    // Reserve recovery slots before touching the PMU so neither DEVINIT nor PRE_OS can run
+    // without guaranteed tracking.
+    if !DEVINIT_UNACKED.set(dev_key, 1) {
         fail(pci, 10, dv::Error::DevinitTimeout);
+        return Err(-5);
+    }
+    let want_preos = mode >= 3 && plan.preos.is_some();
+    if want_preos && !PMU_HELD_BY_PREOS.set(dev_key, 1) {
+        DEVINIT_UNACKED.clear(dev_key);
+        fail(pci, 10, dv::Error::Io(NvStatus(0xffff)));
         return Err(-5);
     }
     mark(pci, ST_EXEC, plan.devinit.init_addr_pmu);
@@ -236,26 +261,29 @@ fn attempt(guard: &mut LockedGpuRegisters, mode: u32) -> Result<(), i32> {
             &plan,
             &mut io,
             &mut |us| unsafe { nv_rs_os_busy_us(us) },
-            mode >= 3,
+            want_preos,
         )
     };
     let preos = match result {
         Ok(p) => p,
         Err(e) => {
+            // DEVINIT failed before PRE_OS was started; keep DEVINIT_UNACKED set.
+            if want_preos {
+                PMU_HELD_BY_PREOS.clear(dev_key);
+            }
             fail(pci, 6, e);
             return Err(-5);
         }
     };
-    DEVINIT_UNACKED.clear(pci as usize);
+    DEVINIT_UNACKED.clear(dev_key);
     match preos {
-        dv::PreOs::NotRun => {}
+        dv::PreOs::NotRun => {
+            if want_preos {
+                PMU_HELD_BY_PREOS.clear(dev_key);
+            }
+        }
         dv::PreOs::Started => mark(pci, ST_PREOS_STARTED, plan.preos.map_or(0, |p| p.init_addr_pmu)),
         dv::PreOs::Failed(e) => mark(pci, ST_PREOS_FAILED, e.code()),
-    }
-    if preos != dv::PreOs::NotRun && !PMU_HELD_BY_PREOS.set(pci as usize, 1) {
-        // Cannot remember it: the ACR upload would reuse a running PMU, so stop here.
-        fail(pci, 10, dv::Error::Io(NvStatus(0xffff)));
-        return Err(-5);
     }
     mark(
         pci,

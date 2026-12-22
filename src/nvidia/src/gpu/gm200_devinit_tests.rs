@@ -410,7 +410,7 @@ fn maxwell_devinit_attempt_guards_pri_faults_like_run() {
         .find("if mode > 3")
         .expect("mode > 3 guard present in run()");
     let attempt_at = run_body
-        .find("attempt(guard, mode)")
+        .find("attempt(guard, dev_key, mode)")
         .expect("attempt() call in run()");
     let read_at = run_body
         .find("guard.read(")
@@ -742,7 +742,28 @@ fn maxwell_devinit_kernel_keeps_restore_retry_and_preos_handoff() {
     // ROM shadow: every restore is verified; no raw write-back of the saved value remains.
     assert!(!src.contains("guard.write(dv::PCI_ROM_SHADOW_REG, shadow)"));
     assert_eq!(src.matches("dv::restore_rom_shadow(").count(), 2);
-    assert!(src.contains("SHADOW_PENDING.set(pci as usize, shadow)"));
+    assert!(src.contains("SHADOW_PENDING.set(dev_key, shadow)"));
+    let attempt_body = &src[src.find("fn attempt(").unwrap()..];
+    let retry_at = attempt_body
+        .find("SHADOW_PENDING.get(dev_key)")
+        .expect("pending shadow retry in attempt()");
+    let posted_rd = attempt_body
+        .find("guard.read(dv::REG_POSTED)")
+        .expect("REG_POSTED read in attempt()");
+    assert!(
+        retry_at < posted_rd,
+        "pending shadow restore must retry before reading REG_POSTED"
+    );
+    let shadow_set = attempt_body
+        .find("SHADOW_PENDING.set(dev_key, shadow)")
+        .expect("shadow slot reserved");
+    let shadow_wr = attempt_body
+        .find("guard.write(dv::PCI_ROM_SHADOW_REG, shadow & !1)")
+        .expect("shadow disable write");
+    assert!(
+        shadow_set < shadow_wr,
+        "shadow recovery slot must be reserved before disabling ROM shadow"
+    );
     // Unacknowledged DEVINIT: recorded before the launch, cleared only after post() succeeds,
     // and a posted retry is gated on the memory controller.
     let set_at = src.find("DEVINIT_UNACKED.set(").expect("recorded");
@@ -766,7 +787,13 @@ fn maxwell_devinit_kernel_keeps_restore_retry_and_preos_handoff() {
         .find("dv::PreOs::Failed(e) =>")
         .expect("PRE_OS failure arm")..];
     assert!(failed[..failed.find('\n').unwrap()].contains("ST_PREOS_FAILED"));
-    assert!(src.contains("PMU_HELD_BY_PREOS.set(pci as usize, 1)"));
+    let preos_set = src
+        .find("PMU_HELD_BY_PREOS.set(dev_key, 1)")
+        .expect("PMU ownership reserved before PRE_OS");
+    assert!(
+        preos_set < post_at,
+        "PMU ownership slot must be reserved before starting PRE_OS"
+    );
     let adapter = include_str!("../../kernel/adapter_start.rs");
     let reset_at = adapter
         .find("maxwell_devinit::reset_pmu_before_acr(")

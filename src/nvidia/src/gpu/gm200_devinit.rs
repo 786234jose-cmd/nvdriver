@@ -457,8 +457,8 @@ pub fn memory_controller_ready<I: RegisterIo>(io: &mut I) -> bool {
             && !super::bar0_poll::is_pri_fault_word(r))
 }
 
-/// Number of devices [`DeviceNotes`] can track at once.
-pub const DEVICE_NOTE_SLOTS: usize = 16;
+/// Number of devices [`DeviceNotes`] can track at once (matches `gpu_registry` 32-GPU cap).
+pub const DEVICE_NOTE_SLOTS: usize = 32;
 
 /// Per-device notes that outlive one open (keyed by a nonzero device token such as the PCI
 /// device pointer), each with a `u32` payload. Callers serialize access per key; distinct keys

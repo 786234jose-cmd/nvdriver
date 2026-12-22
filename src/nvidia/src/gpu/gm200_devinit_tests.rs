@@ -795,13 +795,20 @@ fn maxwell_devinit_kernel_keeps_restore_retry_and_preos_handoff() {
         "PMU ownership slot must be reserved before starting PRE_OS"
     );
     let adapter = include_str!("../../kernel/adapter_start.rs");
-    let reset_at = adapter
+    let acr_fn = &adapter[adapter
+        .find("fn run_legacy_acr_hs_falcon(")
+        .expect("ACR helper")..];
+    let hdr_chk = acr_fn.find("if hdr_len < 36").expect("ACR header check");
+    let reset_at = acr_fn
         .find("maxwell_devinit::reset_pmu_before_acr(")
-        .expect("PMU reset before ACR");
-    let acr_at = adapter
-        .find("= run_legacy_acr_hs_falcon(")
-        .expect("ACR call");
-    assert!(reset_at < acr_at, "PMU reset must precede the ACR upload");
+        .expect("PMU reset inside ACR helper");
+    let dma_wait = acr_fn
+        .find("guard.read(falcon_base + 0x10c)")
+        .expect("ACR DMA wait");
+    assert!(
+        hdr_chk < reset_at && reset_at < dma_wait,
+        "PMU reset must run after ACR header validation and before Falcon DMA wait"
+    );
 }
 
 /// Real-ROM check (skipped unless `NV_RS_GM200_ROM` points at a PROM dump).

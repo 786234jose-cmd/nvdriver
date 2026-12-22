@@ -96,10 +96,14 @@ fn fail(pci: *mut c_void, step: u32, err: dv::Error) {
     mark(pci, ST_ERROR, (step << 16) | (err.code() & 0xffff));
 }
 
-/// Stable nonzero device key derived from PCI domain/bus/slot/function (survives unbind/rebind
-/// and never aliases a freed adapter pointer).
+/// Stable nonzero device key derived from full 32-bit PCI domain + bus/slot/function (survives
+/// unbind/rebind, never collides across domains, and never aliases a freed adapter pointer).
 pub(crate) const fn device_key(id: PciIdentity) -> usize {
-    (((id.gpu_id() as usize) << 3) | ((id.function as usize) & 0x7)) | (1usize << 35)
+    let bdf = ((id.domain as u64) << 16)
+        | ((id.bus as u64) << 8)
+        | (((id.slot as u64) & 0x1f) << 3)
+        | ((id.function as u64) & 0x7);
+    (bdf | (1u64 << 63)) as usize
 }
 
 #[inline(never)]
@@ -242,14 +246,18 @@ fn attempt(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> Result<
     }
 
     // Reserve recovery slots before touching the PMU so neither DEVINIT nor PRE_OS can run
-    // without guaranteed tracking.
+    // without guaranteed tracking. Preserve any pre-existing DEVINIT_UNACKED obligation if
+    // PRE_OS reservation fails before launching DEVINIT.
+    let had_unacked = DEVINIT_UNACKED.get(dev_key).is_some();
     if !DEVINIT_UNACKED.set(dev_key, 1) {
         fail(pci, 10, dv::Error::DevinitTimeout);
         return Err(-5);
     }
     let want_preos = mode >= 3 && plan.preos.is_some();
     if want_preos && !PMU_HELD_BY_PREOS.set(dev_key, 1) {
-        DEVINIT_UNACKED.clear(dev_key);
+        if !had_unacked {
+            DEVINIT_UNACKED.clear(dev_key);
+        }
         fail(pci, 10, dv::Error::Io(NvStatus(0xffff)));
         return Err(-5);
     }

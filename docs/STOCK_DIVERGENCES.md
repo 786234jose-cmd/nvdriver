@@ -1665,6 +1665,29 @@ a new entry starts at SD-26.
   rebind fails with `-EBUSY` or the module cannot be unloaded.
 - **Code:** `src/nvidia/kernel/acr_bringup.rs` (`unload_step`, `cleanup`). **Status:** open.
 
+### SD-141: the GV100 fan goes back to the card when our runtime ends, and an image that does not come up keeps memory
+- **Stock:** PMU PostUnload `_nv052515rm` (580.178.04 `nv-kernel.o_binary`, `0xa1ab70`) starts the ROM's PreOS image
+  (app 1) on the PMU, on a Tesla V100 too, and that image runs the fan. It does so whenever a loaded GPU state is
+  unloaded: at the last close, and for standby and hibernate (`_nv031035rm`, `0x5e4362`). Not after a failed first open,
+  and not while the GPU enters GC6 (`GPU+69e4` is 1, set only at `0x5e6ece`). It only logs a failed start
+  (`0xa1acb9`), and waits for the image (`MAILBOX0` bit 8, 200 ms) only if `PMU+ee1` is set.
+- **nvdriver:** the same start sequence and the same other skips, with these differences:
+  - It runs when our runtime ends: at unbind or `rmmod`, because the runtime outlives the last close. Until then the PMU
+    firmware we loaded has the fan. The image is read from the PROM at that point, in stock at the first open.
+  - It does not run for a system suspend, a hibernate or a runtime suspend (`suspending()`): the PMU stays halted until
+    the resume, as before. Nor when a resume fails after the ACR load, nor without a flush page. Not tried on a card.
+  - It runs after a PMU stop SD-116 accepts, even with PMU mappings kept, also when a first open failed after ACR load.
+  - It always waits up to 200 ms for `0x1598` bits 15:12 = 1 and `MAILBOX0` bit 8. If they do not come, or the start
+    fails after the PMU got the addresses, both image buffers, the flush page (in `0x100c10`) and bus mastering stay.
+- **Why:** the image must not lose memory it may still read. By our disassembly of two ROMs (one reader) it makes no
+  external transfer after it sets the `0x1598` field, and sets bit 8, which the start cleared, later still.
+- **Unknown:** what `0x137650` bit 24, which stock sets first, does; and whether stock has `PMU+ee1` set on these boards.
+- **What it costs:** in the kept case the same as SD-116: `-EBUSY` at the rebind, and no `rmmod` until a reboot.
+- **Stock's likely reason:** guess: a card without a driver must cool itself, and a failed open is not seen as an end.
+- **Suspect it when:** the fan stands still in a suspend or after an unbind (no `41430060`, or not 0), `41430074` has bit 3, or the duty stays as it is after the last close, where stock's moves to the ROM's curve.
+- **Note:** section 12.2 (b) of `analysis/closed-driver-580/acr-load-implementation-notes.md` does not apply to GV100.
+- **Code:** `acr_bringup.rs` (`hand_back_fan`, `cleanup`). **Status:** open. To do: follow stock at a suspend; untried with the image running, and memory kept after a failed start should not go into one.
+
 ## VBIOS Fan 2.x admission
 
 ### SD-85 — Fan Cooler Table extent is checked before classification

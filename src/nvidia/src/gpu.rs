@@ -163,6 +163,7 @@ pub mod instances;
 pub mod intr_init;
 pub mod intr_table;
 pub mod kchan;
+pub mod kepler_gr_idle;
 pub mod kernel_mc;
 pub mod l2_cache;
 pub mod legacy_hal;

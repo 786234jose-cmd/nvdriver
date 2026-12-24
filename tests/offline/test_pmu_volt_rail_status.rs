@@ -2097,10 +2097,15 @@ fn loaded_restore_holds_its_target_until_live_set_retires() {
     };
     assert_without_bar2_or_posts(&mut io, restore, Err(825_000), 1);
     let late = io.posts.last().unwrap().seq;
+    // The unanswered SET did raise the rail, so the restore has to lower it.
+    io.live_uv = 825_000;
     io.enqueue_reply(late);
     assert_eq!(restore(&mut io), Ok(()));
     assert!(!state.transport.borrow().has_unretired_voltage_set());
-    assert_eq!(io.set_rpcs, [825_000]);
+    assert_eq!((io.set_rpcs.as_slice(), io.live_uv), ([825_000, 800_000].as_slice(), 800_000));
+    // At its target, it has nothing left to send.
+    assert_eq!(restore(&mut io), Ok(()));
+    assert_eq!(io.set_rpcs.len(), 2);
 }
 fn runtime_case(uv: u32, run: impl FnOnce(&mut PmuIo<'_, '_>)) {
     let state = State::default();
@@ -2154,5 +2159,42 @@ fn runtime_ensure_drops_cached_credit_when_prior_set_retires_before_status_timeo
         assert!(io.held());
         assert_eq!((io.posts.len(), io.voltage_gets), (2, 0));
         assert_eq!(io.set_rpcs, [775_000]);
+    });
+}
+
+#[test]
+fn runtime_voltage_is_unknown_after_an_unanswered_set_or_a_halt() {
+    let step = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_step_live(io, Some(750_000), 775_000);
+    // The PMU answers the GET after the SET, but the SET may still take effect later.
+    runtime_case(750_000, |io| {
+        io.set_fault = Some((775_000, SetFault::Silent));
+        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, true));
+        assert_eq!((io.set_rpcs.as_slice(), io.voltage_gets), ([775_000].as_slice(), 1));
+        // Nor does an older value count, before the next request is due or once the late answer is there.
+        io.state.volt_pacing.borrow_mut().record(0, false);
+        assert_without_bar2_or_posts(io, step, None, 0);
+        io.enqueue_reply(io.posts[1].seq);
+        io.mode = Mode::Silent;
+        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, false));
+        assert!(!io.state.transport.borrow().has_unretired_voltage_set());
+    });
+    // The PMU halts during the status request.
+    runtime_case(750_000, |io| {
+        io.mode = Mode::Fw(0x41);
+        io.registers.cpuctl.set(0x10);
+        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, false));
+        // The failure stays recorded, also when CPUCTL no longer shows the halt.
+        io.registers.cpuctl.set(0);
+        io.state.volt_pacing.borrow_mut().record(0, false);
+        assert_without_bar2_or_posts(io, step, None, 0);
+    });
+}
+
+#[test]
+fn loaded_restore_sends_nothing_to_a_halted_pmu() {
+    runtime_case(825_000, |io| {
+        io.registers.cpuctl.set(0x10);
+        let restore = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_restore_to(io, 825_000, 800_000, true);
+        assert_without_bar2_or_posts(io, restore, Err(825_000), 0);
     });
 }

@@ -15801,6 +15801,113 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
 }
 
+/// The GPC steps that stock 580.178.04 answers to `0x2080901a`, run offline with the VBIOS of a
+/// Tesla V100, a Titan V and a Quadro GV100. XBAR, SYS and NVD got the first 241, 236 and 228.
+#[rustfmt::skip]
+const GV100_STOCK_STEPS: [u32; 254] = [
+    15, 22, 30, 37, 45, 52, 60, 67, 75, 82, 90, 97, 105, 112, 120, 127, 135, 142, 150, 157, 165,
+    172, 180, 187, 195, 202, 210, 217, 225, 232, 240, 247, 255, 262, 270, 277, 285, 292, 300, 307,
+    315, 322, 330, 337, 345, 352, 360, 367, 375, 382, 390, 397, 405, 412, 420, 427, 435, 442, 450,
+    457, 465, 472, 480, 487, 495, 502, 510, 517, 525, 532, 540, 547, 555, 562, 570, 577, 585, 592,
+    600, 607, 615, 622, 630, 637, 645, 652, 660, 667, 675, 682, 690, 697, 705, 712, 720, 727, 735,
+    742, 750, 757, 765, 772, 780, 787, 795, 802, 810, 817, 825, 832, 840, 847, 855, 862, 870, 877,
+    885, 892, 900, 907, 915, 922, 930, 937, 945, 952, 960, 967, 975, 982, 990, 997, 1005, 1012,
+    1020, 1027, 1035, 1042, 1050, 1057, 1065, 1072, 1080, 1087, 1095, 1102, 1110, 1117, 1125,
+    1132, 1140, 1147, 1155, 1162, 1170, 1177, 1185, 1192, 1200, 1207, 1215, 1222, 1230, 1237,
+    1245, 1252, 1260, 1267, 1275, 1282, 1290, 1297, 1305, 1312, 1320, 1327, 1335, 1342, 1350,
+    1357, 1365, 1372, 1380, 1387, 1395, 1402, 1410, 1417, 1425, 1432, 1440, 1447, 1455, 1462,
+    1470, 1477, 1485, 1492, 1500, 1507, 1515, 1522, 1530, 1537, 1545, 1552, 1560, 1567, 1575,
+    1582, 1590, 1597, 1605, 1612, 1620, 1627, 1635, 1642, 1650, 1657, 1665, 1672, 1680, 1687,
+    1695, 1702, 1710, 1717, 1725, 1732, 1740, 1747, 1755, 1762, 1770, 1777, 1785, 1792, 1800,
+    1807, 1815, 1822, 1830, 1837, 1845, 1852, 1860, 1867, 1875, 1882, 1890, 1897, 1905, 1912,
+];
+
+/// The clock steps of GV100 as stock gives them, and no change on other chips.
+#[test]
+fn gv100_clock_steps_match_stock() {
+    const STEPS: u32 = 0x2080_901a;
+    let gpc = &GV100_STOCK_STEPS;
+    let clocks = |p0_mclk_khz| {
+        Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 1_290_000,
+            boost_gpc_khz: 1_530_000,
+            cuda_max_gpc_khz: 1_530_000,
+            p0_gpc_max_khz: 1_530_000,
+            p0_mclk_khz,
+        })
+    };
+    let ask = |sub: &mut Gp100Subdevice, position: u8, bytes: usize| {
+        let mut params = std::vec![0u8; bytes];
+        params[0] = position;
+        let sent = params.clone();
+        let status = sub.control(STEPS, &mut params);
+        if status != 0 {
+            assert_eq!(params, sent);
+        }
+        (status, params)
+    };
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().vbios_clocks = clocks(877_000);
+    // The same with and without a running engine.
+    for running in [false, true] {
+        v100.facts().gv100_gr_static_info_loaded = running;
+        for (position, steps) in [
+            (0u8, &gpc[..]),         // GPC
+            (1, &gpc[..241]),        // XBAR, to 1815
+            (2, &[877]),             // memory
+            (3, &gpc[..236]),        // SYS, to 1777
+            (4, &[540]),             // domain 0x8
+            (5, &gpc[..228]),        // NVD, to 1717
+            (7, &[810, 1080, 1325]), // domain 0x40
+        ] {
+            let mut stock = std::vec![position, 0];
+            stock.extend((steps.len() as u16).to_le_bytes());
+            stock.extend(steps.iter().flat_map(|mhz| mhz.to_le_bytes()));
+            stock.resize(2052, 0);
+            assert_eq!(
+                ask(&mut v100, position, 2052),
+                (0, stock),
+                "position {position}"
+            );
+        }
+        for (position, status) in [(6, 0x56), (8, 0x56), (9, 0x56), (10, 0x1f), (0xff, 0x1f)] {
+            assert_eq!(
+                ask(&mut v100, position, 2052).0,
+                status,
+                "position {position}"
+            );
+        }
+    }
+    // The memory step is the one of the board: 850 MHz on the Titan V and the Quadro GV100.
+    // Without one, only this domain has no answer.
+    v100.facts().vbios_clocks = clocks(850_000);
+    assert_eq!(ask(&mut v100, 2, 2052).1[..8], [2, 0, 1, 0, 0x52, 3, 0, 0]);
+    v100.facts().vbios_clocks = clocks(0);
+    assert_eq!(ask(&mut v100, 2, 2052).0, 0x56);
+    assert_eq!(ask(&mut v100, 0, 2052).0, 0);
+    // A short block, and a VBIOS that was not read.
+    assert_ne!(ask(&mut v100, 0, 2051).0, 0);
+    assert_ne!(v100.control(STEPS, &mut std::vec![]), 0);
+    v100.facts().vbios_clocks = None;
+    assert_eq!(ask(&mut v100, 0, 2052).0, 0x56);
+
+    // `nvidia-smi -ac` (0x2080e0a6) is refused as not supported on GV100. Others do not change.
+    assert_eq!(v100.control(0x2080_e0a6, &mut std::vec![0u8; 34720]), 0x56);
+    for (boot0, pci) in [
+        (0x1170_00a2u32, 0x1380_10deu32), // GTX 750 Ti
+        (0x1300_00a1, 0x15f8_10de),       // Tesla P100
+        (0x1320_00a1, 0x1b38_10de),       // Tesla P40
+        (0x15b0_00a2, 0x15b0_10de),       // Xavier
+    ] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        other.facts().vbios_clocks = clocks(877_000);
+        for position in [0, 6, 0xff] {
+            assert_eq!(ask(&mut other, position, 2052).0, 0x56, "boot0 {boot0:#x}");
+        }
+        assert_eq!(other.control(0x2080_e0a6, &mut std::vec![0u8; 34720]), 0x40);
+    }
+}
+
 /// A UVM GPU VA space is refused for a `0x90f1` space of another GPU (stock
 /// `nvGpuOpsDupAddressSpace` `NV_ERR_OTHER_DEVICE_FOUND`), so a page tree built for GPU A never
 /// becomes the PDB of GPU B's space.

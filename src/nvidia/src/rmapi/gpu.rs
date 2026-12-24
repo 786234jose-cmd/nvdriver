@@ -15793,6 +15793,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED)
                 }
             },
+            // `_nv057526rm`: the clock steps behind `nvidia-smi -q -d SUPPORTED_CLOCKS`.
+            ctrl_ext7::CMD_SUBDEV_901A if gpu.is_gv100() => {
+                super::gv100_clock_steps::reply(gpu.vbios_clocks, params)
+            }
+            // `nvidia-smi -ac`: nothing here applies such a clock (stock divergence SD-158).
+            ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gv100() => status::NOT_SUPPORTED,
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())

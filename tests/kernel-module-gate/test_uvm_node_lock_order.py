@@ -1858,7 +1858,11 @@ static bool nv_rs_runtime_engines(void) { return false; }
 /* The references a VA space's mm file holds. The last mmput() runs exit_mmap() and the last fput() runs
  * .release, both of which take nv_rs_uvm_lock themselves: neither may be called with a lock held. */
 static void (*g_exit_mmap)(struct mm_struct *mm);
-static int nv_rs_uvm_release(struct inode *inode, struct file *file);
+static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file);
+/* The entry gate (entry_gate.h): a task may sleep there, so it comes with no lock held. */
+static int g_gate_depth;
+static void nv_rs_gate_enter_release(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); g_gate_depth++; }
+static void nv_rs_gate_exit(void) { assert(g_gate_depth > 0); g_gate_depth--; }
 static void mmdrop(struct mm_struct *mm) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && mm->mm_count > 0);
     mm->mm_count--;
@@ -1871,7 +1875,7 @@ static void mmput(struct mm_struct *mm) {
 static void fput(struct file *file) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && file->f_count > 0);
     if (--file->f_count == 0)
-        assert(nv_rs_uvm_release(NULL, file) == 0);
+        assert(nv_rs_uvm_release_entry(NULL, file) == 0);
 }
 
 static int g_kalloc_live;
@@ -3115,10 +3119,10 @@ int main(void) {
     g_file_init_rc = 0;
 
     reset_trace();
-    assert(nv_rs_uvm_release(&inode, &f1) == 0);
-    assert(nv_rs_uvm_release(&inode, &f2) == 0);
+    assert(nv_rs_uvm_release_entry(&inode, &f1) == 0);
+    assert(nv_rs_uvm_release_entry(&inode, &f2) == 0);
     assert(g_release_calls == 2);
-    assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock);
+    assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && g_gate_depth == 0);
     assert(g_kalloc_live == 0);
     return 0;
 }

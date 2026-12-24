@@ -42,6 +42,7 @@
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
+#include "entry_gate.h"
 #include "nv_rs_vm_flags.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
@@ -3337,10 +3338,23 @@ out_interrupted:
     return -ERESTARTSYS;
 }
 
+/* Enters the gate (entry_gate.h) around the ioctl; .release below does the same. .mmap runs under mmap_lock and .open
+ * under misc_mtx, where nobody may sleep for the gate; .open sets up host memory only. */
+static long nv_rs_uvm_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    long result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_uvm_ioctl(file, cmd, arg);
+    nv_rs_gate_exit();
+    return result;
+}
+
 #ifdef CONFIG_COMPAT
 static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-    return nv_rs_uvm_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+    return nv_rs_uvm_ioctl_entry(file, cmd, (unsigned long)compat_ptr(arg));
 }
 #endif
 
@@ -3718,12 +3732,22 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     return rc;
 }
 
+static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file)
+{
+    int result;
+
+    nv_rs_gate_enter_release();
+    result = nv_rs_uvm_release(inode, file);
+    nv_rs_gate_exit();
+    return result;
+}
+
 static const struct file_operations nv_rs_uvm_fops = {
     .owner = THIS_MODULE,
     .open = nv_rs_uvm_open,
-    .release = nv_rs_uvm_release,
+    .release = nv_rs_uvm_release_entry,
     .mmap = nv_rs_uvm_mmap,
-    .unlocked_ioctl = nv_rs_uvm_ioctl,
+    .unlocked_ioctl = nv_rs_uvm_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_uvm_compat_ioctl,
 #endif

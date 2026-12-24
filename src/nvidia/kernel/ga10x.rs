@@ -4282,7 +4282,13 @@ impl Ga10xGpu {
             );
             return Ok(());
         };
-        if !product.name.starts_with("NVIDIA GeForce") {
+        const GEFORCE_PREFIX: &[u8] = b"NVIDIA GeForce";
+        if product.name.len() < GEFORCE_PREFIX.len()
+            || !nv_rs_core::le::idx::eq(
+                &product.name.as_bytes()[..GEFORCE_PREFIX.len()],
+                GEFORCE_PREFIX,
+            )
+        {
             return Ok(());
         }
         // SEC2 is an exposed engine where the static 580 class database has a SEC2 class (AD106, GeForce, not the

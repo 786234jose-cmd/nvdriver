@@ -2421,7 +2421,7 @@ impl Ga10xGsp {
             |hdr| {
                 let head = &mut elem[..GSP_PAGE as usize];
                 fw::zero(head);
-                head[..msgq_gmc::TX_HEADER_BYTES].copy_from_slice(hdr);
+                nv_rs_core::le::idx::copy(&mut head[..msgq_gmc::TX_HEADER_BYTES], hdr);
                 shm.write(dma, pt_bytes, head).is_ok()
             },
         );

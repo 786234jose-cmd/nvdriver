@@ -499,7 +499,7 @@ pub(crate) fn cold_post_if_needed(
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0007) };
             return setup_exit(retrying_unconfirmed);
         };
-        chunk.copy_from_slice(&w.to_le_bytes());
+        nv_rs_core::le::idx::put_u32(chunk, 0, w);
     }
 
     let img = match vbios_devinit::parse_devinit_from_rom(rom_buf.as_slice()) {

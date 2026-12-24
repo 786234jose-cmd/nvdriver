@@ -281,8 +281,9 @@ impl FaultHw for Hw<'_> {
 }
 
 impl ServiceIo for Hw<'_> {
-    // the pass runs under the RM API node lock taken by the poll worker; inside it takes nothing else
-    const TAKES: &'static [Lock] = &[];
+    // the pass runs under the RM API node lock taken by the poll worker; inside it takes only the UVM kernel channel's
+    // producer mutex, once per push (`uvm_kchan::push_wait`)
+    const TAKES: &'static [Lock] = &[Lock::Producer];
 
     fn cancel_global(&mut self, instance: Phys) -> Result<(), i32> {
         self.push(|p| p.cancel_faults_global(push_phys(instance)))
@@ -728,6 +729,9 @@ fn service_error(g: &Ga10xGpu, what: &'static [u8], e: rs::ServiceError) {
     };
     ga10x_gsp::error(g.pci, what, kind, v, 0, 0);
 }
+
+// the servicer takes only what the poller may take, as the core's model servicer is checked (r620_service_tests.rs)
+const _: () = assert!(rs::poller_safe(<Hw<'static> as ServiceIo>::TAKES));
 
 /// Once GSP-RM is confirmed stopped: pages it may still have held go too.
 pub(crate) fn after_gsp_stop(g: &mut Ga10xGpu) {

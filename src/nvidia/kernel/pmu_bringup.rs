@@ -5026,15 +5026,10 @@ fn runtime_startup_pmu_volt_and_pmgr(
         } else if !st.touched && st.pending_pmu_volt.is_none() {
             io.registers.release_clean_gv100_recovery_slot();
         }
-        (
-            outcome.raised,
-            pmu_volt::startup_hwmon_volt_uv(outcome.verified_uv, st.pending_pmu_volt.is_some()),
-        )
+        (outcome.raised, outcome.verified_uv)
     } else {
-        (
-            false,
-            pmu_volt::startup_hwmon_volt_uv(None, st.pending_pmu_volt.is_some()),
-        )
+        // Nothing was asked of the PMU: hwmon shows what the rail PWM is set to.
+        (false, None)
     };
     let mut power = None;
     if unsafe { nv_rs_v100_pmu_power() } || !has_ina3221 {

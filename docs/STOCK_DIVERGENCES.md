@@ -1410,6 +1410,31 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
 - **Status:** open.
 
+### SD-159: stock crashes on `0x2080b402` for units 32 to 35 without an Nvlink object, nvdriver answers
+
+- **Stock:** 580.178.04, `_nv057610rm`. For units 32 to 35 it loads the Nvlink object from `GPU+0x2328` and calls the
+  handler at `+0x778` of it, without a test for NULL (`0x5fb07c`). With the object, GV100's handler only returns
+  NOT_SUPPORTED (`_nv047234rm`). Units 36 and up get INVALID_ARGUMENT (`0x5fb0c0`), and the object is not used.
+  - Observed once, on 2026-12-24, on one Tesla V100 in a disposable VFIO guest: unit 32, location 0, sublocation 0 made
+    the guest kernel fault with a NULL read at `0x778`, in `_nv057610rm+0xec`. Units 33 to 39 were not reached.
+  - Observed on two Quadro GV100: no fault, NOT_SUPPORTED for units 32 to 35 and INVALID_ARGUMENT for 36 to 39.
+  - Static reading only, each point by at least two readers: the missing test, the range of units, and that a board gets
+    or loses the object at run time. When its constructor (`_nv047197rm`) returns NOT_SUPPORTED, `_nv030244rm` deletes
+    the object, leaves NULL and goes on (`0x5d34ff`). Why that Tesla has no object was not established.
+- **nvdriver:** a physical GV100 gives the two answers of the Quadro boards, with or without NVLink (seen on all three
+  cards). For these units the handler looks at nothing but the unit. On other chips and on a virtual GPU the local
+  handler does not check the unit and answers OK with counts of 0.
+- **Why:** the answer does not depend on NVLink, and a fault is not an answer to copy.
+- **Stock's likely reason:** guess: an oversight. Other handlers that use this object test it and return NOT_SUPPORTED
+  (`_nv058626rm`).
+- **Suspect it when:** a comparison of the ECC counts with stock ends in a kernel fault in `_nv057610rm`, or the stock
+  side has no answers from unit 32 on.
+- **Rule for comparisons:** send units 32 to 35 to stock only in a disposable guest, unless stock has already answered
+  them on that same board with the same settings. Where stock is loaded on the host, the query panics the machine if
+  `kernel.panic_on_oops=1`. Without that setting the driver's locks can stay held, and later opens can hang.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`gv100_ecc_place`).
+- **Status:** open, to stay.
+
 ### SD-126: the video decoder capabilities have no VBIOS part, and an unreadable register is an error
 
 - **Stock:** 580.178.04 builds the table of `NVDEC_GET_CAPS_V2` (`0x801c02`) once, at its first start of the decoder

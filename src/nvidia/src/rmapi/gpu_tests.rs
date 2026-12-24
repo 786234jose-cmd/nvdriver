@@ -4202,8 +4202,9 @@ fn gpcs_with_tpcs(tpcs: &[u32]) -> GrFloorsweeping {
 }
 
 /// `0x2080b402` on a GV100: which places exist. For units 0 to 31 the rows are the answers of stock 580.178.04 on three
-/// cards [O], for sublocations 0 to 8: `R` is 0x1f, `.` is 0x56, a digit is OK with these flags. Units 32 to 36 come from
-/// stock's code only [D]. Everything behind the three request words is cleared, also when the place is refused.
+/// cards [O], for sublocations 0 to 8: `R` is 0x1f, `.` is 0x56, a digit is OK with these flags. Units 32 to 36 are
+/// from two of them [O]: on the third stock faulted at unit 32 (SD-159). Everything behind the three request words is
+/// cleared, also when the place is refused.
 #[test]
 fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
     const CMD: u32 = CMD_ECC_GET_DETAILED_ERROR_COUNTS;

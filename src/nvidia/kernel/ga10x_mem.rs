@@ -55,12 +55,14 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
     fn nv_rs_pci_bar1_wc_read_block(pci: *mut c_void, rel_off: u64, vals: *mut u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
+    #[cfg(not(test))]
     fn nv_rs_pci_bar1_wc_write64_batch(
         pci: *mut c_void,
         rel_off: u64,
         vals: *const u64,
         count: u32,
     ) -> i32;
+    #[cfg(not(test))]
     fn nv_rs_pci_bar1_wc_zero64_batch(pci: *mut c_void, rel_off: u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write_words(
         pci: *mut c_void,
@@ -350,6 +352,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE writes starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn wr64_batch(&self, fb: u64, vals: &[u64]) -> bool {
         if vals.is_empty() {
             return true;
@@ -368,6 +371,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE clears starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn zero64_batch(&self, fb: u64, count: u32) -> bool {
         if count == 0 {
             return true;
@@ -383,6 +387,7 @@ impl PtWindow {
 
     /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
     /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    #[cfg(not(test))]
     pub fn rd64(&self, fb: u64) -> Option<u64> {
         let rel = self.check_range(fb, 1)?;
         let mut v = 0u64;

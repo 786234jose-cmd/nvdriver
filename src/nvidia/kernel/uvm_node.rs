@@ -17561,6 +17561,7 @@ mod tests {
         tree.vid_lost = true;
         assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "an earlier sleep ended its program");
         tree.vid_lost = false;
+        assert!(gpu_has_va_space(slice::from_ref(&tree), 0x100));
     }
 
     #[test]

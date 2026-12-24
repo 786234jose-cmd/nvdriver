@@ -6612,7 +6612,7 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy or the flush
 /// timed out ([`flush_gpu_tlb`]) (caller defers).
-#[cfg(not(nv_rs_edu_guest))]
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     // SAFETY: The caller permits taking the node lock. A successful trylock guards the flush.
     unsafe {

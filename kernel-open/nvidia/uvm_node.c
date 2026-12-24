@@ -2308,17 +2308,17 @@ static bool nv_rs_uvm_hmm_retire_others(const struct nv_rs_hmm_block *block, u64
     return confirmed;
 }
 
-/* uvm_hmm_va_block_service_locked for the page, under mmap_lock: a page this block's GPU maps already stays in system
- * memory and H3 answers it; otherwise every other block's translation of it retired and confirmed
- * (nv_rs_uvm_hmm_retire_others; one that is not keeps the page in system memory, held there), the copy to the
- * pre-allocated device page, migrate_vma_pages, the device page linked to the block whether or not the GPU maps it,
- * the video page mapped on the GPU (nv_rs_uvm_hmm_resolved, which also
- * invalidates the TLB, so a system page H3 had mapped is no longer reached), and only then migrate_vma_finalize
- * (uvm_hmm_gpu_fault_finalize_and_map), so no GPU maps a released page. The RM API and UVM locks come before
- * mmap_lock, so they are only tried here (reports/hmm-rea §13.2): busy, the page is queued again. Nothing isolated, a
- * GPU that went (nv_rs_hmm_devmem_dead) or a failed copy leaves the page to H3's system mapping; a copy the GPU may
- * still complete keeps its source page and its destination's video memory (nv_rs_hmm_migrate_keep). Sets d->migrated
- * when the page was answered here. */
+/* uvm_hmm_va_block_service_locked for the page, under mmap_lock: a system page this block's GPU maps already stays in
+ * system memory and H3 answers it, while a device page of this block's (_SAME) is mapped again where it is; otherwise
+ * every other block's translation of it retired and confirmed (nv_rs_uvm_hmm_retire_others; one that is not keeps the
+ * page in system memory, held there), the copy to the pre-allocated device page, migrate_vma_pages, the device page
+ * linked to the block whether or not the GPU maps it, the video page mapped on the GPU (nv_rs_uvm_hmm_resolved, which
+ * also invalidates the TLB, so a system page H3 had mapped is no longer reached), and only then migrate_vma_finalize
+ * (uvm_hmm_gpu_fault_finalize_and_map), so no GPU maps a released page. The RM API and UVM locks come before mmap_lock,
+ * so they are only tried here (reports/hmm-rea §13.2): busy, the page is queued again. Nothing isolated, a GPU that
+ * went (nv_rs_hmm_devmem_dead) or a failed copy leaves the page to H3's system mapping; a copy the GPU may still
+ * complete keeps its source page and its destination's video memory (nv_rs_hmm_migrate_keep). Sets d->migrated when the
+ * page was answered here. */
 static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
 {
     struct nv_rs_hmm_block *block = d->block;
@@ -2374,9 +2374,13 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
     /* A translation that is not confirmed gone may still take a GPU write the copy would miss: the page stays in system
      * memory. This block's own GPU mapping of the system page (H3, perhaps with an invalidate still unconfirmed) is
      * not retired here: an unconfirmed retire would hold the page, and H3 does not map a held page, so the fault
-     * would fail; H3 answers it instead, mapping the page where it is. Another block's that is not confirmed is held
+     * would fail; H3 answers it instead, mapping the page where it is. A device page of this block (_SAME) is not
+     * copied: its own mapping (a video PTE, perhaps with an invalidate still unconfirmed) is written again below, as
+     * fill_dst_pfn's same_devmem case leaves the page where it is (uvm_hmm.c:2141-2149 [OGKM 615]); H3's
+     * hmm_range_fault would move it back to system memory instead. Another block's that is not confirmed is held
      * (not -EBUSY: a kept tree's never confirms). */
-    if (test_bit(page, block->mapped) || !nv_rs_uvm_hmm_retire_others(block, d->addr)) {
+    if ((what == NV_RS_HMM_MIGRATE_COPY && test_bit(page, block->mapped)) ||
+        !nv_rs_uvm_hmm_retire_others(block, d->addr)) {
         nv_rs_hmm_unlock();
         mutex_unlock(&nv_rs_uvm_lock);
         nv_rs_rmapi_node_unlock();

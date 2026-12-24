@@ -243,6 +243,17 @@ void nv_rs_uvm_kchan_unlock(void)
         abort();
 }
 u32 nv_rs_uvm_r620_faults_param(void) { return 0; }
+static pthread_mutex_t uvm_r620_fault_lock = PTHREAD_MUTEX_INITIALIZER;
+void nv_rs_uvm_r620_fault_lock(void)
+{
+    if (pthread_mutex_lock(&uvm_r620_fault_lock))
+        abort();
+}
+void nv_rs_uvm_r620_fault_unlock(void)
+{
+    if (pthread_mutex_unlock(&uvm_r620_fault_lock))
+        abort();
+}
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */

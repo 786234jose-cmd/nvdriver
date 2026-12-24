@@ -94,6 +94,8 @@ extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
 extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
+/* the R620 replayable buffers whose pushes need no BAR0 window, without the RM API node lock (uvm_r620.rs) */
+extern u32 nv_rs_uvm_service_r620(bool uvm_held);
 extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                                u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
@@ -262,6 +264,23 @@ static DEFINE_MUTEX(nv_rs_uvm_fault_poll_mutex);
  * that saw the reason set is still in flight when the stop returns (stock nvidia-uvm.ko may own the ring next). */
 static DEFINE_MUTEX(nv_rs_uvm_fault_legacy_mutex);
 static u32 nv_rs_uvm_fault_poll_r620_count;
+/* The R620 fault service mutex (the core's Lock::FaultService, stock's per-GPU ISR lock, UVM_LOCK_ORDER_ISR): below
+ * the RM API node lock and nv_rs_uvm_lock, above the UVM kernel channel's producer mutex. uvm_r620.rs publishes what
+ * the servicer needs of a GPU under it and runs every pass under it, so the worker's R620 pass needs no RM API node
+ * lock. Nothing that holds it waits for the worker or makes an RPC. */
+static DEFINE_MUTEX(nv_rs_uvm_r620_fault_mutex);
+void nv_rs_uvm_r620_fault_lock(void);
+void nv_rs_uvm_r620_fault_unlock(void);
+
+void nv_rs_uvm_r620_fault_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+}
+
+void nv_rs_uvm_r620_fault_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+}
 /* Set at module exit: the worker is never queued again, whatever is unregistered after. */
 static bool nv_rs_uvm_fault_poll_closed;
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
@@ -383,6 +402,18 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         }
         if (!has_cancelled)
             break;
+    }
+    /* The R620 buffers whose pushes need no BAR0 window, with the RM API node lock dropped: a pass may wait for its
+     * pushes (4 s each at most) without holding up RM API callers. nv_rs_uvm_lock is only tried, for a GPU in mode 3,
+     * which is left for a later round without it (stock divergence SD-175). */
+    if (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_R620) {
+        bool uvm_held = mutex_trylock(&nv_rs_uvm_lock);
+        u32 raw = nv_rs_uvm_service_r620(uvm_held);
+
+        if (uvm_held)
+            mutex_unlock(&nv_rs_uvm_lock);
+        if (raw > 0)
+            pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=0 replays=0\n", raw);
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         nv_rs_uvm_hmm_pass();

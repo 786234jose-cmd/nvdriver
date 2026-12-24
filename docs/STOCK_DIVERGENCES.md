@@ -740,6 +740,67 @@ a new entry starts at SD-26.
   (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
 - **Status:** open.
 
+### SD-173: a push on the UVM kernel channel is waited for 4 s, not until it completes
+
+- **Stock:** `uvm_push_wait` waits in `uvm_tracker_wait` / `wait_for_entry_with_spin` (`uvm_tracker.c:301-360`,
+  open-gpu-kernel-modules 615.71.09) for as long as the entry takes. It stops early only on an error of the channel
+  (`uvm_channel_check_errors`, the RC notifier) or once a global fatal error is set (`uvm_global_set_fatal_error`,
+  `uvm_channel.c:2122`). The replayable buffer stays registered until `uvm_parent_gpu_fault_buffer_deinit`.
+- **nvdriver:** a push is waited for `PUSH_TIMEOUT_US` (4 s, `GPU_TIMEOUT_DEFAULT` in graphics mode) and then
+  fails with `ETIMEDOUT`: the channel's port takes no push any more (`ready` cleared, klog "uvm kchan: push not
+  completed"), the GPU's pageable-fault service is withdrawn (`uvm_r620::kchan_broken`), the R620 pass ends early,
+  and later passes skip the GPU. Its buffer stays registered until the GPU's teardown (`uvm_r620::unlink`).
+- **Why:** the wait holds the producer mutex and the fault service mutex (before #2071 step 2b also the RM API node
+  lock); an endless wait would stop every later push and pass, and the UVM kernel channel has no RC notifier here
+  that would end it.
+- **Stock's likely reason:** a hung channel is reported by RC, which then sets the channel error the wait checks.
+- **Suspect it when:** after "uvm kchan: push not completed" a GA10x/AD10x GPU's replayable faults are no longer
+  serviced (a faulting program waits, `UVM_PAGEABLE_MEM_ACCESS` reports 0 again) where stock would still be waiting.
+- **Code:** `src/nvidia/kernel/uvm_kchan.rs` (`PUSH_TIMEOUT_US`, `push_locked`, comment `stock divergence SD-173`);
+  `src/nvidia/kernel/uvm_r620.rs` (`kchan_broken`).
+- **Status:** open.
+
+### SD-174: a replayable fault buffer whose REGISTER got no answer keeps its pages
+
+- **Stock:** `kgmmuFaultBufferReplayableAllocate_IMPL` (`kern_gmmu.c:1284-1295`, open-gpu-kernel-modules 615.71.09)
+  frees the buffer's memory on any failure of the `NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_FAULT_BUFFER` control,
+  a timeout included. It sends no UNREGISTER and does not check whether GSP-RM took the buffer.
+- **nvdriver:** a REGISTER that GSP-RM refused with its own status frees the pages as stock. One without an answer
+  (`RegisterFail::NoAnswer`: no control header, or `NV_ERR_TIMEOUT`) keeps them (`gsp_holds`): the GPU services no
+  fault in that GSP-RM session, its teardown sends the UNREGISTER (`uvm_r620::unlink`), and the pages go once
+  GSP-RM confirmed it, or once GSP-RM is confirmed stopped (`after_gsp_stop`); a GPU retired without that keeps them
+  allocated and DMA-mapped (`abandon`).
+- **Why:** without an answer GSP-RM may have taken the buffer; freeing pages it may still write lets it write into
+  memory the kernel has given to someone else.
+- **Stock's likely reason:** guess: a control that timed out is treated as one that failed everywhere in CPU-RM.
+- **Suspect it when:** klog has "uvm r620: REGISTER_FAULT_BUFFER failed (kind, value)" with kind 6 and the buffer's
+  system memory stays allocated until the GPU goes.
+- **Code:** `src/nvidia/kernel/uvm_r620.rs` (`link`, comment `stock divergence SD-174`; `unlink`, `after_gsp_stop`,
+  `abandon`).
+- **Status:** open.
+
+### SD-175: the R620 fault service is one mutex for all GPUs, and some passes keep the RM API node lock
+
+- **Stock:** each GPU's replayable bottom half takes that GPU's ISR lock (`uvm_parent_gpu_replayable_faults_isr_lock`,
+  `UVM_LOCK_ORDER_ISR`, open-gpu-kernel-modules 615.71.09) and no RM API lock; its pushes take the channel pool's
+  lock (`UVM_LOCK_ORDER_CHANNEL`) to submit and not while they wait.
+- **nvdriver:** every GPU's pass, the publication of its buffer and its instance table take one
+  `nv_rs_uvm_r620_fault_mutex` (`Lock::FaultService`), and a push holds the producer mutex across its wait
+  (#2071 steps 2a and 2b). The fault poll worker runs the pass without the RM API node lock, except for a GPU whose
+  UVM kernel channel has USERD in video memory (the sysmem USERD fell back, klog "uvm kchan: userd (in sysmem, addr,
+  reason)" with 0): its pushes write GP_PUT through the stateful BAR0 window, so its pass runs in the worker's part
+  under that lock. Until #2071 step 2c a GPU in mode 3 (`uvm_r620_faults=3`) is passed only when the worker gets
+  `nv_rs_uvm_lock` (tried, not waited for).
+- **Why:** the BAR0 window is the RM API node's; HMM's deferred pages and the page trees are under `nv_rs_uvm_lock`
+  until step 2c gives them their own lock; one mutex keeps the instance table and the slots simple.
+- **Stock's likely reason:** its bottom halves run per GPU on their own work items.
+- **Suspect it when:** one GPU's replayable faults are serviced late while another GPU's pass waits for a push;
+  mode 3 faults wait while UVM ioctls keep `nv_rs_uvm_lock` busy; RM API calls stall behind the fault worker on a
+  GPU whose USERD is in video memory.
+- **Code:** `src/nvidia/kernel/uvm_r620.rs` (module doc, comment `stock divergence SD-175`; `poll`);
+  `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_fault_work_fn`, `nv_rs_uvm_r620_fault_mutex`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read

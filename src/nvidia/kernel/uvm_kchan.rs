@@ -40,8 +40,9 @@ unsafe extern "C" {
     fn nv_rs_uvm_kchan_unlock();
 }
 
-/// How long a push may take: `GPU_TIMEOUT_DEFAULT` in graphics mode (`osGetTimeoutParams`, `os.c`), the bound stock's
-/// `uvm_push_wait` would report a channel error after (`uvm_channel_check_errors`).
+/// How long a push may take: `GPU_TIMEOUT_DEFAULT` in graphics mode (`osGetTimeoutParams`, `os.c`). Stock's
+/// `uvm_push_wait` waits until the push completes or the channel reports an error (`uvm_channel_check_errors`); here
+/// the push fails after this and the channel takes no more (stock divergence SD-173).
 const PUSH_TIMEOUT_US: u64 = 4_000_000;
 
 /// The channel of one GPU, as built (its pushes go through its [`Port`]). Valid all-zero (no channel).
@@ -206,7 +207,19 @@ impl Sink for Slot<'_> {
 
 /// Whether the GPU's channel takes pushes (read without the producer mutex: a push checks again under it).
 pub(crate) fn ready(g: &Ga10xGpu) -> bool {
-    port_of(g.gpu_id).is_some_and(|p| p.ready.load(Ordering::Acquire))
+    ready_gpu(g.gpu_id)
+}
+
+/// [`ready`] by the GPU's id, without the GPU (the R620 fault service outside the RM API node lock).
+pub(crate) fn ready_gpu(gpu_id: u32) -> bool {
+    port_of(gpu_id).is_some_and(|p| p.ready.load(Ordering::Acquire))
+}
+
+/// Whether the channel of `gpu_id` has its USERD in video memory: its GP_PUT goes through the GPU's BAR0 window, so
+/// each push needs the GPU's memory and with it the RM API node lock ([`push_on`]). False without a port.
+pub(crate) fn userd_in_video(gpu_id: u32) -> bool {
+    let p = Producer::lock();
+    port_of(gpu_id).is_some_and(|port| !state(&p, port).userd_sysmem)
 }
 
 /// Builds and initialises the channel once GSP-RM is up (`uvm_kchan=1`), in the boot's best-effort steps before the
@@ -266,7 +279,7 @@ pub(crate) fn bring_up(g: &mut Ga10xGpu) {
         (r, state(&p, port).queued)
     };
     if r == Err(ETIMEDOUT) {
-        crate::uvm_r620::kchan_broken(g);
+        crate::uvm_r620::kchan_broken(g.gpu_id);
     }
     ga10x_gsp::note(
         g.pci,
@@ -289,14 +302,26 @@ pub(crate) fn push_wait(
     if g.mem.v3 {
         return Err(EOPNOTSUPP);
     }
+    push_on(g.gpu_id, Some(&g.mem), f)
+}
+
+/// [`push_wait`] by the GPU's id, for a caller that may not hold the RM API node lock (the R620 fault service): `vram`
+/// is the GPU's memory, needed (and with it that lock) only when USERD is in video memory ([`userd_in_video`]);
+/// without it such a channel refuses the push (`EIO`). The caller has ruled out an MMU v3 GPU (`EOPNOTSUPP` in
+/// [`push_wait`]).
+pub(crate) fn push_on(
+    gpu_id: u32,
+    vram: Option<&Ga10xMem>,
+    f: impl FnOnce(&mut Push<Slot<'_>>) -> uvm_push::Result<()>,
+) -> Result<(), i32> {
     let r = {
         let p = Producer::lock();
-        let port = port_of(g.gpu_id).ok_or(EIO)?;
-        push_locked(&p, port, Some(&g.mem), f)
+        let port = port_of(gpu_id).ok_or(EIO)?;
+        push_locked(&p, port, vram, f)
     };
     if r == Err(ETIMEDOUT) {
         // no push is served any more: pageable faults on this GPU are off now, not only when its r620 buffer unlinks
-        crate::uvm_r620::kchan_broken(g);
+        crate::uvm_r620::kchan_broken(gpu_id);
     }
     r
 }

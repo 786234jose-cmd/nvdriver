@@ -7488,7 +7488,7 @@ pub(crate) fn fault_poll_r620_abandon() {
 }
 
 /// Services pending GV100 replayable MMU faults under `nv_rs_uvm_lock`, the legacy fault rings only while they want
-/// the worker (`legacy`), then the R620 buffers.
+/// the worker (`legacy`), then the R620 buffers that need the RM API node lock for their pushes.
 /// Returns the raw fault packet count serviced in this pass.
 ///
 /// # Safety
@@ -7520,7 +7520,8 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
         } else {
             None
         };
-        // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2)
+        // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2) whose
+        // pushes need the BAR0 window; the others are passed after the RM API node lock ([`nv_rs_uvm_service_r620`])
         let r620 = with_rmapi_lock(r620_poll);
         if let Some((summary, cancelled_gpu_id)) = serviced {
             if !pages_mapped_out.is_null() {
@@ -8121,11 +8122,31 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_pending() -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn r620_poll() -> u32 {
-    crate::uvm_r620::poll_all()
+    crate::uvm_r620::poll_under_rm_lock()
 }
 
 #[cfg(nv_rs_edu_guest)]
 fn r620_poll() -> u32 {
+    0
+}
+
+/// The fault poll worker's R620 pass without the RM API node lock (`uvm_node.c`): every GA10x/AD10x replayable buffer
+/// registered with GSP-RM whose pushes need no BAR0 window ([`crate::uvm_r620::poll_without_rm_lock`]), under the
+/// fault service mutex only. `uvm_held`: the worker holds `nv_rs_uvm_lock` (it only tries it), which a GPU in mode 3
+/// needs; such a GPU waits for a pass with it. Returns the entries fetched.
+///
+/// # Safety
+/// The caller holds neither the RM API node lock nor the fault service mutex, and holds `nv_rs_uvm_lock` exactly when
+/// `uvm_held`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_service_r620(uvm_held: bool) -> u32 {
+    crate::uvm_r620::poll_without_rm_lock(uvm_held)
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_service_r620(_uvm_held: bool) -> u32 {
     0
 }
 

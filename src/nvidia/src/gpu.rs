@@ -90,11 +90,16 @@ pub mod gmmu_fault_buffer_size;
 pub mod gp100_acr;
 pub mod gp100_clock_domains;
 pub mod gp100_clock_tables;
+pub mod gp100_cold_devinit;
+pub mod gp100_cold_devinit_pio;
+pub mod gp100_cold_fb;
+pub mod gp100_cold_post;
 pub mod gp100_gr_init;
 pub mod gp100_inforom;
 pub mod gp100_perf_tables;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
+pub mod gp100_vbios_devinit;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;
 pub mod gp100_vbios_tables;

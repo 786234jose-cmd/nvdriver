@@ -3428,6 +3428,12 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? Only the runtime
+    /// engine of GV100 does (`PowerCapGovernor`), so not with `runtime_engines=0`. A chip that
+    /// gets a governor is added here. GPUs with GSP-RM do not come here.
+    pub fn has_power_governor(&self) -> bool {
+        self.is_gv100() && self.gv100_gr_static_info_loaded
+    }
     /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
     /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if
     /// the framebuffer registers were not readable. Also `None` on GM108 and GM200 to GP100: their
@@ -14215,9 +14221,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::NOT_SUPPORTED
             }
             // `nvidia-smi -pl` sets policy index 1. `_nv058597rm` refuses it when the VBIOS has
-            // no such policy (Pmgr+0xff8+1 is 0xff).
+            // no such policy (Pmgr+0xff8+1 is 0xff). A limit that nothing would enforce is refused
+            // too (stock divergence SD-155).
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
-                if gpu.vbios_pwr_limits_not_tgp && params.len() >= 12 && params[0] == 1 =>
+                if params.len() >= 12
+                    && (!gpu.has_power_governor()
+                        || (gpu.vbios_pwr_limits_not_tgp && params[0] == 1)) =>
             {
                 status::NOT_SUPPORTED
             }

@@ -14322,8 +14322,9 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
 }
 
 /// Tesla P100 PCIe 16 GB (10de:15f8) power envelope: stock 580.178.04 reports min 125 W,
-/// default and max 250 W and takes `nvidia-smi -pl 150` [O]. The 12 GB board (10de:15f7, not
-/// observed) and GV100 keep 150 / 300 / 300 W.
+/// default and max 250 W and takes `nvidia-smi -pl 150` [O]. Nothing here holds a P100 to a
+/// limit, so it is refused (SD-155). The 12 GB board (10de:15f7, not observed) and GV100 keep
+/// 150 / 300 / 300 W.
 #[test]
 fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
     let limits = |sub: &mut Gp100Subdevice| {
@@ -14351,20 +14352,67 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
     assert_eq!(limits(&mut p100), (125_000, 250_000, 250_000));
     assert_eq!(current(&mut p100), 250_000);
     let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
-    assert_eq!(p100.control(set, &mut request(150_000)), 0);
-    assert_eq!(current(&mut p100), 150_000);
-    assert_eq!(
-        p100.control(set, &mut request(300_000)),
-        status::INVALID_ARGUMENT.0
-    );
-    assert_eq!(current(&mut p100), 150_000);
+    assert_eq!(p100.control(set, &mut request(150_000)), 0x56);
+    assert_eq!(current(&mut p100), 250_000);
 
     for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1400_00a1, 0x1db5_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         assert_eq!(other.facts().power_limit_mw, 300_000);
         assert_eq!(limits(&mut other), (150_000, 300_000, 300_000));
-        assert_eq!(other.control(set, &mut request(300_000)), 0);
     }
+}
+
+/// `nvidia-smi -pl` (`0x2080e61e`) must not report success when nothing holds the GPU to the
+/// limit (SD-155). Stock 580.178.04 passes 35 W on a GTX 750 Ti and 200 W on a Tesla P40 to its
+/// power code [E], and answers 0x1f to a limit outside the board's range.
+#[test]
+fn power_limit_is_taken_only_where_a_governor_runs() {
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    // Client 0xfe is the one of nvidia-smi. Only another client can reset the limit (0xffffffff).
+    let ask = |sub: &mut Gp100Subdevice, client: u8, mw: u32| {
+        let mut request = std::vec![1, client, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        request[4..8].copy_from_slice(&mw.to_le_bytes());
+        let sent = request.clone();
+        let status = sub.control(set, &mut request);
+        assert_eq!(request, sent);
+        let facts = sub.facts();
+        (status, facts.power_limit_mw, facts.power_limit_request_mw)
+    };
+    for (boot0, pci) in [
+        (0x1170_00a2u32, 0x1380_10deu32), // GTX 750 Ti
+        (0x1240_00a1, 0x13c0_10de),       // GTX 980
+        (0x1300_00a1, 0x15f8_10de),       // Tesla P100
+        (0x1320_00a1, 0x1b38_10de),       // Tesla P40
+        (0x1340_00a1, 0x1b80_10de),       // GTX 1080
+        (0x1370_00a1, 0x1c82_10de),       // GTX 1050 Ti
+        (0x15b0_00a2, 0x15b0_10de),       // Xavier
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let default_mw = sub.facts().power_limit_mw;
+        // The chip decides here, not this flag.
+        for running in [false, true] {
+            sub.facts().gv100_gr_static_info_loaded = running;
+            for (client, mw) in [(0xfe, default_mw), (0xfe, 1), (0xfd, u32::MAX)] {
+                assert_eq!(
+                    ask(&mut sub, client, mw),
+                    (0x56, default_mw, 0),
+                    "boot0 {boot0:#x}, {mw} mW"
+                );
+            }
+        }
+    }
+
+    // The governor of a V100 runs with its engine, not with `runtime_engines=0`.
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    assert_eq!(ask(&mut v100, 0xfe, 200_000), (0x56, 300_000, 0));
+    v100.facts().gv100_gr_static_info_loaded = true;
+    assert_eq!(ask(&mut v100, 0xfe, 200_000), (0, 200_000, 200_000));
+    assert_eq!(ask(&mut v100, 0xfe, 301_000), (0x1f, 200_000, 200_000));
+    // No total GPU power policy in the VBIOS: refused, and the limit stays.
+    v100.facts().vbios_pwr_limits_not_tgp = true;
+    assert_eq!(ask(&mut v100, 0xfd, u32::MAX), (0x56, 200_000, 200_000));
+    v100.facts().vbios_pwr_limits_not_tgp = false;
+    assert_eq!(ask(&mut v100, 0xfd, u32::MAX), (0, 300_000, 0));
 }
 
 /// The control prologue's flag checks (`_nv056312rm` -> `_nv054096rm`) on the native path, for
@@ -14385,6 +14433,7 @@ fn control_privilege_prologue_through_the_node() {
         (0x1400_00a1, 0x1db5_10de),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        sub.facts().gv100_gr_static_info_loaded = true;
         let before = sub.facts().power_limit_mw;
         let target = before - 10_000;
         // PRIVILEGED (0x2080e61e, flags 0x44): refused to a user, the limit unchanged.
@@ -14418,16 +14467,21 @@ fn control_privilege_prologue_through_the_node() {
                 0
             );
         }
-        // The same request from an administrator runs the handler.
+        // The same request from an administrator runs the handler: only GV100 takes the limit.
+        let (answer, limit_after) = if sub.facts().is_gv100() {
+            (0, target)
+        } else {
+            (status::NOT_SUPPORTED.0, before)
+        };
         assert_eq!(
             sub.control(
                 CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
                 &mut limit(target)
             ),
-            0,
+            answer,
             "boot0 {boot0:#x}"
         );
-        assert_eq!(sub.facts().power_limit_mw, target, "boot0 {boot0:#x}");
+        assert_eq!(sub.facts().power_limit_mw, limit_after, "boot0 {boot0:#x}");
     }
 }
 
@@ -14462,6 +14516,7 @@ fn gsp_rm_power_limit_set_is_not_accepted_locally() {
     }
     // Pre-GSP GV100 keeps the native set.
     let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    gv100.facts().gv100_gr_static_info_loaded = true;
     assert_eq!(gv100.control(set, &mut request(200_000)), 0);
     assert_eq!(gv100.facts().power_limit_mw, 200_000);
 }

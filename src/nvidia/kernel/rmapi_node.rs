@@ -7967,14 +7967,6 @@ unsafe fn rc_recover_fault_inner(
             } else {
                 let cur_gen = eng.runtime_gen;
                 let node = &mut *ptr;
-                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT
-                    && let Some(gpu) = node.gpus.facts_mut(gpu_id)
-                {
-                    gpu.props.last_mmu_fault_valid = true;
-                    // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-                    // | replayable(bit 7) | fault_type=PDE(0).
-                    gpu.props.last_mmu_fault_info = 0x8012_0080;
-                }
                 let mut os = KernelOs;
                 // Signal adaptive HBM2 stability backoff only on genuine FB/DRAM ECC Xids
                 // (48/63/64/94/95) — never on deferred PGRAPH SM SRAM ECC faults or generic

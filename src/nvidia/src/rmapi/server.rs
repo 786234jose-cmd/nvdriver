@@ -259,8 +259,12 @@ pub enum ControlPlan {
 /// `NV9010_VBLANK_CALLBACK` inherits `resCanCopy_IMPL`, 615 `g_vblank_callback_nvoc.c:231`,
 /// `rs_resource.c:335`), so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
 /// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+/// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
+/// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
+/// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010)
+    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
+        || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must

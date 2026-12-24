@@ -97,7 +97,21 @@ impl PmuVbios {
     }
 }
 
+// The standalone fixture cannot include the kernel GPU state module.
+mod gpu {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PendingPmuVoltRestore {
+        pub cur_uv: u32,
+        pub target_uv: u32,
+    }
+}
+
+fn with_parts_transport<R>(state: &State, f: impl FnOnce(&Transport) -> R) -> R {
+    f(&state.transport.borrow())
+}
+
 struct Reg {
+    retained_volt: Vec<gpu::PendingPmuVoltRestore>,
     cpuctl: Cell<u32>,
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
@@ -127,6 +141,7 @@ impl RegisterIo for Reg {
 impl Default for Reg {
     fn default() -> Self {
         Self {
+            retained_volt: Vec::new(),
             cpuctl: Cell::new(0),
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
@@ -143,6 +158,10 @@ impl Default for Reg {
 type LockedGpuRegisters = Reg;
 
 impl Reg {
+    fn retain_gv100_pmu_volt(&mut self, pending: gpu::PendingPmuVoltRestore) {
+        self.retained_volt.push(pending);
+    }
+
     fn pci_token(&self) -> u32 {
         0
     }
@@ -366,6 +385,7 @@ enum SetFault {
     Reject,
     Short,
     Irregular,
+    Silent,
 }
 
 struct PmuIo<'a, 'b> {
@@ -689,7 +709,9 @@ impl Io for PmuIo<'_, '_> {
             if self.is_rail_group(req) && self.surface[req + 0x11] == 0 {
                 self.rail_set_posts.push(seq);
             }
-            if matches!(self.posted_reply_mode(), Mode::Silent | Mode::Before) {
+            if matches!(self.posted_reply_mode(), Mode::Silent | Mode::Before)
+                || matches!(set_fault, Some(SetFault::Silent))
+            {
                 self.auto_replied = self.posts.len();
             }
             if let Some(target) = set_target {
@@ -2054,4 +2076,83 @@ fn a_stopped_pmu_gives_0xc0_for_the_first_step_that_is_not_sent() {
             assert!(io.posts.is_empty());
         });
     }
+}
+
+#[test]
+fn loaded_restore_holds_its_target_until_live_set_retires() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    io.set_fault = Some((825_000, SetFault::Silent));
+
+    let startup = runtime_pmu_volt_init_and_scale(&mut io, 825_000);
+    assert!(startup.loaded);
+    assert_eq!(startup.orig_uv, 800_000);
+    assert_eq!(startup.rollback_uv, 825_000);
+    assert_eq!(io.set_rpcs, [825_000]);
+    assert!(state.transport.borrow().has_unretired_voltage_set());
+
+    let restore = |io: &mut PmuIo<'_, '_>| {
+        runtime_pmu_volt_restore_to(io, startup.rollback_uv, startup.orig_uv, true)
+    };
+    assert_without_bar2_or_posts(&mut io, restore, Err(825_000), 1);
+    let late = io.posts.last().unwrap().seq;
+    io.enqueue_reply(late);
+    assert_eq!(restore(&mut io), Ok(()));
+    assert!(!state.transport.borrow().has_unretired_voltage_set());
+    assert_eq!(io.set_rpcs, [825_000]);
+}
+fn runtime_case(uv: u32, run: impl FnOnce(&mut PmuIo<'_, '_>)) {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    reset_logs();
+    clock::NS.set(0);
+    io.live_uv = uv;
+    run(&mut io);
+}
+
+fn ensure_runtime_floor(
+    io: &mut PmuIo<'_, '_>,
+    floor: u32,
+    pending: &mut Option<gpu::PendingPmuVoltRestore>,
+    cached: &mut Option<u32>,
+) -> bool {
+    let state = io.state;
+    runtime_pmu_volt_ensure_for_ndiv(
+        io,
+        state,
+        (725_000u64 << 32) | 1_050_000,
+        (u64::from(floor) << 32) | 100,
+        pending,
+        cached,
+    )
+}
+
+#[test]
+fn runtime_ensure_drops_cached_credit_when_prior_set_retires_before_status_timeout() {
+    runtime_case(750_000, |io| {
+        io.mode = Mode::Silent;
+        assert_eq!(
+            pmu_exec_volt_set_strict(io, 0, 775_000),
+            (Ok(pmu_fbq::TIMEOUT), true, false)
+        );
+        assert!(io.state.transport.borrow().has_unretired_voltage_set());
+
+        let mut cached = Some(850_000);
+        let seq = io.posts[0].seq;
+        assert!(!ensure_runtime_floor(io, 775_000, &mut None, &mut cached));
+        assert_eq!(cached, None);
+        assert_eq!(io.posts.len(), 1);
+
+        io.enqueue_reply(seq);
+        clock::NS.set(1_000_000_000);
+        cached = Some(850_000);
+        assert!(!ensure_runtime_floor(io, 775_000, &mut None, &mut cached));
+        assert_eq!(cached, None);
+        assert!(!io.state.transport.borrow().has_unretired_voltage_set());
+        assert!(io.held());
+        assert_eq!((io.posts.len(), io.voltage_gets), (2, 0));
+        assert_eq!(io.set_rpcs, [775_000]);
+    });
 }

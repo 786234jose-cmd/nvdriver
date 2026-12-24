@@ -6848,12 +6848,7 @@ fn pmu_log_halt_icd(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn transport_has_failed(parts_ptr: *mut Parts<'_>) -> bool {
-    // SAFETY: `parts_ptr` points to the live `Parts` owned by the enclosing runtime tick frame,
-    // and its `persist` `NonNull<Persist>` stays initialized for the full session lifetime.
-    // Project directly to the `transport` field through the raw pointer without creating a
-    // whole-`Persist` `&Persist` reference (which would alias concurrent `&mut` borrows of
-    // sibling `tick_aux` fields).
-    unsafe { (*(*parts_ptr).persist.as_ptr()).transport.has_failed() }
+    with_parts_transport(parts_ptr, pmu_fbq::Transport::has_failed)
 }
 
 /// Evaluates an already-sampled `NV_PPWR_FALCON_CPUCTL` value for a genuine Falcon halt (bit 4).
@@ -7451,6 +7446,90 @@ fn pmu_transport_unavailable(transport: &pmu_fbq::Transport) -> bool {
     !transport.is_ready() || transport.has_failed()
 }
 
+/// Returns `(unusable, has_debt)` for one session's PMU transport:
+/// `unusable` covers unready (`shut_down`), already-latched failure (`has_failed`,
+/// including any previously latched Falcon halt), or same-object lost voltage authority;
+/// `has_debt` covers any unretired live `VOLT_SET_VOLTAGE` (`0x0e/0x02`) or held
+/// `FixedSurface::VoltRailSet` (`0x0e/0x00` class `0x12`).
+///
+/// Same-session transport observation only (stock divergence SD-47): does not establish
+/// cross-session authority across a replacement `Transport` instance.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_transport_state(transport: &pmu_fbq::Transport) -> (bool, bool) {
+    let unusable = pmu_transport_unavailable(transport) || transport.has_lost_voltage_authority();
+    let has_debt = transport.has_unretired_voltage_mutation_or_rail_set();
+    (unusable, has_debt)
+}
+
+/// Returns `true` iff `transport` is ready, not failed, has not lost same-session
+/// voltage authority, and holds zero unretired live or rail-group voltage mutations
+/// (stock divergence SD-47).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_transport_is_clean(transport: &pmu_fbq::Transport) -> bool {
+    let (unusable, has_debt) = pmu_volt_transport_state(transport);
+    !unusable && !has_debt
+}
+
+/// Reads [`pmu_volt_transport_is_clean`] for `io`'s PMU transport.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_volt_transport_clean(io: &mut PmuIo<'_, '_>) -> bool {
+    let transport = field!(io, transport);
+    pmu_volt_transport_is_clean(transport)
+}
+
+/// Reads `(unusable, has_debt)` from `io`'s PMU transport through [`pmu_volt_transport_state`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_volt_transport_flags(io: &mut PmuIo<'_, '_>) -> (bool, bool) {
+    let transport = field!(io, transport);
+    pmu_volt_transport_state(transport)
+}
+
+/// Checks same-session transport usability and Falcon halt status at voltage-entry
+/// boundaries, preserving the short circuit (skipping `CPUCTL` read when already
+/// unusable). Returns `None` if unusable or halted; otherwise `Some(has_debt)`
+/// (stock divergence SD-47).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_volt_entry_debt_if_usable(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> Option<bool> {
+    let (unusable, has_debt) = pmu_volt_transport_flags(io);
+    if unusable || pmu_handle_if_halted(io, gpu_id) {
+        None
+    } else {
+        Some(has_debt)
+    }
+}
+
+/// Projects `parts_ptr` directly to a shared reference to the session's `pmu_fbq::Transport`
+/// without creating a whole-`Persist` reference (avoiding aliasing concurrent `&mut` borrows
+/// of sibling `tick_aux` fields) and scopes the borrow strictly to `f` (shared with
+/// outer runtime clock-authority callers).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn with_parts_transport<R>(
+    parts_ptr: *mut Parts<'_>,
+    f: impl FnOnce(&pmu_fbq::Transport) -> R,
+) -> R {
+    // SAFETY: `parts_ptr` points to the live `Parts` owned by the enclosing runtime tick frame,
+    // and its `persist` `NonNull<Persist>` stays initialized for the full session lifetime;
+    // projecting directly to `transport` avoids aliasing sibling `tick_aux` borrows, and the
+    // reference cannot outlive `f`.
+    f(unsafe { &(*(*parts_ptr).persist.as_ptr()).transport })
+}
+
+/// Returns `true` iff the current session's PMU transport is usable and has zero unretired
+/// voltage-mutating commands (stock divergence SD-47). Used by
+/// `runtime_pmu_volt_ensure_for_ndiv` while holding `parts_ptr` alongside sibling `tick_aux`
+/// borrows.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_cached_uv_eligible(parts_ptr: *mut Parts<'_>) -> bool {
+    with_parts_transport(parts_ptr, pmu_volt_transport_is_clean)
+}
+
 /// Extracts a raw status code from a strict voltage RPC `Result`, ensuring any `Err`
 /// maps to a non-zero code.
 #[cfg(not(nv_rs_edu_guest))]
@@ -7546,9 +7625,10 @@ fn vbios_vf_volt_bounds(
 
 /// Ensures the live LOGIC rail meets the calibrated voltage required for `target_ndiv`,
 /// stepping up via PMU VOLT when needed and updating `pending_pmu_volt` + `live_volt_uv`.
-/// Returns `false` if the VBIOS ceiling cannot authorize `target_ndiv` or the rail step
-/// cannot be confirmed. Packs `(vbios_vmin, vbios_vmax)` and `(override_uv, target_ndiv)` into
-/// two `u64` registers so the call fits in 6 integer registers with zero stack pushes.
+/// Returns `false` if the VBIOS ceiling cannot authorize `target_ndiv`, same-session PMU
+/// voltage authority is unavailable/held, or the rail step cannot be confirmed. Packs
+/// `(vbios_vmin, vbios_vmax)` and `(override_uv, target_ndiv)` into two `u64` registers
+/// so the call fits in 6 integer registers with zero stack pushes.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_ensure_for_ndiv(
@@ -7575,19 +7655,29 @@ fn runtime_pmu_volt_ensure_for_ndiv(
         };
         v
     };
+    if !pmu_volt_cached_uv_eligible(parts_ptr) {
+        // stock divergence SD-47: never authorize from cached `live_volt_uv` while
+        // same-session voltage authority is unavailable/lost or a live/rail-group SET
+        // remains unretired; a late reply drained in service cannot validate a
+        // pre-service cached sample.
+        *live_volt_uv = None;
+    }
     if live_volt_uv.is_none_or(|cur_v| dst_v > cur_v) {
         let mut pio = PmuIo {
             registers: &mut *regs,
+            // SAFETY: `parts_ptr` points to the live `Parts` frame owned by the enclosing
+            // runtime tick for the duration of this locked call.
             parts: unsafe { &mut *parts_ptr },
         };
         *live_volt_uv = runtime_pmu_volt_step_live(&mut pio, *live_volt_uv, dst_v);
         if let (Some(new_v), Some(pv)) = (*live_volt_uv, pending_pmu_volt.as_mut()) {
             pv.cur_uv = pv.cur_uv.max(new_v);
-            regs.retain_gv100_pmu_volt(*pv);
+            pio.registers.retain_gv100_pmu_volt(*pv);
         }
     }
-    live_volt_uv.is_some_and(|v| v >= dst_v)
+    pmu_volt_cached_uv_eligible(parts_ptr) && live_volt_uv.is_some_and(|v| v >= dst_v)
 }
+
 /// Steps the live LOGIC rail voltage toward `target_uv` in `<= 25 mV` increments.
 ///
 /// If `cur_uv` is `None` (from an earlier ambiguous reply), reconciles the actual rail first
@@ -7607,11 +7697,13 @@ fn runtime_pmu_volt_step_live(
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
     // duration of this locked runtime call.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-    if field!(io, transport).has_failed() || pmu_handle_if_halted(io, gpu_id) {
+    let Some(has_debt) = pmu_volt_entry_debt_if_usable(io, gpu_id) else {
         return None;
-    }
+    };
     if !field!(io, volt_pacing).due(crate::clock::LinuxClock.monotonic_ns()) {
-        return cur_uv;
+        // stock divergence SD-47: never return cached `cur_uv` as confirmed authority
+        // while a live voltage SET or VOLT_RAIL group SET remains unretired.
+        return (!has_debt).then_some(cur_uv).flatten();
     }
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
@@ -7632,22 +7724,35 @@ fn runtime_pmu_volt_ask(
     target_uv: u32,
 ) -> (Option<u32>, bool) {
     let clamped = pmu_volt::clamp_safe_volt_uv(target_uv);
-    let mut cur_uv = match cur_uv {
+    let (_, had_debt) = pmu_volt_transport_flags(io);
+    if pmu_acquire_voltage_authority(io, gpu_id) != 0 {
+        return (None, false);
+    }
+    // Keep `GET_STATUS` ahead of a fresh `GET`, and discard any pre-service cache once
+    // bounded service retired prior debt.
+    let cached_cur = if had_debt { None } else { cur_uv };
+    let (status, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
+    let Some(max_limit_uv) = rail_status.map(|s| s.max_limit_uv) else {
+        let usable = pmu_volt_transport_clean(io);
+        let status_held = {
+            let transport = field!(io, transport);
+            transport.is_fixed_surface_held(pmu_fbq::FixedSurface::VoltRailStatus)
+        };
+        let known = usable.then_some(cached_cur).flatten();
+        return (
+            known,
+            usable
+                && !status_held
+                && status != pmu_fbq::TIMEOUT.0
+                && status != pmu_fbq::STATE_IN_USE.0,
+        );
+    };
+    let mut cur_uv = match cached_cur {
         Some(v) => v,
         None => match runtime_pmu_volt_get_live_uv_status(io, gpu_id).1 {
             Some(v) => v,
             None => return (None, false),
         },
-    };
-    let (status, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
-    let Some(max_limit_uv) = rail_status.map(|s| s.max_limit_uv) else {
-        let transport = field!(io, transport);
-        let known = (!transport.has_failed()).then_some(cur_uv);
-        let held = transport.is_fixed_surface_held(pmu_fbq::FixedSurface::VoltRailStatus);
-        return (
-            known,
-            !held && status != pmu_fbq::TIMEOUT.0 && status != pmu_fbq::STATE_IN_USE.0,
-        );
     };
     let mut steps = 0u32;
     let mut result = Some(cur_uv);
@@ -7671,8 +7776,10 @@ fn runtime_pmu_volt_ask(
             }
             // Reconcile the live rail after an ambiguous SET reply so a downward SET that
             // executed without a reply cannot leave a stale higher voltage estimate.
-            result = runtime_pmu_volt_get_live_uv_status(io, gpu_id).1;
-            answered = result.is_some();
+            // stock divergence SD-47: no reading counts while that SET is still unretired.
+            let live_uv = runtime_pmu_volt_get_live_uv_status(io, gpu_id).1;
+            answered = live_uv.is_some();
+            result = live_uv.filter(|_| pmu_volt_transport_clean(io));
             break;
         }
         cur_uv = encoded_uv;
@@ -7959,7 +8066,7 @@ fn runtime_pmu_volt_restore_to(
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
     // duration of this locked runtime call.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-    if field!(io, transport).has_failed() || pmu_handle_if_halted(io, gpu_id) {
+    if pmu_volt_entry_debt_if_usable(io, gpu_id).is_none() {
         return Err(pending_cur_uv);
     }
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
@@ -7971,6 +8078,11 @@ fn runtime_pmu_volt_restore_to(
             *field!(io, budget) = saved_budget;
             return Err(pending_cur_uv);
         }
+    } else if pmu_acquire_voltage_authority(io, gpu_id) != 0 {
+        // stock divergence SD-47: already-loaded restore acquires combined voltage
+        // authority explicitly in one bounded service pass before fresh GET/SET.
+        *field!(io, budget) = saved_budget;
+        return Err(pending_cur_uv);
     }
     // Always start the downward ramp from a verified live PMU rail reading rather than a
     // stale retained estimate; if unavailable, keep rollback pending and issue no SETs.

@@ -680,6 +680,8 @@ unsafe extern "C" {
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_rmapi_set_laptop_tgp_status(
@@ -5973,17 +5975,7 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         f.mclk_state =
             nv_rs_core::gpu::telemetry_validity::sampled_state(f.mclk_state, mclk_khz, mclk_state);
-        if let Some(uv) = hw_volt_uv {
-            if (500_000..=1_500_000).contains(&uv) {
-                f.live_volt_uv = uv;
-            }
-        } else if let Some(vp) = f.vbios_volt_pwm {
-            if let Some(uv) = vp.live_volt_uv(&rd) {
-                f.live_volt_uv = uv;
-            }
-        } else if let Some(uv) = f.gv100_rail_pwm_uv(&rd) {
-            f.live_volt_uv = uv;
-        }
+        let invalidate_hwmon_volt = f.update_live_volt_uv(hw_volt_uv, &rd);
         f.live_video_util = hw_util.map(|util| util.video).unwrap_or_default();
         let _util = if let Some(util) = hw_util {
             f.live_gpu_util_pct = util.gpu_pct.min(100);
@@ -6007,7 +5999,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_power_mw = 0;
         }
         #[cfg(test)]
-        let _ = (invalidate_hwmon_mem_clk, bar0_ok, cur_gpc_khz);
+        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok, cur_gpc_khz);
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -6040,6 +6032,9 @@ pub(crate) unsafe fn update_live_telemetry(
         drop(node_guard);
         #[cfg(not(test))]
         {
+            if invalidate_hwmon_volt {
+                nv_rs_hwmon_invalidate_volt(gpu_id);
+            }
             if invalidate_hwmon_mem_clk {
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
             }

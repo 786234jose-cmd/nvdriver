@@ -31885,15 +31885,43 @@ fn gp100_offers_no_core_voltage_before_a_reading() {
     }
 }
 
+/// A confirmed voltage comes first, then the VBIOS table, then GV100's own PWM. A PWM that cannot
+/// be read or has not settled gives 0 = unknown instead of the older value.
 #[test]
-fn only_gv100_reads_an_unconfirmed_voltage_from_its_rail_pwm() {
+fn live_voltage_is_the_confirmed_one_then_the_rail_pwm_then_unknown() {
+    let table = Some(crate::rmapi::nvml_ctrl::VbiosVoltPwmV50 {
+        min_uv: 600_000,
+        max_uv: 1_250_000,
+        base_uv: 600_000,
+        offset_scale_uv: 640_000,
+    });
     let pwm = |off| if off == 0x2_0340 { 0xa0 } else { 0x43 };
-    let facts = |boot0| GpuFacts::new(boot0, 0x1db1_10de, 0, 0xa1);
-    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(pwm), Some(718_750));
-    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(|_| u32::MAX), Some(0));
+    let bad = |_| u32::MAX;
     let unsettled = |off| if off == 0x2_0340 { 0xa0 } else { 0x8000_0043 };
-    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(unsettled), Some(0));
-    assert_eq!(facts(0x1300_00a1).gv100_rail_pwm_uv(pwm), None);
+    // (stored voltage, whether hwmon has to drop the older reading at once)
+    let after = |boot0, table, confirmed, rd: &dyn Fn(u64) -> u32| {
+        let mut facts = GpuFacts::new(boot0, 0x1db1_10de, 0, 0xa1);
+        (facts.vbios_volt_pwm, facts.live_volt_uv) = (table, 825_000);
+        let drop_older = facts.update_live_volt_uv(confirmed, rd);
+        (facts.live_volt_uv, drop_older)
+    };
+    let (gv100, gm200, gp104) = (0x1400_00a1, 0x1200_00a1, 0x1340_00a1);
+    for (boot0, table) in [(gv100, None), (gm200, table), (gp104, None)] {
+        assert_eq!(after(boot0, table, Some(812_500), &pwm), (812_500, false));
+    }
+    // A confirmed voltage outside 0.5 to 1.5 V does not count: the PWM is next.
+    for uv in [499_999, 1_500_001] {
+        assert_eq!(after(gv100, None, Some(uv), &pwm), (718_750, false));
+    }
+    assert_eq!(after(gv100, None, None, &pwm), (718_750, false));
+    assert_eq!(after(gm200, table, None, &pwm), (868_000, false));
+    for (boot0, table) in [(gv100, None), (gm200, table)] {
+        assert_eq!(after(boot0, table, None, &bad), (0, true));
+        // Pending: the rail is still at the older setting, so that one may expire by itself.
+        assert_eq!(after(boot0, table, None, &unsettled), (0, false));
+    }
+    // Neither a table nor a PWM known to this driver: nothing to read, nothing changes.
+    assert_eq!(after(gp104, None, None, &pwm), (825_000, false));
 }
 
 /// Stock 580.178.04 `0x20803001` reply (48 bytes, zeroed request) on a Quadro RTX 6000 (TU102,

@@ -2407,6 +2407,12 @@ impl Ga10xGpu {
         )
     }
 
+    /// Puts another transport under the GPU and returns the one it had.
+    #[cfg(test)]
+    pub(crate) fn test_swap_gsp(&mut self, gsp: *mut Ga10xGsp) -> *mut Ga10xGsp {
+        core::mem::replace(&mut self.gsp, gsp)
+    }
+
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
     #[cfg(test)]
     pub(crate) fn test_report_engine(&mut self, engine: usize) {

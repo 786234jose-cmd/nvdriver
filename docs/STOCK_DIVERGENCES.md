@@ -431,10 +431,10 @@ a new entry starts at SD-26.
   the allocation is freed.
 
   Freed tables stay allocated until the caller has flushed FB and invalidated the TLB (`retire_detached_tables`).
-  When that fails they stay allocated until a later sparse reservation or free, unmap, or DMA map or unmap
-  (`sync_dma_vas`) of the same VA space flushes and invalidates successfully and calls `retire_detached_tables`, or
-  until the VA space is freed; until then they count as retained video memory. A context-buffer unmap
-  (`unmap_ctx_bufs`) invalidates without an FB flush and leaves the tables it detached to one of those.
+  When that fails they stay allocated until a later sparse reservation or free, unmap (also of a context buffer,
+  `unmap_ctx_bufs`), or DMA map or unmap (`sync_dma_vas`) of the same VA space flushes and invalidates successfully
+  and calls `retire_detached_tables`, or until the VA space is freed; until then they count as retained video memory.
+  The unmap of GR context buffers invalidates every VA space, so it settles the tables of all of them.
 - **Why:** knowing that a partly covered table is empty needs either its entries read back over BAR1 or a CPU copy
   of every entry's state. The read costs about 0.75 µs a word in a block: 384 µs for a Small page table or a PD0 table
   (512 words), 24 µs for a Big page table, against about 6 µs of reads for a 4 KiB unmap today; read at each partial
@@ -1764,7 +1764,7 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
-### SD-91: GR context buffers whose unmap or TLB invalidation failed are kept until the VA space retires
+### SD-91: context buffers whose unmap or TLB invalidation failed are kept until the VA space retires
 - **Stock:** the unmap has no result that the free could use. `shrkgrctxDetach_IMPL` unmaps the buffers when the channel
   goes (580.178.04 `kernel_graphics_context.c`, `kgrctxUnmapAssociatedCtxBuffers_IMPL`), through
   `kgraphicsUnmapCtxBuffer_IMPL` (`kernel_graphics.c:2018`) and, for the main buffer, `_kchannelClearVAList`
@@ -1772,13 +1772,16 @@ a new entry starts at SD-26.
   of `vaspaceFree`. Below it `gvaspaceUnmap_IMPL` only asserts on a failed `mmuWalkUnmap` (`gpu_vaspace.c:2252`), and
   the void `kgmmuInvalidateTlb_GM107` gives up silently when the invalidation times out (`kern_gmmu_gm107.c:103`).
   `kgrctxFreeAssociatedCtxBuffers_IMPL` frees the main, PM and patch buffers with `memdescFree` once the context has no
-  objects left, whatever became of the unmap.
+  objects left, whatever became of the unmap. `kflcnFreeContext_IMPL` does the same with a falcon context buffer
+  (`kernel_falcon.c:332-335`).
 - **nvdriver:** `tsg_release` frees a group's main, PM and patch buffer only when the unmap and the TLB invalidation
   succeeded. Otherwise it records them with the root of their VA space, in a slot reserved before they were mapped; if
   there is none, they stay on the dead TSG slot, which is not reused. `retire_vas` frees them after a confirmed
   invalidation of the root and before the root's tables are freed. Buffers of a root that never retires wait for
   `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
   group keeps the buffers, and the next GR object in it gets `EBUSY`.
+  The falcon context buffer of a video channel is recorded the same way (`unmap_falcon`), at the channel's release or
+  when a failed `media_object_alloc` takes it back.
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
   go to the next allocation.
 - **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
@@ -1786,7 +1789,7 @@ a new entry starts at SD-26.
 - **Suspect it when:** after a failed unmap or TLB invalidation, the kernel-side video memory stays in use although the
   clients are gone (`kernel-side video memory full` in dmesg), or a new channel group or GR object is refused.
 - **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`UnretiredGrBacking`, `record_unretired_gr_backing`,
-  `drain_unretired_gr_backing_for_root`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
+  `drain_unretired_gr_backing_for_root`, `unmap_falcon`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
 - **Status:** open. Tested on the host only.
 
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap

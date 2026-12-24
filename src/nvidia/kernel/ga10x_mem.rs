@@ -2527,20 +2527,22 @@ impl Ga10xMem {
     /// Settles the tables [`Self::unsparsify_range`], [`Self::unmap4k_range_opt`] or [`Self::sparsify_range`]
     /// detached from `root`, after its caller flushed FB and invalidated the TLB (`invalidated`: both succeeded). Then
     /// every detached table of `root` is freed: the invalidation also drops any reference an earlier failed one left.
+    /// `root` 0, as for the invalidation, stands for every VA space.
     /// Otherwise the GPU may still hold their addresses, so they stay detached until a later call here that follows a
-    /// successful invalidation (a sparse reservation or free, an unmap, or any DMA map or unmap through
-    /// `sync_dma_vas`; a context-buffer unmap invalidates without an FB flush and does not call this), or until the VA
-    /// space is freed (`vas_release`).
+    /// successful invalidation (a sparse reservation or free, an unmap, also of a context buffer, or any DMA map or
+    /// unmap through `sync_dma_vas`), or until the VA space is freed (`vas_release`).
     #[inline(never)]
     pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
         if !invalidated {
             return;
         }
-        let Some(idx) = self.vas_pages.iter().position(|e| root != 0 && e.root == root) else {
-            return;
-        };
-        while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
-            self.free(page, 0x1000);
+        for idx in 0..self.vas_pages.len() {
+            if root != 0 && self.vas_pages.as_slice()[idx].root != root {
+                continue;
+            }
+            while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
+                self.free(page, 0x1000);
+            }
         }
     }
 

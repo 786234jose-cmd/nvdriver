@@ -30581,6 +30581,86 @@ fn gm107_graphics_caps_match_stock() {
     assert_eq!(params[0x28], 1);
 }
 
+/// `0x20810111` and `0x20810110`, which NVML asks for "Display Attached" and "Display Active". The answers are the ones of
+/// stock 580.178.04: its board list and both controls, run offline for a GV100, a GM107 and a GP102.
+#[test]
+fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
+    let ask = |boot0, id: u32, subsystem: u32, fuse| {
+        let (mut node, mut call, owner, _, subdevice) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
+        let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+        facts.pci_subsystem_id = subsystem << 16 | 0x10de;
+        facts.display_fuse = fuse;
+        let who = call.caller;
+        let (rc, object) = alloc(&mut node, &who, subdevice, CLASS_BINARY_API, &[0; 4]);
+        assert_eq!(rc, 0);
+        call.caller.admin = false;
+        let mut ask = |cmd, params: &mut [u8]| {
+            let engine = &mut super::channel::NoEngine;
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                [owner, object],
+                cmd,
+                params,
+                &mut [],
+            )
+        };
+        let (mut attached, mut active) = ([0xa5; 4], [0xa5]);
+        let status = [
+            ask(0x2081_0111, &mut attached),
+            ask(0x2081_0110, &mut active),
+        ];
+        // another size is refused
+        let sizes = [ask(0x2081_0111, &mut [0; 3]), ask(0x2081_0110, &mut [0; 2])];
+        assert_eq!(sizes, [status::INVALID_ARGUMENT.0; 2]);
+        (status, u32::from_le_bytes(attached), active[0])
+    };
+    const GV100: u32 = 0x1400_00a1;
+    let fused_off = Some(DisplayFuse { jtag: 0, fuse: 1 });
+    let present = Some(DisplayFuse { jtag: 0, fuse: 0 });
+    for (id, subsystem) in [
+        (0x1db1, 0x1212),
+        (0x1db3, 0),
+        (0x1db4, 0x1214),
+        (0x1db5, 0x1249),
+        (0x1db6, 0x124a),
+        (0x1df6, 0x13d6),
+    ] {
+        let answer = ask(GV100, id, subsystem, fused_off);
+        assert_eq!(answer, ([0, 0], 1, 0), "{id:#x}");
+    }
+    let refused = ([0x56, 0x56], 0xa5a5_a5a5, 0xa5);
+    // a fuse that was not read, or whose read failed, does not show that the display is off
+    for fuse in [
+        None,
+        Some(DisplayFuse {
+            jtag: 0,
+            fuse: u32::MAX,
+        }),
+        Some(DisplayFuse {
+            jtag: 0,
+            fuse: 0xbadf_1301,
+        }),
+    ] {
+        assert_eq!(ask(GV100, 0x1db5, 0x1249, fuse), refused, "{fuse:x?}");
+    }
+    for (boot0, id, subsystem, fuse) in [
+        (GV100, 0x1db0, 0, fused_off),
+        (GV100, 0x1db2, 0, fused_off),
+        (GV100, 0x1db7, 0, fused_off),
+        (GV100, 0x1df6, 0, fused_off),
+        (GV100, 0x1d81, 0, present),
+        (GV100, 0x1dba, 0, present),
+        // stock asks for the display engine before the list
+        (GV100, 0x1db5, 0x1249, present),
+        (0x1170_00a2, 0x1380, 0, present),
+        (0x1320_00a1, 0x1b38, 0x11d9, fused_off),
+    ] {
+        assert_eq!(ask(boot0, id, subsystem, fuse), refused, "{id:#x}");
+    }
+}
+
 /// A device and subdevice on a pre-GSP GPU with `boot0` and a GR floorsweeping record.
 fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32) {
     let mut node = Box::new(Node::new());

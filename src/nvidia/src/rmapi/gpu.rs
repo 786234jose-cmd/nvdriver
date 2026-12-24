@@ -3586,6 +3586,42 @@ impl GpuFacts {
     fn gv100_fb_ecc_on(&self) -> Option<bool> {
         (self.is_physical() && self.is_gv100()).then(|| self.ecc_units_enabled() == Some(true))
     }
+    /// What stock answers to `0x2080b402` on a GV100 for a unit, a location and a sublocation [D], for units 0 to 31 also
+    /// [O]. `_nv057610rm` picks the handler by the unit. The two ECC tests come before the test of the place.
+    fn gv100_ecc_place(&self, fb_ecc_on: bool, unit: u32, loc: u32, subloc: u32) -> NvStatus {
+        let exists = match unit {
+            // `_nv044862rm`: the L2 slices of each LTC, and the two halves of each enabled FBPA. Past the last FBPA
+            // stock answers OK without a count and does not look at the sublocation.
+            8 | 9 if !fb_ecc_on => return status::NOT_SUPPORTED,
+            8 | 9 => fb_topology_for_gpu(self, self.fb_geo).is_some_and(|fb| match unit {
+                8 => loc < fb.ltc_count && subloc < fb.lts_count / fb.ltc_count,
+                _ => loc >= fb.partition_mask.count_ones() || subloc < 2,
+            }),
+            // `_nv031952rm`: the location is a logical GPC, and the sublocation a TPC (`_nv033002rm`), or for unit 0xb
+            // one unit in each GPC (`_nv033568rm`). For three units stock ignores it. Without the GPC table both of
+            // stock's counts are 0, so no place exists.
+            0 | 1 | 3 | 4 | 7 | 0xa | 0xb | 0xf | 0x10 | 0x12 => self.gr_fs.is_some_and(|fs| {
+                loc < fs.gpc_mask.count_ones()
+                    && match unit {
+                        0xa | 0xf | 0x10 => true,
+                        0xb => subloc == 0,
+                        _ => fs
+                            .tpc_masks
+                            .get(loc as usize)
+                            .is_some_and(|tpcs| subloc < tpcs.count_ones()),
+                    }
+            }),
+            2 | 5 | 6 | 0x1c | 0x1d | 0x24.. => false,
+            // The GV100 handlers of the other units only return this status, and `_nv044862rm` finds 0x19 and 0x1a off [O].
+            // The handler of 0x11 was not found; its answer is [O] only.
+            _ => return status::NOT_SUPPORTED,
+        };
+        if exists {
+            status::OK
+        } else {
+            status::INVALID_ARGUMENT
+        }
+    }
     /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
     /// unmodified `libnvidia-ml` report `Product Brand: Tesla` on V100/P100 and `GeForce`
@@ -14033,21 +14069,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                // Stock `_nv044862rm` refuses L2 (unit 8) while unit 1 of `0x2080012f` is not enabled, and DRAM
-                // (unit 9) while unit 0 is not, before it checks the location [D][O]. The graphics units have no
-                // such test (`_nv031952rm`). Other chips keep the stored bit (stock divergence SD-113).
-                let gv100_fb_on = gpu.gv100_fb_ecc_on();
-                let refused = gv100_fb_on == Some(false) && matches!(get(params, 0), 8 | 9);
+                // On a physical GV100 the places are stock's (`gv100_ecc_place`), and L2 and DRAM follow units 1 and 0 of
+                // `0x2080012f`. Other chips keep the stored bit (stock divergence SD-113).
+                let gv100 = gpu.gv100_fb_ecc_on();
+                let place = gv100.map_or(status::OK, |fb_on| {
+                    gpu.gv100_ecc_place(fb_on, get(params, 0), get(params, 4), get(params, 8))
+                });
+                let partitions = match gv100.and(fb_topology_for_gpu(gpu, gpu.fb_geo)) {
+                    Some(fb) => fb.partition_mask,
+                    None => 0xffff,
+                };
                 let st = crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
-                    !refused && (gpu.ecc_enabled || gv100_fb_on.is_some()),
+                    place == status::OK && (gpu.ecc_enabled || gv100.is_some()),
+                    partitions,
                     &gpu.live_ecc_per_fbpa_sbe,
                     &gpu.live_ecc_per_fbpa_dbe,
                     params,
                 );
-                if refused {
-                    status::NOT_SUPPORTED
-                } else {
+                if place == status::OK {
                     st
+                } else {
+                    place
                 }
             }
             // GP100: no thermal policy (the GV100 table gives "GPU/Memory Max Operating Temp"

@@ -1346,7 +1346,10 @@ a new entry starts at SD-26.
   unit; with all set but bit 4 clear, units 3 to 6 on and 0 and 1 zero; with a unit on but the gate closed,
   NOT_SUPPORTED, as with none on and no open gate or valid `EEN`. The retired pages and the ECC counters
   always use bit 0, except `0x2080b402` on a physical GV100: it refuses L2 and DRAM (units 8 and 9) while `0x2080012f`
-  shows no unit on, where stock refuses each of the two by its own unit there (`_nv044862rm`). Stock tests ECC in
+  shows no unit on, where stock refuses each of the two by its own unit there (`_nv044862rm`). The places it accepts are
+  stock's, but the counts behind them were read before the call: GPCs and TPCs from the fuses, where stock reads
+  `0x120078` and `0x2608` of each GPC, and L2 slices from `0x14058c`, where it reads `0x140480` of each LTC. If the L2
+  and FBPA counts could not be read, those of a full GV100 are used. Stock tests ECC in
   neither `0x2080b400` nor `0xc3e10101`. UVM is always told that ECC is on, except with `disable_ecc=1`. The
   parameter also clears the stored bit 0 at the first open, after activation. A later activation (system resume, runtime
   resume with `rtd3_enable`, open after a PCIe error) stores it as read; then only UVM is told off.
@@ -1363,7 +1366,8 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** not known.
 - **Suspect it when:** `nvidia-smi` shows another ECC mode than stock on a GV100 or Pascal board, or N/A for the current
   and the pending mode (NVML fails the whole call when `0x20800133` fails), or ECC counters while the mode is Disabled,
-  or N/A for the L2 or DRAM counts while that unit is on, or UVM checks for ECC errors on a GV100 with ECC off.
+  or N/A for the L2 or DRAM counts while that unit is on, or `0x2080b402` takes or refuses another GPC, TPC, LTC, slice
+  or FBPA than stock, or UVM checks for ECC errors on a GV100 with ECC off.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`,
   `CMD_ECC_GET_DETAILED_ERROR_COUNTS`), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`, `read_ecc_modes`),
   `src/nvidia/kernel/rmapi_node.rs` (`finish_runtime_activation`, `refresh_ecc_modes`),

@@ -4189,6 +4189,113 @@ fn gv100_ecc_status_follows_the_unit_states() {
     }
 }
 
+/// GPCs 0, 1, ... with these TPC counts.
+fn gpcs_with_tpcs(tpcs: &[u32]) -> GrFloorsweeping {
+    let mut tpc_masks = [0; 8];
+    for (mask, count) in tpc_masks.iter_mut().zip(tpcs) {
+        *mask = (1 << count) - 1;
+    }
+    GrFloorsweeping {
+        gpc_mask: (1 << tpcs.len()) - 1,
+        tpc_masks,
+    }
+}
+
+/// `0x2080b402` on a GV100: which places exist. For units 0 to 31 the rows are the answers of stock 580.178.04 on three
+/// cards [O], for sublocations 0 to 8: `R` is 0x1f, `.` is 0x56, a digit is OK with these flags. Units 32 to 36 come from
+/// stock's code only [D]. Everything behind the three request words is cleared, also when the place is refused.
+#[test]
+fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
+    const CMD: u32 = CMD_ECC_GET_DETAILED_ERROR_COUNTS;
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    let mut row = |set: &dyn Fn(&mut GpuFacts), unit: u32, loc: u32| -> String {
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        set(node.gpus.facts_mut(gpu).unwrap());
+        let mut ask = |subloc: u32| {
+            let mut reply = [0xee; 56];
+            for (at, word) in [unit, loc, subloc].into_iter().enumerate() {
+                reply[4 * at..][..4].copy_from_slice(&word.to_le_bytes());
+            }
+            let mut want = reply;
+            want[12..].fill(0);
+            let (engine, at) = (&mut super::channel::NoEngine, [client, subdevice]);
+            let st = capability_control(&mut node, engine, &call, at, CMD, &mut reply, &mut []);
+            want[0x10] = reply[0x10];
+            assert_eq!(reply, want, "{unit} {loc} {subloc}");
+            match (st, reply[0x10]) {
+                (0, flags @ 1..=3) => char::from(b'0' + flags),
+                (0x1f, 0) => 'R',
+                (0x56, 0) => '.',
+                other => panic!("{unit} {loc} {subloc}: {other:?}"),
+            }
+        };
+        (0..9).map(&mut ask).collect()
+    };
+    for (tpcs, ecc_on) in [
+        ([7, 7, 7, 6, 7, 6], true),  // card `04`
+        ([7, 6, 7, 7, 6, 7], false), // card `06`
+        ([6, 6, 7, 7, 7, 7], true),  // card `0c`
+    ] {
+        let set = |f: &mut GpuFacts| {
+            f.ecc_enabled = ecc_on;
+            f.gr_fs = Some(gpcs_with_tpcs(&tpcs));
+        };
+        for (unit, loc) in (0..37).flat_map(|unit| (0..21).map(move |loc| (unit, loc))) {
+            let want = match (unit, loc) {
+                (0 | 1 | 3 | 4 | 7 | 18, 0..=5) if tpcs[loc as usize] == 7 => "3333333RR",
+                (0 | 1 | 3 | 4 | 7 | 18, 0..=5) => "333333RRR",
+                (10 | 15 | 16, 0..=5) => "333333333",
+                (11, 0..=5) => "3RRRRRRRR",
+                (8 | 9, _) if !ecc_on => ".........",
+                (8, 0..=15) => "1111RRRRR",
+                (9, 0..=15) => "11RRRRRRR",
+                (9, _) => "111111111",
+                (12..=14 | 17 | 19..=27 | 30..=35, _) => ".........",
+                _ => "RRRRRRRRR",
+            };
+            assert_eq!(row(&set, unit, loc), want, "{tpcs:?} {unit} {loc}");
+        }
+    }
+    // A board with 12 FBPAs, 10 LTCs of two slices and 5 GPCs, and one whose GPCs were not read [D].
+    let fused = |f: &mut GpuFacts| {
+        f.ecc_enabled = true;
+        f.gr_fs = Some(gpcs_with_tpcs(&[7, 5, 4, 3, 7]));
+        f.fb_geo = Some(FbGeometry {
+            partition_mask: 0xfff0,
+            ltc_count: 10,
+            lts_count: 20,
+            ..FbGeometry::gv100_default()
+        });
+    };
+    for (unit, loc, want) in [
+        (0, 1, "33333RRRR"),
+        (0, 5, "RRRRRRRRR"),
+        (10, 4, "333333333"),
+        (10, 5, "RRRRRRRRR"),
+        (8, 9, "11RRRRRRR"),
+        (8, 10, "RRRRRRRRR"),
+        (9, 11, "11RRRRRRR"),
+        (9, 12, "111111111"),
+    ] {
+        assert_eq!(row(&fused, unit, loc), want, "{unit} {loc}");
+    }
+    for unit in [0, 10, 11] {
+        let unread = |f: &mut GpuFacts| f.gr_fs = None;
+        assert_eq!(row(&unread, unit, 0), "RRRRRRRRR");
+    }
+    // The location counts the enabled FBPAs only: 0 is FBPA 4, 11 is FBPA 15, and 12 has no count.
+    for (loc, want) in [(0, 104), (11, 115), (12, 0)] {
+        let mut params = [0; 56].to_vec();
+        (params[0], params[4]) = (9, loc);
+        let counted = |f: &mut GpuFacts| {
+            fused(f);
+            f.live_ecc_per_fbpa_sbe = core::array::from_fn(|fbpa| 100 + fbpa as u64);
+        };
+        let (st, reply) = subdevice_control_with(0x1400_00a1, 0x1db5, counted, CMD, params);
+        assert_eq!((st, word(&reply, 0x18)), (0, want), "{loc}");
+    }
+}
+
 /// `0x2080b402`: stock refuses L2 (unit 8) and DRAM (unit 9) with ECC off on GV100, and no graphics unit [O]. Here
 /// both follow units 1 and 0 of our own `0x2080012f` answer, on a physical GV100 only.
 #[test]
@@ -4253,6 +4360,7 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
             f.vbios_ecc_capable = Some(gate);
             f.live_ecc_per_fbpa_sbe[15] = 7;
             f.live_ecc_per_fbpa_dbe[15] = 3;
+            f.gr_fs = Some(gpcs_with_tpcs(&[7; 6]));
         };
         // Units off with an `EEN` are an answer too. Every other row without ECC gets NOT_SUPPORTED.
         let want = if fb_on || (state == off && een) {
@@ -4268,10 +4376,6 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
         for at in FB {
             let want = if fb_on { (0, 1) } else { (0x56, 0) };
             assert_eq!(ask(GV100, at, &set), want, "{state:?} {een} {bit0}");
-        }
-        // L2 is refused at every location. Stock's answer there with ECC on was not recorded.
-        for at in [[8, 1, 0], [8, 0, 1]].into_iter().filter(|_| !fb_on) {
-            assert_eq!(ask(GV100, at, &set), (0x56, 0));
         }
         for at in GR {
             assert_eq!(ask(GV100, at, &set), (0, 3));
@@ -6862,7 +6966,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     det[4..8].copy_from_slice(&3u32.to_le_bytes()); // location = partition 3
     det[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
     assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det),
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, 0xffff, &per_sbe, &per_dbe, &mut det),
         status::OK
     );
     assert_eq!(word(&det, 0x10), 0x1);
@@ -6879,7 +6983,13 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     det_sub1[4..8].copy_from_slice(&3u32.to_le_bytes());
     det_sub1[8..12].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det_sub1),
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true,
+            0xffff,
+            &per_sbe,
+            &per_dbe,
+            &mut det_sub1
+        ),
         status::OK
     );
     assert_eq!((word(&det_sub1, 0x18), word(&det_sub1, 0x28)), (0, 0));
@@ -6887,10 +6997,24 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     let mut det_lrf = [0u8; 56];
     det_lrf[4..8].copy_from_slice(&3u32.to_le_bytes()); // unit = 0 (LRF)
     assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det_lrf),
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true,
+            0xffff,
+            &per_sbe,
+            &per_dbe,
+            &mut det_lrf
+        ),
         status::OK
     );
     assert_eq!((word(&det_lrf, 0x18), word(&det_lrf, 0x28)), (0, 0));
+
+    // An FBPA past the 16 that are counted has no count.
+    let mut past = [0u8; 56];
+    past[0] = 9;
+    let (sbe, dbe) = (&[7; 16], &[7; 16]);
+    let st = nvml_ctrl::ecc_detailed_error_counts_with_dram(true, 0x1_0000, sbe, dbe, &mut past);
+    let counts = (word(&past, 0x18), word(&past, 0x28));
+    assert_eq!((st, word(&past, 0x10), counts), (status::OK, 1, (0, 0)));
 
     // 3. 0xc3e10101 `_nv029277rm` exact 1552-byte layout: { u64 dbe (+0), u64 sbe (+8) } (#289)
     let mut fb = [0xAAu8; 0x610];

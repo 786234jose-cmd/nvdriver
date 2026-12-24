@@ -4583,9 +4583,8 @@ fn nvml_client_escapes_and_rm_controls() {
     let mut eutil = [0xa5u8; 12];
     assert_eq!(
         ctrl(&mut node, CMD_PERF_GET_ENGINE_UTILIZATION, &mut eutil),
-        0
+        status::INVALID_ARGUMENT.0
     );
-    assert_eq!(u32::from_le_bytes(eutil[4..8].try_into().unwrap()), 0);
     let mut throttle = [0xa5u8; 52];
     assert_eq!(
         ctrl(
@@ -17175,6 +17174,50 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
     assert_eq!(entry(&util, 4), (0x1000, 0, 0, 0));
     assert_eq!(entry(&util, 20), (0x10, 61, 0, 0));
     assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
+}
+
+/// `0x20802087`: status and reply for each engine type as stock 580.178.04 answers offline on
+/// GV100 (engine table filled, encoder 20 %, decoder 42 %). `nvidia-smi` of stock prints N/A for
+/// JPEG and OFA on a V100 [O].
+#[test]
+fn video_engine_utilisation_is_measured_or_refused() {
+    let ask = |sub: &mut Gp100Subdevice, engine: u32| {
+        let mut reply = std::vec![0xa5u8; 12];
+        reply[..4].copy_from_slice(&engine.to_le_bytes());
+        let status = sub.control(CMD_PERF_GET_ENGINE_UTILIZATION, &mut reply);
+        let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
+        assert_eq!(word(0), engine);
+        (status, word(4), word(8))
+    };
+    const KEPT: u32 = 0xa5a5_a5a5;
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().live_gpu_util_pct = 99;
+    // No engine runs, then an engine before its first sample: refused, not 0 %.
+    for running in [false, true] {
+        v100.facts().gv100_gr_static_info_loaded = running;
+        assert_eq!(ask(&mut v100, 1), (0x56, KEPT, KEPT));
+        assert_eq!(ask(&mut v100, 2), (0x56, KEPT, KEPT));
+    }
+    v100.facts().live_video_util = crate::gpu::pmu_pmgr::VideoUtil {
+        encoder: Some(20),
+        decoder: Some(42),
+    };
+    assert_eq!(ask(&mut v100, 1), (0, 20, 1_000_000));
+    assert_eq!(ask(&mut v100, 2), (0, 42, 1_000_000));
+    // A stopped engine does not leave its last value.
+    v100.facts().gv100_gr_static_info_loaded = false;
+    assert_eq!(ask(&mut v100, 1), (0x56, KEPT, KEPT));
+
+    let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    for sub in [&mut v100, &mut p40, &mut gm107] {
+        for (engine, status) in [(0, 0x1f), (3, 0x56), (4, 0x56), (5, 0x1f), (u32::MAX, 0x1f)] {
+            assert_eq!(ask(sub, engine), (status, KEPT, KEPT), "{engine:#x}");
+        }
+    }
+    // Nothing can use the video engines of these GPUs under nvdriver.
+    assert_eq!(ask(&mut p40, 1), (0, 0, 166_667));
+    assert_eq!(ask(&mut gm107, 2), (0, 0, 166_667));
 }
 
 /// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to

@@ -2837,6 +2837,8 @@ pub struct GpuFacts {
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
+    /// Encoder and decoder utilisation of the GV100 idle counters.
+    pub live_video_util: crate::gpu::pmu_pmgr::VideoUtil,
     /// Core voltage in uV for hwmon; 0 = no reading.
     pub live_volt_uv: u32,
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
@@ -3205,6 +3207,7 @@ impl GpuFacts {
             vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
+            live_video_util: Default::default(),
             // 0.83 V is GV100's VBIOS boot voltage. GP100 has no voltage reading on this path, so
             // it starts at 0 = unknown and hwmon offers no `in0_input` (`with_volt_uv`).
             live_volt_uv: if (arch, imp) == (0x130, 0) {
@@ -14881,7 +14884,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            // 0x20802087 `_nv058428rm` [A]: NV2080_CTRL_CMD_PERF_GET_ENGINE_UTILIZATION (12 bytes).
+            // 0x20802087 `_nv058428rm` [A]: NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE (12 bytes).
+            CMD_PERF_GET_ENGINE_UTILIZATION if !gpu.uses_gsp_rm() => {
+                crate::rmapi::nvml_ctrl::perf_video_engine_sample(gpu, params)
+            }
             CMD_PERF_GET_ENGINE_UTILIZATION => {
                 if params.len() < 12 {
                     return status::INVALID_PARAM_STRUCT;

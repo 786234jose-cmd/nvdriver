@@ -3485,6 +3485,45 @@ pub fn thermal_event_stats(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// 0x20802087 `_nv058428rm` -> `_nv014883rm` (`NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE`,
+/// 12 bytes) on a GPU without GSP-RM: engine type, busy percentage, sampling period.
+/// stock divergence SD-156: no value before the first sample, and a period of 1 s.
+#[inline(never)]
+pub fn perf_video_engine_sample(gpu: &crate::rmapi::gpu::GpuFacts, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let measured = gpu.gv100_gr_static_info_loaded;
+    let (busy, period_us) = match get(params, 0) {
+        1 | 2 if !gpu.is_gv100() => {
+            // `channel::Table::object_alloc` creates no video engine object on these GPUs, so
+            // nothing can use the engines.
+            (Some(0), 166_667)
+        }
+        engine @ (1 | 2) => {
+            let video = gpu.live_video_util;
+            let busy = if engine == 1 {
+                video.encoder
+            } else {
+                video.decoder
+            };
+            (
+                busy.filter(|_| measured),
+                crate::gpu::pmu_pmgr::IDLE_SAMPLE_PERIOD_US,
+            )
+        }
+        // NVJPG and NVOFA: stock has no counter for them on these GPUs.
+        3 | 4 => (None, 0),
+        _ => return status::INVALID_ARGUMENT,
+    };
+    let Some(busy) = busy else {
+        return status::NOT_SUPPORTED;
+    };
+    put(params, 4, busy);
+    put(params, 8, period_us);
+    status::OK
+}
+
 /// 0x2080a014 `_nv058406rm` (`NV2080_CTRL_CMD_PERF_GET_PERF_DECREASE_INFO`, 12 bytes).
 #[inline(never)]
 pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {

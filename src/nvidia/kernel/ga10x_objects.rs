@@ -4574,6 +4574,8 @@ pub(crate) mod tests {
             fn fixture_pci_close(pci: *mut c_void) -> i32;
         }
         crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            // GB20B
+            gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1bb0_00a1, 0x1bba_1000);
             crate::ga10x::with_test_control_gpu(1, gsp, || {
                 let g = crate::ga10x::get(1).unwrap();
                 // SAFETY: the fixture owns this mock PCI handle until close below.
@@ -4596,6 +4598,24 @@ pub(crate) mod tests {
         fw::wr32(&mut user, channel_layout(g).h_userd_memory, 4).unwrap();
         channel_alloc(g, 1, 3, 2, 0xc56f, &mut user, 0x10_0000, false,
                       0x20_0000, 0, 0, 64, false, 5, 0, 0, 0)
+    }
+
+    /// The scrubber knows GB20B's copy class, but GB20B has no FB: the CPU zeroes its context buffers.
+    #[test]
+    fn zero_fb_context_buffers_are_zeroed_without_the_scrubber() {
+        with_zero_fb_replies(&[], |g| {
+            g.mem.zero_fb = false;
+            assert_eq!(g.scrub_ce_classes(), Some((0xca6f, 0xcab5)));
+            g.mem.zero_fb = true;
+            assert_eq!(g.scrub_ce_classes(), None);
+            let used = g.mem.alloc(0x2000, 0x1000).unwrap();
+            g.mem.fill(used, 0xdead_beef, 0x2000).unwrap();
+            g.mem.free(used, 0x2000);
+            let pa = alloc_ctx_zeroed(g, 0x1800).unwrap();
+            assert_eq!(pa, used);
+            assert!((0..0x2000).step_by(4).all(|off| g.mem.rd32(pa + off) == 0));
+            g.mem.free(pa, 0x1800);
+        });
     }
 
     #[test]

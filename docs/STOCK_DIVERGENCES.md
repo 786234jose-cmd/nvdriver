@@ -650,8 +650,10 @@ a new entry starts at SD-26.
     `UVM_UNREGISTER_GPU_VASPACE`, `UVM_UNREGISTER_GPU`, `UVM_DISABLE_PEER_ACCESS`, `UVM_DESTROY_RANGE_GROUP`,
     `UVM_CLEAN_UP_ZOMBIE_RESOURCES`.
   - The refusal ends when every removal and invalidate the file owes is done, on all its GPUs, or the program has
-    unregistered the GPU VA spaces that owe them. The removal of such a space may still be retried then, and the pages
-    wait for it, but its channels have stopped, so nothing uses its stale translations.
+    unregistered the GPU VA spaces that owe them. If the channels of such a space have stopped, nothing uses its stale
+    translations. Its removal may still be retried then, and so may the PTE removals and the invalidate it owes; the
+    pages wait until those are done or the space is gone. If a channel stop was not confirmed, the channel may still
+    use them: the page tree is kept whole and counts as held (next point).
   - A range that waits only for a held page tree (a channel or the page directory's removal was not confirmed), or for
     one whose tables went with the GPU's video memory (after a system sleep, SD-48), refuses nothing: no retry can help.
     If another tree of the file still owes the range a PTE removal or an invalidate, that refuses as above.

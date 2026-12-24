@@ -31,6 +31,8 @@ FUNCTIONS = [
     "runtime_pmu_therm_load",
     "pmu_fan_session_open",
     "pmu_fan_group_set",
+    "pmu_fan_start_commands",
+    "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
     "pmu_surface_at",
     "pmu_read_claimed_surface",
@@ -85,6 +87,7 @@ def extract_production(bringup_path: Path) -> str:
     own = "unsafe { &raw const (*self.parts.persist.as_ptr()).transport }"
     chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
     assert "(&raw mut (*place).fan).write(None);" in source
+    assert "(&raw mut (*place).therm_loaded).write(false);" in source
     for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {"):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])

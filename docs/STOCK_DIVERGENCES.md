@@ -2318,12 +2318,12 @@ a new entry starts at SD-26.
   the unload. A third group (class 0x18, `0x45debe`) needs `OBJPMU+0x91b`, which GV100's `_nv052503rm` does not set.
   After a first open that failed, stock skips the unload pass. Whether its object cleanup still reaches the fan close
   is not known. Its open stops at the first failed SET (`0x45d9a3`), so it sends no policies after refused coolers.
-- **nvdriver:** a fan session holds the two register words read at open and whether a fan group was posted. It keeps
+- **nvdriver:** a fan session holds the two register words read at open and whether a fan command was sent. It keeps
   the VBIOS image (1 MiB) in memory until `cleanup`, not only during start-up. `cleanup` forgets the session only if
   the ACR unload confirmed the PMU stop. A board whose ROM tables rule out a fan that we can drive gets no session
   and no register read.
-  `teardown_gv100_pmu_fan` sends stock's three commands before the PMU detach if a fan group was sent or the fan load
-  may be on, also after a GPU open that failed later. An unclean reply to FAN_LOAD(0) is a failure (SD-28): no SET
+  `teardown_gv100_pmu_fan` sends stock's three commands before the PMU detach if a fan group or FAN_LOAD(1) was sent,
+  accepted or not, also after a GPU open that failed later. An unclean reply to FAN_LOAD(0) is a failure (SD-28): no SET
   follows. A closing SET whose area the PMU may still read (SD-142) is not sent, nor is the policy SET if the PMU
   accepted no cooler SET; stock's close has no such check. No failure stops the detach or the PMU stop.
   The record ends with the bring-up in any case. A later open with a region still set only runs the ACR unload (SD-116).

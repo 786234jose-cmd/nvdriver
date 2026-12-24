@@ -616,6 +616,9 @@ struct Persist {
     /// The fan policy's THERM_CHANNEL slot and its ROM row, for every send of the group.
     #[cfg(not(nv_rs_edu_guest))]
     fan_channel_row: Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>,
+    /// The PMU accepted both THERM groups in this session.
+    #[cfg(not(nv_rs_edu_guest))]
+    therm_loaded: bool,
     /// Who owns the fan. `cleanup` clears it once the PMU is confirmed stopped.
     #[cfg(not(nv_rs_edu_guest))]
     fan: Option<FanSession>,
@@ -665,6 +668,7 @@ impl Persist {
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
                 (&raw mut (*place).fan_channel_row).write(None);
+                (&raw mut (*place).therm_loaded).write(false);
                 (&raw mut (*place).fan).write(None);
             }
             Self::initialise_rpc_scratch(place);
@@ -7075,10 +7079,20 @@ fn pmu_exec_volt_grp_rpc(
 ///
 /// The channel that the fan policy names gets its ROM row, as in stock. The other
 /// slots keep the startup row (stock divergence SD-132). Stock sends each group
-/// once per open, so the fan setup has to use this send and not repeat it.
+/// once per open, so nothing is sent again once the PMU has accepted both.
+///
+/// Returns the status for the voltage load, and the first reply that was not a clean OK.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
+fn runtime_pmu_therm_load(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+) -> (u32, pmu_fbq::PmuFanLoadReply) {
+    let accepted = pmu_fbq::PmuFanLoadReply::AckOk;
+    if *field!(io, therm_loaded) {
+        return (0, accepted);
+    }
+    let not_sent = |st| (st, pmu_fbq::PmuFanLoadReply::Rejected(st));
     // stock divergence SD-142: write neither group while the PMU may still read
     // one of them for an earlier SET that has no answer.
     for surface in [
@@ -7087,7 +7101,7 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
     ] {
         let acquire_st = pmu_acquire_fixed_surface(io, gpu_id, surface);
         if acquire_st != 0 {
-            return acquire_st;
+            return not_sent(acquire_st);
         }
     }
     let mut td_hdr = [0u8; pmu_volt::THERM_DEVICE_HDR_BYTES];
@@ -7101,7 +7115,7 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         &td_hdr,
         &td_ent,
     ) {
-        return 0x86;
+        return not_sent(0x86);
     }
     let (td_st, td_reply) = pmu_exec_unit_grp_rpc(
         io,
@@ -7112,7 +7126,7 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         pmu_volt::THERM_DEVICE_ENTRY_BYTES,
     );
     if td_st != 0 {
-        return td_st;
+        return (td_st, td_reply);
     }
 
     let mask = (1u32 << pmu_volt::THERM_CHANNEL_SLOTS) - 1;
@@ -7125,11 +7139,11 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         &tc_hdr,
         &[],
     ) {
-        return 0x87;
+        return not_sent(0x87);
     }
     let mut startup_row = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
     pmu_volt::write_therm_channel_device_entry(&mut startup_row, 0);
-    // The image is gone when teardown loads the groups again, so the row is kept.
+    // The image is gone at teardown, which may have to send the groups, so the row is kept.
     if let Some(vb) = field!(io, pmu_vbios).as_ref().and_then(PmuVbios::tables) {
         *field!(io, fan_channel_row) = vb.gv100_fan_policy_channel_row();
     }
@@ -7148,7 +7162,7 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
             .and_then(|at| io.bar2_bytes(at, tc_ent.len(), |i| black_box(tc_ent[i])))
             .is_ok();
         if !ok {
-            return 0x87;
+            return not_sent(0x87);
         }
         slot += 1;
     }
@@ -7160,15 +7174,16 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         false,
         pmu_volt::THERM_CHANNEL_ENTRY_BYTES,
     );
-    let accepted = pmu_fbq::PmuFanLoadReply::AckOk;
+    let reply = if td_reply == accepted { tc_reply } else { td_reply };
+    let loaded = reply == accepted;
+    *field!(io, therm_loaded) = loaded;
     if let Some((channel, row)) = fan_row
-        && td_reply == accepted
-        && tc_reply == accepted
+        && loaded
     {
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(gpu_id, 11, u32::from(channel), u32::from(row[0x25]), 0) };
     }
-    tc_st
+    (tc_st, reply)
 }
 
 /// The fan session of one GPU and one PMU session, from before the first fan command
@@ -7179,7 +7194,7 @@ struct FanSession {
     cooling: fan_cooler::Gv100CoolingSession,
     /// The registers behind the cooler rows, as read at open.
     words: gv100_pmu_tables::Gv100FanCoolerWords,
-    /// A fan group was sent to the PMU in this session.
+    /// A fan group or FAN_LOAD(1) was sent to the PMU in this session.
     posted: bool,
     /// The PMU accepted a cooler group in this session.
     coolers: bool,
@@ -7212,6 +7227,48 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Option<()> {
     cooling.set_vbios(transport, io, summary).ok()?;
     *field!(io, fan) = Some(FanSession { cooling, words, posted: false, coolers: false });
     Some(())
+}
+
+/// The commands of `_nv027073rm` in its order, up to the first that fails: coolers, policies,
+/// FAN_LOAD(1). The THERM groups come first, because a policy names a THERM channel. Returns
+/// the last step tried (3 to 6) and its status.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)] // The next change calls it.
+#[inline(never)]
+fn pmu_fan_start_commands(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> (u32, u32) {
+    // The voltage load sent them, unless it is off or ended early.
+    let (mut step, mut status) = (3, runtime_pmu_therm_load(io, gpu_id).1.status());
+    let Some(mut fan) = field!(io, fan).take() else {
+        return (3, pmu_fbq::INVALID_STATE.0);
+    };
+    let initial = gv100_pmu_tables::Gv100FanPolicyGroupMode::InitialRomV1;
+    for mode in [None, Some(initial)] {
+        if status == 0 {
+            step += 1;
+            status = pmu_fan_group_set(io, gpu_id, &mut fan, mode).status();
+        }
+    }
+    if status == 0 {
+        step += 1;
+        status = pmu_fan_load_on(io, &mut fan);
+    }
+    // Kept after a failure too: the fan close needs to know what was posted.
+    *field!(io, fan) = Some(fan);
+    // 0x56 lets the open go on only as an answer of the PMU, not if the command was never sent.
+    if status == pmu_fbq::NOT_SUPPORTED.0 && !field!(io, transport).last_execute_published() {
+        status |= 0x8000_0000;
+    }
+    (step, status)
+}
+
+/// Sends FAN_LOAD(1) and returns its status. It counts as posted even if the PMU refused it:
+/// whether the PMU's fan loop can run then is not known, so the fan close has to follow.
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_fan_load_on(io: &mut PmuIo<'_, '_>, fan: &mut FanSession) -> u32 {
+    let transport = field!(io, transport);
+    let status = fan.cooling.load_pmu_fan(transport, io).status();
+    fan.posted |= transport.last_execute_published();
+    status
 }
 
 /// Stages one fan group from the VBIOS image and sends its SET: the policies in
@@ -7268,7 +7325,6 @@ fn pmu_fan_group_set(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn teardown_gv100_pmu_fan(io: &mut PmuIo<'_, '_>) {
-    use pmu_fbq::PmuFanLoadReply::{AckOk, Rejected, Uncertain};
     let Some(mut fan) = field!(io, fan).take() else {
         return;
     };
@@ -7284,10 +7340,7 @@ fn teardown_gv100_pmu_fan(io: &mut PmuIo<'_, '_>) {
         if unloaded.is_ok() {
             let restore = gv100_pmu_tables::Gv100FanPolicyGroupMode::RestoreRomV1;
             for (st, mode) in sets.iter_mut().zip([None, Some(restore)]) {
-                *st = match pmu_fan_group_set(io, gpu_id, &mut fan, mode) {
-                    AckOk => 0,
-                    Rejected(st) | Uncertain(st) => st,
-                };
+                *st = pmu_fan_group_set(io, gpu_id, &mut fan, mode).status();
             }
         } else {
             pmu_handle_if_halted(io, gpu_id);
@@ -7668,7 +7721,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     // Upload THERM_DEVICE[0] (GPU TSENSE) + THERM_CHANNEL[0..16] before VOLT_LOAD so
     // PMGR's BA14HW / PWR_EQUATION_LEAKAGE evaluator (`0x19b72`) never halts after a
     // live voltage change.
-    let therm_st = runtime_pmu_therm_load(io, gpu_id);
+    let (therm_st, _) = runtime_pmu_therm_load(io, gpu_id);
     if therm_st != 0 {
         return (therm_st, 0x0800_0000 | (therm_st & 0xff));
     }

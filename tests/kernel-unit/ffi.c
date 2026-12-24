@@ -1097,6 +1097,26 @@ bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_res
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
+static _Thread_local u32 test_uvm_cached_dma_prefix_cap;
+void nv_rs_test_uvm_cached_dma_prefix_cap(u32 cap) { test_uvm_cached_dma_prefix_cap = cap; }
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
+{
+    if (!cpu_pages || !count || count > 32 || !first_dma)
+        return -1;
+    u32 limit = (test_uvm_cached_dma_prefix_cap && test_uvm_cached_dma_prefix_cap < count)
+                    ? test_uvm_cached_dma_prefix_cap
+                    : count;
+    for (u32 i = 0; i < limit; i++) {
+        if (!cpu_pages[i])
+            return -1;
+        u64 off = (u64)i * 4096ULL;
+        if (first_dma > (~(u64)0) - off)
+            return -1;
+        if (nv_rs_uvm_cpu_to_dma(gpu_id, cpu_pages[i]) != first_dma + off)
+            return -1;
+    }
+    return (int)limit;
+}
 static u32 test_uvm_inserted_pages;
 static int test_uvm_insert_page_rc;
 static u64 test_uvm_eager_budget = 16ULL * 1024 * 1024;

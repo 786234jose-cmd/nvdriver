@@ -1131,7 +1131,7 @@ fn all_three_callers_block_restaging_and_volt_set_while_held() {
 
     // 2) Live caller (`runtime_pmu_volt_ask`): zero status writes, zero SET, answered=false.
     clock::NS.set(5_000_000_000);
-    let (observed_uv, answered) = runtime_pmu_volt_ask(&mut io, 0, Some(800_000), 850_000);
+    let (observed_uv, _, answered) = runtime_pmu_volt_ask(&mut io, 0, Some(800_000), 850_000, true);
     assert!(!answered);
     assert_eq!(observed_uv, Some(800_000));
     assert_eq!(io.status_bytes_written(), 0);
@@ -1147,7 +1147,8 @@ fn all_three_callers_block_restaging_and_volt_set_while_held() {
     // 4) After genuine late reply retires seq 1, live ask issues VOLT_SET and
     //    publication recording and auto-reply both agree on the stepped target.
     io.enqueue_reply(1);
-    let (stepped_uv, stepped_answered) = runtime_pmu_volt_ask(&mut io, 0, Some(800_000), 825_000);
+    let (stepped_uv, _, stepped_answered) =
+        runtime_pmu_volt_ask(&mut io, 0, Some(800_000), 825_000, true);
     assert!(stepped_answered);
     assert_eq!(stepped_uv, Some(825_000));
     assert!(!io.held());
@@ -1794,7 +1795,7 @@ fn pacing_and_halt_margins_preserved_across_pre_and_post_retirement_errors() {
     let mut io2 = PmuIo::started(&state2, &rpc);
     io2.mode = Mode::Ack;
     clock::NS.set(2 * S);
-    let (_, answered2) = runtime_pmu_volt_ask(&mut io2, 0, Some(800_000), 850_000);
+    let (_, _, answered2) = runtime_pmu_volt_ask(&mut io2, 0, Some(800_000), 850_000, true);
     assert!(answered2);
     assert!(!io2.held());
 
@@ -2391,6 +2392,121 @@ fn ensure_runtime_floor(
 }
 
 #[test]
+fn runtime_step_never_moves_the_rail_against_its_direction() {
+    runtime_case(900_000, |io| {
+        let mut live = None;
+        assert!(ensure_runtime_floor(io, 787_500, &mut None, &mut live));
+        assert_eq!(live, Some(900_000));
+        assert!(io.set_rpcs.is_empty());
+        assert_eq!((io.posts.len(), io.voltage_gets), (2, 1));
+    });
+    runtime_case(700_000, |io| {
+        assert_eq!(runtime_pmu_volt_step_live(io, None, 750_000), Some(700_000));
+        assert!(io.set_rpcs.is_empty());
+        assert_eq!((io.posts.len(), io.voltage_gets), (2, 1));
+    });
+}
+
+#[test]
+fn runtime_steps_report_the_rail_and_the_highest_voltage_sent() {
+    let fw = |status| Some(SetFault::Ack(NvStatus(status)));
+    // (from, to, fault at 800,000 uV, rail limit, SETs, result)
+    for (from, to, fault, limit, sets, result) in [
+        (750_000, 825_000, None, u32::MAX, &[775_000, 800_000, 825_000][..], (Some(825_000), Some(825_000))),
+        (825_000, 781_250, None, u32::MAX, &[800_000, 781_250], (Some(781_250), Some(800_000))),
+        (750_000, 825_000, None, 800_000, &[775_000, 800_000], (Some(800_000), Some(800_000))),
+        // Not sent, so it is not part of the record.
+        (750_000, 825_000, Some(SetFault::Reject), u32::MAX, &[775_000], (None, Some(775_000))),
+        (750_000, 825_000, Some(SetFault::Silent), u32::MAX, &[775_000, 800_000], (None, Some(800_000))),
+        (825_000, 781_250, Some(SetFault::Short), u32::MAX, &[800_000], (None, Some(800_000))),
+        (750_000, 825_000, fw(86), u32::MAX, &[775_000, 800_000], (None, Some(800_000))),
+    ] {
+        runtime_case(from, |io| {
+            io.set_fault = fault.map(|fault| (800_000, fault));
+            io.max_limit_uv = limit;
+            assert_eq!(runtime_pmu_volt_step_dir(io, Some(from), to, to > from), result, "{from} {fault:?}");
+            assert_eq!(io.set_rpcs, sets, "{from} {fault:?}");
+        });
+    }
+}
+
+#[test]
+fn a_refused_runtime_set_counts_only_as_far_as_it_is_read_back() {
+    // (voltage after the refusal, voltage read back); above 1,200,000 uV a reading is invalid.
+    for (lands, read) in [(781_250, Some(781_250)), (1_300_000, None)] {
+        runtime_case(750_000, |io| {
+            io.fw_on_func = Some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, 1));
+            io.set_lands = Some((lands, 160));
+            let result = (read, Some(read.unwrap_or(775_000)), read.is_some());
+            assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 800_000, true), result);
+            assert_eq!(io.set_rpcs, [775_000]);
+        });
+    }
+}
+
+#[test]
+fn runtime_ensure_keeps_the_highest_voltage_and_no_unconfirmed_one() {
+    // (rail, its limit, cached, highest voltage kept before, SET fault, cached after, highest after)
+    for (rail, limit, mut cached, kept, fault, after, highest) in [
+        (900_000, 1_000_000, None, 750_000, None, Some(900_000), 900_000),
+        (750_000, 1_000_000, Some(750_000), 850_000, None, Some(775_000), 850_000),
+        (750_000, 1_000_000, Some(750_000), 750_000, Some((775_000, SetFault::Short)), None, 775_000),
+        (750_000, 770_000, Some(750_000), 750_000, None, Some(750_000), 750_000),
+    ] {
+        runtime_case(rail, |io| {
+            (io.set_fault, io.max_limit_uv) = (fault, limit);
+            let mut pending = Some(gpu::PendingPmuVoltRestore { cur_uv: kept, target_uv: 725_000 });
+            let granted = ensure_runtime_floor(io, 775_000, &mut pending, &mut cached);
+            assert_eq!((granted, cached), (after.is_some_and(|uv| uv >= 775_000), after));
+            assert_eq!(pending.unwrap().cur_uv, highest);
+        });
+    }
+}
+
+#[test]
+fn runtime_ensure_distinguishes_provider_failure_from_firmware_completion() {
+    const SECOND: u64 = 1_000_000_000;
+    for (fw, provider, grant, gets, answered) in [
+        (0, Some(NvStatus::OK), false, 1, false),
+        (1, Some(NvStatus(86)), false, 1, false),
+        (1, None, true, 2, true),
+        (4, Some(pmu_fbq::TIMEOUT), false, 1, false),
+        (4, None, true, 2, false),
+    ] {
+        runtime_case(750_000, |io| {
+            io.fw_on_func = Some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, fw));
+            if let Some(status) = provider {
+                io.set_fault = Some((775_000, SetFault::Ack(status)));
+            }
+            io.state.volt_pacing.borrow_mut().record(0, false);
+            clock::NS.set(SECOND);
+            let mut live = None;
+            let mut pending = Some(gpu::PendingPmuVoltRestore { cur_uv: 750_000, target_uv: 725_000 });
+            let expected = pending.map(|p| gpu::PendingPmuVoltRestore { cur_uv: 775_000, ..p });
+            assert_eq!(ensure_runtime_floor(io, 775_000, &mut pending, &mut live), grant);
+            assert_eq!(live, grant.then_some(775_000));
+            assert_eq!(pending, expected);
+            assert_eq!(io.registers.retained_volt, [expected.unwrap()]);
+            assert_eq!(io.set_rpcs, [775_000]);
+            assert_eq!((io.posts.len(), io.voltage_gets), (2 + gets, gets));
+
+            let early = 3 * SECOND - 1;
+            assert_eq!(io.state.volt_pacing.borrow().due(early), answered);
+            assert!(io.state.volt_pacing.borrow().due(early + 1));
+            if !grant {
+                let passes = io.interrupt_passes;
+                let bytes = io.bar2_bytes_written;
+                clock::NS.set(early);
+                assert!(!ensure_runtime_floor(io, 775_000, &mut pending, &mut live));
+                assert_eq!((io.posts.len(), io.interrupt_passes), (2 + gets, passes));
+                assert_eq!(io.bar2_bytes_written, bytes);
+                assert_eq!(io.registers.retained_volt, [expected.unwrap()]);
+            }
+        });
+    }
+}
+
+#[test]
 fn runtime_ensure_drops_cached_credit_when_prior_set_retires_before_status_timeout() {
     runtime_case(750_000, |io| {
         io.mode = Mode::Silent;
@@ -2420,29 +2536,30 @@ fn runtime_ensure_drops_cached_credit_when_prior_set_retires_before_status_timeo
 
 #[test]
 fn runtime_voltage_is_unknown_after_an_unanswered_set_or_a_halt() {
-    let step = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_step_live(io, Some(750_000), 775_000);
-    // The PMU answers the GET after the SET, but the SET may still take effect later.
+    let ask = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000, true);
+    let step = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_step_dir(io, Some(750_000), 775_000, true);
+    // The SET may still take effect later, so no reading follows it.
     runtime_case(750_000, |io| {
         io.set_fault = Some((775_000, SetFault::Silent));
-        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, true));
-        assert_eq!((io.set_rpcs.as_slice(), io.voltage_gets), ([775_000].as_slice(), 1));
+        assert_eq!(ask(io), (None, Some(775_000), false));
+        assert_eq!((io.set_rpcs.as_slice(), io.voltage_gets), ([775_000].as_slice(), 0));
         // Nor does an older value count, before the next request is due or once the late answer is there.
         io.state.volt_pacing.borrow_mut().record(0, false);
-        assert_without_bar2_or_posts(io, step, None, 0);
+        assert_without_bar2_or_posts(io, step, (None, None), 0);
         io.enqueue_reply(io.posts[1].seq);
         io.mode = Mode::Silent;
-        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, false));
+        assert_eq!(ask(io), (None, None, false));
         assert!(!io.state.transport.borrow().has_unretired_voltage_set());
     });
     // The PMU halts during the status request.
     runtime_case(750_000, |io| {
         io.mode = Mode::Fw(0x41);
         io.registers.cpuctl.set(0x10);
-        assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000), (None, false));
+        assert_eq!(ask(io), (None, None, false));
         // The failure stays recorded, also when CPUCTL no longer shows the halt.
         io.registers.cpuctl.set(0);
         io.state.volt_pacing.borrow_mut().record(0, false);
-        assert_without_bar2_or_posts(io, step, None, 0);
+        assert_without_bar2_or_posts(io, step, (None, None), 0);
     });
 }
 

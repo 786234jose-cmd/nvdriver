@@ -7751,6 +7751,13 @@ fn pmu_exec_volt_set_strict(
     pmu_exec_volt_rpc_strict(io, gpu_id, rpc)
 }
 
+/// Merges `uv` into a conservative optional upper-bound voltage accumulator.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_record_upper_uv(upper: &mut Option<u32>, uv: u32) {
+    *upper = Some(upper.map_or(uv, |cur| cur.max(uv)));
+}
+
 /// Queries the live LOGIC rail voltage via `VOLT_RAIL_GET_VOLTAGE` RPC (`unit=0x0e, func=4`)
 /// returning `(rpc_status, Some(uv))` when the reading is within `[500 mV, 1200 mV]` on a
 /// published full-copy, clean-framed reply (stock divergence SD-47).
@@ -7880,24 +7887,67 @@ fn runtime_pmu_volt_ensure_for_ndiv(
             // runtime tick for the duration of this locked call.
             parts: unsafe { &mut *parts_ptr },
         };
-        *live_volt_uv = runtime_pmu_volt_step_live(&mut pio, *live_volt_uv, dst_v);
-        if let (Some(new_v), Some(pv)) = (*live_volt_uv, pending_pmu_volt.as_mut()) {
-            pv.cur_uv = pv.cur_uv.max(new_v);
-            pio.registers.retain_gv100_pmu_volt(*pv);
+        // stock divergence SD-47: minimum-voltage ensure requests raise-only stepping
+        // (`raise_only = true`, zero downward SETs) and carries exact per-operation
+        // published upper voltage debt across partial failures into `pending_pmu_volt`
+        // + retained mirror instead of inferring publication from `last_execute_published`.
+        let (confirmed_uv, upper_debt_uv) =
+            runtime_pmu_volt_step_dir(&mut pio, *live_volt_uv, dst_v, true);
+        *live_volt_uv = confirmed_uv;
+        if let Some(pv) = pending_pmu_volt.as_mut() {
+            let mut observed_upper = upper_debt_uv;
+            if let Some(uv) = confirmed_uv {
+                pmu_volt_record_upper_uv(&mut observed_upper, uv);
+            }
+            if let Some(new_v) = observed_upper {
+                if new_v > pv.cur_uv {
+                    pv.cur_uv = new_v;
+                    pio.registers.retain_gv100_pmu_volt(*pv);
+                }
+            }
         }
     }
     pmu_volt_cached_uv_eligible(parts_ptr) && live_volt_uv.is_some_and(|v| v >= dst_v)
 }
 
-/// Steps the live LOGIC rail voltage toward `target_uv` in `<= 25 mV` increments.
+/// Steps the live LOGIC rail voltage in one direction (`raise_only = true` for minimum-voltage
+/// floors; `raise_only = false` for explicit drops) in `<= 25 mV` increments, returning
+/// `(confirmed_uv, per_op_upper_debt_uv)`.
 ///
-/// If `cur_uv` is `None` (from an earlier ambiguous reply), reconciles the actual rail first
-/// via `VOLT_RAIL_GET_VOLTAGE`. If any `VOLT_SET_VOLTAGE` reply fails/is ambiguous, reconciles
-/// the live rail via `VOLT_RAIL_GET_VOLTAGE` and returns `None` if reconciliation fails so
-/// callers never authorize an upward clock step against a stale higher voltage estimate.
-///
-/// While the PMU does not answer, most calls return `cur_uv` without a request: each one
-/// would block the runtime thread for the default timeout (`VoltAskPacing`).
+/// While the PMU does not answer, calls inside the backoff window return `(cur_uv, None)`
+/// without issuing RPCs only when same-session voltage authority is intact and no live or
+/// rail-group SET remains unretired (`VoltAskPacing`, stock divergence SD-47).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_step_dir(
+    io: &mut PmuIo<'_, '_>,
+    cur_uv: Option<u32>,
+    target_uv: u32,
+    raise_only: bool,
+) -> (Option<u32>, Option<u32>) {
+    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
+    // duration of this locked runtime call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let Some(has_debt) = pmu_volt_entry_debt_if_usable(io, gpu_id) else {
+        return (None, None);
+    };
+    if !field!(io, volt_pacing).due(crate::clock::LinuxClock.monotonic_ns()) {
+        // stock divergence SD-47: never return cached `cur_uv` as confirmed authority
+        // while a live voltage SET or VOLT_RAIL group SET remains unretired.
+        return ((!has_debt).then_some(cur_uv).flatten(), None);
+    }
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let (result, upper_debt_uv, answered) =
+        runtime_pmu_volt_ask(io, gpu_id, cur_uv, target_uv, raise_only);
+    *field!(io, budget) = saved_budget;
+    field!(io, volt_pacing).record(crate::clock::LinuxClock.monotonic_ns(), answered);
+    (result, upper_debt_uv)
+}
+
+/// Lowers the live LOGIC rail voltage to at most `target_uv` in `<= 25 mV` increments
+/// (explicit drop requests from idle/downstep callers; never issues upward `VOLT_SET_VOLTAGE`
+/// RPCs when the live rail is already at or below `target_uv`, stock divergence SD-47).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_step_live(
@@ -7905,27 +7955,12 @@ fn runtime_pmu_volt_step_live(
     cur_uv: Option<u32>,
     target_uv: u32,
 ) -> Option<u32> {
-    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
-    // duration of this locked runtime call.
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-    let Some(has_debt) = pmu_volt_entry_debt_if_usable(io, gpu_id) else {
-        return None;
-    };
-    if !field!(io, volt_pacing).due(crate::clock::LinuxClock.monotonic_ns()) {
-        // stock divergence SD-47: never return cached `cur_uv` as confirmed authority
-        // while a live voltage SET or VOLT_RAIL group SET remains unretired.
-        return (!has_debt).then_some(cur_uv).flatten();
-    }
-    let saved_budget = *field!(io, budget);
-    *field!(io, budget) = None;
-    let (result, answered) = runtime_pmu_volt_ask(io, gpu_id, cur_uv, target_uv);
-    *field!(io, budget) = saved_budget;
-    field!(io, volt_pacing).record(crate::clock::LinuxClock.monotonic_ns(), answered);
-    result
+    runtime_pmu_volt_step_dir(io, cur_uv, target_uv, false).0
 }
 
-/// The requests of [`runtime_pmu_volt_step_live`]: the rail voltage as far as it is known,
-/// and whether the PMU answered (`false` when a request ran into its timeout).
+/// The requests of [`runtime_pmu_volt_step_dir`]: `(confirmed_uv, per_op_upper_debt_uv,
+/// answered)` in one caller-requested direction (`raise_only = true` minimum floor vs
+/// `raise_only = false` explicit drop).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_ask(
@@ -7933,13 +7968,15 @@ fn runtime_pmu_volt_ask(
     gpu_id: u32,
     cur_uv: Option<u32>,
     target_uv: u32,
-) -> (Option<u32>, bool) {
+    raise_only: bool,
+) -> (Option<u32>, Option<u32>, bool) {
     let clamped = pmu_volt::clamp_safe_volt_uv(target_uv);
     let (_, had_debt) = pmu_volt_transport_flags(io);
     if pmu_acquire_voltage_authority(io, gpu_id) != 0 {
-        return (None, false);
+        return (None, None, false);
     }
-    // Keep `GET_STATUS` ahead of a fresh `GET`, and discard any pre-service cache once
+    // Keep `GET_STATUS` ahead of fresh `GET` when caller supplied `cur_uv` (preserving
+    // `VoltRailStatus` hold/pacing ordering), while discarding any pre-service cache once
     // bounded service retired prior debt.
     let cached_cur = if had_debt { None } else { cur_uv };
     let (status, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
@@ -7952,6 +7989,7 @@ fn runtime_pmu_volt_ask(
         let known = usable.then_some(cached_cur).flatten();
         return (
             known,
+            None,
             usable
                 && !status_held
                 && status != pmu_fbq::TIMEOUT.0
@@ -7962,43 +8000,64 @@ fn runtime_pmu_volt_ask(
         Some(v) => v,
         None => match runtime_pmu_volt_get_live_uv_status(io, gpu_id).1 {
             Some(v) => v,
-            None => return (None, false),
+            None => return (None, None, false),
         },
     };
     let mut steps = 0u32;
-    let mut result = Some(cur_uv);
-    let mut answered = true;
-    while cur_uv != clamped && steps < 16 {
-        // Validate the exact RPC-encoded voltage (after clamp_safe_volt_uv) against both the
-        // 25 mV per-step bound and the live rail ceiling in both upward and downward directions,
-        // matching teardown rollback so an out-of-range reading can never issue a > 25 mV jump.
-        let encoded_uv = pmu_volt::clamp_safe_volt_uv(pmu_volt::next_volt_step_uv(cur_uv, clamped));
-        if encoded_uv == cur_uv
-            || encoded_uv.abs_diff(cur_uv) > pmu_volt::MAX_VOLT_STEP_UV
-            || !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv)
+    let mut upper_debt_uv: Option<u32> = None;
+    while (if raise_only {
+        cur_uv < clamped
+    } else {
+        cur_uv > clamped
+    }) && steps < 16
+    {
+        let Some(encoded_uv) = pmu_volt::next_safe_restore_step_uv(cur_uv, clamped) else {
+            break;
+        };
+        if (if raise_only {
+            encoded_uv <= cur_uv
+        } else {
+            encoded_uv >= cur_uv
+        }) || !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv)
         {
             break;
         }
-        let (set_res, _, _) = pmu_exec_volt_set_strict(io, gpu_id, encoded_uv);
-        if !matches!(set_res, Ok(NvStatus::OK)) {
-            if pmu_handle_if_halted(io, gpu_id) {
-                result = None;
-                break;
+        let (set_res, published, clean_reply) = pmu_exec_volt_set_strict(io, gpu_id, encoded_uv);
+        if published {
+            pmu_volt_record_upper_uv(&mut upper_debt_uv, encoded_uv);
+        }
+        match set_res {
+            Ok(NvStatus::OK) => {}
+            Err(_) => {
+                // stock divergence SD-47: provider/transport `Err(...)` preserves first
+                // failure and published upper debt without reconciling as a completed
+                // firmware status or resetting `VoltAskPacing`.
+                return (None, upper_debt_uv, false);
             }
-            // Reconcile the live rail after an ambiguous SET reply so a downward SET that
-            // executed without a reply cannot leave a stale higher voltage estimate.
-            // stock divergence SD-47: no reading counts while that SET is still unretired.
-            let live_uv = runtime_pmu_volt_get_live_uv_status(io, gpu_id).1;
-            answered = live_uv.is_some();
-            result = live_uv.filter(|_| pmu_volt_transport_clean(io));
-            break;
+            Ok(fw_st) => {
+                if !pmu_volt_transport_clean(io) || !published || !clean_reply {
+                    return (None, upper_debt_uv, false);
+                }
+                let reconciled = runtime_pmu_volt_get_live_uv_status(io, gpu_id).1;
+                if !pmu_volt_transport_clean(io) {
+                    return (None, upper_debt_uv, false);
+                }
+                if let Some(uv) = reconciled {
+                    pmu_volt_record_upper_uv(&mut upper_debt_uv, uv);
+                }
+                return (
+                    reconciled,
+                    upper_debt_uv,
+                    reconciled.is_some() && fw_st != pmu_fbq::TIMEOUT,
+                );
+            }
         }
         cur_uv = encoded_uv;
-        result = Some(cur_uv);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond settle wait.
         unsafe { nv_rs_os_busy_us(2_000) };
         steps += 1;
     }
-    (result, answered)
+    (Some(cur_uv), upper_debt_uv, true)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

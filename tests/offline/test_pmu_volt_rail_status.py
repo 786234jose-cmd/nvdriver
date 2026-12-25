@@ -51,8 +51,10 @@ FUNCTIONS = [
     "runtime_pmu_volt_get_live_uv_status",
     "runtime_pmu_volt_sample_verified_status",
     "pmu_volt_interval_strictly_straddles",
+    "pmu_volt_record_upper_uv",
     "pmu_volt_cached_uv_eligible",
     "runtime_pmu_volt_ensure_for_ndiv",
+    "runtime_pmu_volt_step_dir",
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
@@ -95,7 +97,7 @@ def extract_production(bringup_path: Path) -> str:
             start_io = body.index("let mut pio = PmuIo {")
             end_io = body.index("\n        };", start_io) + len("\n        };")
             body = body[:start_io] + "let pio = io;" + body[end_io:]
-            body = body.replace("runtime_pmu_volt_step_live(&mut pio,", "runtime_pmu_volt_step_live(pio,")
+            body = body.replace("runtime_pmu_volt_step_dir(&mut pio,", "runtime_pmu_volt_step_dir(pio,")
         chunks.append(body)
     start = source.index("fn pmu_unload_step(")
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)

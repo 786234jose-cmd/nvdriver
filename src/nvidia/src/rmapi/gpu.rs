@@ -2446,15 +2446,21 @@ pub struct GrFloorsweeping {
 }
 
 impl GrFloorsweeping {
+    /// The active GPCs, from the GPC count (`0x22430`) and the GPC fuses (`0x21c1c`).
+    fn gpc_mask_from(count: u32, fuses: u32) -> u32 {
+        ((1 << (count & 0x1f).min(6)) - 1) & !fuses
+    }
+
+    /// The active GPCs, from the same two words read from the GPU: `None` when one is a failed read.
+    pub fn read_gpc_mask(count: u32, fuses: u32) -> Option<u32> {
+        let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        (!failed(count) && !failed(fuses)).then(|| Self::gpc_mask_from(count, fuses))
+    }
+
     pub fn from_registers(words: &[u32; 9]) -> Self {
         let num_gpcs = (words[0] & 0x1f).min(6);
         let tpcs_per_gpc = (words[1] & 0x1f).min(31);
-        let full_gpc = if num_gpcs == 0 {
-            0
-        } else {
-            (1u32 << num_gpcs) - 1
-        };
-        let gpc_mask = full_gpc & !words[2];
+        let gpc_mask = Self::gpc_mask_from(words[0], words[2]);
         let full_tpc = if tpcs_per_gpc == 0 {
             0
         } else {
@@ -2472,6 +2478,19 @@ impl GrFloorsweeping {
             gpc_mask,
             tpc_masks,
         }
+    }
+
+    /// [`Self::from_registers`] for words read from the GPU: `None` when a word that it uses is a failed
+    /// read. The TPC words of GPCs that the chip does not have or that are fused off are not used
+    /// (stock divergence SD-179).
+    pub fn from_read(words: &[u32; 9]) -> Option<Self> {
+        let failed = |index: usize| crate::gpu::bar0_poll::is_pri_fault_word(words[index]);
+        let gpcs = (words[0] & 0x1f).min(6) as usize;
+        let tpc_word_failed = |gpc: usize| words[2] >> gpc & 1 == 0 && failed(3 + gpc);
+        if (0..3).any(failed) || (0..gpcs).any(tpc_word_failed) {
+            return None;
+        }
+        Some(Self::from_registers(words))
     }
 
     /// TPC mask for a PHYSICAL GPC id, as the stock non-MIG path (`_nv041177rm`) reads it.
@@ -2725,8 +2744,9 @@ pub struct GpuFacts {
     pub fb_topology: Option<FbTopology>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
-    /// Both registers of `gr_fs.gpc_mask` (`0x22430`, `0x21c1c`) gave a value and not a fault word.
-    pub gpc_mask_read: bool,
+    /// The active GPCs, from the last good read of `0x22430` and `0x21c1c`. Unlike `gr_fs` it does not need
+    /// the TPC words: the clock tables of the Tesla P40 and P4 use only this mask.
+    pub gpc_mask: Option<u32>,
     /// Pascal: the PES masks the graphics bring-up read and numbered the SMs from
     /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` until a Pascal
     /// runtime publishes them, and on every other chip.
@@ -3165,7 +3185,7 @@ impl GpuFacts {
             bars: None,
             fb_topology: None,
             gr_fs: None,
-            gpc_mask_read: false,
+            gpc_mask: None,
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
@@ -3608,9 +3628,7 @@ impl GpuFacts {
 
     /// The active GPCs, 0 when they are not known.
     fn tesla_gpc_mask(&self) -> u32 {
-        self.gr_fs
-            .filter(|_| self.gpc_mask_read)
-            .map_or(0, |fs| fs.gpc_mask)
+        self.gpc_mask.unwrap_or(0)
     }
 
     /// Whether an activation reads the list of retired pages from the flash file system: Pascal and
@@ -3740,6 +3758,16 @@ impl GpuFacts {
             fallback.default_mw
         };
     }
+    /// The floorsweeping for the per-GPC controls `0x20801234`, `0x20801237` and `0x20800139`. Before
+    /// GSP-RM it is what the fuses say, or nothing. A GSP-RM GPU has no fuse words here and keeps the
+    /// fixed layout that it always answered.
+    fn gr_fs_or_gsp_layout(&self) -> Option<GrFloorsweeping> {
+        let layout = GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
+        };
+        self.gr_fs.or(self.uses_gsp_rm().then_some(layout))
+    }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
@@ -3753,6 +3781,17 @@ impl GpuFacts {
     pub fn uses_gsp_rm(&self) -> bool {
         let [architecture, _, _] = self.arch();
         architecture >= 0x160
+    }
+    /// Whether the display fuse was read, and not with a word of a failed read.
+    pub fn display_fuse_read(&self) -> bool {
+        let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        self.display_fuse.is_some_and(|fuse| !failed(fuse.fuse))
+    }
+    /// Whether the display engine is known to be unusable: fused off, or its fuse gave a failed read. A
+    /// fuse that was not read yet says nothing.
+    pub fn display_ruled_out(&self) -> bool {
+        self.display_fuse
+            .is_some_and(|fuse| !fuse.display_present())
     }
     /// Whether this GPU admits display RM objects (`0x0073`, `0xc370`, `0xc372`,
     /// NvDisplay channels) and display ContextDMA binding: true for GSP-RM GPUs and
@@ -15849,10 +15888,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
-                    gpc_mask: 0x3f,
-                    tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
-                });
+                let Some(fs) = gpu.gr_fs_or_gsp_layout() else {
+                    return status::NOT_SUPPORTED;
+                };
                 let gpc_id = get(params, 0) as usize;
                 if gpc_id >= fs.gpc_mask.count_ones() as usize || gpc_id >= fs.tpc_masks.len() {
                     return status::INVALID_ARGUMENT;
@@ -15866,10 +15904,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
-                    gpc_mask: 0x3f,
-                    tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
-                });
+                let Some(fs) = gpu.gr_fs_or_gsp_layout() else {
+                    return status::NOT_SUPPORTED;
+                };
                 let gpc_id = get(params, 0) as usize;
                 if gpc_id >= fs.gpc_mask.count_ones() as usize {
                     return status::INVALID_ARGUMENT;

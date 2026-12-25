@@ -61,6 +61,11 @@ impl DisplayFuse {
     pub const fn display_present(&self) -> bool {
         !crate::gpu::bar0_poll::is_pri_fault_word(self.fuse) && (self.fuse & 1 == 0)
     }
+    /// Whether this read is the one that sets up the display heads: the first good one. A display in use must not
+    /// be set up again.
+    pub const fn sets_up_heads(&self, read_before: bool) -> bool {
+        !read_before && self.display_present()
+    }
 }
 
 /// State of the class database of one GPU.
@@ -304,6 +309,18 @@ mod tests {
 
     const ABSENT: DisplayFuse = DisplayFuse { jtag: 0xa, fuse: 1 };
     const PRESENT: DisplayFuse = DisplayFuse { jtag: 0xa, fuse: 0 };
+
+    #[test]
+    fn only_the_first_good_read_sets_up_the_heads() {
+        assert!(PRESENT.sets_up_heads(false));
+        assert!(!PRESENT.sets_up_heads(true));
+        for fuse in [1, 0xbadf_1100, u32::MAX] {
+            for read_before in [false, true] {
+                let word = DisplayFuse { jtag: 0xa, fuse };
+                assert!(!word.sets_up_heads(read_before), "{fuse:#x}");
+            }
+        }
+    }
 
     #[test]
     fn database_sizes_of_a_gv100() {

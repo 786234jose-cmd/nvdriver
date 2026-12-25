@@ -10884,10 +10884,10 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         let facts = node.gpus.facts_mut(gpu_id)?;
         let boot0 = facts.boot0;
         #[cfg(not(nv_rs_edu_guest))]
-        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse)
+        let opt_display_fuse = u32::from(facts.display_ruled_out())
             | crate::ga10x::get(gpu_id).map_or(0, |g| u32::from(g.display_fused_off()));
         #[cfg(nv_rs_edu_guest)]
-        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
+        let opt_display_fuse = u32::from(facts.display_ruled_out());
         let (bar0, bar0_size, bar1, bar1_size) = match facts.bars {
             Some(b) => (b.bar0, b.bar0_size, b.bar1, b.bar1_size),
             None => (0, 0, 0, 0),
@@ -13479,6 +13479,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             }
             words
         };
+        let gpus = &(&*node).gpus;
+        let facts = gpus.gpu_id_of_minor(minor).and_then(|id| gpus.facts(id));
+        let display_known = facts.is_some_and(|f| f.display_fuse_read());
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
@@ -13497,7 +13500,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
                 // configure live NVDisplay heads in modeset_ffi using the real `boot0`
                 // (not `words[0]`, which is `0x1373a0` JTAG).
-                if (words[1] & 1) == 0 {
+                let [jtag, fuse, ..] = words;
+                let fuse = nv_rs_core::rmapi::providers::class_db::DisplayFuse { jtag, fuse };
+                if fuse.sets_up_heads(display_known) {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                     {
                         let boot0 = (&*node)

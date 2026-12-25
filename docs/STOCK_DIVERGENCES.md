@@ -2797,6 +2797,20 @@ a new entry starts at SD-26.
   (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
 - **Status:** open.
 
+### SD-179: a GPC or TPC fuse word that cannot be read gives no answer
+- **Stock:** `_nv018499rm` and `_nv018518rm` make the GPC and TPC masks from the fuse words `0x21c1c` and
+  `0x21c38 + 4 * GPC` without a check of the value. With `0xbadf1100` in `0x21c38` the GPC gets all its TPCs, and with
+  all ones it gets none (GV100, run offline).
+- **nvdriver:** `GrFloorsweeping::from_read` refuses a used word that is all ones or `0xbadxxxxx`. The graphics
+  information controls then answer `NOT_SUPPORTED` or an older good value, and the next open of the device node reads
+  the words again.
+- **Why:** such a word says nothing about the GPU, and a program cannot tell a wrong TPC count from a right one.
+- **Stock's likely reason:** guess: its register read reports the error, and a lost GPU stops other calls soon.
+- **Suspect it when:** `nvidia-smi -q` or CUDA has no GPC, TPC or core count on a Maxwell, Pascal or Volta GPU that
+  works in other respects.
+- **Code:** `GrFloorsweeping::from_read` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
+
 ### SD-147: Maxwell answers a temperature limit only without the sensor offset
 
 - **Stock:** 580.178.04 `_nv016237rm` (control `0x20808546`) adds or takes off a sensor offset (thermal object

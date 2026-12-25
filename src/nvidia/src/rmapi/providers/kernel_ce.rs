@@ -53,7 +53,7 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
 pub(crate) fn register_unreadable(word: u32) -> bool {
-    word == u32::MAX || word >> 20 == 0xbad
+    crate::gpu::bar0_poll::is_pri_fault_word(word)
 }
 
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
@@ -133,10 +133,10 @@ pub struct CeMapping {
 }
 
 impl CeMapping {
-    /// From the values of [`REGISTERS`]. A word with the pattern the bus returns for a
-    /// register that did not answer (0xbadxxxxx) makes the mapping unknown.
+    /// From the values of [`REGISTERS`]. A word with a pattern the bus returns for a
+    /// register that did not answer (0xbadxxxxx or all ones) makes the mapping unknown.
     pub fn from_registers(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> Option<Self> {
-        if values.iter().any(|value| value >> 20 == 0xbad) {
+        if values.iter().copied().any(register_unreadable) {
             return None;
         }
         let mut mapping = Self {

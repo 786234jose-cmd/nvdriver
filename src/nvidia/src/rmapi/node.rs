@@ -7016,16 +7016,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
     /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word.
+    /// or cached a PCIe bus-loss / PRI fault word, or whose floorsweeping or copy-engine words failed.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && facts
-                        .display_fuse
-                        .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+                    && (!facts.display_fuse_read()
+                        || facts.gr_fs.is_none()
+                        || facts.ce == CeState::Unknown)
             })
     }
 
@@ -7040,16 +7040,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .ok_or(system::ENOENT)?;
-        facts.display_fuse = Some(DisplayFuse {
-            jtag: values[0],
-            fuse: values[1],
-        });
+        // A failed read gives no value: what an earlier read gave stays, and the next open reads again.
+        let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        if !failed(values[1]) || !facts.display_fuse_read() {
+            facts.display_fuse = Some(DisplayFuse {
+                jtag: values[0],
+                fuse: values[1],
+            });
+        }
         let vgx_fuse = values[ATTACH_VGX_FUSE];
-        facts.is_vgx = facts.maxwell_pascal_chip().is_some()
-            && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
-            && !crate::gpu::bar0_poll::is_pri_fault_word(vgx_fuse)
-            && vgx_fuse & 1 != 0;
-        facts.brand_caps = if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
+        if !failed(vgx_fuse) {
+            facts.is_vgx = facts.maxwell_pascal_chip().is_some()
+                && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
+                && vgx_fuse & 1 != 0;
+        }
+        // A failed word only takes brand bits away, so what an earlier read gave stays.
+        facts.brand_caps |= if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
             super::brand_caps::from_attach(
                 facts.is_gv100(),
                 facts.pci_device_id,
@@ -7063,15 +7069,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
         let mut fs_words = [0u32; 9];
         fs_words.copy_from_slice(&values[13..22]);
-        facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
-            &fs_words,
-        ));
-        facts.gpc_mask_read = !crate::gpu::bar0_poll::is_pri_fault_word(fs_words[0])
-            && !crate::gpu::bar0_poll::is_pri_fault_word(fs_words[2]);
-        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
+        facts.gr_fs = crate::rmapi::gpu::GrFloorsweeping::from_read(&fs_words).or(facts.gr_fs);
+        let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
+        facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
+        if !failed(values[22]) {
+            facts.ecc_enabled = values[22] & 1 != 0;
+        }
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
-            if (val >> 20) != 0xbad && (val & 0xff) == 3 {
+            if failed(val) {
+                active_nvlink_mask |= facts.active_nvlink_mask & (1u32 << link);
+            } else if (val & 0xff) == 3 {
                 active_nvlink_mask |= 1u32 << link;
             }
         }
@@ -7089,8 +7097,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             CeMapping::from_registers_for_arch(arch, &words)
         };
         facts.ce = match mapping {
+            // `refresh_invalidated_ce` reads the map again when the topology change is complete.
+            _ if facts.ce == CeState::Invalidated => facts.ce,
             Some(mapping) => CeState::Loaded(mapping),
-            None => CeState::Unknown,
+            None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
+            None => facts.ce,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled

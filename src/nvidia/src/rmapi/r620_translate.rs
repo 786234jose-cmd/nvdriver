@@ -80,16 +80,21 @@ pub const GPU_INFO_INDEX_MAX_580: u32 = 0x45;
 /// `0x48` CXL device) all report `0` (`NO`) on discrete PCIe GPUs running R580 GSP-RM.
 pub const GPU_INFO_INDEX_MAX_620: u32 = 0x48;
 /// `NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME` (620.85.02 `ctrl2080gpu.h:79`): seconds since the GPU's
-/// `gpuStatePreInit`, answered by CPU-RM (`subdevice_ctrl_gpu_kernel.c` 603-608). Not in 580.
+/// `gpuStatePreInit`, answered by CPU-RM (`subdevice_ctrl_gpu_kernel.c` 603-608). Not in 580. The
+/// 610.43.03 field report on a CMP 50HX shows stock 610 answers `GPU Uptime` (498 s), so the same
+/// index is answered locally for R610 callers too.
 pub const GPU_INFO_INDEX_GPU_UPTIME: u32 = 0x1c;
 /// `NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY` (620.85.02 `ctrl2080gpu.h`): CPU-RM's
 /// `memmgrIsFlaSysmemSupported_HAL`, `_NO` (0) except on Blackwell with FLA sysmem forced on by a registry key or
-/// off silicon (`mem_mgr_gb100.c` 31-36). Not in 580.
+/// off silicon (`mem_mgr_gb100.c` 31-36). Not in 580; answered `0` for R610 and R620 callers.
 pub const GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY: u32 = 0x43;
 
-/// Whether an R620 `GPU_GET_INFO_V2` index goes to R580 GSP-RM: one 580 defines. 580 leaves `0x1c` and `0x43`
-/// unassigned, and GSP-RM rejects the whole list with INVALID_ARGUMENT for either (observed with `nvidia-smi -q`'s
-/// lone `0x1c` query); 620's CPU-RM answers both itself.
+/// Whether a `GPU_GET_INFO_V2` index of either the R610 or the R620 size goes to R580 GSP-RM: one
+/// 580 defines. 580 leaves `0x1c` and `0x43` unassigned, and GSP-RM rejects the whole list with
+/// INVALID_ARGUMENT for either (observed with `nvidia-smi -q`'s lone `0x1c` query); 620's CPU-RM
+/// answers both itself, and stock 610 answers `GPU_UPTIME` too (`[O]` CMP 50HX field report). The
+/// R610 size therefore keeps them out of the forwarded list as well, and
+/// [`gpu_info_v2_fill_r620_only`] answers them locally.
 #[inline]
 pub fn gpu_info_index_in_580(index: u32) -> bool {
     index <= GPU_INFO_INDEX_MAX_580
@@ -1530,14 +1535,14 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
     }
 }
 
-/// Execution plan for translating a 588-byte R620 `0x2080_0102` (`GPU_GET_INFO_V2`) request
-/// into 0, 1, or 2 564-byte R580 RPCs. Uses a 73-bit mask (16 bytes total) so it stays in
+/// Execution plan for translating a 580-byte R610 or 588-byte R620 `0x2080_0102` (`GPU_GET_INFO_V2`)
+/// request into 0, 1, or 2 564-byte R580 RPCs. Uses a 72-bit mask (16 bytes total) so it stays in
 /// registers and never causes LLVM to emit `memcpy`/`memset`.
 #[derive(Clone, Copy)]
 pub struct GpuInfoV2Plan {
-    /// Bit `i` (0..64) is set if R620 entry `i` has `index <= 0x45` and goes to R580 GSP-RM.
+    /// Bit `i` (0..64) is set if entry `i` has an index [`gpu_info_index_in_580`] and goes to GSP-RM.
     pub forwarded_lo: u64,
-    /// Bit `i - 64` (64..73) is set if R620 entry `i` has `index <= 0x45`.
+    /// Bit `i - 64` (64..73) is set if entry `i` goes to GSP-RM.
     pub forwarded_hi: u16,
     pub forwarded_len: u8,
     pub total_count: u8,
@@ -1564,11 +1569,13 @@ impl GpuInfoV2Plan {
 }
 
 /// Validates a 588-byte R620 or 580-byte R610 `0x2080_0102` request and builds a [`GpuInfoV2Plan`].
+/// Both sizes use one 580 rule: entries whose index [`gpu_info_index_in_580`] takes are forwarded,
+/// the rest (`0x1c`, `0x43` and the R610/R620-only `0x46..=0x48`) are answered locally.
 #[inline(never)]
 pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
-    let (max_count, max_index, is_620) = match r620_in.len() {
-        SIZE_620_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_620, GPU_INFO_INDEX_MAX_620, true),
-        SIZE_610_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_610, GPU_INFO_INDEX_MAX_610, false),
+    let (max_count, max_index) = match r620_in.len() {
+        SIZE_620_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_620, GPU_INFO_INDEX_MAX_620),
+        SIZE_610_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_610, GPU_INFO_INDEX_MAX_610),
         _ => return Err(status::INVALID_ARGUMENT.0),
     };
     let count = idx::u32(r620_in, 0) as usize;
@@ -1587,12 +1594,7 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
         if idx > max_index {
             return Err(status::INVALID_ARGUMENT.0);
         }
-        let forwarded = if is_620 {
-            gpu_info_index_in_580(idx)
-        } else {
-            idx <= GPU_INFO_INDEX_MAX_580
-        };
-        if forwarded {
+        if gpu_info_index_in_580(idx) {
             plan.mark_forwarded(i);
             plan.forwarded_len += 1;
         }
@@ -1656,8 +1658,10 @@ pub fn gpu_info_v2_decode_batch(
     }
 }
 
-/// Answers the entries [`gpu_info_v2_plan`] did not forward, as 620's CPU-RM does: `GPU_UPTIME` is
-/// `uptime_s`, every other (`0x43`, `0x46..=0x48`) `0` (`NO` on a discrete PCIe GPU running R580 GSP-RM).
+/// Answers the entries [`gpu_info_v2_plan`] did not forward (of either the R610 or the R620 size),
+/// as the 6xx CPU-RM does: `GPU_UPTIME` is `uptime_s`, every other (`0x43`, `0x46..=0x48`) `0`
+/// (`NO` on a discrete PCIe GPU running R580 GSP-RM). Stock 610's answer for `0x1c` is taken as
+/// the uptime from the CMP 50HX field report (`GPU Uptime` 498 s).
 #[inline(never)]
 pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8], uptime_s: u32) {
     let count = plan.total_count as usize;
@@ -3162,7 +3166,8 @@ mod tests {
         assert_eq!(rd32(&out, 0x1964), 705_000);
 
         // 0x2080_0102: the 610 request has 72 entries (indices 0x00..=0x47, 580 bytes); the
-        // 580 GSP-RM gets only indices <= 0x45 and answers 0x46/0x47 itself.
+        // 580 GSP-RM gets only the 68 indices gpu_info_index_in_580 takes (0x00..=0x45 but 0x1c
+        // and 0x43) and the rest is answered locally, as for R620 callers.
         assert_eq!(
             target_580_size(CMD_GPU_GET_INFO_V2, SIZE_610_GPU_GET_INFO_V2),
             Some(SIZE_580_GPU_GET_INFO_V2)
@@ -3174,20 +3179,71 @@ mod tests {
         }
         let plan = gpu_info_v2_plan(&r610).unwrap();
         assert_eq!(plan.total_count, 72);
-        assert_eq!(plan.forwarded_len, 70);
+        assert_eq!(plan.forwarded_len, 68);
         let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
-        gpu_info_v2_encode_batch(&plan, 0, 70, &r610, &mut v580);
-        assert_eq!(rd32(&v580, 0), 70);
-        assert_eq!(rd32(&v580, 4 + 69 * 8), 0x45);
-        wr32(&mut v580, 4 + 69 * 8 + 4, 0x1234);
-        gpu_info_v2_decode_batch(&plan, 0, 70, &v580, &mut r610);
+        gpu_info_v2_encode_batch(&plan, 0, 68, &r610, &mut v580);
+        assert_eq!(rd32(&v580, 0), 68);
+        assert_eq!(rd32(&v580, 4 + 67 * 8), 0x45);
+        wr32(&mut v580, 4 + 67 * 8 + 4, 0x1234);
+        gpu_info_v2_decode_batch(&plan, 0, 68, &v580, &mut r610);
         gpu_info_v2_fill_r620_only(&plan, &mut r610, 7);
-        assert_eq!(rd32(&r610, 4 + 69 * 8 + 4), 0x1234);
-        assert_eq!(rd32(&r610, 4 + 70 * 8 + 4), 0);
-        assert_eq!(rd32(&r610, 4 + 71 * 8 + 4), 0);
+        assert_eq!(rd32(&r610, 4 + 0x45 * 8 + 4), 0x1234);
+        assert_eq!(rd32(&r610, 4 + 0x1c * 8 + 4), 7);
+        assert_eq!(rd32(&r610, 4 + 0x43 * 8 + 4), 0);
+        assert_eq!(rd32(&r610, 4 + 0x46 * 8 + 4), 0);
+        assert_eq!(rd32(&r610, 4 + 0x47 * 8 + 4), 0);
+        // 0x1c and 0x43 never reach GSP-RM: 580 rejects the whole list for them.
+        let sent: std::vec::Vec<u32> = (0..0x46u32).filter(|&i| gpu_info_index_in_580(i)).collect();
+        assert_eq!(sent.len(), 68);
+        for (j, &index) in sent.iter().enumerate() {
+            assert_eq!(rd32(&v580, 4 + j * 8), index);
+        }
         // An index CXL (0x48) is not part of the 610 interface.
         wr32(&mut r610, 4 + 71 * 8, 0x48);
         assert!(gpu_info_v2_plan(&r610).is_err());
+    }
+
+    /// The R610 size answers `GPU_UPTIME` and `GPU_FLA_SYSMEM_CAPABILITY` itself, as the R620 size
+    /// does: stock 610.43.03 answers GPU Uptime on a CMP 50HX (field report, 498 s), and 580
+    /// GSP-RM rejects a whole `GPU_GET_INFO_V2` list that names either index.
+    #[test]
+    fn gpu_info_v2_r610_answers_uptime_and_fla_sysmem_without_gsp_rm() {
+        let mut r610 = vec![0u8; SIZE_610_GPU_GET_INFO_V2];
+        wr32(&mut r610, 0, 4);
+        for (i, index) in [
+            GPU_INFO_INDEX_GPU_UPTIME,
+            GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY,
+            0x2a,
+            0x46,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            wr32(&mut r610, 4 + i * 8, index);
+            wr32(&mut r610, 4 + i * 8 + 4, 0xdead_0000);
+        }
+        let plan = gpu_info_v2_plan(&r610).unwrap();
+        assert_eq!(plan.forwarded_len, 1);
+        let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
+        gpu_info_v2_encode_batch(&plan, 0, 1, &r610, &mut v580);
+        assert_eq!(rd32(&v580, 0), 1);
+        assert_eq!(rd32(&v580, 4), 0x2a);
+        wr32(&mut v580, 8, 0x1234);
+        gpu_info_v2_decode_batch(&plan, 0, 1, &v580, &mut r610);
+        gpu_info_v2_fill_r620_only(&plan, &mut r610, 498);
+        assert_eq!(rd32(&r610, 8), 498);
+        assert_eq!(rd32(&r610, 16), 0);
+        assert_eq!(rd32(&r610, 24), 0x1234);
+        assert_eq!(rd32(&r610, 32), 0);
+
+        // nvidia-smi -q's lone uptime query (610 size): nothing goes to GSP-RM.
+        let mut lone = vec![0u8; SIZE_610_GPU_GET_INFO_V2];
+        wr32(&mut lone, 0, 1);
+        wr32(&mut lone, 4, GPU_INFO_INDEX_GPU_UPTIME);
+        let plan = gpu_info_v2_plan(&lone).unwrap();
+        assert_eq!(plan.forwarded_len, 0);
+        gpu_info_v2_fill_r620_only(&plan, &mut lone, 498);
+        assert_eq!(rd32(&lone, 8), 498);
     }
 
     #[test]

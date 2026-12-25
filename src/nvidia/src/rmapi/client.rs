@@ -782,6 +782,10 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
+    /// Whether the GPU's chip has no PCIe P2P mailbox; a GPU whose chip is not known has one.
+    fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
+        false
+    }
     /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
     /// and neither peer sits behind a translating IOMMU).
     fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
@@ -1372,7 +1376,9 @@ pub const fn rm_instance_id_at(seconds: u32, microseconds: u32) -> u64 {
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
 /// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
-/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100).
+/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100), and 0 on a
+/// chip without the P2P mailbox: there stock's KernelBif turns P2P reads and writes off
+/// (`_nv005789rm`), and `_nv049874rm` then gives no caps.
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
     if params.len() < 1352 {
         return status::INVALID_PARAM_STRUCT;
@@ -1413,7 +1419,12 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             };
             let idx = a * 8 + b;
             if id_a == id_b {
-                put(params, 72 + 4 * idx, 0x67);
+                let loopback = if system.lacks_p2p_mailbox(id_a) {
+                    0
+                } else {
+                    0x67
+                };
+                put(params, 72 + 4 * idx, loopback);
             } else {
                 let nvl_mask = if system.has_reciprocal_nvlink(id_a, id_b) {
                     system.nvlink_link_mask(id_a, id_b)

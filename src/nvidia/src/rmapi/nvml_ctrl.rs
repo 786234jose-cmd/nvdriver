@@ -5,6 +5,7 @@
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
 use crate::rmapi::ctrl_common::zero_slice;
+use crate::rmapi::maxwell_therm::EVENT_USE;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -4023,14 +4024,29 @@ pub fn thermal_channel_info_gp100(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x20808542 `_nv058650rm` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` / event stats, 504 bytes).
+/// The `0x20808542` event mask of a GM107 board (`chip` as for [`read_prom_max_clocks`]) from
+/// `NV_THERM_USE_A` (0x20798), which the VBIOS scripts set. Stock 580.178.04 (`_nv059319rm`, `_nv059384rm`, `_nv016236rm`) reports the
+/// events 0 to 8 whose bit is set there; its PMU flag removes event 9. `None` for another chip and
+/// for a failed or bad (`0xbad.....`) register read.
+pub fn gm107_thermal_events(chip: [u32; 2], rd32: impl Fn(u64) -> Option<u32>) -> Option<u32> {
+    if chip != GM107 {
+        return None;
+    }
+    rd32(EVENT_USE)
+        .filter(|&value| !crate::gpu::bar0_poll::is_pri_fault_word(value))
+        .map(|value| value & 0x1ff)
+}
+
+/// 0x20808542 `_nv058650rm` (504 bytes): the mask of the supported thermal events. `events` is
+/// [`gm107_thermal_events`]; without it the GV100 mask. No event record is filled: stock divergence
+/// SD-188.
 #[inline(never)]
-pub fn thermal_event_stats(params: &mut [u8]) -> NvStatus {
+pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 504 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    put(params, 0, 0x00cc_3404);
+    put(params, 0, events.unwrap_or(0x00cc_3404));
     status::OK
 }
 
@@ -4216,7 +4232,7 @@ pub fn thermal_channel_status_for_gpu(
 /// 0x2080a080 `_nv058498rm` (`NV2080_CTRL_CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS`,
 /// 52 bytes): GV100 supported mask with zero active throttle reasons.
 #[inline(never)]
-pub fn perf_current_clocks_throttle_reasons(params: &mut [u8]) -> NvStatus {
+pub fn perf_current_clocks_throttle_reasons(points: Option<u32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 52 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -4229,6 +4245,11 @@ pub fn perf_current_clocks_throttle_reasons(params: &mut [u8]) -> NvStatus {
         (0x10, 0x3f),
     ];
     apply_words(params, &WORDS);
+    // +0xc: the supported reference points, from the board's VBIOS where it is read
+    // ([`read_prom_perf_points`]).
+    if let Some(points) = points {
+        put(params, 0x0c, points);
+    }
     status::OK
 }
 
@@ -6346,25 +6367,68 @@ pub fn read_prom_no_customer_boost(
 }
 
 fn prom_no_customer_boost(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+    let table = prom_vpstate_v10(rd32)?;
+    Some(!table.names_pstate(rd32, 23))
+}
+
+/// A Virtual P-state Table 1.0 with a header of a known size.
+struct VpstateV10 {
+    at: u32,
+    header: u32,
+    rows: u8,
+}
+
+impl VpstateV10 {
+    /// Whether header byte `byte` names a row with a P-state. `false` past the header's end.
+    fn names_pstate(&self, rd32: &mut impl FnMut(u64) -> u32, byte: u32) -> bool {
+        if byte >= self.header {
+            return false;
+        }
+        let row = prom_u8(rd32, self.at + byte);
+        let at = self.at + self.header + 7 * u32::from(row);
+        row < self.rows && at < PROM_BYTES && (1..=0x0f).contains(&prom_u8(rd32, at))
+    }
+}
+
+fn prom_vpstate_v10(rd32: &mut impl FnMut(u64) -> u32) -> Option<VpstateV10> {
     let tables = prom_perf_tables(rd32, 0x3c)?;
-    let table = adjust_prom_ptr(
+    let at = adjust_prom_ptr(
         tables.vpstate_raw,
         tables.image0_end,
         tables.expansion_delta,
     )?;
-    if table > PROM_BYTES - 0x17 {
+    if at > PROM_BYTES - 0x17 {
         return None;
     }
-    let header = [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, table + i));
-    let rows = match header {
-        // This header ends before byte 23.
-        [0x10, 0x17, 5, 2, 1, _] => return Some(true),
-        [0x10, 0x18, 5, 2, 1, rows] if table <= PROM_BYTES - 0x18 => rows,
-        _ => return None,
-    };
-    let row = prom_u8(rd32, table + 23);
-    let at = table + 0x18 + 7 * u32::from(row);
-    Some(row >= rows || at >= PROM_BYTES || !(1..=0x0f).contains(&prom_u8(rd32, at)))
+    let [version, header, a, b, c, rows] = [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, at + i));
+    let header = u32::from(header);
+    ([version, a, b, c] == [0x10, 5, 2, 1]
+        && matches!(header, 0x17 | 0x18)
+        && at <= PROM_BYTES - header)
+        .then_some(VpstateV10 { at, header, rows })
+}
+
+/// The supported reference points of a GM107 board (`chip` as for [`read_prom_max_clocks`]), the
+/// word `+0x0c` of `0x2080a080`, from the header of the VBIOS Virtual P-state Table 1.0. Stock
+/// 580.178.04 (`_nv000272rm`, `_nv050849rm`) sets bit 0 always and one bit for each header byte
+/// that names a row with a P-state: byte 16 bit 1, byte 15 bit 2, byte 17 bit 3, byte 23 bit 4.
+/// Stock does not set bit 5 on a GTX 750 Ti; its rule was not derived. `None` for another chip,
+/// another table or a failed read.
+#[inline(never)]
+pub fn read_prom_perf_points(chip: [u32; 2], prom: impl FnMut(u64) -> Option<u32>) -> Option<u32> {
+    if chip != GM107 {
+        return None;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let points = prom_vpstate_v10(&mut rd32).map(|table| {
+        [(16, 2), (15, 4), (17, 8), (23, 0x10)]
+            .into_iter()
+            .filter(|&(byte, _)| table.names_pstate(&mut rd32, byte))
+            .fold(1, |points, (_, bit)| points | bit)
+    });
+    drop(rd32);
+    status.finish(points)
 }
 
 /// `0x2080a0a4` without a virtual P-state for "Max Customer Boost": byte 0x3f, its entry number, is
@@ -9745,6 +9809,53 @@ mod tests {
         assert_eq!(read(&header, GM107), None);
         assert_eq!(read(&VPSTATE_V10_HEADER, [0x110, 8]), None);
         assert_eq!(read_prom_no_customer_boost(GM107, |_| None), None);
+    }
+
+    /// `0x2080a080` `+0x0c` and `0x20808542` of a GTX 750 Ti: 0x0f and 0x68 in the recording of
+    /// stock 580.178.04 [O], and in its handlers executed offline [E]. The header bytes are those of
+    /// that card (row 2 rated, row 0 boost, row 1, a `0x17` header), and `NV_THERM_USE_A` is its
+    /// 0x268.
+    #[test]
+    fn gm107_perf_points_and_thermal_events_follow_the_board() {
+        let row = [0x0f, 0, 0, 0, 0, 0xf7, 0x07];
+        let mut header = VPSTATE_V10_HEADER;
+        (header[15], header[16], header[17]) = (2, 0, 1);
+        let points = |header: &[u8]| {
+            let prom = prom_with_vpstate_v10(header, &[row, row, row, row]);
+            let mut rd = prom_reader(&prom);
+            read_prom_perf_points(GM107, |at| Some(rd(at)))
+        };
+        assert_eq!(points(&header), Some(0x0f));
+        header[16] = 0xff;
+        assert_eq!(points(&header), Some(0x0d));
+        let mut long = vpstate_v10_header_0x18(4);
+        (long[15], long[16], long[17], long[23]) = (2, 0, 1, 3);
+        assert_eq!(points(&long), Some(0x1f));
+
+        let events = |chip, value| {
+            gm107_thermal_events(chip, |at| (at == EVENT_USE).then_some(value).flatten())
+        };
+        assert_eq!(events(GM107, Some(0x268)), Some(0x68));
+        for bad in [None, Some(u32::MAX), Some(0xbadf_1100)] {
+            assert_eq!(events(GM107, bad), None);
+        }
+        assert_eq!(events([0x140, 0], Some(0x186c)), None);
+
+        let mut params = [0xa5u8; 504];
+        assert_eq!(thermal_event_stats(Some(0x68), &mut params), status::OK);
+        assert_eq!(get(&params, 0), 0x68);
+        assert!(params[4..].iter().all(|&byte| byte == 0));
+        assert_eq!(thermal_event_stats(None, &mut params), status::OK);
+        assert_eq!(get(&params, 0), 0x00cc_3404);
+        for (points, want) in [(Some(0x0f), 0x0f), (None, 0x3f)] {
+            let mut params = [0xa5u8; 52];
+            assert_eq!(
+                perf_current_clocks_throttle_reasons(points, &mut params),
+                status::OK
+            );
+            let words = [0, 4, 8, 12, 16].map(|at| get(&params, at));
+            assert_eq!(words, [0xff, 0x3f, 0x20, want, 0x3f]);
+        }
     }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x200 and 0x400 clocks on its own; the

@@ -6,7 +6,7 @@ use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::le::idx::put_u32;
 use nv_rs_abi::NvStatus;
 
-const EVENT_USE: u64 = 0x2_0798; // One bit for each event: 1 = enabled (`_nv059319rm`)
+pub(super) const EVENT_USE: u64 = 0x2_0798; // One bit for each event: 1 = enabled (`_nv059319rm`)
 const EVENT_0: u64 = 0x2_0700; // One word for each event (`_nv059340rm`)
 const FIRST: u8 = 3;
 const COUNT: usize = 6; // Events 3 to 8

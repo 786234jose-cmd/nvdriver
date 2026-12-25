@@ -121,6 +121,20 @@ a new entry starts at SD-26.
   driver's own register accesses: 64 reads added about 2,000. With it the counter never read zero, so no HBM PLL write
   passed its check, not even the step down after a double-bit error. Not measured: CPU access through BAR1.
 
+### SD-188: 0x20808542 gives the event mask only, no event records
+
+- **Stock:** 580.178.04 `_nv058650rm` asks the PMU for its thermal event records, and puts in the reply the mask of
+  the supported events and 16 bytes for each of them.
+- **nvdriver:** gives the mask, and zeros for the records. On GM107 the mask comes from `NV_THERM_USE_A`
+  (`gm107_thermal_events`). Other GPUs get the GV100 word `0x00cc3404`.
+- **Why:** nvdriver does not ask the PMU for thermal events. A recording of stock on a GTX 750 Ti has zeros in every
+  record. The masks of the other chips have other event numbers and other PMU flags, which were not derived.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** NVML reports no thermal slowdown time on a GPU that was throttled, or a GPU other than GM107 or
+  GV100 shows a thermal slowdown reason as supported that stock shows as N/A.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_event_stats`, comment `stock divergence SD-188`).
+- **Status:** open.
+
 ### SD-192: all runlists of a GV100 are paused for a memory clock step, and the pause is read back
 
 - **Stock:** we know of no memory clock step at run time on a GV100 in 580.178.04, so there is nothing to compare the

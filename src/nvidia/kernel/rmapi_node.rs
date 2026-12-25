@@ -6197,6 +6197,7 @@ unsafe fn read_vbios_facts(
         let mut acpi_boost_caps = None;
         let mut acpi_max_clocks = None;
         let mut acpi_no_customer_boost = None;
+        let mut acpi_perf_points = None;
         let mut acpi_no_pwr_limit = None;
         let [arch, implementation, _] = facts.arch();
         // Maxwell and Pascal only: the GV100 governor needs a limit, and it keeps the fallback.
@@ -6412,6 +6413,12 @@ unsafe fn read_vbios_facts(
                     // After the older reads on this page cache, so that a failed fetch here costs no
                     // other value; and a page that failed for another reader is fetched again.
                     acpi_cache.clear_failed_page();
+                    // Before the clock reads below, so that they keep their order of page loads.
+                    acpi_perf_points = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_points(
+                        [arch, implementation],
+                        |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                    );
+                    acpi_cache.clear_failed_page();
                     facts.vbios_clocks =
                         nv_rs_core::rmapi::nvml_ctrl::with_vpstate_v10_from_acpi_or_bar0(
                             facts.vbios_clocks,
@@ -6493,6 +6500,13 @@ unsafe fn read_vbios_facts(
             nv_rs_core::rmapi::nvml_ctrl::read_prom_no_customer_boost([arch, implementation], try_rd)
         });
         facts.vbios_no_customer_boost = no_customer_boost == Some(true);
+        facts.vbios_perf_points = acpi_perf_points.or_else(|| {
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_points([arch, implementation], try_rd)
+        });
+        facts.thermal_events = nv_rs_core::rmapi::nvml_ctrl::gm107_thermal_events(
+            [arch, implementation],
+            try_rd,
+        );
         facts.vbios_pwr_limits_not_tgp = vbios_pwr.is_some_and(|policy| !policy.tgp);
         facts.vbios_no_pwr_limit = no_pwr_limit_applies
             && vbios_pwr.is_none()
@@ -17400,11 +17414,12 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
         unsafe {
             nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
             nv_rs_test_rom_acpi_fail_once(fail);
+            let therm = |at| (at == 0x2_0798).then_some(0x1a8);
             read_vbios_facts(
                 ptr::null_mut(),
                 &mut facts,
                 |_| 0,
-                |_| None,
+                therm,
                 false,
                 None,
                 None,
@@ -17413,6 +17428,9 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
             nv_rs_test_rom_acpi_reset();
         }
         assert_eq!(facts.vbios_no_customer_boost, boot0 == 0x1170_00a2);
+        assert_eq!(facts.thermal_events, (boot0 == 0x1170_00a2).then_some(0x1a8));
+        // The image's table names a row with a P-state for none of the header bytes.
+        assert_eq!(facts.vbios_perf_points, (boot0 == 0x1170_00a2).then_some(1));
         (
             facts.vbios_boost_caps,
             facts.vbios_max_clocks.map(|clocks| (clocks.gpc_khz, clocks.video_khz)),
@@ -17558,7 +17576,8 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
     // Customer Boost" were found, and the number of `_ROM` reads.
     let read = |gsp: bool, acpi: &[u8], fail_call: u32, prom: &[u8]| {
         let rd = |addr: u64| {
-            let at = (addr - 0x30_0000) as usize;
+            // Registers below the PROM window read 0 here.
+            let at = addr.wrapping_sub(0x30_0000) as usize;
             prom.get(at..at + 4).map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()))
         };
         let mut calls = 0;

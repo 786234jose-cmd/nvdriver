@@ -3156,6 +3156,16 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
         matrix[8..12].copy_from_slice(&IDS[0].to_le_bytes());
         matrix[12..16].copy_from_slice(&IDS[1].to_le_bytes());
         assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        // Each GPU with itself follows its own chip. The recorded GM107 has no caps and the recorded
+        // GV100 has 0x67. GM108, GP107 and GP108 are inferred from the stock code.
+        for (boot0, entry) in boots.into_iter().zip([72, 72 + 4 * 9]) {
+            let expected = if [GM107, GM108, GP107, GP108].contains(&boot0) {
+                0
+            } else {
+                0x67
+            };
+            assert_eq!(word(&matrix, entry), expected, "{boots:x?}");
+        }
         (
             word(&caps, 0x84),
             word(&caps, 0x9c + 4),
@@ -19377,6 +19387,25 @@ fn no_customer_boost_changes_one_byte() {
     assert_eq!(want[0x3f], 1);
     want[0x3f] = 0xff;
     assert!(read(true) == want);
+}
+
+/// The words that a GM107 board gives for `0x2080a080` and `0x20808542` reach their replies; the
+/// values are those of stock on a GTX 750 Ti [O].
+#[test]
+fn gm107_throttle_reason_words_come_from_the_board() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    gpu.facts().vbios_perf_points = Some(0x0f);
+    gpu.facts().thermal_events = Some(0x68);
+    let mut params = std::vec![0u8; 52];
+    let cmd = CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS;
+    assert_eq!(gpu.control(cmd, &mut params), status::OK.0);
+    assert_eq!(params[0x0c..0x10], [0x0f, 0, 0, 0]);
+    let mut params = std::vec![0u8; 504];
+    assert_eq!(
+        gpu.control(CMD_THERMAL_EVENT_STATS, &mut params),
+        status::OK.0
+    );
+    assert_eq!(params[..4], [0x68, 0, 0, 0]);
 }
 
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on

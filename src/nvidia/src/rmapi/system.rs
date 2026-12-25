@@ -264,16 +264,6 @@ impl GpuTable {
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .is_some_and(|slot| self.translating_iommu[slot])
     }
-    /// Whether `gpu_id`'s chip is known to have no PCIe P2P mailbox. A GPU without facts, which
-    /// no probed GPU is, does not count as one.
-    fn lacks_p2p_mailbox(&self, gpu_id: u32) -> bool {
-        self.gpus
-            .iter()
-            .flatten()
-            .find(|gpu| gpu.card.gpu_id == gpu_id)
-            .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
-            .is_some_and(|chip| !chip.id.has_p2p_mailbox())
-    }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
     /// `gpu_b` (`force_p2p` enabled, both chips have the mailbox it goes through, and neither
     /// GPU sits behind a translating IOMMU).
@@ -781,6 +771,16 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    /// Whether `gpu_id`'s chip is known to have no PCIe P2P mailbox. A GPU without facts, which
+    /// no probed GPU is, does not count as one.
+    fn lacks_p2p_mailbox(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
+            .is_some_and(|chip| !chip.id.has_p2p_mailbox())
     }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_allowed_pair(gpu_a, gpu_b)

@@ -3425,6 +3425,19 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`powergating_parameter_list`, comment `stock divergence SD-166`).
 - **Status:** open.
 
+### SD-194: `MSENC_GET_CAPS_V2` of a GV100 is refused while one of its inputs is not read
+
+- **Stock:** `_nv046437rm` builds the 5 capability bytes of each NVENC engine from fuse id `0xff000026` and from the
+  VBIOS values that `_nv037435rm` stored (BIT `'B'` flags and, from GPU+`0x608`, bits of register `0x22408`).
+  `_nv022247rm` returns the first table and NV_OK. It also does so with no VBIOS object or no BIT `'B'` version 2 token.
+- **nvdriver:** the same bytes. NOT_SUPPORTED if a register or the PROM could not be read (the next open reads it
+  again), or if the PROM has no BIT `'B'` version 2 token.
+- **Why:** nvdriver does not answer from an input that it did not read.
+- **Stock's likely reason:** Guess: its own VBIOS image is a condition of its start.
+- **Suspect it when:** a program on a GV100 gets NOT_SUPPORTED from `0x00801b02`.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (comment `stock divergence SD-194`).
+- **Status:** open.
+
 ### SD-152: `0x2080853b` omits unsampled non-die/non-local thermal channels and faulted SW-offset channels
 - **Stock:** `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`) queries each requested channel's backing
   `THERM_DEVICE` provider (including I2C/PMU board sensors, HBM2 memory sensors, and additional GPU providers) and

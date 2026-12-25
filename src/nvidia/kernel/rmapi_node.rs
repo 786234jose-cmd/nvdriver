@@ -6493,6 +6493,9 @@ unsafe fn read_vbios_facts(
         } else {
             None
         };
+        if facts.is_gv100() {
+            facts.read_vbios_nvenc_flags(try_rd);
+        }
         facts.vbios_max_clocks = acpi_max_clocks.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_max_clocks([arch, implementation], try_rd)
         });
@@ -14198,6 +14201,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_external_client(
     }
 }
 
+/// Reads again, from the PROM of the running GPU, what its activation did not get
+/// (`Node::gpu_attach_prom`). Nothing is read when nothing is missing.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn retry_prom_read(node: &mut Node, minor: u32) {
+    let gpu_id = node.gpus.gpu_id_of_minor(minor);
+    // SAFETY: the lock of the caller keeps the engines.
+    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    let Some(pci) = gpu_id.and_then(|id| engines.by_gpu(id)).map(|e| e.pci) else {
+        return;
+    };
+    node.gpu_attach_prom(minor, |offset| {
+        let mut value = 0u32;
+        // SAFETY: an active engine has the live PCI handle of its GPU.
+        (unsafe { nv_rs_pci_read32(pci, offset, &mut value) } == 0).then_some(value)
+    });
+}
+
 /// Number of BAR0 registers the first open of a GV100's device node reads
 /// (`node::ATTACH_REGISTERS`: the Jtag word 0x1373a0 and the display fuse word 0x21c04 of
 /// the original's attach-time presence check of the display engines, then the eleven
@@ -14273,7 +14296,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             if ecc_report_disabled() {
                 // Dynamic zero-reboot ECC disable: clear the ECC-enabled status bit
                 // without flashing InfoROM so RMAPI / NVML reports ECC off.
-                words[22] &= !1;
+                // An unread word stays one, so that the next open reads it again.
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(words[22]) {
+                    words[22] &= !1;
+                }
             }
             words
         };
@@ -14282,6 +14308,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         let display_known = facts.is_some_and(|f| f.display_fuse_read());
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                retry_prom_read(&mut *node, minor);
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
                 // register transcript. It has no FECS or physical graphics engine to start.
                 #[cfg(nv_rs_edu_guest)]
@@ -17317,6 +17345,101 @@ fn read_vbios_facts_imports_chip_sku_from_acpi_rom_fallback() {
         facts.vbios_chip_sku, *b"1E3\0",
         "a chip SKU readable only from the ACPI `_ROM` image must be imported"
     );
+}
+
+/// The VBIOS part of a GV100's `MSENC_GET_CAPS_V2` comes from BIT 'B' in the PROM window.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_takes_the_nvenc_flags_of_gv100() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    let mut prom = [0u8; 0x1000];
+    prom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+    prom_token(&mut prom, 0x10c, b'B', 2, 0x25, 0x200);
+    prom[0x10b] = prom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+    put_u32(&mut prom, 0x20c, 0x4112);
+    let try_rd = |addr: u64| {
+        let at = addr.checked_sub(0x30_0000)? as usize;
+        Some(u32::from_le_bytes(prom.get(at..at + 4)?.try_into().unwrap()))
+    };
+    for (boot0, expected) in [(0x1400_00a1, Some(0x4112)), (0x1320_00a1, None)] {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1db5_10de, 0, 0xa1);
+        // SAFETY: no PCI handle is used.
+        unsafe {
+            let rd = |addr| try_rd(addr).unwrap_or(0);
+            read_vbios_facts(ptr::null_mut(), &mut facts, rd, try_rd, false, None, None, None);
+        }
+        assert_eq!(facts.vbios_nvenc_flags, expected, "{boot0:#x}");
+    }
+}
+
+/// The flags that the activation did not get are read by the open that hands over the attach
+/// registers, from the PROM of the running engine, and only while they are missing.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn attach_registers_read_the_missing_nvenc_flags_from_the_prom() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    use core::ffi::c_void;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_prom_set(bytes: *const u8, size: usize);
+    }
+    struct Fixture(*mut c_void);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: the test holds `lock_test_engine_pool`; this drops its engine, PROM and handle.
+            unsafe {
+                (*test_engine_pool()).clear_test_engine();
+                fixture_prom_set(ptr::null(), 0);
+                fixture_mmio_disable();
+                let _ = fixture_pci_close(self.0);
+            }
+        }
+    }
+
+    let mut prom = [0u8; 0x1000];
+    prom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+    prom_token(&mut prom, 0x10c, b'B', 2, 0x25, 0x200);
+    put_u32(&mut prom, 0x20c, 0x4112);
+    let _lock = lock_test_engine_pool();
+    // SAFETY: fixture allocation; `Fixture` closes the handle.
+    let pci = unsafe { fixture_pci_create() };
+    let _fixture = Fixture(pci);
+    // SAFETY: the MMIO table is test-only, and `prom` outlives `_fixture`'s reset of the pointer.
+    unsafe {
+        fixture_mmio_enable();
+        fixture_prom_set(prom.as_ptr(), prom.len());
+    }
+    let test_node = test_rmapi_node();
+    let gpu = add_test_gpu(test_node.node, 7, 0x1db4, 0x1400_00a1);
+    // SAFETY: the test holds the pool lock, and slot 0 is not used elsewhere.
+    let engine = unsafe { (*test_engine_pool()).test_engine() };
+    engine.gpu_id = gpu;
+    engine.active = true;
+    engine.pci = pci;
+    // SAFETY: the test owns the node.
+    let node = unsafe { &mut *test_node.node };
+    node.gpu_open(0).unwrap();
+    // The read of the activation failed.
+    node.gpus.facts_mut(gpu).unwrap().vbios_nvenc_flags_failed = true;
+    let words = [0u32; ATTACH_REGISTERS.len()];
+    let attach = || {
+        // SAFETY: the node is valid and `words` holds all the registers.
+        unsafe {
+            nv_rs_rmapi_gpu_attach_registers(test_node.node, 0, words.as_ptr(), words.len() as u32)
+        }
+    };
+    assert_eq!(attach(), 0);
+    assert_eq!(node.gpus.facts(gpu).unwrap().vbios_nvenc_flags, Some(0x4112));
+    // Nothing is missing now: a changed PROM is not read.
+    put_u32(&mut prom, 0x20c, 0x8112);
+    // SAFETY: as above.
+    unsafe { fixture_prom_set(prom.as_ptr(), prom.len()) };
+    assert_eq!(attach(), 0);
+    assert_eq!(node.gpus.facts(gpu).unwrap().vbios_nvenc_flags, Some(0x4112));
 }
 
 /// The auto boost flag of `0x2080a084` comes from the ACPI `_ROM` image when that one gave the

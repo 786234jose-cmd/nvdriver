@@ -40,7 +40,7 @@ pub const CMD_DEV_DMA_1805: u32 = 0x0080_1805;
 pub const CMD_DEV_DMA_1813: u32 = 0x0080_1813;
 /// `_nv022170rm` (8 B): GV100 REA-verified [T5_GV100_UNSUP] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_DMA_1814: u32 = 0x0080_1814;
-/// `_nv022246rm` -> `_nv022247rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
+/// `_nv022246rm` -> `_nv022247rm` (12 B). GV100 answers it (`rmapi::gpu`), other GPUs refuse it here.
 pub const CMD_DEV_GR1B_1B02: u32 = 0x0080_1b02;
 /// `_nv022146rm` -> `_nv022147rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_BSP_1C02: u32 = 0x0080_1c02;

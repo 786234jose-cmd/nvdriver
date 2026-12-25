@@ -194,6 +194,42 @@ fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32
     .unwrap_or(0)
 }
 
+/// The flags dword of the PROM's BIT `'B'` version 2 token (data offset 12) as stock takes NVENC
+/// capability bits 1, 3 and 14 from it (`_nv037435rm`): 0 unless bits 8..10 and bits 4..7 are both
+/// non-zero. `None`: a read failed or gave the word of a failed read, so a later call can give more.
+/// `Some(None)`: the PROM has no such token.
+#[inline(never)]
+pub fn read_prom_nvenc_flags(mut rd32: impl FnMut(u64) -> Option<u32>) -> Option<Option<u32>> {
+    let mut status = PromReadStatus::default();
+    // Each word is tested before its bytes are joined with those of another one.
+    let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+    let mut rd32 = status.reader(|addr| rd32(addr).filter(|&word| !failed(word)));
+    let mut flags = None;
+    if let Some((bit_off, hdr_sz, tok_sz, tok_cnt)) = prom_bit_header(&mut rd32) {
+        for i in 0..tok_cnt {
+            let p = bit_off + hdr_sz + i * tok_sz;
+            if prom_u8(&mut rd32, p) != b'B'
+                || prom_u8(&mut rd32, p + 1) != 2
+                || prom_u16(&mut rd32, p + 2) < 16
+            {
+                continue;
+            }
+            let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
+            if dptr == 0 || dptr > PROM_BYTES - 16 {
+                continue;
+            }
+            let word = prom_u32(&mut rd32, dptr + 12);
+            if failed(word) {
+                return None;
+            }
+            let used = word & 0x700 != 0 && word & 0xf0 != 0;
+            flags = Some(if used { word } else { flags.unwrap_or(0) });
+        }
+    }
+    drop(rd32);
+    status.finish(Some(flags))
+}
+
 /// Reads `(bios_version, oem_version)` from the GPU's PROM BIT `'B'` (`BIOSDATA`) token
 /// at BAR0 `0x30_0000` without allocating a ROM buffer on the stack.
 #[inline(never)]

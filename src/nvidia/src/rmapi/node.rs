@@ -60,10 +60,11 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), the 11 pre-GSP FB/L2/bus-width geometry registers
-/// (`FbGeometry::REGISTERS`), and the four optional branding registers (`brand_caps::from_attach`).
+/// (`FbGeometry::REGISTERS`), the four optional branding registers (`brand_caps::from_attach`) and the two
+/// NVENC capability words of GV100.
 /// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
 /// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
-pub const ATTACH_REGISTERS: [u32; 45] = [
+pub const ATTACH_REGISTERS: [u32; 47] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -109,14 +110,19 @@ pub const ATTACH_REGISTERS: [u32; 45] = [
     0x2_14f8, // fuse id 0xff00001e (NVS)
     0x2_2400, // bit 16: Quadro (`_nv031116rm`)
     0x2_1ed4, // Titan fuse of GV100 (`_nv031107rm`)
+    0x2_1610, // fuse id 0xff000026 of GV100 (`_nv046437rm`, NVENC capabilities)
+    0x2_2408, // NVENC strap bits of GV100 (`_nv031121rm`)
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
+/// The first of the `FbGeometry::REGISTERS`, which end before [`ATTACH_VGX_FUSE`].
+pub const ATTACH_FB: usize = 30;
 /// Optional VGX branding fuse, the first of the four branding registers. Only Maxwell, Pascal and GV100 read them, and
-/// only GV100 the last one.
+/// only GV100 the last one and the two words from [`ATTACH_NVENC`] on.
 pub const ATTACH_VGX_FUSE: usize = 41;
+pub const ATTACH_NVENC: usize = 45;
 
 /// Whether a failed read of attach register `index` leaves the snapshot publishable with the
 /// word passed on as all ones. This applies to temperature and the branding registers; other
@@ -7039,19 +7045,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Ok(())
     }
 
-    /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word, or whose floorsweeping or copy-engine words failed.
+    /// Whether something of the GPU's attach-time reads is still missing: a pre-GSP GPU (Maxwell, Pascal, Volta)
+    /// with a register that the next open reads (`lacks_attach_register`), or with VBIOS NVENC flags that a
+    /// failed PROM read left out.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && (!facts.display_fuse_read()
-                        || facts.gr_fs.is_none()
-                        || facts.ce == CeState::Unknown)
+                    && (facts.vbios_nvenc_flags_failed
+                        || (0..ATTACH_REGISTERS.len())
+                            .any(|index| facts.lacks_attach_register(index)))
             })
+    }
+
+    /// Reads the NVENC flags of the VBIOS again for a GV100 whose earlier PROM read failed.
+    /// `rd32` reads one BAR0 word of the GPU behind `minor`.
+    pub fn gpu_attach_prom(&mut self, minor: u32, rd32: impl FnMut(u64) -> Option<u32>) {
+        if let Some(facts) = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
+            .filter(|facts| facts.vbios_nvenc_flags_failed)
+        {
+            facts.read_vbios_nvenc_flags(rd32);
+        }
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
@@ -7067,17 +7086,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .ok_or(system::ENOENT)?;
         // A failed read gives no value: what an earlier read gave stays, and the next open reads again.
         let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        // What the adapter was told to read, before the facts change.
+        let asked = (0..ATTACH_REGISTERS.len())
+            .filter(|&index| facts.has_attach_register(index) && facts.lacks_attach_register(index))
+            .fold(0u64, |mask, index| mask | 1 << index);
+        // Whether each word of `from..to` that the chip takes a value from is there.
+        let complete = |facts: &super::gpu::GpuFacts, from: usize, to: usize| {
+            (from..to).all(|i| !facts.attach_word_decides(i) || !failed(values[i]))
+        };
         if !failed(values[1]) || !facts.display_fuse_read() {
+            let jtag = facts
+                .display_fuse
+                .filter(|_| failed(values[0]))
+                .map(|old| old.jtag);
             facts.display_fuse = Some(DisplayFuse {
-                jtag: values[0],
+                jtag: jtag.unwrap_or(values[0]),
                 fuse: values[1],
             });
         }
         let vgx_fuse = values[ATTACH_VGX_FUSE];
         if !failed(vgx_fuse) {
-            facts.is_vgx = facts.maxwell_pascal_chip().is_some()
+            facts.vgx_fuse_read = true;
+            facts.is_vgx = (facts.maxwell_pascal_chip().is_some() || facts.is_gv100())
                 && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
                 && vgx_fuse & 1 != 0;
+        }
+        let nvenc = [values[ATTACH_NVENC], values[ATTACH_NVENC + 1]];
+        if facts.is_gv100() && !failed(nvenc[0]) && !failed(nvenc[1]) {
+            facts.nvenc_caps_words = Some(nvenc);
         }
         // A failed word only takes brand bits away, so what an earlier read gave stays.
         facts.brand_caps |= if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
@@ -7121,27 +7157,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };
+        // With a word of the chip's window unread, or not asked for, the map is partly or wholly a default:
+        // it does not replace one that an earlier open gave.
+        let ce_complete = complete(facts, 2, 2 + kernel_ce::REGISTERS.len());
         facts.ce = match mapping {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
             _ if facts.ce == CeState::Invalidated => facts.ce,
+            _ if !ce_complete && matches!(facts.ce, CeState::Loaded(_)) => facts.ce,
             Some(mapping) => CeState::Loaded(mapping),
             None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
             None => facts.ce,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
-        // (`DieSensor`). No reading is unknown (0), never a stale or low value.
+        // (`DieSensor`). No reading is unknown (0), and does not replace an earlier one.
         let sensor = crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0);
-        facts.temp_celsius = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
+        if let Some(celsius) = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
             values[ATTACH_TEMPERATURE]
-        })
-        .unwrap_or(0);
-        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
-        let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
-        fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
-        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words) {
+        }) {
+            facts.temp_celsius = celsius;
+        }
+        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. `from_registers` puts a default in place of some
+        // unread words, so such a result does not replace an earlier one.
+        let fb_words: [u32; super::gpu::FbGeometry::REGISTERS.len()] =
+            core::array::from_fn(|i| values[ATTACH_FB + i]);
+        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words)
+            && (facts.fb_geo.is_none() || complete(facts, ATTACH_FB, ATTACH_VGX_FUSE))
+        {
             facts.fb_geo = Some(geo);
             facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+        }
+        for (index, &value) in values.iter().enumerate() {
+            if !failed(value) {
+                facts.attach_unread &= !(1 << index);
+            } else if asked >> index & 1 != 0 && facts.attach_word_decides(index) {
+                facts.attach_unread |= 1 << index;
+            }
         }
         facts.gpu_initialized = true;
         Ok(())
@@ -7149,19 +7200,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// The BAR0 offset the adapter reads for attach register `index` of the GPU behind
     /// `minor`: [`ATTACH_REGISTERS`]`[index]`, except at [`ATTACH_TEMPERATURE`], where it is
-    /// the temperature sensor of the chip. `None` for an unknown GPU or index.
+    /// the temperature sensor of the chip. `None` for an unknown GPU or index, for a register that this
+    /// chip does not have, and for one that an earlier open has read.
     pub fn gpu_attach_register(&self, minor: u32, index: usize) -> Option<u32> {
         let facts = self
             .gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
         let register = *ATTACH_REGISTERS.get(index)?;
-        let last = ATTACH_REGISTERS.len() - 1;
-        if index == last && !facts.is_gv100()
-            || index >= ATTACH_VGX_FUSE
-                && facts.maxwell_pascal_chip().is_none()
-                && !facts.is_gv100()
-        {
+        if !facts.has_attach_register(index) || !facts.lacks_attach_register(index) {
             return None;
         }
         Some(if index == ATTACH_TEMPERATURE {

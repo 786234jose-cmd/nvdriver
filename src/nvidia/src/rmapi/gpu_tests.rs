@@ -3213,8 +3213,8 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
             .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
-            // Only GV100 has the Titan fuse.
-            if index == ATTACH_REGISTERS.len() - 1 && boot != 0x1400_00a1 {
+            // Only GV100 has the Titan fuse and the NVENC words.
+            if index >= ATTACH_REGISTERS.len() - 3 && boot != 0x1400_00a1 {
                 assert_eq!(register, None);
                 continue;
             }
@@ -3240,24 +3240,27 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
         assert_eq!(node.gpu_attach_register(0, ATTACH_REGISTERS.len()), None);
         assert_eq!(node.gpu_attach_register(1, 0), None);
     }
-    let attach = |boot: u32, word: u32| {
+    let attach_after = |earlier: i32, boot: u32, word: u32| {
         let mut node = open(boot);
-        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 40;
+        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = earlier;
         let mut values = [0xbadf_5040; ATTACH_REGISTERS.len()];
         values[ATTACH_TEMPERATURE] = word;
         node.gpu_attach_registers(0, &values).unwrap();
         node.gpus.facts(0xb300).unwrap().temp_celsius
     };
+    let attach = |boot, word| attach_after(40, boot, word);
     // [O] GTX 750 Ti: stock read 0x200f8 = 0x20001bf0 (27.94 C); rounded down.
     assert_eq!(attach(0x1170_00a2, 0x2000_1bf0), 27, "GM107: 0x200f8");
     assert_eq!(attach(0x1340_00a1, 0x2000_1f08), 31, "GP104: 0x20460");
     assert_eq!(attach(0x1400_00a1, 0x1d), 29, "GV100: 0x20400");
     // No reading (a failed read is all ones, [O] GM107 0x20460 is 0xbadf5040, bits 30:29
-    // clear) is unknown (0), not the earlier value and not a low temperature.
-    assert_eq!(attach(0x1170_00a2, u32::MAX), 0);
-    assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
-    assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
-    assert_eq!(attach(0x1400_00a1, 0), 0);
+    // clear) is no low temperature: the earlier value stays, and without one it is unknown (0).
+    for earlier in [0, 40] {
+        assert_eq!(attach_after(earlier, 0x1170_00a2, u32::MAX), earlier);
+        assert_eq!(attach_after(earlier, 0x1170_00a2, 0xbadf_5040), earlier);
+        assert_eq!(attach_after(earlier, 0x1170_00a2, 0x0000_1f08), earlier);
+        assert_eq!(attach_after(earlier, 0x1400_00a1, 0), earlier);
+    }
     // Only a failed read of the temperature or of a branding register leaves the rest of the snapshot publishable.
     for index in 0..ATTACH_REGISTERS.len() {
         assert_eq!(
@@ -3326,7 +3329,7 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
 /// A failed read (`0xbadxxxxx` or all ones) of an attach word gives no GPC, TPC, copy-engine or ECC state.
 /// The controls refuse, the next open reads again, and what a good read gave stays.
 mod failed_attach_reads {
-    use super::super::node::ATTACH_REGISTERS;
+    use super::super::node::{ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_TEMPERATURE, ATTACH_VGX_FUSE};
     use super::*;
 
     type Words = [u32; ATTACH_REGISTERS.len()];
@@ -3475,6 +3478,7 @@ mod failed_attach_reads {
             let (mut node, ..) = open(chip);
             let mut words = [0xbadf_1100; ATTACH_REGISTERS.len()];
             words[..13].copy_from_slice(&v100_words()[..13]);
+            words[ECC..].fill(0);
             words[GPCS..TPC_FUSE].copy_from_slice(&[count, tpcs, off]);
             let used = |gpc: &u32| off >> gpc & 1 == 0;
             for gpc in (0..count).filter(used) {
@@ -3484,6 +3488,10 @@ mod failed_attach_reads {
             let (first, last) = ((0..count).find(used), (0..count).rfind(used));
             let (first, last) = (first.unwrap(), last.unwrap());
             words[TPC_FUSE + last as usize] = (1 << tpcs) - 1;
+            words[ATTACH_VGX_FUSE] = 0;
+            if chip == V100 {
+                words[ATTACH_NVENC..].fill(0);
+            }
             node.gpu_attach_registers(0, &words).unwrap();
             let fs = facts(&node).gr_fs.expect("no used word failed");
             assert_eq!(fs.gpc_mask, ((1 << count) - 1) & !off, "{chip:x?}");
@@ -3511,6 +3519,304 @@ mod failed_attach_reads {
         node.gpus.facts_mut(0xb300).unwrap().ce = CeState::Invalidated;
         node.gpu_attach_registers(0, &v100_words()).unwrap();
         assert_eq!(facts(&node).ce, CeState::Invalidated);
+    }
+
+    /// The other facts are published, and the next open reads the VGX fuse and the NVENC words again.
+    #[test]
+    fn of_the_vgx_fuse_and_the_nvenc_words_are_read_again() {
+        for word in [ATTACH_VGX_FUSE, ATTACH_NVENC, ATTACH_NVENC + 1] {
+            for bad in BAD {
+                let (mut node, ..) = open(V100);
+                let mut words = v100_words();
+                words[word] = bad;
+                node.gpu_attach_registers(0, &words).unwrap();
+                assert_eq!(facts(&node).gr_fs.unwrap().tpc_masks, V100_TPCS);
+                assert!(node.gpu_needs_attach_registers(0), "{word} = {bad:#x}");
+                // Only the missing registers, and what the first open has read stays.
+                let read = |node: &Node| {
+                    (0..ATTACH_REGISTERS.len())
+                        .filter(|&index| node.gpu_attach_register(0, index).is_some())
+                        .collect::<std::vec::Vec<_>>()
+                };
+                let missing = if word == ATTACH_VGX_FUSE {
+                    ATTACH_VGX_FUSE..ATTACH_NVENC
+                } else {
+                    ATTACH_NVENC..ATTACH_REGISTERS.len()
+                };
+                let missing = missing.collect::<std::vec::Vec<_>>();
+                assert_eq!(read(&node), missing, "{word} = {bad:#x}");
+                node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 45;
+                let before = facts(&node);
+                let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
+                for index in missing {
+                    again[index] = v100_words()[index];
+                }
+                node.gpu_attach_registers(0, &again).unwrap();
+                let after = facts(&node);
+                assert_eq!(after.nvenc_caps_words, Some([0; 2]));
+                assert_eq!(after.temp_celsius, 45);
+                assert_eq!((after.ce, after.gr_fs), (before.ce, before.gr_fs));
+                assert_eq!(
+                    (after.fb_geo, after.gpc_mask),
+                    (before.fb_geo, before.gpc_mask)
+                );
+                assert_eq!(after.active_nvlink_mask, before.active_nvlink_mask);
+                assert!(!node.gpu_needs_attach_registers(0));
+                assert_eq!(read(&node), []);
+            }
+        }
+    }
+
+    /// A retry reads the branding words only. Each other fact stays as the first open left it.
+    #[test]
+    fn of_the_vgx_fuse_leave_the_other_facts() {
+        const GP104: (u32, u32) = (0x1340_00a1, 0x1bb3_10de);
+        const P100_PCIE: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+        for chip in [P100_PCIE, GP104, V100] {
+            let (mut node, ..) = open(chip);
+            let mut words = v100_words();
+            // A copy-engine map that no default of these chips gives.
+            words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+            words[11..13].fill(1 << 30);
+            words[ATTACH_TEMPERATURE] = if chip == V100 { 45 << 5 } else { 45 << 8 };
+            // FBPs, FBPAs, floorsweeping, LTCs, slice size and DRAM type.
+            words[30..41].copy_from_slice(&[4, 8, 0, 0, 0, 2, 0, 0x0002_0080, 0, 7, 7]);
+            words[ATTACH_VGX_FUSE] = u32::MAX;
+            node.gpu_attach_registers(0, &words).unwrap();
+            let before = facts(&node);
+            let CeState::Loaded(map) = before.ce else {
+                panic!("no map");
+            };
+            assert_ne!(Some(map), CeMapping::default_for_arch(before.arch()));
+            assert_ne!(map, CeMapping::from_present_mask(0x07, 0));
+            assert!(before.gr_fs.is_some() && before.fb_geo.is_some());
+            // What the adapter passes on the next open: all ones for a register that it does not read.
+            let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
+            for (index, word) in again.iter_mut().enumerate() {
+                if node.gpu_attach_register(0, index).is_some() {
+                    assert!(index >= ATTACH_VGX_FUSE, "{index}");
+                    *word = 1;
+                }
+            }
+            node.gpu_attach_registers(0, &again).unwrap();
+            let after = facts(&node);
+            assert!(after.is_vgx && after.vgx_fuse_read);
+            let expected = GpuFacts {
+                is_vgx: after.is_vgx,
+                vgx_fuse_read: after.vgx_fuse_read,
+                brand_caps: after.brand_caps,
+                attach_unread: after.attach_unread,
+                ..before
+            };
+            assert_eq!(after.ce, before.ce, "{chip:x?}");
+            assert_eq!(after, expected, "{chip:x?}");
+        }
+    }
+
+    /// A PROM with the BIT 'B' data at an unaligned address, as GV100 VBIOS images have it.
+    fn nvenc_prom(flags: u32) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x1000];
+        rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+        rom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x25, 0, 0x3e, 2]);
+        rom[0x24a..0x24e].copy_from_slice(&flags.to_le_bytes());
+        rom
+    }
+
+    fn prom_word(rom: &[u8], addr: u64) -> Option<u32> {
+        let at = addr.checked_sub(0x30_0000)? as usize;
+        Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+    }
+
+    /// Each aligned PROM word that the flags read uses (the header scan, the token and both words under the
+    /// unaligned data pointer): unread, it takes no good flags away, and missing flags are read again.
+    #[test]
+    fn of_each_prom_word_are_read_again() {
+        let good = nvenc_prom(0x4112);
+        let mut used = std::vec::Vec::new();
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(|addr| {
+                used.push(addr);
+                prom_word(&good, addr)
+            }),
+            Some(Some(0x4112))
+        );
+        used.sort_unstable();
+        used.dedup();
+        for word in [0x30_0100, 0x30_010c, 0x30_0248, 0x30_024c] {
+            assert!(used.contains(&word), "{word:#x}");
+        }
+        let (mut node, ..) = open(V100);
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        for (word, bad) in used.into_iter().flat_map(|word| BAD.map(|bad| (word, bad))) {
+            let unread = |addr| {
+                if addr == word {
+                    Some(bad)
+                } else {
+                    prom_word(&good, addr)
+                }
+            };
+            let case = std::format!("{word:#x} = {bad:#x}");
+            // Good flags stay.
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.vbios_nvenc_flags = Some(0x4112);
+            gpu.read_vbios_nvenc_flags(unread);
+            assert_eq!(facts(&node).vbios_nvenc_flags, Some(0x4112), "{case}");
+            assert!(!node.gpu_needs_attach_registers(0), "{case}");
+            // Unread at the first read, then at the next open too, then good.
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.vbios_nvenc_flags = None;
+            gpu.read_vbios_nvenc_flags(unread);
+            assert!(node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, unread);
+            assert_eq!(facts(&node).vbios_nvenc_flags, None, "{case}");
+            assert!(node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, |addr| prom_word(&good, addr));
+            assert_eq!(facts(&node).vbios_nvenc_flags, Some(0x4112), "{case}");
+            assert!(!node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, |_| panic!("nothing is missing"));
+        }
+    }
+
+    /// Registers are not read for missing flags, and a good PROM without the token is not read at each open.
+    #[test]
+    fn of_the_vbios_flags_need_the_prom_only() {
+        let (mut node, ..) = open(V100);
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        let gpu = node.gpus.facts_mut(0xb300).unwrap();
+        gpu.read_vbios_nvenc_flags(|_| None);
+        assert!(node.gpu_needs_attach_registers(0));
+        assert!((0..ATTACH_REGISTERS.len()).all(|i| node.gpu_attach_register(0, i).is_none()));
+        let mut without = nvenc_prom(0x4112);
+        without[0x10c] = b'Z';
+        node.gpu_attach_prom(0, |addr| prom_word(&without, addr));
+        assert_eq!(facts(&node).vbios_nvenc_flags, None);
+        assert!(!node.gpu_needs_attach_registers(0));
+        node.gpu_attach_prom(0, |_| panic!("nothing is missing"));
+    }
+
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1391_10de);
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1bb0_10de);
+    const P100_PCIE: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+
+    /// Words that give every value of the chip, none of them a default.
+    fn good_words(chip: (u32, u32)) -> Words {
+        let mut words = v100_words();
+        // A copy-engine map that no default gives, and a JTAG word.
+        words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+        words[11..13].fill(1 << 30);
+        // As the sensor of the chip gives it (`attach_temperature_comes_from_the_chips_die_sensor`).
+        words[ATTACH_TEMPERATURE] = match chip {
+            V100 => 0x1d,
+            GM107 => 0x2000_1bf0,
+            _ => 0x2000_1f08,
+        };
+        // FBPs, FBPAs, floorsweeping, half FBPAs, LTCs, slices and DRAM type.
+        words[30..41].copy_from_slice(&[
+            4,
+            8,
+            0,
+            0,
+            0,
+            2,
+            0x2000_0000,
+            0x0002_0080,
+            0x0002_0080,
+            7,
+            4,
+        ]);
+        // VGX, and the brand words of a Quadro.
+        words[ATTACH_VGX_FUSE..ATTACH_NVENC].copy_from_slice(&[1, 0, 1 << 16, 1]);
+        words[ATTACH_NVENC..].copy_from_slice(&[1, 0x2000_0000]);
+        words
+    }
+
+    /// The registers that are by design not read again when they alone came unread, with the reason.
+    fn not_read_again(chip: (u32, u32), index: usize) -> Option<&'static str> {
+        let maxwell = chip == GM107;
+        match index {
+            0 => Some("the JTAG word: nothing reads it"),
+            2..13 if maxwell => Some("the chip fixes the copy-engine map"),
+            6..11 if chip == GP104 => Some("GP104 has 4 PCE words"),
+            8..11 if chip == P100_PCIE => Some("GP100 has 6 PCE words"),
+            23..29 if maxwell || chip == GP104 => Some("the chip has no NVLink"),
+            36 | 40 => (!maxwell).then_some("a Maxwell geometry word"),
+            37..40 => maxwell.then_some("a Pascal and Volta geometry word"),
+            _ => None,
+        }
+    }
+
+    /// The registers that the next open reads.
+    fn asked(node: &Node) -> std::vec::Vec<usize> {
+        (0..ATTACH_REGISTERS.len())
+            .filter(|&index| node.gpu_attach_register(0, index).is_some())
+            .collect()
+    }
+
+    /// One open as the adapter makes it: the words that it is asked for, all ones for the others.
+    fn attach_again(node: &mut Node, from: &Words) {
+        let mut words = [u32::MAX; ATTACH_REGISTERS.len()];
+        for index in asked(node) {
+            words[index] = from[index];
+        }
+        node.gpu_attach_registers(0, &words).unwrap();
+    }
+
+    /// The facts without the record of what came unread.
+    fn values(node: &Node) -> GpuFacts {
+        GpuFacts {
+            attach_unread: 0,
+            ..facts(node)
+        }
+    }
+
+    /// Every attach register, one at a time. A good value is not replaced by an unread one, and an unread one is
+    /// read again until it is there.
+    #[test]
+    fn of_each_register_take_nothing_away_and_are_read_again() {
+        for chip in [V100, P100_PCIE, GP104, GM107] {
+            let good = good_words(chip);
+            let (mut node, ..) = open(chip);
+            attach_again(&mut node, &good);
+            let reference = values(&node);
+            assert!(!node.gpu_needs_attach_registers(0), "{chip:x?}");
+            assert!(reference.gr_fs.is_some() && reference.fb_geo.is_some());
+            assert!(reference.temp_celsius > 0, "{chip:x?}");
+            for index in 0..ATTACH_REGISTERS.len() {
+                let present = facts(&node).has_attach_register(index);
+                for bad in BAD {
+                    let case = std::format!("{chip:x?} register {index} = {bad:#x}");
+                    let mut unread = good;
+                    unread[index] = bad;
+                    // Good first, unread later: alone, and with all the others unread too.
+                    for later in [unread, [bad; ATTACH_REGISTERS.len()]] {
+                        let (mut node, ..) = open(chip);
+                        attach_again(&mut node, &good);
+                        node.gpu_attach_registers(0, &later).unwrap();
+                        assert_eq!(values(&node), reference, "{case}");
+                    }
+                    if !present {
+                        continue;
+                    }
+                    // Unread at the first open.
+                    let (mut node, ..) = open(chip);
+                    attach_again(&mut node, &unread);
+                    if not_read_again(chip, index).is_some() {
+                        assert!(!asked(&node).contains(&index), "{case}");
+                        continue;
+                    }
+                    // Asked for at the second open, and at the third when it is still unread.
+                    for _ in 0..2 {
+                        assert!(node.gpu_needs_attach_registers(0), "{case}");
+                        assert!(asked(&node).contains(&index), "{case}");
+                        attach_again(&mut node, &unread);
+                    }
+                    assert!(asked(&node).contains(&index), "{case}");
+                    attach_again(&mut node, &good);
+                    assert_eq!(values(&node), reference, "{case}");
+                    assert!(!node.gpu_needs_attach_registers(0), "{case}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -31562,6 +31868,7 @@ mod pr10_tests {
                 6, 7, 0, 0, 0, 0, 0, 1, 1,
             ]));
             facts.ce = CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
+            (facts.vgx_fuse_read, facts.nvenc_caps_words) = (true, Some([0; 2]));
         }
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
         // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
@@ -35237,4 +35544,110 @@ fn failed_control_params_stay_untouched_like_stock() {
     // GV100 keeps the extended batch's NOT_SUPPORTED, after clearing the reply.
     assert_eq!(word(&top, 28), status::NOT_SUPPORTED.0);
     assert!(!Node::params_copy_out(rm_control, &top));
+}
+
+/// `NV0080_CTRL_CMD_GPU_GET_VGX_CAPS` (1 byte) is bit 0 of fuse 0x21510. Expected bytes: stock
+/// 580.178.04 run offline on GV100 (`_nv030821rm`, then the control) with the register at 0 and 1.
+/// The GP102 reads the same register; GP100 device 0x15f0 is clear in stock's getter.
+#[test]
+fn vgx_caps_give_the_branding_fuse() {
+    use super::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+
+    for (boot, pci, fuse, expected) in [
+        (0x1400_00a1, 0x1db5_10de, 1, 1),
+        (0x1400_00a1, 0x1db5_10de, 0, 0),
+        (0x1400_00a1, 0x1db5_10de, 0xbadf_5040, 0),
+        (0x1320_00a1, 0x1b38_10de, 1, 1),
+        (0x1300_00a1, 0x15f0_10de, 1, 0),
+    ] {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot, pci);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[ATTACH_VGX_FUSE] = fuse;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let mut params = [0xeeu8];
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut super::channel::NoEngine,
+                &call,
+                [owner, device],
+                CMD_GPU_GET_BYTE_541D,
+                &mut params,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert_eq!(params, [expected], "{boot:#x} {pci:#x} {fuse:#x}");
+    }
+}
+
+/// `NV0080_CTRL_CMD_MSENC_GET_CAPS_V2` (12 bytes) of a GV100. Expected bytes: stock 580.178.04
+/// run offline (`_nv037435rm` on a VBIOS with these BIT 'B' flags, `_nv046437rm`, then the control)
+/// with these values of 0x21610 and 0x22408.
+#[test]
+fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
+    use super::node::{ATTACH_NVENC, ATTACH_REGISTERS};
+
+    let ask = |fuse: u32, strap: u32, flags: Option<u32>| {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[ATTACH_NVENC] = fuse;
+        values[ATTACH_NVENC + 1] = strap;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let prom = flags.map(|flags| {
+            let mut rom = std::vec![0u8; 0x1000];
+            rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+            rom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x25, 0, 0, 2]);
+            rom[0x20c..0x210].copy_from_slice(&flags.to_le_bytes());
+            rom
+        });
+        if let Some(rom) = prom {
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.read_vbios_nvenc_flags(|addr| {
+                let at = addr.checked_sub(0x30_0000)? as usize;
+                Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+            });
+        }
+        let mut params = [0xeeu8; 12];
+        let rc = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, device],
+            super::ctrl_ext5::CMD_DEV_GR1B_1B02,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(params[5..], [0xee; 7]);
+        (rc, <[u8; 5]>::try_from(&params[..5]).unwrap())
+    };
+
+    for (fuse, strap, flags, expected) in [
+        (0, 0, 0, [0, 0, 0, 0, 0]),
+        (1, 0, 0, [0, 1, 0, 0, 0]),
+        (0, 0x2000_0000, 0, [0, 0, 0, 1, 0]),
+        (0, 0x8000_0000, 0, [0, 0, 1, 0, 0]),
+        (0, 0x5000_0000, 0, [0, 0, 0, 0, 0]),
+        (1, 0xf000_0000, 0, [0, 1, 1, 1, 0]),
+        (0, 0, 0x0112, [0, 0, 0, 1, 0]),
+        (0, 0, 0x0118, [0, 0, 1, 0, 0]),
+        (0, 0, 0x4110, [0, 0, 0, 0, 1]),
+        // Flags count only with bits 8..10 and bits 4..7 both non-zero.
+        (0, 0, 0x0012, [0, 0, 0, 0, 0]),
+        (0, 0, 0x0102, [0, 0, 0, 0, 0]),
+    ] {
+        let answer = ask(fuse, strap, Some(flags));
+        assert_eq!(
+            answer,
+            (status::OK.0, expected),
+            "{fuse} {strap:#x} {flags:#x}"
+        );
+    }
+    // Refused, with nothing written, while an input is not read.
+    let refused = (status::NOT_SUPPORTED.0, [0xee; 5]);
+    assert_eq!(ask(0, 0, None), refused);
+    assert_eq!(ask(0, 0, Some(u32::MAX)), refused);
+    assert_eq!(ask(0, 0, Some(0xbadf_1300)), refused);
+    assert_eq!(ask(0xbadf_5040, 0, Some(0)), refused);
+    assert_eq!(ask(0, 0xbadf_5040, Some(0)), refused);
 }

@@ -49,6 +49,13 @@ Regenerate the index with `python3 tools/benchmark_results_table.py`.
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
+
+GSP-RM booted on December 10. A later clean-state run completed NVML queries
+and a 1 MiB CUDA allocation and free.
+The [December 25 benchmark](FIELD-REPORT-gb203-5070ti.md#benchmark)
+includes the stock NVIDIA 590.48.01 baseline on the same card.
+
 ## NVIDIA P106-090 (GP106, `10de:1c09`, 6 GiB), CachyOS kernel 7.3.9, `#1483` stack (`2e7cbd78`) — [full report](FIELD-REPORT-p106-090-strata.md)
 
 Strata engine 0.1.89 (Qwen4-35B-A3B Compact, 128K context, int8 KV, MTP, CPU vision) served on `nvidia_rs`

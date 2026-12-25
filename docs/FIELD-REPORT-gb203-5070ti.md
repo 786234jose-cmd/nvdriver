@@ -9,6 +9,8 @@ Blackwell GB203 card and the exact gaps that remain before the card is usable.
 It is field evidence, not a parity claim, and not a statement about the merged
 GB205 work in #416.
 
+For the later measurements on this card, see [Benchmark](#benchmark).
+
 ## Host
 
 | Item | Value |
@@ -212,6 +214,44 @@ sudo udevadm control --start-exec-queue
 sudo systemctl start plasmalogin
 ```
 
+
+## Benchmark
+
+On 2026-12-25 the same RTX 5070 Ti ran the following workloads on bare
+metal with NVIDIA 590.48.01. These scores describe the stock driver only.
+
+The [scrubbed capture](../benchmarks/results/blackwell/nvidia-geforce-rtx-5070-ti-20261225-a29d3474.json)
+records an initialized GPU with persistence disabled on Nobara 43, kernel
+`7.0.5-200.nobara.fc43.x86_64`. The capture records the local integration
+commit `6acbb5c2ead9faeccfb00e8ccb300c233430a66c`. To reproduce it, run
+the following at [43ede84b6](https://github.com/nvdriver/nvdriver/commit/43ede84b635844b19fecf1a5f124ad22c3cd04fa).
+Both commits have Git tree `ea4398953c35492a2a4cb65ab1c3f2ea885340fb`.
+
+```sh
+python3 tools/driver_bench.py run --reps 10 --llm --llm-backend both --gpu-state initialized
+```
+
+Median pinned transfers reached 23.8 GB/s host to device and 28.0 GB/s
+device to host. Device-to-device copies reached 407 GB/s. An empty kernel
+launch plus synchronization took 17.9 µs. BAR1 DMA-BUF mapping was
+unavailable. The CUDA and Vulkan llama.cpp runs produced throughput samples
+but no greedy output digest, so both results are partial.
+
+Separate graphics and OpenCL runs:
+
+| Workload | Result |
+|---|---|
+| `glmark2-gbm --off-screen -s 2560x1440` | 37,116 / 37,586 / 37,493 points; all 33 scenes completed in each run, exit 0 |
+| `clpeak`, FP32 `float4` | 49.54 TFLOP/s |
+| `clpeak`, global memory `float4` | 842.44 GB/s |
+
+`vkmark --winsys xcb -s 2560x1440 -p mailbox` under headless Gamescope
+printed 15,569 / 15,590 / 15,548 points across 13 scenes per run. The
+Gamescope command exited with status 139 after each score, so we excluded
+these runs from performance comparisons.
+
+On `67b9fcf712d2`, the strict parity ledger check failed before the
+replacement driver could be tested. There is no paired `nvidia_rs` result.
 
 ## Appendix A: full bring-up and teardown trail (last run, `ga10x_gsp=1`)
 

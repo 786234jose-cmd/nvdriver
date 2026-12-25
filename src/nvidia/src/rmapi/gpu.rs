@@ -14452,6 +14452,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            // 0x20803051 `_nv057508rm`: clears the error counters of the links. 580 layout only.
+            ctrl_ext3::CMD_NVLINK_3051
+                if entry.kind == Kind::Subdevice
+                    && gpu.is_gv100()
+                    && params.len() == crate::rmapi::providers::nvlink::CLEAR_PARAMS =>
+            {
+                let links = gpu.nvlink_links;
+                crate::rmapi::providers::nvlink::clear_counters_gv100(
+                    self.engine,
+                    entry.gpu_id,
+                    |link| links[link].active,
+                    params,
+                )
+            }
             // 0x20803001 `_nv057428rm` -> Subdevice+0x1d0 (`_nv057429rm` on PF_MONOLITHIC,
             // `_nv006046rm`) -> `_nv047202rm` [A]: no KernelNvlink child, no link masks.
             // VF gets `_nv057430rm` instead (not modelled here: prior path).

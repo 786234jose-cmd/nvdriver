@@ -1060,20 +1060,25 @@ a new entry starts at SD-26.
 
 ## NVLink
 
-### SD-154: the error counters of a GV100 link that is not active, or that cannot be read, are an error
+### SD-154: reading or clearing the error counters of a GV100 link that is not active, or that cannot be read, is an error
 
 - **Stock:** `_nv047333rm` (580.178.04, `0x20803050`) reads the counters of each link that the discovery table of the
   GPU lists, also when the link is not active. The register reads give no status, so a register that does not answer
-  becomes a count.
+  becomes a count. `_nv038425rm` (`0x20803051`) clears them in the same way: it sets bits in the control registers of
+  the link and writes back what it read, also a fault word. In other registers it clears throughput counters (bits 1
+  and 3) and sets a bit for bit 21. Bits 0 and 2 give `INVALID_ARGUMENT`.
 - **nvdriver:** `counters_gv100` answers `NOT_SUPPORTED` for a link that nvdriver has not brought up. A PRI fault word
   (`0xbadXXXXX` or all ones) also gives `NOT_SUPPORTED` if the link state register of that link gives one too; if not,
   the word is taken as a count. A fault word for the lane order (`0x3000`), which is not a count, always gives
-  `NOT_SUPPORTED`. Nothing is written with an error.
-- **Why:** a count that was not read must not look like a count. NVML asks only for links that `0x20803002` gives as
-  active.
+  `NOT_SUPPORTED`. It writes no counts with an error. `clear_counters_gv100` gives `NOT_SUPPORTED`, and clears nothing,
+  for the same links and for bits 0 to 3 and 21. It also gives `NOT_SUPPORTED` when a control register reads as a fault
+  word. It does not write that register, but the registers and links before it are already cleared.
+- **Why:** a count that was not read must not look like a count, and a counter that was not cleared must not look
+  cleared. NVML asks only for links that `0x20803002` gives as active, and only for bits 8 to 17 and 20.
 - **Stock's likely reason:** guess: it starts all links itself, and its register access reports a fault in the log only.
 - **Suspect it when:** `nvidia-smi nvlink -e` shows an error for a link where stock shows a number.
-- **Code:** `src/nvidia/src/rmapi/providers/nvlink.rs` (`counters_gv100`, `link_counters`).
+- **Code:** `src/nvidia/src/rmapi/providers/nvlink.rs` (`counters_gv100`,
+  `link_counters`, `clear_counters_gv100`).
 - **Status:** open.
 
 ## Channel preemption

@@ -730,3 +730,4 @@ pub mod gv11b_dvfs;
 pub mod gv11b_fb;
 pub mod gv11b_fw;
 pub mod gv11b_gr;
+pub mod kepler_reg_13780c;

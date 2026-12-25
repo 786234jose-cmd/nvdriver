@@ -2,6 +2,7 @@
 """Offline tests for development scripts and the GV100 firmware extractor."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import hashlib
 import importlib.util
@@ -1852,5 +1853,71 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
 
 
+# TestDevLoopScripts mostly waits on the one-second polls of the scripts it runs, and each test has its own temporary tree, so its tests run in a thread pool.
+# The slowest are submitted first, so that a free worker always takes the longest one left; a stale list only costs time.
+SLOWEST_FIRST = (
+    "test_staged_module_set_validates_vermagic_and_elf_abi_before_teardown",
+    "test_restores_original_persistence_after_core_load",
+    "test_persistence_needs_live_core_after_passive_check",
+    "test_dev_reload_forwards_live_uvm_sysfs_compat_value",
+    "test_unsafe_replacement_does_not_restart_persistence",
+    "test_core_removal_refusal_restores_removed_bridges",
+    "test_absent_or_inactive_persistence_needs_no_service_change",
+    "test_mid_reload_rebuild_cannot_mix_staged_modules",
+    "test_persistence_start_timeout_stops_reload_without_gpu_probe",
+    "test_settle_failure_restores_persistence_before_reporting_exit_three",
+)
+
+
+class RecordedResult(unittest.TestResult):
+    """One test's outcome calls, kept to be replayed on the run's result from the main thread."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+
+for _name in ("addSuccess", "addError", "addFailure", "addSkip", "addExpectedFailure",
+              "addUnexpectedSuccess", "addSubTest", "addDuration"):
+    setattr(RecordedResult, _name, lambda self, *args, _name=_name: self.calls.append((_name, args)))
+
+
+def run_recorded(test, failfast):
+    recorded = RecordedResult()
+    recorded.failfast = failfast  # a failed subtest then ends its test, as on the run's own result
+    test.run(recorded)
+    return test, recorded.calls
+
+
+class ConcurrentSuite(unittest.TestSuite):
+    """A suite that runs concurrently when it holds only TestDevLoopScripts tests, and as usual otherwise."""
+
+    def run(self, result, debug=False):
+        tests = list(self)
+        if debug or not tests or not all(isinstance(test, TestDevLoopScripts) for test in tests):
+            return super().run(result, debug)
+        rank = {name: i for i, name in enumerate(SLOWEST_FIRST)}
+        tests.sort(key=lambda test: rank.get(test._testMethodName, len(rank)))
+        pool = ThreadPoolExecutor(min(8, 4 * (os.cpu_count() or 1)))
+        try:
+            futures = [pool.submit(run_recorded, test, result.failfast) for test in tests]
+            for future in as_completed(futures):
+                if future.cancelled():
+                    continue
+                test, calls = future.result()
+                result.startTest(test)
+                for name, args in calls:
+                    getattr(result, name)(*args)
+                result.stopTest(test)
+                if result.shouldStop:  # -f after a failure, or -c after Ctrl-C: start no queued test, report the running ones
+                    for queued in futures:
+                        queued.cancel()
+        finally:
+            pool.shutdown(cancel_futures=True)  # an interrupted run starts no further test
+        return result
+
+
 if __name__ == "__main__":
-    unittest.main()
+    loader = unittest.TestLoader()
+    loader.suiteClass = ConcurrentSuite
+    unittest.main(testLoader=loader)

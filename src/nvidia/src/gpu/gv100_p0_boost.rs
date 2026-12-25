@@ -616,6 +616,27 @@ impl Default for P0GpcClampNotice {
     }
 }
 
+/// What a changed clock request may do now under the power and thermal ceiling `safety_cap`: the request to
+/// hand to [`P0GpcClampNotice::retune_with_cap_dirty`], and, when `safety_cap` lowered it, the target to
+/// climb back to.
+///
+/// A request the rail cannot reach passes unchanged while `safety_cap` leaves the rail's own cap alone, so
+/// the notice sees that the rail holds it. The target is never above that cap: a target out of reach looks
+/// like a power limit at work on every later tick, and the request would not be looked at again.
+pub const fn request_under_safety_cap(
+    requested: u16,
+    volt_raised: bool,
+    boot_volt_cap: u16,
+    safety_cap: u16,
+) -> (u16, Option<u16>) {
+    let (reachable, _) = clamp_p0_gpc_ndiv_for_volt_cap(requested, volt_raised, boot_volt_cap);
+    if reachable > safety_cap {
+        (safety_cap, Some(reachable))
+    } else {
+        (requested, None)
+    }
+}
+
 /// Calibrated GV100 VID0 PWM duty for a given GPC NDIV (period = 160).
 ///
 /// Derived from live stock 580.178.04 VF points on Tesla V100-SXM2-32GB:
@@ -2706,6 +2727,31 @@ mod tests {
                 .retune(204, false, 172, true, never_write)
                 .report_clamp
         );
+    }
+
+    #[test]
+    fn request_held_by_the_rail_is_reported_under_a_power_limit() {
+        // A Tesla at 172 on its boot rail, `v100_p0_gpc_ndiv` goes from 172 to 186. The power governor's cap
+        // starts at the old target.
+        let mut notice = P0GpcClampNotice::new();
+        assert_eq!(request_under_safety_cap(186, false, 172, 172), (186, None));
+        let step = notice.retune(186, false, 172, true, never_write);
+        assert_eq!((step.target, step.report_clamp), (172, true));
+        // The governor has the clock at 150: nothing is written above it, and 172 stays the target.
+        assert_eq!(
+            request_under_safety_cap(186, false, 172, 150),
+            (150, Some(172))
+        );
+        // With a raised rail the full request stays the target, and nothing changes without a cap.
+        assert_eq!(
+            request_under_safety_cap(186, true, 172, 172),
+            (172, Some(186))
+        );
+        assert_eq!(
+            request_under_safety_cap(186, true, 172, u16::MAX),
+            (186, None)
+        );
+        assert_eq!(request_under_safety_cap(160, false, 172, 172), (160, None));
     }
 
     #[test]

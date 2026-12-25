@@ -15684,6 +15684,27 @@ mod tests {
         assert!(validate(0x208f_1105, 8, false, false, None).is_ok());
     }
 
+    /// The display INTERNAL controls (flags 0xc0) from user space: INVALID_ARGUMENT for a size that is not the
+    /// exported one, else NOT_SUPPORTED (`_rmapiRmControl`, then `serverControl_ValidateCookie`), never forwarded.
+    /// An in-kernel caller goes on to GSP-RM (stock divergence SD-245).
+    #[test]
+    fn display_internal_controls_are_refused_to_user_callers() {
+        for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+            assert_eq!(validate(cmd, size, false, false, None), Err(ST_NOT_SUPPORTED), "{cmd:#x}");
+            assert_eq!(validate(cmd, size + 4, false, false, None), Err(ST_INVALID_ARGUMENT), "{cmd:#x}");
+            assert_eq!(validate(cmd, size, true, false, None), Ok(()), "{cmd:#x}");
+        }
+    }
+
+    /// 0x20800a45 (flags 0xc0, no parameters) from user space: NOT_SUPPORTED, INVALID_ARGUMENT with parameters, never
+    /// forwarded. An in-kernel caller goes on to GSP-RM (stock divergence SD-246).
+    #[test]
+    fn pfm_dependency_check_is_refused_to_user_callers() {
+        assert_eq!(validate(0x2080_0a45, 0, false, false, None), Err(ST_NOT_SUPPORTED));
+        assert_eq!(validate(0x2080_0a45, 4, false, false, None), Err(ST_INVALID_ARGUMENT));
+        assert_eq!(validate(0x2080_0a45, 0, true, false, None), Ok(()));
+    }
+
     #[test]
     fn channel_userd_and_notifier_use_native_dma_pages() {
         assert_eq!(channel_host_page(0x1000, 0x1000), Some((1, 0)));

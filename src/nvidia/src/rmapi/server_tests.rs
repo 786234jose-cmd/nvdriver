@@ -1480,22 +1480,37 @@ fn subdevice_control<O: Objects>(
     cmd: u32,
     size: usize,
 ) -> NvStatus {
+    subdevice_control_bytes(server, objects, who, root, (cmd, size, true), 0).0
+}
+
+/// One control of `who` on subdevice 0x101 with `size` bytes filled with `fill`, at a non-NULL pointer when `pointer`:
+/// the status and the bytes left behind.
+fn subdevice_control_bytes<O: Objects>(
+    server: &mut Server<4, 64>,
+    objects: &mut O,
+    who: &Caller,
+    root: u32,
+    (cmd, size, pointer): (u32, usize, bool),
+    fill: u8,
+) -> (NvStatus, Vec<u8>) {
     let control = Control {
         client: root,
         object: 0x101,
         cmd,
         flags: 0,
         params_size: size as u32,
-        pointer_nonnull: true,
+        pointer_nonnull: pointer,
     };
-    server.control(
+    let mut params = std::vec![fill; size];
+    let st = server.control(
         who,
         &control,
-        &mut std::vec![0u8; size],
+        &mut params,
         &EMPTY,
         objects,
         &mut UserWrites::default(),
-    )
+    );
+    (st, params)
 }
 
 // The native control path applies the RMCTRL flags (`rmControlValidateClientPrivilegeAccess`):
@@ -1525,6 +1540,152 @@ fn native_control_returns_not_supported_for_an_internal_method() {
         subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_0a02, 16),
         status::NOT_SUPPORTED
     );
+}
+
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO (0x20800a01, 36 B in 580.178.04),
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION (0x20800a4b, 4 B) and
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED (0x20800af0, no parameters) are ROUTE_TO_PHYSICAL |
+// INTERNAL (0xc0, `g_subdevice_nvoc.c`). Stock answers a caller outside RM in `_rmapiRmControl` (size: 0x1f) and then
+// in `serverControl_ValidateCookie` (`_nv056312rm` +0x65: INTERNAL without `bInternal`: 0x56), on every chip, before
+// the physical handler runs and before anything is copied in or out.
+#[test]
+fn display_internal_controls_are_refused_to_callers_outside_rm_as_stock() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+        assert_eq!(control_info(cmd).unwrap().flags, 0xc0, "{cmd:#x}");
+        assert_eq!(
+            control_info(cmd).unwrap().param_size,
+            size as u32,
+            "{cmd:#x}"
+        );
+        for who in [&CALLER, &admin] {
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size, size != 0),
+                0xa5,
+            );
+            assert_eq!(st, status::NOT_SUPPORTED, "{cmd:#x}");
+            assert!(
+                bytes.iter().all(|&b| b == 0xa5),
+                "{cmd:#x}: nothing written"
+            );
+            // A size that is not the exported one, or a pointer without a size: INVALID_ARGUMENT first.
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size + 4, true),
+                0xa5,
+            );
+            assert_eq!(st, status::INVALID_ARGUMENT, "{cmd:#x} + 4");
+            assert!(
+                bytes.iter().all(|&b| b == 0xa5),
+                "{cmd:#x} + 4: nothing written"
+            );
+        }
+        if size == 0 {
+            let (st, _) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                &CALLER,
+                root,
+                (cmd, 0, true),
+                0xa5,
+            );
+            assert_eq!(
+                st,
+                status::INVALID_ARGUMENT,
+                "{cmd:#x}: pointer without a size"
+            );
+        }
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+}
+
+// nvdriver's in-kernel callers pass the INTERNAL check (`ControlMethod::caller_check`); stock refuses them too
+// (`Nv04ControlKernel` uses RMAPI_EXTERNAL, `bInternal` false): stock divergence SD-245.
+#[test]
+fn display_internal_controls_reach_the_object_layer_for_kernel_callers() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let root = subdevice_tree(&mut server, &mut objects, &kernel);
+    for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+        let (st, _) = subdevice_control_bytes(
+            &mut server,
+            &mut objects,
+            &kernel,
+            root,
+            (cmd, size, size != 0),
+            0xa5,
+        );
+        assert_eq!(st, status::OK, "{cmd:#x}");
+    }
+    assert_eq!(objects.0, 3);
+}
+
+// NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (0x20800a45, no parameters) is ROUTE_TO_PHYSICAL |
+// INTERNAL (0xc0) too: NOT_SUPPORTED to every caller outside RM, INVALID_ARGUMENT for parameters, as stock. An
+// in-kernel caller passes (stock divergence SD-246).
+#[test]
+fn pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let cmd = 0x2080_0a45;
+    assert_eq!(control_info(cmd).unwrap().flags, 0xc0);
+    assert_eq!(control_info(cmd).unwrap().param_size, 0);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    for who in [&CALLER, &admin] {
+        let (st, _) =
+            subdevice_control_bytes(&mut server, &mut objects, who, root, (cmd, 0, false), 0xa5);
+        assert_eq!(st, status::NOT_SUPPORTED);
+        for (size, pointer) in [(0, true), (4, true)] {
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size, pointer),
+                0xa5,
+            );
+            assert_eq!(st, status::INVALID_ARGUMENT, "{size}");
+            assert!(bytes.iter().all(|&b| b == 0xa5), "{size}: nothing written");
+        }
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let mut server = Server::<4, 64>::new();
+    let root = subdevice_tree(&mut server, &mut objects, &kernel);
+    let (st, _) = subdevice_control_bytes(
+        &mut server,
+        &mut objects,
+        &kernel,
+        root,
+        (cmd, 0, false),
+        0xa5,
+    );
+    assert_eq!(st, status::OK);
+    assert_eq!(objects.0, 1);
 }
 
 #[test]

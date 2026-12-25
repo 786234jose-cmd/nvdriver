@@ -7,6 +7,7 @@
 extern crate std;
 
 use super::{
+    gp100_clock_plan::ClockPlan,
     gp100_clock_tables as clock,
     gp100_vbios_tables::{Gp100Rom, Gp100Tables},
     gp100_voltage as volt,
@@ -251,5 +252,28 @@ fn gp100_rom_p0_gpc_max_is_1328_mhz() {
             (1670, 2657),
             "{card}"
         );
+    }
+}
+
+/// The points of `gp100_clock_plan` from the real tables: the lowest and the highest one NVIDIA's
+/// driver sent to these two cards, and one in between with all four clocks above their P0 nominal.
+#[test]
+fn gp100_rom_clock_plan_gives_recorded_points() {
+    for card in ["0a", "09"] {
+        let Some(rom) = read_rom(card) else {
+            report_missing(card, "gp100_rom_clock_plan_gives_recorded_points");
+            continue;
+        };
+        let image = Gp100Rom::new(&rom).unwrap();
+        let tables = Gp100Tables::from_rom(&image).unwrap();
+        let plan = ClockPlan::from_tables(&tables.clocks, &tables.pstates)
+            .unwrap_or_else(|e| panic!("{card}: {e:?}"));
+        for (wanted_khz, point) in [
+            (0, [810_000, 1_544_000, 1_544_000, 1_670_000]),
+            (2_151_000, [2_151_000, 2_126_000, 2_075_000, 1_923_000]),
+            (u32::MAX, [2_657_000, 2_607_000, 2_556_000, 2_379_000]),
+        ] {
+            assert_eq!(plan.point_khz(wanted_khz), point, "{card}");
+        }
     }
 }

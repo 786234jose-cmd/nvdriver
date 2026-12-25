@@ -851,7 +851,8 @@ pub(super) mod tests {
         }
     }
 
-    fn pointer(image: &Image, at: usize) -> usize {
+    /// Address of the table that BIT `C` points to at `at`.
+    pub fn pointer(image: &Image, at: usize) -> usize {
         let c = super::super::gp100_vbios_tables::fixture::CLOCK + at;
         u32::from_le_bytes(image.rom[c..c + 4].try_into().unwrap()) as usize
     }

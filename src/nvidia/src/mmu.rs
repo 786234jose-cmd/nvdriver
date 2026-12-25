@@ -594,6 +594,7 @@ pub mod engine_discovery;
 pub mod kepler_big_page;
 pub mod kepler_engine_table;
 pub mod kepler_fault_unit;
+pub mod kepler_fb_mask;
 pub mod kepler_ltc;
 pub mod kepler_pte;
 pub mod kepler_tlb;

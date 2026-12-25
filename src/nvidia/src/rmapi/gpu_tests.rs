@@ -17103,6 +17103,38 @@ fn no_repair_is_pending_on_maxwell_pascal_and_volta() {
     assert_eq!(ask(&mut gsp, 2), refused);
 }
 
+/// `0x2080880a` (`_nv057392rm`) copies the 624-byte VBIOS load record the GPU keeps; without one the
+/// zero reply stays (stock divergence SD-167).
+#[test]
+fn vbios_load_record_is_the_block_the_gpu_keeps() {
+    use crate::gpu::rom_acquire::{LoadRecord, State, LOAD_RECORD_BYTES};
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut params = std::vec![0xa5u8; LOAD_RECORD_BYTES];
+    assert_eq!(
+        sub.control(super::ctrl_ext::CMD_BIOS_GET_TABLE_880A, &mut params),
+        0
+    );
+    assert_eq!(params, std::vec![0u8; LOAD_RECORD_BYTES]);
+    let mut state = State::<4>::default();
+    state.diagnostics[0] = 7;
+    state.diagnostics[0x10c + 1] = 1;
+    state.diagnostics[0x26c] = 0x34;
+    state.tail.descriptor_diagnostic_1248 = 0x24;
+    let mut record = LoadRecord::EMPTY;
+    record.capture(&state);
+    sub.facts().vbios_load_record = Some(record);
+    let mut params = std::vec![0xa5u8; LOAD_RECORD_BYTES];
+    assert_eq!(
+        sub.control(super::ctrl_ext::CMD_BIOS_GET_TABLE_880A, &mut params),
+        0
+    );
+    let mut expected = std::vec![0u8; LOAD_RECORD_BYTES];
+    expected[0] = 7;
+    expected[0x10c + 1] = 1;
+    expected[0x26c] = 0x24;
+    assert_eq!(params, expected);
+}
+
 /// Expected replies: stock 580.178.04 executed offline after its start of a GM107, a GP102 and a GV100.
 /// It answers AC (0), then what `0x2080205b` set; it refuses 2 with 0x1f and keeps the state.
 #[test]

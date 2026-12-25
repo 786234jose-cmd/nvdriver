@@ -3117,6 +3117,12 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// (`rmresControlSerialization_Prologue_IMPL`, `resource.c:220`) and returns GSP-RM's status as
 /// is: `NOT_SUPPORTED` for a copy engine GSP-RM does not expose (COPY4..7 on AD102). The pre-GSP
 /// answer is the GV100 table in `ctrl_ext3`, which would report Volta PCE masks for them.
+///
+/// Also `0x2080_880a` (`_nv057392rm`, the VBIOS load record): flags `0x48` carry
+/// `ROUTE_TO_PHYSICAL` in 580.178.04 and 620.85.02, so stock returns GSP-RM's answer, whose handler
+/// copies 624 bytes from its own OBJVBIOS or returns `NOT_SUPPORTED` when it has none (580
+/// `gsp_ga10x.bin` task image VA `0x1445054`, 620 `0x134ca34`). The pre-GSP zero record must not
+/// stand in for that refusal.
 /// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; a local NOT_SUPPORTED
 /// for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
 /// status or copyback.
@@ -3130,6 +3136,7 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
                     | nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_INFOROM_ECC_SUPPORT
                     | nv_rs_core::rmapi::r620_translate::CMD_GPU_QUERY_ECC_STATUS
                     | 0x2080_8546
+                    | nv_rs_core::rmapi::ctrl_ext::CMD_BIOS_GET_TABLE_880A
             ) || gsp_clock_offset_control(cmd)
                 || gsp_clock_lock_control(cmd)
                 || gsp_vf_voltage_control(cmd)
@@ -22914,6 +22921,18 @@ mod tests {
         // The InfoROM version controls beside it keep their fallback.
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_014b));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_0156));
+    }
+
+    #[test]
+    fn vbios_load_record_goes_to_gsp_rm_and_its_refusal_is_final() {
+        use nv_rs_core::rmapi::ctrl_ext::CMD_BIOS_GET_TABLE_880A as CMD;
+        // flags 0x48 (NON_PRIVILEGED | ROUTE_TO_PHYSICAL), 624 bytes: an unprivileged caller's
+        // request is sent to GSP-RM as stock sends it, and only at the declared size.
+        assert_eq!(validate(CMD, 624, false, false), Ok(()));
+        assert_eq!(validate(CMD, 620, false, false), Err(ST_INVALID_ARGUMENT));
+        // GSP-RM without an OBJVBIOS answers NOT_SUPPORTED; that is the reply, not the CPU-side record.
+        assert!(gsp_not_supported_is_final(0x2080, CMD));
+        assert!(!gsp_not_supported_is_final(0x0080, CMD));
     }
 
     #[test]

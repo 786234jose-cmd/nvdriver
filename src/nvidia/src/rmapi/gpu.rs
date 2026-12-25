@@ -2784,6 +2784,10 @@ pub struct GpuFacts {
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
     pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
+    /// The final VBIOS load record (OBJVBIOS+0xfdc..+0x124c) that `0x2080880a` returns, kept when
+    /// this GPU's acquisition ran stock's source sequence (`rom_acquire`). `None`: no such
+    /// acquisition ran, and the control keeps its zero reply (stock divergence SD-167).
+    pub vbios_load_record: Option<crate::gpu::rom_acquire::LoadRecord>,
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
     /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
     /// where stock leaves the gate unset or it was not read. `Some(false)` makes
@@ -3184,6 +3188,7 @@ impl GpuFacts {
             thermal_event_regs: None,
             maxwell_thermal_limits: None,
             perf_test_spec: None,
+            vbios_load_record: None,
             vbios_ecc_capable: None,
             vbios_thermal_device: None,
             vbios_thermal_policy: None,
@@ -15970,6 +15975,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
             }
+            // `_nv057392rm` (`0x2080880a`, 624 bytes): the VBIOS load record this GPU keeps.
+            ctrl_ext::CMD_BIOS_GET_TABLE_880A => match gpu.vbios_load_record.as_ref() {
+                Some(record) => record.reply(params),
+                None => {
+                    super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED)
+                }
+            },
             // `_nv057886rm` (`0x20808163`, 4 bytes) / `_nv057887rm` (`0x20808164`, 4 bytes):
             // resource lock acquire/release (`kind <= 2`, else 0x1f).
             CMD_GPU_ACQUIRE_RESOURCE_LOCK => resource_lock_control(

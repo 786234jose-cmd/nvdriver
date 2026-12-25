@@ -7,7 +7,8 @@
   restore <bdf> <bdf>..  rebind GPUs that share nvidia_rs: unbind all, unload once, rebind each
   cycle <bdf>            release then restore, as a recovery rehearsal
 
-`release` refuses a GPU that has compute processes or allocated memory, and
+`release` refuses a GPU that has compute processes or allocated memory, or whose
+/dev/nvidia<minor> a process holds open (a monitor, nvidia-persistenced), and
 refuses when nvidia_rs is already loaded. `restore` checks that unloading
 would not remove another GPU, then verifies the target through nvidia-smi. Nothing
 here loads the replacement driver. Run with sudo.
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import time
 
+DEV = Path("/dev")
 DEVICES = Path("/sys/bus/pci/devices")
 ORIGINAL = Path("/sys/bus/pci/drivers/nvidia")
 REPLACEMENT = Path("/sys/module/nvidia_rs")
@@ -120,6 +122,29 @@ def compute_processes(bdf):
     return matches
 
 
+def open_holders(bdf):
+    """Processes that hold this GPU's own /dev/nvidia<minor> open, as (pid, name, node)."""
+    tools = Path(__file__).resolve().parent
+    sys.path[:0] = [str(tools), str(tools / "vm")]
+    try:
+        from probe_fb_stats import device_minor
+        from run_vfio_guest import find_nvidia_dev_holders
+    finally:
+        del sys.path[:2]
+    minor = device_minor(bdf)
+    if minor is None:
+        raise SystemExit(f"cannot tell which /dev/nvidia<minor> belongs to {bdf}: "
+                         "/proc/driver/nvidia/gpus does not give its Device Minor")
+    node = DEV / f"nvidia{minor}"
+    try:
+        return find_nvidia_dev_holders(node=str(node))
+    except RuntimeError as error:
+        # Only the cause: the scanner's own text recommends --force-unbind, which its other callers have.
+        raise SystemExit(f"cannot tell who has {node} open: {error.__cause__ or error}. "
+                         "Try again as root of the host, not of a container: every "
+                         "/proc/<pid>/fd and /proc/<pid>/task must be readable") from error
+
+
 def write(path, text):
     with open(path, "w") as handle:
         handle.write(text)
@@ -138,6 +163,13 @@ def release(bdf, report):
     busy = compute_processes(bdf)
     if busy or row["memory_used_mib"] != 0:
         raise SystemExit(f"{bdf} is in use: {busy or row}")
+    # A monitor shows up neither as a compute process nor as used memory. The original driver
+    # waits in its remove path until every open file of the GPU is closed, so the unbind would hang.
+    holders = open_holders(bdf)
+    if holders:
+        raise SystemExit(f"{bdf} is held open by " + ", ".join(
+            f"{name} (pid {pid})" for pid, name, _ in holders) + "; stop it first")
+    # Not before this line: without `released`, run_hardware_first_open.py knows that nothing was changed.
     report["released"] = {"device": row, "bindings_before": before}
     write(ORIGINAL / "unbind", bdf)
     after = functions()

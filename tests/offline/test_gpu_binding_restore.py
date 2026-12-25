@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Offline checks for restoring one GPU without unloading a peer."""
+"""Offline checks for releasing an idle GPU and restoring one without unloading a peer."""
 
 import contextlib
+import functools
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,8 +15,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tools/vm"))
 
 import gpu_binding
+import probe_fb_stats
+import run_vfio_guest
 
 
 class RestoreTargetTests(unittest.TestCase):
@@ -250,6 +255,104 @@ class RestoreTargetTests(unittest.TestCase):
             for argv in (["release", self.target, self.peer], ["restore", self.target, self.target]):
                 with self.subTest(argv=argv), self.assertRaises(SystemExit):
                     gpu_binding.main(argv)
+
+
+class ReleaseOpenFileTests(unittest.TestCase):
+    """A monitor is neither a compute process nor used memory, but the unbind waits for it."""
+
+    target = "0000:01:00.0"
+    peer = "0000:02:00.0"
+    # Device numbers of their own for the nodes. "(deleted)" is the name that Linux shows for an
+    # open node that was removed; the last one cannot be looked at (ELOOP).
+    nodes = {"nvidia0": "/dev/zero", "nvidia1": "/dev/null", "nvidia1 (deleted)": "/dev/null",
+             "nvidiactl": "/dev/urandom", "loop": "loop"}
+
+    def run_release(self, processes, minors=None, broken_fd=False, missing=()):
+        """processes: name -> the /dev files it holds open. Returns the error and the unbinds."""
+        minors = {self.target: 1, self.peer: 0} if minors is None else minors
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            dev, proc = root / "dev", root / "proc"
+            dev.mkdir()
+            for name, device in self.nodes.items():
+                if name not in missing:
+                    (dev / name).symlink_to(device)
+            (root / "loop").symlink_to("loop")
+            for bdf, minor in minors.items():
+                gpu = proc / "driver/nvidia/gpus" / bdf
+                gpu.mkdir(parents=True)
+                (gpu / "information").write_text(f"Model: \t fixture\nDevice Minor: \t {minor}\n")
+            for pid, (name, files) in enumerate(processes.items(), 100):
+                (proc / str(pid) / "fd").mkdir(parents=True)
+                (proc / str(pid) / "comm").write_text(name + "\n")
+                for number, file in enumerate(files, 3):
+                    (proc / str(pid) / "fd" / str(number)).symlink_to(os.path.normpath(dev / file))
+            if broken_fd:
+                (proc / "200").mkdir()
+                (proc / "200/fd").write_text("not a directory")
+            before, report = {self.target: "nvidia", self.peer: "nvidia"}, {}
+            with (mock.patch.object(gpu_binding, "REPLACEMENT", root / "no-module"),
+                  mock.patch.object(gpu_binding, "check_no_d_state"),
+                  mock.patch.object(gpu_binding, "functions",
+                                    side_effect=[before, {**before, self.target: None}]),
+                  mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}),
+                  mock.patch.object(gpu_binding, "compute_processes", return_value=[]),
+                  mock.patch.object(gpu_binding, "DEV", dev),
+                  mock.patch.object(probe_fb_stats, "open", lambda path: open(f"{root}{path}"), create=True),
+                  mock.patch.object(run_vfio_guest, "find_nvidia_dev_holders", functools.partial(
+                      run_vfio_guest.find_nvidia_dev_holders, proc)),
+                  mock.patch.object(gpu_binding, "write", side_effect=lambda *_: self.assertIn(
+                      "released", report)) as write):
+                try:
+                    gpu_binding.release(self.target, report)
+                    error = None
+                except SystemExit as refused:
+                    error = str(refused)
+                    # run_hardware_first_open.py takes this as "nothing was changed".
+                    self.assertNotIn("released", report)
+            return error, [call.args for call in write.call_args_list]
+
+    def test_an_idle_gpu_is_released(self):
+        error, writes = self.run_release({"bash": []})
+        self.assertIsNone(error)
+        self.assertEqual(writes, [(gpu_binding.ORIGINAL / "unbind", self.target)])
+
+    def test_a_process_with_the_gpu_open_is_named_and_nothing_is_unbound(self):
+        # The control node is open first, as in a real client: it must not hide the GPU's own node.
+        error, writes = self.run_release({"nvtop": ["nvidiactl", "nvidia0", "nvidia1"]})
+        self.assertIn("nvtop (pid 100)", error)
+        self.assertEqual(writes, [])
+
+    def test_a_node_that_was_made_again_does_not_hide_its_holder(self):
+        error, writes = self.run_release({"nvtop": ["nvidiactl", "nvidia1 (deleted)"]})
+        self.assertIn("nvtop (pid 100)", error)
+        self.assertEqual(writes, [])
+
+    def test_a_process_on_another_gpu_or_file_does_not_matter(self):
+        # "../loop" stands for a file of a dead mount outside /dev, which must not be looked at.
+        error, writes = self.run_release({"trainer": ["nvidiactl", "nvidia0", "../loop"]})
+        self.assertIsNone(error)
+        self.assertEqual(len(writes), 1)
+
+    def test_an_incomplete_answer_is_a_refusal(self):
+        for reason, processes, arguments in (
+                ("/proc/200/fd", {}, {"broken_fd": True}),
+                ("/proc/100/fd/3", {"nvtop": ["loop"]}, {}),
+                ("No such file", {}, {"missing": ("nvidia1",)})):
+            with self.subTest(reason=reason):
+                error, writes = self.run_release(processes, **arguments)
+                self.assertIn("cannot tell who has", error)
+                self.assertIn(reason, error)
+                self.assertNotIn("--force-unbind", error)  # an option of run_vfio_guest.py, not of this tool
+                self.assertEqual(writes, [])
+
+    def test_a_gpu_whose_node_is_not_known_is_a_refusal(self):
+        # Without any GPU in /proc/driver/nvidia/gpus, a single node may be that of the other GPU.
+        for minors in ({self.peer: 0}, {}):
+            with self.subTest(minors=minors):
+                error, writes = self.run_release({}, minors=minors, missing=("nvidia1", "nvidiactl"))
+                self.assertIn("does not give its Device Minor", error)
+                self.assertEqual(writes, [])
 
 
 if __name__ == "__main__":

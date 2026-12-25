@@ -4,7 +4,14 @@
 This is replacement-driver hardware execution. It releases the GPU from the
 original driver, loads nvidia_rs for that one function with the read-only
 register inventory enabled, opens its device node once, unloads the module and
-rebinds the GPU to the original driver. The restore step always runs.
+rebinds the GPU to the original driver. The restore step always runs, with two
+exceptions. If the release was refused before it changed anything, the GPU stays
+as it was, with its driver_override. If the release failed without a readable
+report, nobody knows whether it changed anything: the tool then leaves the GPU
+alone and says how to restore it by hand.
+
+Settings made on that GPU with nvidia-smi under the original driver (persistence
+mode, compute mode, application clocks, power limit) are neither saved nor put back.
 
 Requires sudo and an explicit --confirm naming the same PCI function.
 """
@@ -62,7 +69,8 @@ parser.add_argument("--bringup", type=int, default=0,
                          "start, INIT, the bootstrap of SEC2, FECS and GPCCS and their starts "
                          "to FECS ready and the size queries, then SEC2 unload, Graphics "
                          "unload, PMU unload and the ACR unload; it needs the user's explicit "
-                         "approval as well)")
+                         "approval as well). Maxwell and Pascal have only 0 and 1 (the pre-GSP "
+                         "start), and a higher level fails there")
 parser.add_argument("--module-param", action="append", default=[], metavar="KEY=VALUE",
                     help="extra module parameter passed to insmod, repeatable and validated "
                          "against `modinfo -p`; the four parameters this tool sets itself "
@@ -111,19 +119,22 @@ device = Path("/sys/bus/pci/devices") / bdf
 node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
-def run(*command, timeout=300):
+def run(*command, json_report=False, timeout=300):
     result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    return {"command": list(command), "exit_code": result.returncode,
+    step = {"command": list(command), "exit_code": result.returncode,
             "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
+    if json_report:
+        try:
+            # All of it: the tail of a long report is not JSON any more.
+            step["report"] = json.loads(result.stdout)
+            del step["stdout"]
+        except ValueError:
+            pass
+    return step
 
 
 def binding(action):
-    step = run(sys.executable, str(BINDING), action, bdf)
-    try:
-        step["report"] = json.loads(step.pop("stdout"))
-    except ValueError:
-        pass
-    return step
+    return run(sys.executable, str(BINDING), action, bdf, json_report=True)
 
 
 def driver():
@@ -182,11 +193,19 @@ except OSError as error:
     report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
 failure = None
 loaded = False
+released = None  # not known yet
 try:
     step = binding("release")
     report["steps"].append(step)
-    if step["exit_code"] != 0:
-        raise RuntimeError("release failed")
+    if step["exit_code"] == 0:
+        released = True
+    elif "report" not in step:
+        raise RuntimeError("release failed without a readable report")
+    else:
+        # gpu_binding.py puts `released` into its report right before its first write.
+        released = "released" in step["report"]
+        raise RuntimeError("release failed" if released else
+                           f"release refused, nothing was changed: {step['report'].get('error')}")
     step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
                f"bringup={arguments.bringup}",
                *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
@@ -236,10 +255,19 @@ except Exception as error:  # the restore below must still run
 finally:
     if loaded:
         report["steps"].append(run("rmmod", "nvidia_rs"))
-    step = binding("restore")
-    report["steps"].append(step)
-    if step["exit_code"] != 0 and failure is None:
-        failure = "restore failed"
+    if released:
+        step = binding("restore")
+        report["steps"].append(step)
+        if step["exit_code"] != 0 and failure is None:
+            failure = "restore failed"
+    elif released is None:
+        # The release was killed, crashed or timed out. A restore clears a driver_override, also
+        # on a GPU that was never released, so that is left to the operator.
+        message = (f"NOT RESTORED: it is not known whether the release changed anything. {bdf} is "
+                   f"bound to {driver()} now. If it was released, run "
+                   f"sudo python3 tools/gpu_binding.py restore {bdf}")
+        print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
+        failure = f"{failure}; {message}"
 dmesg_status, dmesg_error, lines = kernel_log()
 if dmesg_status != 0:
     lines = []
@@ -305,6 +333,35 @@ if report["inventory_after_bringup"]:
                               for key in ("009400", "009410")}
 report["bringup_notes"] = [line.split("bringup note", 1)[1].strip() for line in lines
                            if "bringup note" in line]
+# Maxwell and Pascal do not run the levels below. Their first open is boot_maxwell_pascal_pre_gsp
+# (src/nvidia/kernel/adapter_start.rs): level 0 ends at stage 1, level 1 at stage 2, and 2 to 9
+# only repeat level 1. The table gives the HAL index that the driver notes for each chip
+# (MAXWELL_PASCAL_PROFILES in src/nvidia/src/gpu/legacy_hal_data.rs), by the architecture and
+# implementation of 000a00.
+PRE_GSP_HAL = {
+    (0x11, 0x7): 0x18, (0x11, 0x8): 0x19,                                        # GM107, GM108
+    (0x12, 0x0): 0x1a, (0x12, 0x4): 0x1b, (0x12, 0x6): 0x1c,                     # GM200, GM204, GM206
+    (0x13, 0x0): 0x1d, (0x13, 0x2): 0x1e, (0x13, 0x4): 0x1f, (0x13, 0x6): 0x20,  # GP100, GP102, GP104, GP106
+    (0x13, 0x7): 0x21, (0x13, 0x8): 0x22}                                        # GP107, GP108
+PRE_GSP_NOTES = {
+    0x4c470001: "hal_index", 0x4c470002: "stage", 0x4c470003: "acr_falcon",
+    0x4c470004: "fecs_context_size", 0x4c470005: "firmware_records", 0x4c470006: "acr_mailbox0"}
+pre_gsp_failures = []
+architecture = report.get("architecture", {})
+hal_index = PRE_GSP_HAL.get((architecture.get("arch"), architecture.get("implementation")))
+if hal_index is not None:
+    pre_gsp = report["pre_gsp_start"] = {}
+    for note in report["bringup_notes"]:
+        code, value = note.split()
+        if int(code, 16) in PRE_GSP_NOTES:
+            pre_gsp[PRE_GSP_NOTES[int(code, 16)]] = value
+    if pre_gsp.get("hal_index") != f"{hal_index:08x}":
+        pre_gsp_failures.append(f"HAL index {pre_gsp.get('hal_index')} is not this chip's {hal_index:08x}")
+    stage = 2 if arguments.bringup else 1
+    if not report.get("effective_runtime_engines") and pre_gsp.get("stage") != f"{stage:08x}":
+        pre_gsp_failures.append(f"the last stage is {pre_gsp.get('stage')}, not {stage:08x}")
+    if arguments.bringup > 1:
+        pre_gsp_failures.append(f"level {arguments.bringup} does not exist on this chip, level 1 ran")
 # Level 5 (src/nvidia/kernel/nvdec_bringup.rs): its notes by name. Expected
 # values are those of reports/gpu-nvdec-hs-run-validation.json for this board
 # and are predictions, not pass criteria.
@@ -1028,6 +1085,10 @@ report["passed"] = (failure is None and report["driver_final"] == "nvidia"
                     and arch_failure is None)
 if arch_failure:
     report["error"] = (f"{report['error']}; " if report["error"] else "") + arch_failure
+if pre_gsp_failures:
+    report["passed"] = False
+    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+        "MAXWELL/PASCAL START: " + "; ".join(pre_gsp_failures))
 # Level 8 must never end with a protected region left set, or with a load that was not
 # followed by a decodable unload result: either one fails the run whatever else passed.
 loaded = bool(acr) and ("load_status" in acr or any(

@@ -166,7 +166,10 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 > does not confirm ACR execution (the sequence continues without ACR when the firmware pack
 > is missing, when the HS Falcon ACR run fails, and on GM107/GM108). `runtime_engines=1`
 > (Stage 3b) adds the persistent runtime engines only when `bringup` is unset or `0`; any
-> nonzero `bringup` disables runtime mode even with `runtime_engines=1`.
+> nonzero `bringup` disables runtime mode even with `runtime_engines=1`. On these chips
+> `tools/run_hardware_first_open.py` passes only when the notes name the card's own chip. Without
+> runtime mode the last stage must also be 1 (`--bringup 0`) or 2 (`--bringup 1`), and a higher
+> level is reported as failed; with it no stage is required.
 
 ### Stage 3a — Staged Bring-Up (`bringup=0..9`, one stage at a time)
 

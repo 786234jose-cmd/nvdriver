@@ -476,8 +476,19 @@ def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = P
     return ordered
 
 
-def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
-    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
+def char_device(path: str | Path) -> Optional[int]:
+    """Device number of the character device at `path`, None when it is something else."""
+    info = os.stat(path)
+    return info.st_rdev if stat.S_ISCHR(info.st_mode) else None
+
+
+def find_nvidia_dev_holders(
+    proc_root: Path = Path("/proc"), node: Optional[str] = None
+) -> List[Tuple[int, str, str]]:
+    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open,
+    or only those holding the device of `node` open, for one GPU's own `/dev/nvidia<minor>`.
+    `node` is compared by device number: a node that was removed and made again leaves the name
+    `/dev/nvidia0 (deleted)` in the file table of a process that still has the first one open.
 
     Scans both `/proc/<pid>/fd` and live worker threads under `/proc/<pid>/task/<tid>/fd`
     so an exited thread-group leader (e.g. `pthread_exit()`) or unshared worker FD table
@@ -491,6 +502,14 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
         raise RuntimeError(
             f"Cannot scan {proc_root} for active /dev/nvidia* holders (not a directory)"
         )
+    device: Optional[int] = None
+    if node is not None:
+        try:
+            device = char_device(node)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot look at {node} ({exc})") from exc
+        if device is None:
+            raise RuntimeError(f"{node} is not a character device")
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -532,7 +551,20 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
                         f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
                         "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
                     ) from exc
-                if target.startswith("/dev/nvidia"):
+                if device is None:
+                    held = target.startswith("/dev/nvidia")
+                elif "/dev/" not in target:
+                    held = False  # not looked at: a file of a dead network or FUSE mount can hang or refuse
+                else:
+                    try:
+                        held = char_device(fd) == device
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Incomplete /dev/nvidia* holder scan: cannot look at {fd} ({exc})"
+                        ) from exc
+                if held:
                     if not comm:
                         try:
                             comm = (entry / "comm").read_text(errors="replace").strip()  # any byte may be in a name

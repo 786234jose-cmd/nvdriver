@@ -1,4 +1,5 @@
-//! Clock steps of GV100 for control `0x2080901a` (580.178.04 `_nv057526rm`, 2052 bytes).
+//! Clock steps of GV100 and of a Tesla P100 for control `0x2080901a` (580.178.04 `_nv057526rm`,
+//! 2052 bytes).
 //! `libnvidia-ml` makes the list of `nvidia-smi -q -d SUPPORTED_CLOCKS` from it and cuts it to
 //! the range of P0.
 //!
@@ -37,6 +38,23 @@ pub(super) fn reply(clocks: Option<VbiosP0Clocks>, params: &mut [u8]) -> NvStatu
         2 | 6 | 8 | 9 => status::NOT_SUPPORTED,
         _ => status::INVALID_ARGUMENT,
     }
+}
+
+/// The last GPC2CLK step that stock 580.178.04 gave on two Tesla P100 PCIe 16 GB (10de:15f8).
+const P100_GPC2_MAX_MHZ: u32 = 3822;
+
+/// Answers for the Tesla P100 PCIe 16 GB as stock did: GPC2CLK, twice the GPC clock, in steps of
+/// 405/16 MHz that are cut to whole MHz. Nobody recorded the other domains, so they get
+/// `NOT_SUPPORTED` (stock divergence SD-158). An error leaves `params` as it is.
+pub(super) fn reply_p100(params: &mut [u8]) -> NvStatus {
+    if params.len() < BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if params[0] != 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let steps = (u32::from(FIRST_NDIV)..).map(|ndiv| ndiv * 405 / 16);
+    put_steps(params, steps.take_while(|&mhz| mhz <= P100_GPC2_MAX_MHZ))
 }
 
 /// The steps of a domain that runs at up to `percent` of the GPC clock (`_nv012735rm`).

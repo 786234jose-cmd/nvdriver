@@ -10,7 +10,7 @@ usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only [ALIAS...]"
     echo "       $0 --list-bound | -h | --help"
-    echo "Default: --bind. --only binds caps only when control or UVM is selected."
+    echo "Default: --bind. --only manages caps only when control or UVM is selected."
     echo "ALIAS: nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
 }
 
@@ -226,6 +226,24 @@ unbind_one() {
     fi
 }
 
+# True when a control/UVM alias path is still an active mount (or mountpoint
+# cannot confirm it is unmounted, fail-closed) or resolves to a live char
+# device node (including symlinks that unbind_one leaves intact).
+caps_alias_still_active() {
+    local p="$1"
+    if [ -e "$p" ] || [ -L "$p" ]; then
+        local rc=0
+        mountpoint --nofollow -q -- "$p" 2>/dev/null || rc=$?
+        if [ "$rc" -ne 32 ]; then
+            return 0
+        fi
+        if [ -c "$p" ]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 case "$MODE" in
     --list-bound)
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
@@ -369,7 +387,15 @@ case "$MODE" in
             # Do not remove further aliases or caps after a teardown failure.
             unbind_one "$dst" || exit 1
         done
-        if ! stock_nvidia_loaded && [ -d /dev/nvidia-caps ]; then
+        should_clean_caps=0
+        if [ "$SELECTIVE" -eq 0 ]; then
+            should_clean_caps=1
+        elif { selected nvidiactl || selected nvidia-uvm; } \
+            && ! caps_alias_still_active /dev/nvidiactl \
+            && ! caps_alias_still_active /dev/nvidia-uvm; then
+            should_clean_caps=1
+        fi
+        if [ "$should_clean_caps" -eq 1 ] && ! stock_nvidia_loaded && [ -d /dev/nvidia-caps ]; then
             for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do
                 [ -c "$cap_node" ] && rm -f "$cap_node"
             done

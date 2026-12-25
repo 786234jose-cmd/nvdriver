@@ -1665,6 +1665,93 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertEqual(len(created), count, calls)
                 self.assertTrue(all("/dev/nvidia-caps/nvidia-cap" in line for line in created), calls)
 
+    def test_selective_unbind_scopes_caps_cleanup(self):
+        cases = (
+            # (name, args, mounted, char_nodes, live_symlinks, broken_symlinks, mountpoint_err, expect_caps_removed)
+            ("full_unbind_removes_caps", ["--unbind"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, True),
+            ("empty_only_preserves_caps", ["--unbind", "--only"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("gpu_only_preserves_caps", ["--unbind", "--only", "nvidia12"], ("nvidia12", "nvidiactl"), (), (), (), 0, False),
+            ("modeset_only_preserves_caps", ["--unbind", "--only", "nvidia-modeset"], ("nvidia-modeset", "nvidia-uvm"), (), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_uvm_mounted", ["--unbind", "--only", "nvidiactl"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("uvm_unbind_keeps_caps_when_ctl_mounted", ["--unbind", "--only", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_uvm_char_node", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), ("nvidia-uvm",), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_ctl_is_char_node", ["--unbind", "--only", "nvidiactl"], (), ("nvidiactl",), (), (), 0, False),
+            ("uvm_unbind_keeps_caps_when_ctl_live_symlink", ["--unbind", "--only", "nvidia-uvm"], ("nvidia-uvm",), (), ("nvidiactl",), (), 0, False),
+            ("uvm_unbind_removes_caps_when_ctl_broken_symlink", ["--unbind", "--only", "nvidia-uvm"], ("nvidia-uvm",), (), (), ("nvidiactl",), 0, True),
+            ("ctl_unbind_keeps_caps_when_ctl_is_live_symlink", ["--unbind", "--only", "nvidiactl"], (), (), ("nvidiactl",), (), 0, False),
+            ("ctl_unbind_removes_caps_when_ctl_broken_symlink", ["--unbind", "--only", "nvidiactl"], (), (), (), ("nvidiactl",), 0, True),
+            ("ctl_unbind_keeps_caps_on_mountpoint_error", ["--unbind", "--only", "nvidiactl"], (), (), (), ("nvidiactl",), 1, False),
+            ("ctl_unbind_removes_caps_when_uvm_absent", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), (), (), (), 0, True),
+            ("both_unbind_removes_caps", ["--unbind", "--only", "nvidiactl", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, True),
+        )
+        for name, args, mounted, char_nodes, live_symlinks, broken_symlinks, mp_err, expect_removed in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                for subdir in ("dev/nvidia-caps", "sys", "proc", "bin"):
+                    (root / subdir).mkdir(parents=True)
+                for minor in (1, 2, 4323):
+                    (root / "dev/nvidia-caps" / f"nvidia-cap{minor}").write_text("cap")
+                # Empty regular files model bind-mount stubs (removed by unbind_one);
+                # non-empty regular files model live char device nodes (kept by unbind_one).
+                for alias in mounted:
+                    # Use a directory for unselected mounted siblings so source's -f
+                    # (char-node stand-in) stays false and only mountpoint rc=0 preserves caps.
+                    if args[1:2] == ["--only"] and alias not in args[2:]:
+                        (root / "dev" / alias).mkdir()
+                    else:
+                        (root / "dev" / alias).write_text("")
+                for alias in char_nodes:
+                    (root / "dev" / alias).write_text("char-node")
+                for alias in live_symlinks:
+                    target = root / "dev" / f"nvidia-rs-live-{alias}"
+                    target.write_text("char-node")
+                    (root / "dev" / alias).symlink_to(target.name)
+                for alias in broken_symlinks:
+                    (root / "dev" / alias).symlink_to("missing-target")
+                script = root / "bind.sh"
+                script.write_text(sandboxed_bind_script(root).replace(" -c ", " -f "))
+                mount_state = root / "mounted"
+                mount_state.write_text("\n".join(mounted) + ("\n" if mounted else ""))
+                (root / "bin/mountpoint").write_text(
+                    "#!/bin/sh\n"
+                    'for path do :; done\n'
+                    'if [ "$TEST_MP_ERR" -ne 0 ] && { [ "${path##*/}" = nvidiactl ] || [ "${path##*/}" = nvidia-uvm ]; }; then\n'
+                    '  [ "$1" = "--nofollow" ] && exit "$TEST_MP_ERR"\n'
+                    'fi\n'
+                    'grep -qx "${path##*/}" "$TEST_MOUNT_STATE" && exit 0\n'
+                    'exit 32\n'
+                )
+                (root / "bin/mountpoint").chmod(0o755)
+                (root / "bin/umount").write_text(
+                    "#!/bin/sh\n"
+                    'for path do :; done\n'
+                    'grep -vx "${path##*/}" "$TEST_MOUNT_STATE" > "$TEST_MOUNT_STATE.new" || true\n'
+                    'mv "$TEST_MOUNT_STATE.new" "$TEST_MOUNT_STATE"\n'
+                )
+                (root / "bin/umount").chmod(0o755)
+                env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}",
+                           TEST_MOUNT_STATE=str(mount_state), TEST_MP_ERR=str(mp_err))
+                proc = subprocess.run(["bash", str(script), *args], env=env,
+                                      capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                expected_remaining = (
+                    set() if args == ["--unbind"]
+                    else {m for m in mounted if m not in args[2:]}
+                )
+                actual_remaining = set(mount_state.read_text().splitlines())
+                self.assertEqual(actual_remaining, expected_remaining, name)
+                for alias in live_symlinks:
+                    link = root / "dev" / alias
+                    self.assertTrue(link.is_symlink(), f"{name}: expected symlink {alias} preserved")
+                    self.assertEqual(link.resolve(), (root / "dev" / f"nvidia-rs-live-{alias}").resolve(), name)
+                caps_dir = root / "dev/nvidia-caps"
+                if expect_removed:
+                    self.assertFalse(caps_dir.exists(), f"{name}: expected /dev/nvidia-caps removed")
+                else:
+                    self.assertTrue(caps_dir.is_dir(), f"{name}: expected /dev/nvidia-caps preserved")
+                    for minor in (1, 2, 4323):
+                        self.assertTrue((caps_dir / f"nvidia-cap{minor}").exists(), name)
+
     def test_empty_selection_leaves_standard_aliases_untouched(self):
         for mode in ("--bind", "--unbind"):
             proc, calls = self.exercise([mode, "--only"])

@@ -2986,8 +2986,26 @@ a new entry starts at SD-26.
 - **Why:** (1) the existing bus-flush poll is reused. (2) there is no register lease.
 - **Suspect it when:** dmesg shows `sysmem release: GPU L2 eviction failed`; freeing many objects on a sick GPU is slow.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`evict_sysmem_from_l2`, `uflush_checked_pci`),
-  `src/nvidia/src/rmapi/memory.rs` (`release`, the eviction's only caller, through the engine the
-  caller holds).
+  `src/nvidia/src/rmapi/memory.rs` (`release`, through the engine the caller holds). The same eviction runs before UVM
+  maps cached system memory (`rmapi_node.rs`) and for the control of SD-247.
+
+### SD-247: `FB_FLUSH_GPU_CACHE` on Maxwell, Pascal and Volta evicts all system-memory lines, and nothing else
+
+- **Stock:** `0x2080130e` takes an aperture, write back and/or invalidate, the full cache or up to 500 addresses, and an
+  FB flush (`ctrl2080fb.h`, public source). For system memory `kmemsysCacheOp_GM200` (public source) writes `0x70000`,
+  then `0x70010`, then for an invalidate `0x70004`; for peer memory it uses `0x70008`; for video memory the open sources
+  hand the request to the physical RM. An undefined request "will result in an error" (`ctrl2080fb.h`).
+- **nvdriver:** each request for system memory, and each FB flush, runs the one eviction of SD-70: all system-memory lines
+  are written back and invalidated, also for a list of addresses or a write back alone. Requests for video and peer memory
+  still answer OK and do nothing. The time limit is that of SD-70.
+- **Why:** the eviction exists and does at least what is asked. The registers for video memory are not established, and an
+  error there would be new for callers that get OK today.
+- **Stock's likely reason:** a smaller operation costs less.
+- **Suspect it when:** a program that flushes often is slower than on stock, or data in video or peer memory is old after
+  a flush.
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext7.rs` (`flush_gpu_cache_evicts_sysmem`, comment `stock divergence SD-247`),
+  `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_130E`).
+- **Status:** open.
 
 ### SD-203: the pool of single pages has no shrinker, and `HEAP_RECLAIMABLE` leaves it out
 

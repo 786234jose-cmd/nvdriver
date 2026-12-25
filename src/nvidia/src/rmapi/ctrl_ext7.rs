@@ -365,6 +365,7 @@ pub const CMD_SUBDEV_1238: u32 = 0x2080_1238;
 /// `_nv057653rm` (24 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_130C: u32 = 0x2080_130c;
 /// `_nv057649rm` (4024 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE`; Maxwell, Pascal and Volta: [`flush_gpu_cache_evicts_sysmem`].
 pub const CMD_SUBDEV_130E: u32 = 0x2080_130e;
 /// `_nv057652rm` (16 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_1310: u32 = 0x2080_1310;
@@ -1394,6 +1395,34 @@ fn subdev_130c(params: &mut [u8]) -> NvStatus {
     put_u32(params, 4, 0);
     put_u32(params, 8, 0);
     status::OK
+}
+
+/// Whether a request of `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` (`0x2080130e`) needs the eviction of the GPU's L2
+/// lines that cache system memory. Layout and flags are those of `NV2080_CTRL_FB_FLUSH_GPU_CACHE_PARAMS`
+/// (`ctrl2080fb.h`, open-gpu-kernel-modules): `addressArray[500]`, its length at 4000, the flags at 4016 with
+/// APERTURE 1:0, WRITE_BACK 2:2, INVALIDATE 3:3, FLUSH_MODE 4:4 (1: the full cache) and FB_FLUSH 5:5.
+///
+/// The one eviction there is does more than some requests ask for, and never less (stock divergence SD-247): it
+/// takes the whole cache for a list of addresses, it also invalidates for a write-back alone, and it starts with
+/// the flush of FB_FLUSH.
+pub fn flush_gpu_cache_evicts_sysmem(params: &[u8]) -> Result<bool, NvStatus> {
+    const ADDRESSES: usize = 500;
+    const SYSTEM_MEMORY: u32 = 1;
+    const UNDEFINED_APERTURE: u32 = 3;
+    if params.len() != 4024 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let flags = get_u32(params, 4016);
+    let aperture = flags & 3;
+    let full_cache = flags & (1 << 4) != 0;
+    if aperture == UNDEFINED_APERTURE
+        || (!full_cache && get_u32(params, 8 * ADDRESSES) > ADDRESSES as u32)
+    {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let write_back_or_invalidate = flags & (3 << 2) != 0;
+    let fb_flush = flags & (1 << 5) != 0;
+    Ok(fb_flush || (aperture == SYSTEM_MEMORY && write_back_or_invalidate))
 }
 
 /// `0x2080240c` (`_nv058263rm`): zeroes `params[88]` and `params[168]`, returns `OK`.

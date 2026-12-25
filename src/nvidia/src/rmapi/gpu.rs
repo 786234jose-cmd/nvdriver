@@ -15048,6 +15048,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext6::CMD_BUS_1816 if pex_counter_reader_established(entry.kind, gpu) => {
                 self.engine.pex_lane_counters(entry.gpu_id, params)
             }
+            // The caller goes on as if its flush was done, so a failed one is an error. GPUs with GSP-RM and
+            // Kepler keep the reply that does nothing.
+            ctrl_ext7::CMD_SUBDEV_130E if gpu.is_pre_gsp() => {
+                match ctrl_ext7::flush_gpu_cache_evicts_sysmem(params) {
+                    Ok(true) => match self.engine.evict_sysmem_from_l2(entry.gpu_id) {
+                        Ok(()) => status::OK,
+                        Err(st) => st,
+                    },
+                    Ok(false) => status::OK,
+                    Err(st) => st,
+                }
+            }
             CMD_BUS_INFO | CMD_BUS_INFO_V2 => {
                 let family = ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4);
                 if method.id == CMD_BUS_INFO_V2 {

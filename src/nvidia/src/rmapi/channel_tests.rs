@@ -258,6 +258,13 @@ impl Engine for RecordingEngine {
     fn bus_flush(&mut self, _: u32) {
         self.log.push("bus-flush".into());
     }
+    fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        self.log.push(format!("evict-sysmem-l2 {gpu:#x}"));
+        match self.result("evict") {
+            status::OK => Ok(()),
+            st => Err(st),
+        }
+    }
     fn runlist_flush(&mut self, _: u32) {
         self.log.push("runlist-flush".into());
     }

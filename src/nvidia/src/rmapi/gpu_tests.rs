@@ -18303,10 +18303,20 @@ fn clock_samples_answer_like_the_stock_captures() {
         (11_007_000_000, 2_607_000, 405_000),
         (11_015_000_000, 1_088_000, 405_000),
     ];
-    // A Tesla P40 has stock's doubled domain. GM107 answers GPCCLK as domain 1 (`0x20809064`).
+    // Stock 580.178.04 on a Tesla P100, 2026-12-25: the first changes after the start, times from the first one.
+    const TESLA_P100: &[(u64, u32, u32)] = &[
+        (0, 810_000, 715_500),
+        (4_000_000, 2_379_000, 715_500),
+        (114_000_000, 810_000, 715_500),
+        (461_000_000, 835_000, 715_500),
+        (481_000_000, 885_000, 715_500),
+        (501_000_000, 936_000, 715_500),
+    ];
+    // A Tesla P40 and a Tesla P100 have stock's doubled domain. GM107 answers GPCCLK as domain 1 (`0x20809064`).
     let p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
+    let p100 = Gp100Subdevice::new();
     let gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
-    for (mut sub, domain, scale) in [(p40, 0x1000, 2), (gm107, 1, 1)] {
+    for (mut sub, domain, scale) in [(p40, 0x1000, 2), (p100, 0x1000, 2), (gm107, 1, 1)] {
         let mut ask = |samples: &[(u64, u32, u32)]| {
             let log = sub.node.gpus.clock_log_mut(sub.gpu_id).unwrap();
             log.clear();
@@ -18322,7 +18332,7 @@ fn clock_samples_answer_like_the_stock_captures() {
             assert_eq!(words[0], 0xa5a5_a5a5);
             words[1..].to_vec()
         };
-        for capture in [TESLA_M10, QUADRO_K1200, TESLA_P40] {
+        for capture in [TESLA_M10, QUADRO_K1200, TESLA_P40, TESLA_P100] {
             // An odd doubled rate loses its last kHz.
             let samples: Vec<_> = capture.iter().map(|&(t, g, m)| (t, g / 2, m)).collect();
             let mut expected = std::vec![0; 1201];
@@ -18343,7 +18353,7 @@ fn clock_samples_answer_like_the_stock_captures() {
         );
         assert_eq!(ask(&[]), [0; 1201]);
     }
-    for boot0 in [0x1400_00a1, 0x15b0_00a2, 0x1300_00a1] {
+    for boot0 in [0x1400_00a1, 0x15b0_00a2] {
         let mut sub = Gp100Subdevice::with_chip(boot0, 0x15f8_10de);
         let mut params = std::vec![0; 4808];
         assert_eq!(sub.control(0x2080_9040, &mut params), 0x40, "{boot0:#x}");

@@ -2552,18 +2552,19 @@ a new entry starts at SD-26.
 
 ## VBIOS thermal channel admission
 
-### SD-168: the clock samples of Maxwell and GP102 to GP108 are clocks that were read, not programmed
+### SD-168: the clock samples of Maxwell and Pascal are clocks that were read, not programmed
 
 - **Stock:** 580.178.04 adds a record to a ring of 100 for each clock change that it programs (`_nv021137rm`, called
   from `_nv050280rm`). `0x20809040` (`_nv057543rm`) returns the ring. A record has the PTIMER time, and flags and a
-  source for each clock. A started card has at least the record of its first change.
+  source for each clock. A started card has at least the record of its first change. A Tesla P100 (observed on
+  2026-12-25) has the graphics clock as domain `0x1000` with flags `0x01000008` and source 0, and the memory clock as
+  domain `0x10` with flags 5 and source `0xb`. Some neighbouring records there have the same clocks.
 - **nvdriver:** the live telemetry (`update_live_telemetry`) adds a record when the clocks that it reads differ from the
   last record. It runs at the end of the start and then about five times per second (every 200 ms). A shorter change can
   be missed, and the time is the time of the reading. The flags and the source are 0. There is no record if one of the
   two clocks cannot be read, so GP104 and GP108, whose memory clock nvdriver cannot read, have an empty log. The log
   starts empty at each activation. The graphics clock has the domain of `0x20809064`: plain on GM107, where stock's captures (Tesla M10, Quadro K1200) have the doubled one.
-  GP100 (left to #2277 and #1792), GV100 and GV11B keep `INVALID_STATE`; the telemetry still fills a log for GP100 and
-  GV100 that no control returns.
+  GV100 and GV11B keep `INVALID_STATE`; the telemetry still fills a log for GV100 that no control returns.
 - **Why:** nvdriver does not program the clocks of Maxwell and Pascal, so there is no change to log. The samples are what
   the driver reads: on Maxwell the graphics clock of the PLL, on Pascal the graphics clock that is requested (`0x132a58`).
   The clock that a Pascal card runs at can be lower than the request.

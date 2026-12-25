@@ -43,6 +43,7 @@ pub const NAFLL_SW_OVERRIDE_NDIV: u32 = 0x0000_000c; // bits [3:2] = 0b11
 pub const NAFLL_NDIV_MASK: u32 = 0x0000_1ff0; // bits [12:4]
 
 /// Target P0 NDIVs (`MHz = ndiv * 7.5`): XBAR=1380.0, NVD=1350.0, SYS=1410.0, GPC=1425.0 MHz.
+/// Fixed values in open loop, stock divergence SD-200: stock runs the fabric at 95, 90 and 93 % of the GPC clock.
 pub const P0_XBAR_NDIV: u16 = 184; // 1380.0 MHz (matches 1107 MHz HBM2 + NVLink)
 pub const P0_NVD_NDIV: u16 = 180; // 1350.0 MHz
 pub const P0_SYS_NDIV: u16 = 188; // 1410.0 MHz (FE/SKED/CWD command processor)

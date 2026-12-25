@@ -211,6 +211,43 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_p0_boost.rs` (`restore_gv100_p0`, comment `stock divergence SD-43`).
 - **Status**: Open.
 
+### SD-200: the clocks of a GV100 run open loop, and XBAR, SYS and NVD do not follow the GPC clock
+
+- **Stock:** 580.178.04 sends the PMU requests about these clocks. By the direct calls in the PMU image, two requests
+  of unit 0x0d reach the code that reads and writes the four `SW_FREQ_REQ` registers: function 0x0b, which
+  `_nv020896rm` (`0x1fdd20`) sends, and function 0x0a with selector 3, whose sender in the RM is not found yet. In one
+  recorded stock session on each of two Quadro GV100 and a Tesla V100 PCIe, function 0x0b was sent 20, 20 and 9 times,
+  and selector 3 46, 46 and 24 times. Seen in a stock guest on the same three cards (2026-12-25, one reading every 2
+  s): bits [3:2] of all four `SW_FREQ_REQ` registers were never 3, so no clock was on the fixed override. While the
+  device was open, XBAR, SYS and NVD ran at about 95, 93 and 90 % of the GPC clock (121 of 124 readings within one
+  point), the figures of the VBIOS clock program (`_nv012735rm`). The rail moved with the clock: on the Quadros 787.5
+  and 812.5 mV at 1447.5 MHz, and 687.5 to 756.25 mV at 1177 to 1342 MHz while the card drew more than 200 W.
+- **nvdriver:** sets the fixed override (3) in all four domains. In active P0 with a confirmed rail of at least
+  718.75 mV, XBAR, SYS and NVD target 1380, 1410 and 1350 MHz independently of the GPC clock. If the PMU has
+  not confirmed the voltage on wake, a 25 mV margin can cap the GPC at 555 MHz even at 718.75 mV. A wake at
+  that cap also targets 555 MHz for XBAR, SYS and NVD. The voltage for a GPC clock comes from constants
+  made for V100-SXM2 boards, not from the curve of the card, and does not look at the other three clocks. With the
+  defaults the rail is 750 mV on a Quadro and stays at the boot voltage on the Tesla.
+- **Why:** the driver does not upload the clock groups of `pmu_clk_groups.rs`.
+- **Stock's likely reason:** a closed loop can lower a clock when the rail droops, so the rail needs less margin. This
+  is read from the design, not measured.
+- **Suspect it when:** results are wrong or an SM reports ECC or exception errors on a GV100 under a heavy load with
+  steep changes, above all with a raised `v100_p0_gpc_ndiv`, and `v100_p0_gpc_ndiv=0` or a higher `v100_p0_volt_uv`
+  makes it go away. By the curve of the card 1410 MHz SYS belongs to a GPC clock of 1516 MHz, which needs 812.5 to
+  843.75 mV on these three cards.
+- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`P0_XBAR_NDIV`, comment `stock divergence SD-200`; `BoardClockCal`
+  models stock's ratios and is used by tests only), `src/nvidia/src/gpu/pmu_volt.rs` (`target_volt_uv_for_ndiv`).
+- **Status:** open. Measured on the three cards (2026-12-25, one known-answer load after another, compared bit for
+  bit): no wrong result at the defaults. Then the two Quadros with the rail fixed at 800 mV and a 220 W limit. With
+  the GPC set to 1440 MHz the results were correct; the power limit held the first card at 1380 MHz or less in every
+  sample under load, the second had samples at 1440 MHz. Set to 1485 MHz, both ended in an SM exception within 0.3 s,
+  with the clock still at 1485 MHz. Stock's PMU had computed 800 mV for that clock on the first card and 818.75 mV on
+  the second (one capture each). So on the first card open loop needs more than the curve; the second was below its
+  curve and shows nothing about a margin. Fabric clocks at 95, 93 and 90 % of the GPC clock changed the speed at 750
+  mV by at most about 1 %. With a private build that has these fabric clocks and lowers the rail with the clock (712.5
+  and 725 mV at 1170 MHz), three matrix products at a 220 W limit took 6 to 9 % less time than at the defaults on the
+  first Quadro, and about the same time (within 3 %) on the second.
+
 ---
 
 ## Memory and BAR1

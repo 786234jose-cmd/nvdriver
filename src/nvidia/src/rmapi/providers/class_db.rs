@@ -222,12 +222,13 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
 
 /// The ECC counter classes that a GP10x lists; `chip` is its number in the family (`arch[1]`). NVML
 /// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e0 (SD-117). GP104
-/// has the stock list. GP100 has it without 0xc0e0, so that NVML takes the DRAM counts from 0xc0e1 as
-/// on a GP104. The others list the GV100 pair 0xc3e0/0xc3e1, which can be made.
+/// has the stock list. GP100 has it without 0xc0e0, and GP102 without 0xa0e0 and 0xa0e1; NVML takes
+/// the DRAM counts of both from 0xc0e1, as on a GP104. The others list the GV100 pair 0xc3e0/0xc3e1,
+/// which can be made.
 const fn listed_ecc_class(chip: u32, class: u32) -> Option<u32> {
     match (chip, class) {
-        (0, 0xc0e0) => None,
-        (0 | 4, _) => Some(class),
+        (0, 0xc0e0) | (2, 0xa0e0 | 0xa0e1) => None,
+        (0 | 2 | 4, _) => Some(class),
         (_, 0xa0e0) => Some(0xc3e0),
         (_, 0xa0e1) => Some(0xc3e1),
         (_, 0xc0e1) => None,

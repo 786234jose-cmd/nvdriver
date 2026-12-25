@@ -1873,13 +1873,16 @@ fn gp10x_class_lists_match_stock_attach() {
         let [boot, device_id, cmd, selector] = words[..4] else {
             panic!("{line}");
         };
-        // The ECC counter classes are not the stock ones: see `class_db::listed_ecc_class`.
+        // The ECC counter classes are not all the stock ones: see `class_db::listed_ecc_class`. A GP102 keeps
+        // stock's 0xc0e1, the class that stock's NVML takes where it is listed, and no class that cannot be made.
+        let gp102 = boot >> 20 == 0x132;
         let expected: Vec<u32> = words[4..]
             .iter()
             .filter_map(|&class| match class {
+                0xa0e0 | 0xa0e1 if gp102 => None,
                 0xa0e0 => Some(0xc3e0),
                 0xa0e1 => Some(0xc3e1),
-                0xc0e1 => None,
+                0xc0e1 if !gp102 => None,
                 other => Some(other),
             })
             .collect();
@@ -1943,7 +1946,7 @@ fn gp10x_class_lists_match_stock_attach() {
                     matches!(class, 0xc3e0 | 0xc3e1 | 0xc0e0 | 0xc0e1 | 0xa0e0 | 0xa0e1)
                 })
                 .collect();
-            assert_eq!(ecc.len(), 2, "{boot:#x}");
+            assert_eq!(ecc.len(), if gp102 { 1 } else { 2 }, "{boot:#x}");
             for class in ecc {
                 let status = alloc(&mut node, &who, subdevice, class, &[]).0;
                 assert_eq!(status, 0, "{boot:#x} {class:#x}");
@@ -39568,9 +39571,10 @@ fn c0e1_geometry_and_active_mask_agree_when_fb_geo_lacks_subp_mask() {
     }
 }
 
-/// Pascal GPUs but GP100 and GP104 list `0xc3e0` and `0xc3e1` (SD-117), and nvidia-smi then asks `0xc3e00101`,
-/// `0xc3e10101`, `0x2080b400` and `0x2080b402` (seen on a Tesla P40). Only the FBPA counters are read there, so no reply
-/// may call the count of another unit valid. A GV100 answers as before, also with zeros that nobody read (SD-148).
+/// GP106, GP107 and GP108 list `0xc3e0` and `0xc3e1` (SD-117), and nvidia-smi then asks `0xc3e00101`,
+/// `0xc3e10101`, `0x2080b400` and `0x2080b402` (seen on a Tesla P40 when it had the same list). Only the FBPA
+/// counters are read on Pascal, so no reply may call the count of another unit valid. A GV100 answers as before, also
+/// with zeros that nobody read (SD-148).
 #[test]
 fn pascal_ecc_replies_have_no_count_that_nobody_read() {
     use crate::rmapi::nvml_ctrl::ECC_UNIT_DRAM as DRAM;
@@ -39606,11 +39610,11 @@ fn pascal_ecc_replies_have_no_count_that_nobody_read() {
             .filter(|class| matches!(class, 0xa0e0 | 0xa0e1 | 0xc0e0 | 0xc0e1 | 0xc3e0 | 0xc3e1))
             .collect();
         ecc.sort_unstable();
-        // A GP100 lists the classes of a GP104. The pair can still be made there.
-        let listed: &[u32] = if boot0 == 0x1300_00a1 {
-            &[0xa0e0, 0xa0e1, 0xc0e1]
-        } else {
-            &[0xc3e0, 0xc3e1]
+        // A GP100 lists the classes of a GP104, a GP102 only 0xc0e1 of them. The GV100 pair can still be made there.
+        let listed: &[u32] = match boot0 {
+            0x1300_00a1 => &[0xa0e0, 0xa0e1, 0xc0e1],
+            0x1320_00a1 => &[0xc0e1],
+            _ => &[0xc3e0, 0xc3e1],
         };
         assert_eq!(ecc, listed, "{boot0:#x}");
 

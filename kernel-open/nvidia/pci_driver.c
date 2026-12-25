@@ -34,6 +34,7 @@ extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
 extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
+extern void nv_rs_gpu_pm_system_slept(void *storage);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern void nv_rs_gpu_pm_resume_fail(void *storage);
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -1274,6 +1275,8 @@ static int nv_rs_pm_system_resume(struct device *dev)
 
     if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
         return nv_rs_pm_resume_saved(dev, pdev, owner);
+    if (owner)
+        nv_rs_gpu_pm_system_slept(nv_rs_gpu_owner_state(owner));
     error = nv_rs_pm_do_resume(dev);
 
     nv_rs_gate_open(dev);

@@ -4,13 +4,12 @@
 //!
 //! This file supplies the register access (under the caller's BAR0 lock), the PMU reset
 //! (`gp100_pmu_reset::reset_pmu`, Nouveau `gm200_flcn_disable` + `gm200_flcn_enable`),
-//! the 1 ms busy wait, the bring-up notes, a 256 KiB PROM buffer and the per-device latch.
+//! the 1 ms busy wait, the bring-up notes and a 256 KiB PROM buffer.
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use nv_rs_core::gpu::gp100_cold_devinit_pio::Io;
 use nv_rs_core::gpu::gp100_cold_fb::{self as cold_fb, FbIo};
-use nv_rs_core::gpu::gp100_cold_post::{self as cold, Latch, Outcome, PROM_BYTES};
+use nv_rs_core::gpu::gp100_cold_post::{self as cold, DeviceLatch, Outcome, PROM_BYTES};
 
 use crate::devinit_bringup::HeapBuf;
 use crate::gpu::LockedGpuRegisters;
@@ -25,60 +24,6 @@ unsafe extern "C" {
 /// Errno for every refusal: the same `-ENODEV` the runtime returns today when it finds a
 /// cold card (`0x100ce0` at or below 512 MiB).
 const REFUSED: i32 = -19;
-
-/// One latch slot per PCI domain/bus/device seen in this module lifetime.
-const SLOTS: usize = 16;
-static KEYS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
-/// 0 free, 1 attempt running (or abandoned), 2 succeeded, 3 failed.
-static STATES: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
-const RUNNING: u32 = 1;
-const SUCCEEDED: u32 = 2;
-const FAILED: u32 = 3;
-
-/// Per-device one-shot latch. Keyed by `domain_bus_device + 1` (never 0). A device whose
-/// slot is taken has had an attempt; there is no way to clear a slot short of reloading the
-/// module, and then the PMU power-on check in `classify` still refuses a card we touched.
-struct DeviceLatch {
-    key: u64,
-}
-
-impl DeviceLatch {
-    fn slot(&self) -> Option<usize> {
-        KEYS.iter().position(|k| k.load(Ordering::Acquire) == self.key)
-    }
-}
-
-impl Latch for DeviceLatch {
-    fn attempted(&self) -> Option<bool> {
-        let slot = self.slot()?;
-        match STATES[slot].load(Ordering::Acquire) {
-            SUCCEEDED => Some(true),
-            _ => Some(false),
-        }
-    }
-
-    fn claim(&mut self) -> bool {
-        if self.slot().is_some() {
-            return false;
-        }
-        for (slot, key) in KEYS.iter().enumerate() {
-            if key
-                .compare_exchange(0, self.key, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                STATES[slot].store(RUNNING, Ordering::Release);
-                return true;
-            }
-        }
-        false
-    }
-
-    fn finish(&mut self, ok: bool) {
-        if let Some(slot) = self.slot() {
-            STATES[slot].store(if ok { SUCCEEDED } else { FAILED }, Ordering::Release);
-        }
-    }
-}
 
 struct KernelIo<'a> {
     guard: &'a mut LockedGpuRegisters,
@@ -126,8 +71,8 @@ impl FbIo for KernelIo<'_> {
 #[inline(never)]
 pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let pci = guard.pci_token();
-    let key = match guard.probe_inputs() {
-        Ok((identity, _)) => identity.domain_bus_device() + 1,
+    let mut latch = match guard.probe_inputs() {
+        Ok((identity, _)) => DeviceLatch::new(identity.domain_bus_device()),
         Err(error) => {
             unsafe {
                 nv_rs_bringup_note(pci, cold::note::CLASS, cold::Class::Refused as u32);
@@ -136,7 +81,6 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
             return Err(REFUSED);
         }
     };
-    let mut latch = DeviceLatch { key };
     // Allocated before any register access; a failed allocation refuses a cold card only.
     let mut buffer = HeapBuf::alloc(PROM_BYTES);
     let rom = buffer.as_mut().map(|b| b.as_mut_slice());

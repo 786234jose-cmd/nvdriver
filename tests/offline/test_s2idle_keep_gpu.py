@@ -121,6 +121,9 @@ static int nv_rs_pm_do_suspend(struct device *d, u32 action) {
     if (suspended && channels_off) channels_off = mappings_away = false; /* the teardown ends the pause */
     return teardown_error;
 }
+/* lets gp100_cold_post start a card again: only when the PM core resumes it, and before the resume */
+static int slept;
+static void nv_rs_gpu_pm_system_slept(void *g) { assert(g == &owner && gate_closed && !resumes); ++slept; }
 static int nv_rs_pm_do_resume(struct device *d) { (void)d; assert(gate_closed); if (suspended) ++resumes; suspended = false; return 0; }
 """
 MAIN = r"""
@@ -128,12 +131,12 @@ static void reset(void) {
     s2idle_keep_gpu = 1; active = in_use = bound = true; supplied = 1; suspended = lost = stopped = false;
     sleep_save_vram = asleep = false; save_result = d3_error = power_error = restore_error = displays = 0;
     late_save = kept = channels_off = mappings_away = gone = false;
-    pm_suspend_target_state = PM_SUSPEND_TO_IDLE; saves = save_error = teardowns = resumes = 0;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE; saves = save_error = teardowns = resumes = slept = 0;
     gate_error = 0; gate_closed = false; gate_timeouts = nv_rs_pm_gate_timeouts; boosts_paused = false; boost_calls = 0;
 }
 #define TORN_DOWN(change) do { reset(); change; assert(nv_rs_pmops_suspend(&pdev.dev) == 0); \
-    assert(teardowns == 1 && gate_closed); assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !gate_closed); \
-    assert(boost_calls == 0); } while (0)
+    assert(teardowns == 1 && gate_closed && !slept); assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !gate_closed); \
+    assert(boost_calls == 0 && slept == 1); } while (0)
 /* the GPU stays on; its PCI state is saved only in the noirq phase, so an aborted sleep writes nothing back */
 #define STAYS_ON(change) do { reset(); change; assert(nv_rs_pmops_prepare(&pdev.dev) == 1); \
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 0 && !pdev.state_saved && gate_closed); \
@@ -319,13 +322,14 @@ int main(void) {
     /* without the option a hibernation tears the GPU down as before */
     reset();
     assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && !asleep && teardowns == 1);
-    assert(nv_rs_pmops_restore(&pdev.dev) == 0 && resumes == 1 && !gate_closed);
+    assert(nv_rs_pmops_restore(&pdev.dev) == 0 && resumes == 1 && slept == 1 && !gate_closed);
     reset();
-    assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && nv_rs_pmops_thaw(&pdev.dev) == 0 && !gate_closed);
+    assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && nv_rs_pmops_thaw(&pdev.dev) == 0 && !slept && !gate_closed);
     /* channels left off by a failed restore: torn down once the diagnostic open is gone, not while it is there */
     for (int i = 0; i < 2; ++i) {
         reset(); channels_off = mappings_away = true; diagnostic_held = i; queued = 0;
         assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == !i && resumes == !i && mappings_away == i && !gate_closed);
+        assert(!slept);
         assert(queued == i);
     }
     /* the work tries again while the teardown is refused, and restarts the GPU when it is not */

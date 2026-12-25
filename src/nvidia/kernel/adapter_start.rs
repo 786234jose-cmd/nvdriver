@@ -4176,6 +4176,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
                     NOTE_PM_ALIVE,
                     if devinit_done { observed } else { observed | 1 },
                 );
+                // Checked at every resume and before a runtime suspend, which may cut the power.
+                if let Ok(identity) = lease.pci_identity() {
+                    nv_rs_core::gpu::gp100_cold_post::DeviceLatch::new(identity.domain_bus_device())
+                        .retire_if_started(|register| guard.read(register));
+                }
                 0
             }
             Err(err) => {
@@ -4387,6 +4392,77 @@ mod pm_verify_tests {
                 runtime,
                 "runtime {runtime}, error {error}"
             );
+        }
+    }
+
+    /// A fixture GPU at bus 0x7a and `slot` that `gp100_cold_post` started, with its latch.
+    fn started_p100(slot: u32) -> (GpuFixture, nv_rs_core::gpu::gp100_cold_post::DeviceLatch) {
+        use nv_rs_core::gpu::gp100_cold_post::{DeviceLatch, Latch};
+        let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1300_0000);
+        // SAFETY: nothing else refers to this fixture's GPU yet.
+        unsafe { assert_eq!(gpu::nv_rs_gpu_set_probe_identity(gpu.raw, 0, 0x7a, slot, 0, 0), 0) };
+        let mut latch = DeviceLatch::new(gpu.lease().pci_identity().unwrap().domain_bus_device());
+        assert!(latch.claim());
+        latch.finish(true);
+        (gpu, latch)
+    }
+
+    /// Only the PM core's resume from a system sleep lets a P100 that `gp100_cold_post` started
+    /// be started again: not runtime suspend, a sleep that was rolled back, or the way back after
+    /// a suspend that failed.
+    #[test]
+    fn only_a_system_resume_releases_the_cold_start_latch() {
+        use nv_rs_core::gpu::gp100_cold_post::Latch;
+        const STANDBY: u32 = 1;
+        let (gpu, mut latch) = started_p100(3);
+        let parked = std::sync::atomic::AtomicBool::new(false);
+        let none = core::ptr::null_mut();
+        // SAFETY: the fixture's GPU and `parked` outlive the calls.
+        unsafe {
+            assert_eq!(gpu::nv_rs_gpu_pm_runtime_suspend(gpu.raw, false, &parked), 1);
+            assert_eq!(gpu::nv_rs_gpu_pm_runtime_resume(gpu.raw, none), 1);
+            assert_eq!(latch.attempted(), Some(true));
+
+            assert_eq!(gpu::nv_rs_gpu_pm_suspend_begin(gpu.raw, STANDBY, true, none), 1);
+            gpu::nv_rs_gpu_pm_suspend_rollback(gpu.raw);
+            assert_eq!(gpu::nv_rs_gpu_pm_resume_begin(gpu.raw, none, none), 0);
+            assert_eq!(latch.attempted(), Some(true));
+
+            // `nv_rs_pm_do_suspend` after an error on the way down.
+            assert_eq!(gpu::nv_rs_gpu_pm_suspend_begin(gpu.raw, STANDBY, true, none), 1);
+            assert_eq!(gpu::nv_rs_gpu_pm_resume_begin(gpu.raw, none, none), 1);
+            gpu::nv_rs_gpu_pm_resume_finish(gpu.raw);
+            assert_eq!(latch.attempted(), Some(true));
+
+            gpu::nv_rs_gpu_pm_system_slept(gpu.raw);
+        }
+        assert_eq!(latch.attempted(), None);
+        assert!(latch.claim());
+    }
+
+    /// What a sleep allowed ends when the card still reads as started, so that it does not serve
+    /// a card that loses its power in a later runtime suspend. A card that does not read as
+    /// started keeps it: nobody may have opened it before the runtime suspend.
+    #[test]
+    fn a_p100_that_kept_its_power_in_a_system_sleep_is_not_started_after_a_later_power_loss() {
+        use nv_rs_core::gpu::gp100_cold_post::Latch;
+        let (gpu, latch) = started_p100(4);
+        for (post, cstatus, left) in [
+            (0, 0, None),
+            (2, 0, None),
+            (0, 0x209, None),
+            (u32::MAX, 0x209, None),
+            (2, 0xbad0_0200, None),
+            (2, 0x209, Some(true)),
+        ] {
+            // SAFETY: the fixture owns this register map and its GPU.
+            unsafe {
+                fixture_mmio_set(0x2240c, post);
+                fixture_mmio_set(0x100ce0, cstatus);
+                gpu::nv_rs_gpu_pm_system_slept(gpu.raw);
+                assert_eq!(super::nv_rs_gpu_pm_verify_alive(gpu.raw), 0);
+            }
+            assert_eq!(latch.attempted(), left, "{post:#x} {cstatus:#x}");
         }
     }
 

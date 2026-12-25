@@ -369,7 +369,8 @@ a new entry starts at SD-26.
 - **nvdriver:** runs devinit by default only on the GTX 1080 Ti, GTX 1070, Tesla P4 and Quadro P400, and with
   `pascal_cold_post_unverified=1` on other GP102, GP104 (not GTX 1080), GP106, GP107 and GP108 cards. With
   `gp100_cold_post=1` it runs devinit on a Tesla P100 PCIe 16 GB (`10de:15f8`) too, only from the exact power-on
-  state and once per card and module load; a refusal there fails the open with `-ENODEV`. On any other card
+  state and once per card and module load, and once more after a system sleep that took the power of a card whose
+  last start succeeded; a refusal there fails the open with `-ENODEV`. On any other card
   without a measured size the open fails with `-EIO`, a log line and note `4c470020`. It does not choose a size.
   The start after system sleep, or after D3cold with `rtd3_enable=1`, follows the same rule.
 - **Why:** devinit is not proven on the other cards, and a chosen size (16 GiB before) offers memory that does not exist.

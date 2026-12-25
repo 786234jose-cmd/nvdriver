@@ -3842,6 +3842,26 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_begin(
     }
 }
 
+/// The PM core resumes the GPU from S3/S4 (`.resume`, `.restore`): a P100 that `gp100_cold_post`
+/// started may be cold again. Not part of `nv_rs_gpu_pm_resume_begin`, which also brings a GPU
+/// back whose suspend failed. Called before it, so that a resume that fails keeps the permission
+/// for the retry.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_system_slept(storage: *mut KernelGpu) {
+    // SAFETY: the caller keeps `storage` live, and its identity does not change after probe.
+    unsafe {
+        if !valid(storage) {
+            return;
+        }
+        if let Some(identity) = (*storage).pci_identity {
+            nv_rs_core::gpu::gp100_cold_post::DeviceLatch::new(identity.domain_bus_device())
+                .system_resume();
+        }
+    }
+}
+
 /// Complete S3/S4 resume after hardware & runtime engines are back online.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.

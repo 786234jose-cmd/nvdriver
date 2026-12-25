@@ -510,7 +510,7 @@ The kernel log has one `bringup note` per step. `4c47035d` is the result:
 | `01`, `02`, `07` | A register was unstable, read as a PRI error, or could not be read. `07` can also come after the start, when the result is checked. |
 | `03` | Not a GP100 A1. |
 | `04`, `05` | Neither initialized nor in the power-on state, for example because something else used the PMU since power-on, or not a `10de:15f8` (detail `088000`). |
-| `06` | The card already had its attempt since the module was loaded. |
+| `06` | The card already had its attempt since the module was loaded. After a system sleep it gets one more, but only if the last one succeeded. |
 | `10` to `15` | The VBIOS could not be read twice with the same content, has a layout this code does not know, or there was no memory to hold it. Nothing was written to the PMU. |
 | `20` to `23` | The PMU upload, the VBIOS program or the start of the second VBIOS program failed. |
 | `30` to `34` | The VBIOS program finished, but the memory is not complete. |

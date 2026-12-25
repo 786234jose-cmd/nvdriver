@@ -348,7 +348,7 @@ impl Latch for FakeLatch {
     }
 }
 
-fn run(m: &mut Model, latch: &mut FakeLatch) -> Result<Outcome, Refusal> {
+fn run<L: Latch>(m: &mut Model, latch: &mut L) -> Result<Outcome, Refusal> {
     let mut buffer = std::vec![0u8; ROM_LEN];
     post_if_cold(m, Some(&mut buffer), latch)
 }
@@ -610,6 +610,111 @@ fn success_then_reopen_is_warm() {
     assert!(m.writes.is_empty());
 }
 
+/// The driver's own latch. Every test uses another device: the slots live as long as the process.
+#[test]
+fn a_started_card_that_lost_its_power_in_a_system_sleep_is_started_again() {
+    let mut latch = DeviceLatch::new(0x100);
+    let other = DeviceLatch::new(0x101);
+    let posted = |r: Result<Outcome, Refusal>| matches!(r, Ok(Outcome::Posted { .. }));
+    other.system_resume();
+    assert!(posted(run(&mut Model::cold(), &mut latch)));
+
+    // Cold again although the machine did not sleep, or only another card's turn: refused.
+    other.system_resume();
+    let mut m = Model::cold();
+    let r = run(&mut m, &mut latch).unwrap_err();
+    assert_eq!((r.class, r.reason), (Class::Spent, why(reason::SPENT, 2)));
+    assert!(m.writes.is_empty());
+
+    // Each sleep allows one start, and the next sleep one more.
+    for _ in 0..2 {
+        latch.system_resume();
+        assert!(posted(run(&mut Model::cold(), &mut latch)));
+        let r = run(&mut Model::cold(), &mut latch).unwrap_err();
+        assert_eq!(r.reason, why(reason::SPENT, 2));
+    }
+}
+
+#[test]
+fn a_card_that_kept_its_power_uses_up_what_the_sleep_allowed() {
+    let mut latch = DeviceLatch::new(0x102);
+    let mut m = Model::cold();
+    run(&mut m, &mut latch).unwrap();
+    latch.system_resume();
+    m.writes.clear();
+    assert_eq!(run(&mut m, &mut latch), Ok(Outcome::Warm));
+    assert!(m.writes.is_empty());
+    let r = run(&mut Model::cold(), &mut latch).unwrap_err();
+    assert_eq!(r.reason, why(reason::SPENT, 2));
+}
+
+/// The driver reads a card that slept only while an unused permission is there.
+#[test]
+fn an_unused_permission_ends_when_the_card_reads_as_started() {
+    let mut latch = DeviceLatch::new(0x107);
+    let reads = |latch: &DeviceLatch, m: &mut Model| {
+        let mut count = 0;
+        latch.retire_if_started(|register| {
+            count += 1;
+            m.read32(register)
+        });
+        count
+    };
+    let mut warm = Model::warm();
+    assert_eq!(reads(&latch, &mut warm), 0);
+    run(&mut Model::cold(), &mut latch).unwrap();
+    assert_eq!(reads(&latch, &mut warm), 0);
+
+    latch.system_resume();
+    latch.retire_if_started(|_| Err(-19));
+    assert_eq!(reads(&latch, &mut Model::cold()), 1);
+    assert_eq!(latch.attempted(), None);
+    assert_eq!(reads(&latch, &mut warm), 2);
+    let r = run(&mut Model::cold(), &mut latch).unwrap_err();
+    assert_eq!(r.reason, why(reason::SPENT, 2));
+}
+
+#[test]
+fn a_sleep_does_not_waive_the_power_on_check() {
+    let mut latch = DeviceLatch::new(0x103);
+    run(&mut Model::cold(), &mut latch).unwrap();
+    latch.system_resume();
+    let mut m = Model::cold();
+    m.regs.insert(pio::MAILBOX0, 0x2300);
+    let r = run(&mut m, &mut latch).unwrap_err();
+    assert_eq!(r.reason, why(reason::NOT_POWER_ON, pio::MAILBOX0));
+    assert!(m.writes.is_empty());
+}
+
+#[test]
+fn a_failed_or_unfinished_attempt_stays_spent_after_a_sleep() {
+    let mut failed = DeviceLatch::new(0x104);
+    let mut m = Model::cold();
+    m.done_after = None;
+    assert_eq!(
+        run(&mut m, &mut failed).unwrap_err().code(),
+        reason::TIMEOUT
+    );
+    let mut running = DeviceLatch::new(0x105);
+    assert!(running.claim());
+    // The first attempt after a sleep fails: spent like any other.
+    let mut second = DeviceLatch::new(0x106);
+    run(&mut Model::cold(), &mut second).unwrap();
+    second.system_resume();
+    let mut m = Model::cold();
+    m.done_after = None;
+    run(&mut m, &mut second).unwrap_err();
+
+    for latch in [&mut failed, &mut running, &mut second] {
+        latch.system_resume();
+        assert!(!latch.claim());
+        let mut m = Model::cold();
+        let r = run(&mut m, latch).unwrap_err();
+        assert_eq!((r.class, r.reason), (Class::Spent, why(reason::SPENT, 1)));
+        assert!(m.writes.is_empty());
+    }
+}
+
 #[test]
 fn timeout_does_not_reset_or_retry() {
     let mut m = Model::cold();
@@ -700,7 +805,10 @@ fn a_refused_open_says_whether_the_power_must_be_cut() {
     let failed = run(&mut m, &mut latch).unwrap_err();
     assert!(says(failed, "cut the power before another attempt"));
     let spent = run(&mut m, &mut latch).unwrap_err();
-    assert!(says(spent, "one attempt per card and module load"));
+    assert!(says(
+        spent,
+        "not repeated: this card already had its attempt"
+    ));
 }
 
 #[test]

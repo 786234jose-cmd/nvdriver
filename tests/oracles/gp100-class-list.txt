@@ -1,0 +1,3 @@
+# Class list of the stock 580.178.04 driver (0x800292) on two Tesla P100 PCIe boards (10de:15f8,
+# boot0 130000a1), recorded from the running driver: after the engine sweep, no display engine.
+f 906f 90cc 93 83de 90 100 101 b1cc b2cc 900e 20 92 2 80 5 78 7e 79 90ce 76 b1 82 83 81 c2 3f 3e 71 0 41 1 4 2081 2082 2080 208f 30f1 db 402c 9010 a0bc a0bd 50 90cd c1 e0 fe 90e8 da b297 91 83df c574 90e0 9067 902d 90f1 844c 9072 90ec 907f 90e1 90e7 90e6 9074 9096 a0e1 a0e0 c0e1 c0e0 c076 85b6 a06c a080 a140 b069 60 40 70 7d 5080 50a0 503b 503c 95a1 a081 a082 a084 c1b0 c1b7 c097 c06f c0c0 c0b5 c572 de

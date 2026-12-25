@@ -14343,8 +14343,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COPY_PASCAL_B
             | channel::CLASS_NVDEC_GM107
             | channel::CLASS_NVENC_GM107
+            | channel::CLASS_NVDEC_GP100
             | channel::CLASS_NVDEC_GP104
             | channel::CLASS_NVDEC
+            | channel::CLASS_NVENC_GP100
             | channel::CLASS_NVENC_GP104
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT

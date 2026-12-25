@@ -17,6 +17,7 @@
 //! | `kernel_ce` | the copy-engine class update `_nv019120rm` of KernelCE StateLoad, `gpuUpdateEngineTable` `_nv031235rm` | 0x20800170 |
 pub mod bif;
 pub mod class_db;
+mod class_db_gp100;
 mod class_db_gp104;
 pub mod class_db_gv100;
 pub mod kernel_bus;

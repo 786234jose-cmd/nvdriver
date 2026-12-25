@@ -160,9 +160,9 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
             None
         }
         // Only map the media classes through the chip profile for families whose channel
-        // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell/Pascal,
-        // keep the previous pass-through IDs: GM204/GP100 advertise 0xb6b0/0xd0b7 or
-        // 0xc1b0/0xc1b7 under the profile, which their allocator does not accept (#1894).
+        // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell, keep the
+        // previous pass-through IDs: GM204 advertises 0xb6b0/0xd0b7 under the profile, which its
+        // allocator does not accept (#1894). The Pascal chips have tables of their own.
         0xc3b0 => match family {
             ArchFamily::Kepler
             | ArchFamily::Maxwell1
@@ -188,13 +188,18 @@ const fn is_gp10x(arch: [u32; 3]) -> bool {
     matches!(arch, [0x130, 2 | 4 | 6 | 7 | 8, _])
 }
 
+/// The chips with a class table of their own; the others translate the GV100 table.
+fn own_table(arch: [u32; 3]) -> Option<&'static [(u32, u32)]> {
+    match arch {
+        [0x130, 0, _] => Some(super::class_db_gp100::DESCRIPTORS),
+        _ if is_gp10x(arch) => Some(super::class_db_gp104::DESCRIPTORS),
+        _ => None,
+    }
+}
+
 /// Raw engine ownership in attach order, after the stage's engine deletions.
 pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    let descriptors = if is_gp10x(arch) {
-        super::class_db_gp104::DESCRIPTORS
-    } else {
-        &DESCRIPTORS
-    };
+    let descriptors = own_table(arch).unwrap_or(&DESCRIPTORS);
     // Encoders the chip owns of the up to three in its table (`0xe97b_6c00..=2`): GP102 and
     // GP104 have two in the table itself.
     let encoders = match arch {
@@ -215,21 +220,22 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     stage_records([0x140, 0, 0], stage)
 }
 
-/// The ECC counter classes of GP102, GP106, GP107 and GP108 differ from stock on purpose. NVML
-/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e1. It has the
-/// GV100 pair 0xc3e0/0xc3e1 with its counter controls, so these chips list that pair instead (SD-117).
+/// The ECC counter classes of GP100, GP102, GP106, GP107 and GP108 differ from stock on purpose. NVML
+/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e0. It has 0xc0e1, but
+/// with ECC on a GP100 refuses the volatile counts of that class (SD-148). The GV100 pair 0xc3e0/0xc3e1
+/// can be made and gives those counts, so these chips list that pair instead (SD-117).
 const fn listed_ecc_class(class: u32) -> Option<u32> {
     match class {
         0xa0e0 => Some(0xc3e0),
         0xa0e1 => Some(0xc3e1),
-        0xc0e1 => None,
+        0xc0e0 | 0xc0e1 => None,
         other => Some(other),
     }
 }
 
-/// The GP10x table holds the chip's own classes; every other chip translates the GV100 table.
+/// The Pascal tables hold the chip's own classes; every other chip translates the GV100 table.
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    let own_table = is_gp10x(arch);
+    let own_table = own_table(arch).is_some();
     stage_records(arch, stage).filter_map(move |(class, engine)| {
         let mapped = if own_table && arch[1] != 4 {
             listed_ecc_class(class)?
@@ -339,6 +345,74 @@ mod tests {
         assert_eq!(
             gone,
             [0x73, 0xc370, 0xc371, 0xc372, 0xc373, 0xc37a, 0xc37b, 0xc37d, 0xc37e]
+        );
+    }
+
+    /// Only the ECC classes differ from the recorded list (SD-117).
+    #[test]
+    fn gp100_class_list_is_the_recorded_one_but_for_the_ecc_classes() {
+        let fixture = include_str!("../../../../../tests/oracles/gp100-class-list.txt");
+        let stock: Vec<u32> = fixture
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .map(|word| u32::from_str_radix(word, 16).unwrap())
+            .collect();
+        assert_eq!(stock.len(), 97);
+        let expected: Vec<u32> = stock
+            .into_iter()
+            .filter(|class| !matches!(class, 0xc0e0 | 0xc0e1))
+            .map(|class| match class {
+                0xa0e0 => 0xc3e0,
+                0xa0e1 => 0xc3e1,
+                other => other,
+            })
+            .collect();
+        // After the sweep, and with the copy engines 3 to 8 stubbed as on a P100 PCIe.
+        for stage in [Stage::Swept(ABSENT), Stage::Loaded(ABSENT, 0x1f8)] {
+            let mut list = [0u8; 800];
+            let count = class_list_for_arch([0x130, 0, 0xa1], stage, 200, &mut list).unwrap();
+            let listed: Vec<u32> = (0..count as usize)
+                .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+                .collect();
+            assert_eq!(listed, expected, "{stage:?}");
+        }
+    }
+
+    /// The allocator admits an object by class and engine: what a GP100 could make before it had
+    /// a table of its own, it still can, but for the classes that are not a GP100's.
+    #[test]
+    fn gp100_table_keeps_the_engines_of_the_translated_gv100_table() {
+        let arch = [0x130, 0, 0xa1];
+        let gone = [0xc365, 0xb6b9, 0xa083, 0xc3b0, 0xc3b7];
+        let new = [0xc1b0, 0xc1b7];
+        for stage in [
+            Stage::Constructed,
+            Stage::Swept(PRESENT),
+            Stage::Loaded(ABSENT, 0x1f8),
+        ] {
+            let mut translated: Vec<_> = records(stage)
+                .filter_map(|(class, engine)| Some((map_class_for_arch(arch, class)?, engine)))
+                .filter(|(class, _)| !gone.contains(class))
+                .collect();
+            let mut own: Vec<_> = records_for_arch(arch, stage)
+                .filter(|(class, _)| !new.contains(class))
+                .collect();
+            translated.sort_unstable();
+            own.sort_unstable();
+            assert_eq!(own, translated, "{stage:?}");
+        }
+        let media: Vec<_> = records_for_arch(arch, Stage::Swept(ABSENT))
+            .filter(|(class, _)| new.contains(class))
+            .collect();
+        assert_eq!(
+            media,
+            [
+                (0xc1b0, 0x8f99_e100),
+                (0xc1b7, ENGINE_NVENC),
+                (0xc1b7, ENGINE_NVENC + 1),
+                (0xc1b7, ENGINE_NVENC + 2),
+            ]
         );
     }
 
@@ -530,24 +604,14 @@ mod tests {
                 "NVENC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
             );
         }
-        // #1894 follow-up: GM204 and GP100 keep the legacy media IDs their allocator accepts;
-        // their MediaEngineProfile IDs (0xb6b0/0xd0b7, 0xc1b0/0xc1b7) must not be advertised.
-        for (boot42_arch, boot42_impl) in [(0x12u32, 4u32), (0x13, 0)] {
-            let arch = [boot42_arch << 4, boot42_impl, 0xa1];
-            assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xc3b0));
-            assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc3b7));
-            let prof = MediaEngineProfile::for_chip(
-                profile_for(boot42_arch, boot42_impl).unwrap().family,
-                boot42_impl,
-            );
-            if (boot42_arch, boot42_impl) == (0x12, 4) {
-                assert_eq!(prof.nvdec_class, 0xb6b0);
-                assert_eq!(prof.nvenc_class, Some(0xd0b7));
-            } else {
-                assert_eq!(prof.nvdec_class, 0xc1b0);
-                assert_eq!(prof.nvenc_class, Some(0xc1b7));
-            }
-        }
+        // #1894 follow-up: GM204 keeps the legacy media IDs its allocator accepts; its
+        // MediaEngineProfile IDs (0xb6b0/0xd0b7) must not be advertised.
+        let gm204 = [0x120, 4, 0xa1];
+        assert_eq!(map_class_for_arch(gm204, 0xc3b0), Some(0xc3b0));
+        assert_eq!(map_class_for_arch(gm204, 0xc3b7), Some(0xc3b7));
+        let prof = MediaEngineProfile::for_chip(profile_for(0x12, 4).unwrap().family, 4);
+        assert_eq!(prof.nvdec_class, 0xb6b0);
+        assert_eq!(prof.nvenc_class, Some(0xd0b7));
         // Turing's class IDs differ from Volta's for all three media/usermode classes.
         let tu106 = [0x160, 6, 0xa1];
         assert_eq!(map_class_for_arch(tu106, 0xc3b0), Some(0xc4b0));

@@ -1858,6 +1858,66 @@ fn gp10x_class_lists_match_stock_attach() {
     assert_eq!(lines, 4 * 21);
 }
 
+/// Why a GP100 lists `0xc3e0`/`0xc3e1` and not stock's ECC classes (SD-117): NVML would take
+/// `0xc0e0`/`0xc0e1`, but `0xc0e0` cannot be made here, and with ECC on `0xc0e10101` is refused
+/// (SD-148). The listed pair gives the live DRAM counts.
+#[test]
+fn gp100_ecc_counts_come_from_the_listed_pair_only() {
+    use super::{channel::NoEngine, ctrl_ext10};
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x15f8;
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    facts.ecc_enabled = true;
+    facts.live_ecc.per_fbpa_sbe[3] = 7;
+    facts.live_ecc.per_subp_sbe[3][0] = 7;
+    facts.live_ecc.valid = true;
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    for class in [0xa0e0, 0xa0e1, 0xc0e0] {
+        let status = alloc(&mut node, &who, subdevice, class, &[]).0;
+        assert_eq!(status, status::NOT_SUPPORTED.0, "{class:#x}");
+    }
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut counts = |class: u32, cmd: u32, size: usize| {
+        let (rc, object) = alloc(&mut node, &who, subdevice, class, &[]);
+        assert_eq!(rc, 0, "{class:#x}");
+        let mut params = std::vec![0; size];
+        // Slices, subpartitions and partitions: input of `0xc0e10101`, output of `0xc3e10101`.
+        for (index, count) in [2u32, 2, 16].into_iter().enumerate() {
+            params[4 * index..4 * index + 4].copy_from_slice(&count.to_le_bytes());
+        }
+        let handles = [client, object];
+        let status = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            handles,
+            cmd,
+            &mut params,
+            &mut [],
+        );
+        (status, params)
+    };
+    let (status, _) = counts(0xc0e1, ctrl_ext10::CMD_CLS_C0E1_0101, 0x410);
+    assert_eq!(status, status::NOT_SUPPORTED.0);
+    let (status, params) = counts(0xc3e1, CMD_FB_ECC_GET_ERRORS, 0x610);
+    assert_eq!(status, 0);
+    // Partition 3, corrected errors.
+    assert_eq!(word(&params, (5 + 3 * 6) * 16 + 8), 7);
+}
+
 /// `cliresCtrlCmdGpuGetUuidFromGpuId_IMPL` (620.85.02 `client_resource.c:5213-5229`): an unknown GPU is
 /// OBJECT_NOT_FOUND whatever the flags; only a GPU that exists refuses a non-SHA1 type with INVALID_FLAGS.
 #[test]

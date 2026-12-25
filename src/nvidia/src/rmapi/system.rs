@@ -10,6 +10,7 @@ use crate::rmapi::client::{
 use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
+use crate::rmapi::util_log::UtilLog;
 use nv_rs_abi::{CardInfo, NvStatus};
 
 pub const EINVAL: i32 = -22;
@@ -76,6 +77,8 @@ pub struct GpuTable {
     pbl_entries: [PblEntries; MAX_GPUS],
     /// Per-GPU clock changes since the last activation (`0x20809040`).
     clock_logs: [ClockLog; MAX_GPUS],
+    /// Per-GPU utilisation readings since the last activation (`0x20802096`).
+    util_logs: [UtilLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -103,6 +106,7 @@ impl GpuTable {
             kernel_clients: [0; MAX_GPUS],
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
+            util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -137,6 +141,7 @@ impl GpuTable {
         self.kernel_clients[slot] = 0;
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
+        self.util_logs[slot].clear();
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -164,6 +169,7 @@ impl GpuTable {
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
+        self.util_logs[slot].clear();
         let position = self
             .order
             .iter()
@@ -504,6 +510,13 @@ impl GpuTable {
     pub fn clock_log_mut(&mut self, gpu_id: u32) -> Option<&mut ClockLog> {
         let slot = self.slot_of_gpu(gpu_id)?;
         Some(&mut self.clock_logs[slot])
+    }
+    pub fn util_log(&self, gpu_id: u32) -> Option<&UtilLog> {
+        Some(&self.util_logs[self.slot_of_gpu(gpu_id)?])
+    }
+    pub fn util_log_mut(&mut self, gpu_id: u32) -> Option<&mut UtilLog> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        Some(&mut self.util_logs[slot])
     }
     fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
         self.gpus

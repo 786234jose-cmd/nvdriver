@@ -2579,6 +2579,27 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
 
+### SD-248: the utilisation samples of Maxwell and Pascal are the driver's own readings, about five per second
+
+- **Stock:** `0x20802096` returns a ring of 72 samples. A sample has a time in ns and, for each of FB, GR, NVENC, NVDEC,
+  NVJPG and NVOFA, the share of time that the engine was busy, the scale of a vGPU and the process on it
+  (`ctrl2080perf.h`, `ctrl2080gpumon.h`, public source). Observed on two Tesla P100 (580.178.04, 2026-12-25), one busy
+  and one idle: one sample every 167 ms, shares in 1/100 %, `count` 0, the tracker as the byte offset of the oldest
+  sample, scale 1 in every block. A busy engine has a process and process 0 in the vGPU, an idle one has -1 for both. A ring that is not full
+  was not observed. On GV100 the control gives `NOT_SUPPORTED`.
+- **nvdriver:** the live telemetry (`update_live_telemetry`) adds a sample about every 200 ms, with the PTIMER time and the
+  shares that `0x2080a097` answers. The unit is 1/100 % as on stock, but the readings are whole percents: 42 % is 4200.
+  Without a PMU sample the GR share is a running mean of "busy" and "not busy" at each tick, and the FB share is 0. A sample less than 1/71 of 10 seconds after the last one is left out. No
+  process is named, also for a busy engine (-1 for both), the other engines are 0, and `bufSize` of the request is not
+  checked. The ring starts empty at each activation; until it is full, the tracker is at a zeroed sample, as
+  `ctrl2080perf.h` says, and `count` is 0 then too. GV100, GV11B and GPUs with GSP-RM keep their answer.
+- **Why:** the readings exist, and the tools that ask for samples get the numbers of the plain query.
+- **Stock's likely reason:** guess: a sample per process needs the PMU's own sampling.
+- **Suspect it when:** the samples of one GPU show no process, no video engine, or a memory share of 0 under load.
+- **Code:** `src/nvidia/src/rmapi/util_log.rs` (`UtilLog`, comment `stock divergence SD-248`),
+  `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
+- **Status:** open.
+
 ### SD-140: GP102 to GP108 and GM107 answer the video clock as NVDCLK, from the SYS clock
 - **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
   `0x20809004` gives the actual SYS2CLK.

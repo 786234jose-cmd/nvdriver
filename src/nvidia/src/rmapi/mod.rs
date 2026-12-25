@@ -54,6 +54,7 @@ pub mod server;
 pub mod slab;
 pub mod status;
 pub mod system;
+pub mod util_log;
 pub mod vaspace;
 
 /// Runs an extended control through the REA batches in their established order.

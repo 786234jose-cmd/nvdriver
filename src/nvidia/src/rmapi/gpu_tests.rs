@@ -18421,6 +18421,78 @@ fn clock_samples_answer_like_the_stock_captures() {
     }
 }
 
+/// The utilisation samples of Maxwell and Pascal, by the layout and the ring rules of `ctrl2080perf.h` and
+/// `ctrl2080gpumon.h`. Stock 580.178.04 on a Tesla P100 (2026-12-25, busy and idle) has a full ring of 72 samples: count
+/// 0, the tracker as a byte offset at the oldest sample, scale 1 in each block, and an engine without a process as
+/// `[0, 1, -1, -1]`. A ring that is not full was not observed there.
+#[test]
+fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
+    use crate::le::idx;
+
+    const CMD: u32 = 0x2080_2096;
+    const TICK: u64 = 200_000_000;
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1320_00a1, 0x1b38_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let ask = |sub: &mut Gp100Subdevice| {
+            let mut params = std::vec![0xa5u8; 55888];
+            assert_eq!(sub.control(CMD, &mut params), 0, "{pci:#x}");
+            // type, bytes in the ring, count
+            let head = [0, 4, 8].map(|at| word(&params, at));
+            assert_eq!(head, [2, 55872, 0]);
+            params
+        };
+        let log = |sub: &mut Gp100Subdevice, fb, gr, time| {
+            let log = sub.node.gpus.util_log_mut(sub.gpu_id).unwrap();
+            log.note(fb, gr, time);
+        };
+        // nothing was read yet
+        assert!(ask(&mut sub)[12..].iter().all(|&byte| byte == 0));
+        // two samples; one too close to the last is left out, and a share is never above 100 %
+        log(&mut sub, 7, 42, TICK);
+        log(&mut sub, 8, 43, TICK + 1);
+        log(&mut sub, 0, 250, 2 * TICK);
+        let params = ask(&mut sub);
+        assert_eq!(word(&params, 12), 2 * 776);
+        for (i, fb, gr) in [(0, 700, 4200), (1, 0, 10_000)] {
+            let sample = &params[16 + i * 776..][..776];
+            assert_eq!(idx::u64(sample, 0), (i as u64 + 1) * TICK);
+            for (engine, block) in sample[8..].chunks(128).enumerate() {
+                let share = [fb, gr, 0, 0, 0, 0][engine];
+                // share, vGPU scale, process and process in a vGPU, then its name and the kernel's pointer
+                let words = [0, 4, 8, 12].map(|at| word(block, at));
+                assert_eq!(words, [share, 1, u32::MAX, u32::MAX], "engine {engine}");
+                assert!(block[16..].iter().all(|&byte| byte == 0));
+            }
+        }
+        // the tracker is at a zeroed sample
+        assert!(params[16 + 2 * 776..].iter().all(|&byte| byte == 0));
+        // a full ring: the tracker is at the oldest sample, the one before it is the newest
+        for i in 3..=75 {
+            log(&mut sub, 0, i as u32, i * TICK);
+        }
+        let params = ask(&mut sub);
+        assert_eq!(word(&params, 12), 3 * 776);
+        let time = |place: usize| idx::u64(&params, 16 + place * 776) / TICK;
+        assert_eq!((time(3), time(71), time(0), time(2)), (4, 72, 73, 75));
+        // PTIMER was set back: the samples before that are dropped
+        log(&mut sub, 0, 1, TICK);
+        let params = ask(&mut sub);
+        assert_eq!((word(&params, 12), idx::u64(&params, 16)), (776, TICK));
+        assert!(params[16 + 776..].iter().all(|&byte| byte == 0));
+        assert_ne!(sub.control(CMD, &mut std::vec![0; 55880]), 0);
+    }
+    // stock's answer on GV100, and that of a GPU with GSP-RM here
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1720_00a1, 0x2204_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let rc = sub.control(CMD, &mut std::vec![0; 55888]);
+        assert_eq!(rc, 0x56, "{pci:#x}");
+    }
+}
+
 /// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56
 /// and an unchanged buffer without an InfoROM, OK and two zero bytes with one.
 #[test]

@@ -6295,6 +6295,9 @@ unsafe fn finish_runtime_activation(
         if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
             log.clear();
         }
+        if let Some(log) = node.gpus.util_log_mut(gpu_id) {
+            log.clear();
+        }
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             activate_live_fan_slot_locked(facts, gpu_id);
             // InfoROM retired-page installation is activation's last fallible step, so the
@@ -7071,16 +7074,19 @@ pub(crate) unsafe fn update_live_telemetry(
         // Clocks of this call, never seeded ones (GV100: the HBM session's memory clock).
         let mclk = (mclk_state == nv_rs_core::gpu::telemetry_validity::State::Valid)
             .then_some(f.live_mclk_khz);
+        let (mem_pct, gpu_pct) = (f.live_mem_util_pct, f.live_gpu_util_pct);
+        let now = nv_rs_core::rmapi::providers::tmr::time_ns(|reg| {
+            let mut v = 0;
+            (nv_rs_pci_read32(pci, u64::from(reg), &mut v) == 0).then_some(v)
+        })
+        .ok();
         if let (Some(gpc_khz), Some(mclk_khz)) = (cur_gpc_khz, mclk)
             && let Some(log) = node.gpus.clock_log_mut(gpu_id)
         {
-            log.note(gpc_khz, mclk_khz, || {
-                nv_rs_core::rmapi::providers::tmr::time_ns(|reg| {
-                    let mut v = 0;
-                    (nv_rs_pci_read32(pci, u64::from(reg), &mut v) == 0).then_some(v)
-                })
-                .ok()
-            });
+            log.note(gpc_khz, mclk_khz, || now);
+        }
+        if let (Some(now), Some(log)) = (now, node.gpus.util_log_mut(gpu_id)) {
+            log.note(mem_pct, gpu_pct, now);
         }
         drop(node_guard);
         #[cfg(not(test))]
@@ -7152,6 +7158,74 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
         ] {
             let words = [0, 4, 0x10, 0x24].map(|off| nv_rs_core::le::idx::u32(&reply, at + off));
             assert_eq!(words, record);
+        }
+        nv_rs_test_link_caps_arm(false);
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+        fixture_mmio_disable();
+        fixture_pci_close(pci);
+    }
+}
+
+/// Each tick of the live telemetry adds the utilisation that it just worked out to the log of `0x20802096`, with the
+/// PTIMER time. A tick without a time adds nothing.
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
+    use nv_rs_core::le::idx;
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn nv_rs_test_link_caps_arm(on: bool);
+        fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+    }
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    // SAFETY: the serial kernel-unit test owns the node, the fixture and its PCI handle; no reference into the node
+    // is held across a call that borrows it.
+    unsafe {
+        let pci = fixture_pci_create();
+        nv_rs_test_link_caps_arm(true);
+        let gpu_id = add_test_gpu(node, 4, 0x15f8, 0x1300_00a1);
+        nv_rs_test_pci_gpu_id_set(gpu_id);
+        // PTIMER low word (0x21 is not a time), GR status, and the samples in the log after the tick
+        let ticks = [
+            (0x1000_0000, 0, 1),
+            (0x2000_0000, 1, 2),
+            (0x21, 1, 2),
+            (0x3000_0000, 1, 3),
+        ];
+        let mut reply = std::vec![0u8; 55888];
+        for (time, gr_status, samples) in ticks {
+            fixture_mmio_enable();
+            let resident = [(0x200, 1 << 12), (0x40_9b00, 1 << 31), (0x2640, 0)];
+            for (reg, word) in resident.into_iter().chain([
+                (0x40_0700, gr_status),
+                (0x9400, time),
+                (0x9410, 7),
+            ]) {
+                fixture_mmio_set(reg, word);
+            }
+            update_live_telemetry(pci, 0, None, None, None, true);
+            let log = (*node).gpus.util_log(gpu_id).unwrap();
+            assert_eq!(log.reply(&mut reply).0, 0);
+            assert_eq!(idx::u32(&reply, 12), samples * 776, "{time:#x}");
+        }
+        // Time, FB and GR. Without a PMU sample GR is the mean of the last value and of 0 or 100 for this tick.
+        for (i, sample) in [
+            (0x7_1000_0000, 0, 0),
+            (0x7_2000_0000, 0, 5000),
+            (0x7_3000_0000, 0, 8700),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 16 + i * 776;
+            let (fb, gr) = (idx::u32(&reply, at + 8), idx::u32(&reply, at + 136));
+            assert_eq!((idx::u64(&reply, at), fb, gr), sample);
         }
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
@@ -7703,6 +7777,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         {
             activate_live_fan_slot_locked(facts, gpu_id);
             if let Some(log) = (&mut *node).gpus.clock_log_mut(gpu_id) {
+                log.clear();
+            }
+            if let Some(log) = (&mut *node).gpus.util_log_mut(gpu_id) {
                 log.clear();
             }
         }

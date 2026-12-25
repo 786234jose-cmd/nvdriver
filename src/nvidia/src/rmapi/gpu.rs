@@ -15235,6 +15235,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::INVALID_STATE,
                 }
             }
+            ctrl_ext6::CMD_PERF20_2096 if gpu.maxwell_pascal_chip().is_some() => {
+                match self.gpus.util_log(entry.gpu_id) {
+                    Some(log) => log.reply(params),
+                    None => status::INVALID_STATE,
+                }
+            }
             CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK

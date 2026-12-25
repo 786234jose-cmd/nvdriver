@@ -153,6 +153,8 @@ pub const CMD_PERF20_2092: u32 = 0x2080_2092;
 /// `_nv058513rm` -> `_nv058514rm` (1 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_PERF20_2093: u32 = 0x2080_2093;
 /// `_nv058393rm` -> `_nv058394rm` (55888 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
+/// `NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2`; Maxwell and Pascal answer from
+/// [`super::util_log::UtilLog`] before this table is asked.
 pub const CMD_PERF20_2096: u32 = 0x2080_2096;
 /// `_nv058632rm` -> `_nv058633rm` (4 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_RC_220D: u32 = 0x2080_220d;

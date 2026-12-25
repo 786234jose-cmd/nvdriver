@@ -370,7 +370,8 @@ pub const EXT_ROUTES: [Route; 28] = [
 
 /// The commands stock serves on `/dev/nvidia-uvm-tools` (`uvm_tools.c` `uvm_tools_unlocked_ioctl`:
 /// INIT_EVENT_TRACKER(_V2), SET_NOTIFICATION_THRESHOLD, EVENT_QUEUE_ENABLE/DISABLE_EVENTS,
-/// ENABLE/DISABLE_COUNTERS). nvidia_rs has no separate tools node and answers them on the UVM file.
+/// ENABLE/DISABLE_COUNTERS). nvidia_rs has no separate tools node and answers them on the UVM file
+/// (stock divergence SD-252).
 pub const TOOLS_NODE_COMMANDS: [u32; 7] = [0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x4c];
 
 pub fn route_of(command: u32) -> Option<&'static Route> {

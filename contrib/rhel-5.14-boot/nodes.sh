@@ -1,5 +1,5 @@
 #!/bin/bash
-# Present nvdriver's misc device nodes under the names unmodified libcuda/NVML
+# Present nvdriver's device nodes under the names unmodified libcuda/NVML
 # expect (/dev/nvidiactl, /dev/nvidiaN, /dev/nvidia-uvm, /dev/char/195:*), with
 # readable /sys/module/{nvidia,nvidia_uvm}/initstate and a masked nvidia-modprobe.
 # Idempotent; re-run after every module reload.

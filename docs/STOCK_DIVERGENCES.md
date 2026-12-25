@@ -1139,6 +1139,25 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_fault_work_fn`, `nv_rs_uvm_r620_fault_mutex`).
 - **Status:** open.
 
+### SD-252: the UVM device has no `nvidia-uvm-tools` minor, and a failure to make it does not stop the load
+
+- **Stock:** `uvm_init` takes one major for minor 0 (`nvidia-uvm`) and minor 1 (`nvidia-uvm-tools`, own file
+  operations) and fails the module load when either cannot be made (580.178.04 `uvm.c` `uvm_chardev_create`,
+  `uvm_tools.c` `uvm_tools_init`; the same in 620.73.04).
+- **nvdriver:** reserves both minors under stock's name and serves only minor 0. The commands of the tools node are
+  answered on the UVM file (`TOOLS_NODE_COMMANDS`). When a step fails, `/dev/nvidia-rs-uvm` is a misc device and the
+  load goes on.
+- **Why:** NVML and CUDA only compare the numbers of both nodes with the major in `/proc/devices`; they do not need a
+  tools node that opens. The misc device worked before; the right number saves them a run of `nvidia-modprobe` at every
+  start.
+- **Stock's likely reason:** Guess: a profiler or debugger opens the tools node and passes the UVM file of the process
+  it watches (`uvmFd`), so the two need different file operations.
+- **Suspect it when:** a profiler or debugger gets `ENXIO` from `/dev/nvidia-uvm-tools`, or every start of an NVML or
+  CUDA program runs `nvidia-modprobe` and klog has "no nvidia-uvm character device".
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_chardev_create`, comment `stock divergence SD-252`),
+  `src/nvidia/src/uvm/ioctl.rs` (`TOOLS_NODE_COMMANDS`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-243: mapped CUDA memory moves to system memory when another program needs room
@@ -1574,8 +1593,9 @@ a new entry starts at SD-26.
   procfs interface nvidia-sleep.sh uses, which nvdriver does not have.
   Once this wait ran out for one GPU, every GPU that closes the gate later in the same attempt refuses too, before it
   is touched. Any other failure of a device that suspends in parallel does not stop them, as in stock.
-  Opening the control or the UVM node does not wait: both are misc devices, so a sleeper would hold the kernel's
-  `misc_mtx`, and these opens set up host memory only. Stock's nodes have their own major numbers.
+  Opening the control or the UVM node does not wait: the control node is a misc device, and so is the UVM node unless
+  it stands in for stock's `nvidia-uvm` (`uvm_sysfs_compat`). A sleeper would hold the kernel's `misc_mtx`, and these
+  opens set up host memory only. Stock's nodes have their own major numbers.
 - **Why:** a GPU reset will close the same gate, and it must be able to give up when a call never returns.
 - **Stock's likely reason:** Guess: its lock is an rwsem, which has no bounded write wait.
 - **Suspect it when:** the machine does not go to sleep and dmesg shows `system sleep refused: a call into the driver

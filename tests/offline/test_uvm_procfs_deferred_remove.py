@@ -264,7 +264,10 @@ static void sysfs_remove_link(struct kobject *dir, const char *name) { (void)dir
 static void nv_rs_uvm_fault_poll_shutdown(void) {}
 struct miscdevice { int unused; };
 static struct miscdevice nv_rs_uvm_device;
-static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_device); }
+static struct device *nv_rs_uvm_chardev;
+static unsigned misc_gone, chardev_gone;
+static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_device); misc_gone++; }
+static void nv_rs_uvm_chardev_destroy(void) { nv_rs_uvm_chardev = NULL; chardev_gone++; }
 static struct work_struct nv_rs_uvm_drain_work;
 static void nv_rs_uvm_drain_cpu_dma_ht(void) {}
 static void nv_rs_uvm_hmm_orphans_free(void) { }
@@ -457,8 +460,14 @@ int main(void)
     nv_rs_uvm_proc_module_nb_registered = true;
     exit_release_slot = 10;
     gone = removed;
+    nv_rs_uvm_chardev = &the_device;
     nv_rs_uvm_node_exit();
     assert(unregistered == 1 && !nv_rs_uvm_proc_module_nb_registered && removed == gone + 4);
+    /* The node goes in the form it was registered in, never both. */
+    assert(chardev_gone == 1 && misc_gone == 0);
+    exit_release_slot = NV_RS_UVM_PROCFS_SLOTS;
+    nv_rs_uvm_node_exit();
+    assert(chardev_gone == 1 && misc_gone == 1);
     return 0;
 }
 """

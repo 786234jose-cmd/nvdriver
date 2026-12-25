@@ -230,7 +230,7 @@ restore)
             [ -e "/sys/module/$m" ] || continue
             bounded 120 sudo rmmod "$m" || exit 1
         done
-        # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
+        # nvidia-modprobe made real nodes (other device numbers than nvidia_rs's) that would shadow our symlinks.
         sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl
         for n in /dev/nvidia[0-9]*; do
             [ -e "$n" ] || [ -L "$n" ] || continue
@@ -257,7 +257,7 @@ restore)
     fi
     # A live replacement may still need these events after a failed settle.
     trigger_rc=0
-    sudo udevadm trigger --action=add --subsystem-match=misc || trigger_rc=$?
+    sudo udevadm trigger --action=add --subsystem-match=misc --subsystem-match=nvidia-rs-compat || trigger_rc=$?
     [ "$reload_rc" -eq 0 ] || exit "$reload_rc"
     exit "$trigger_rc"
     ;;

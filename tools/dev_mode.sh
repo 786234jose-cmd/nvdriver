@@ -24,7 +24,8 @@ on)
 off)
     sudo rm -f "$RULE"
     sudo udevadm control --reload
-    for n in /sys/class/misc/nvidia-rs-rmapi-ctl /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]* /sys/class/misc/nvidia-rs-uvm; do
+    for n in /sys/class/misc/nvidia-rs-rmapi-ctl /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]* \
+        /sys/class/misc/nvidia-rs-uvm /sys/class/nvidia-rs-compat/nvidia-rs-uvm; do
         if [ -e "$n" ]; then
             sudo udevadm trigger --action=add "$n"
         fi
@@ -33,7 +34,13 @@ off)
     echo "development mode off"
     ;;
 status)
-    [ -e "$RULE" ] && echo "development mode: on" || echo "development mode: off"
+    if [ ! -e "$RULE" ]; then
+        echo "development mode: off"
+    elif cmp -s "$SRC_RULE" "$RULE"; then
+        echo "development mode: on"
+    else
+        echo "development mode: the installed rule is not this tree's; run: sh tools/dev_mode.sh on"
+    fi
     ls -l /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-rmapi-gpu[0-9]* /dev/nvidia-rs-uvm 2>/dev/null || true
     ;;
 *)

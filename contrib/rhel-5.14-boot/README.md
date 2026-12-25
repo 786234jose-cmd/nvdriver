@@ -27,7 +27,7 @@ If your host runs a newer 580.x userspace (e.g. `580.196.07` instead of the
 default `580.178.04`), add `driver_version=580.196.07` to the `options nvidia_rs`
 line in `nvdriver.conf` so NVML/libcuda version checks match without recompiling.
 
-`nodes.sh` symlinks the Rust misc devices under the names unmodified libcuda and
+`nodes.sh` symlinks the Rust device nodes under the names unmodified libcuda and
 NVML expect, exposes a readable `/sys/module/{nvidia,nvidia_uvm}/initstate`
 through a staged sysfs cover, and starts with a takeover guard: if something
 else (the stock module) owns the GPU it unloads it, reloads `nvidia_rs` and

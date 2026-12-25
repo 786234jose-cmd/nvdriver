@@ -156,7 +156,8 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 - `uvm_sysfs_compat` (default `1`) exposes `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs`
   when `nvidia_rs` owns the major-195 device nodes. CUDA userspace probes `/sys/module/nvidia_uvm/initstate`;
   without that link, `cuInit` can fail with error 999 (notably as root in a VFIO guest) even though
-  `nvidia-smi` works. Keep the default, or set `uvm_sysfs_compat=0` on a host where stock `nvidia_uvm` owns
+  `nvidia-smi` works. It also gives the UVM node the `nvidia-uvm` major in `/proc/devices`.
+  Keep the default, or set `uvm_sysfs_compat=0` on a host where stock `nvidia_uvm` owns
   that name; where the link cannot be used, run CUDA workloads through `tools/rmapi_namespace_launcher.py`
   as shown in [docs/INSTALL.md](INSTALL.md) Troubleshooting.
 - Add `disable_cuda_p2=1` only if you want the opt-in CUDA memory-clock behaviour described in Section 5.
@@ -268,7 +269,7 @@ load-time options (set them at `insmod` or in `/etc/modprobe.d/nvdriver.conf`).
 | `ga10x_gsp_rm` | `580` | GMCAPI profiles are AD10x-only on `master`; keep `580` on Turing there. On the unmerged #1818 stack, `620.73.04` selects the Turing 620 profile (see Section 2). |
 | `driver_version` | `auto` | On the default `ga10x_gsp=1` path this selects the GSP-RM release (`580.178.04` or `580.196.07`) and the reported NVIDIA version. Pin it to match your installed userspace. |
 | `gsp_abi` | `620` | Wire-protocol selector for the `gsp_bringup` path only; the default Turing path does not read it. |
-| `uvm_sysfs_compat` | `1` | Links `/sys/module/nvidia_uvm` to `/sys/module/nvidia_rs` when `nvidia_rs` owns major-195 nodes so CUDA's UVM presence probe succeeds; set `0` where stock `nvidia_uvm` owns that name (see Section 4). |
+| `uvm_sysfs_compat` | `1` | Links `/sys/module/nvidia_uvm` to `/sys/module/nvidia_rs` when `nvidia_rs` owns major-195 nodes so CUDA's UVM presence probe succeeds, and registers the UVM node under the `nvidia-uvm` major; set `0` where stock `nvidia_uvm` owns that name (see Section 4). |
 | `disable_cuda_p2` | `0` | **Opt-in.** Ignore the CUDA force-P2 memory-downclock control (`0x0080_1909`) and keep full P0 memory clocks during CUDA compute. On the TU102 Quadro RTX 6000 in a VFIO guest this held P0 / 7000 MHz and raised measured read bandwidth from 610.6 to 658.7 GB/s (+7.9%) and copy from 511.2 to 545.1 GB/s (+6.6%) at the 220 W cap. Stock `580.178.04` measured 610.5 / 511.5 GB/s. |
 | `unlock_nvenc_sessions` | `1` | Removes the 8-session concurrent NVENC software cap; on the TU117 card, 12 staggered sessions succeeded (12/12) where stock stopped at 8. Simultaneous sessions can still hit the 256 MiB BAR1 map limit noted in Section 8. |
 | `gpc_clk_offset_mhz`, `mem_clk_offset_mhz` | `0` | VBIOS-clamped GSP-RM GPU-core / memory VF offsets, applied at boot. On the TU102 Quadro RTX 6000 the GSP-RM domains were exposed but the VBIOS/GFW delta bounds read `[0, 0]` kHz, so nonzero requests clamped to a no-op; leave at `0` unless you are intentionally testing clock offsets. The VBIOS clamp is not a safety guarantee. |

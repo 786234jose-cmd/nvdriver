@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class HealthModuleState(unittest.TestCase):
-    def exercise(self, mode, state, smi_rc=0, nodes=("nvidiactl", "nvidia0")):
+    def exercise(self, mode, state, smi_rc=0, nodes=("nvidiactl", "nvidia0"), dev_mode=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for directory in ("tools", "bin", "proc/sys/kernel", "sys/module", "dev"):
@@ -31,12 +31,15 @@ class HealthModuleState(unittest.TestCase):
             source = source.replace("/dev/nvidia", f"{root}/dev/nvidia")
             script = root / "tools/dev_health.sh"
             script.write_text(source)
+            if dev_mode is not None:
+                (root / "tools/dev_mode.sh").write_text(f"echo 'development mode: {dev_mode}'\n")
             for name, body in {
                 "ps": "exit 0\n",  # No matching D-state task; initstate is independent.
                 "sudo": 'case "$*" in\n'
                 '"-n true") exit 0 ;;\n'
                 '"-n nvidia-smi -L") echo probe >> "$TEST_LOG"; echo "GPU 0: fixture"; exit "$SMI_RC" ;;\n'
                 '"-n dmesg "*) exit 0 ;;\n'
+                '"-n chmod 0600 "*/dev/nvidia-rs-uvm) echo restrict >> "$TEST_LOG" ;;\n'
                 '*) exit 97 ;;\nesac\n',
             }.items():
                 command = root / "bin" / name
@@ -49,7 +52,7 @@ class HealthModuleState(unittest.TestCase):
                          SMI_RC=str(smi_rc)),
                 capture_output=True, text=True, timeout=5,
             )
-            return proc, log.exists()
+            return proc, log.read_text().split() if log.exists() else []
 
     def test_nonlive_or_unreadable_state_blocks_pre_and_post(self):
         for state in ("coming", "going", "unexpected", "", "unreadable"):
@@ -64,6 +67,16 @@ class HealthModuleState(unittest.TestCase):
         proc, probed = self.exercise("post", "live")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertTrue(probed)
+
+    def test_dev_mode_makes_the_uvm_node_root_only_again_after_the_probe(self):
+        uvm = ("nvidiactl", "nvidia0", "nvidia-rs-uvm")
+        for dev_mode, nodes, smi_rc, expected in (
+                ("on", uvm, 0, ["probe", "restrict"]), ("on", uvm, 9, ["probe", "restrict"]),
+                ("on", uvm[:2], 0, ["probe"]), ("off", uvm, 0, ["probe"])):
+            with self.subTest(dev_mode=dev_mode, nodes=nodes, smi_rc=smi_rc):
+                proc, steps = self.exercise("post", "live", smi_rc=smi_rc, nodes=nodes, dev_mode=dev_mode)
+                self.assertEqual(proc.returncode, int(smi_rc != 0), proc.stdout + proc.stderr)
+                self.assertEqual(steps, expected)
 
     def test_absent_module_allows_pre_but_not_post(self):
         for mode, expected in (("pre", 0), ("post", 1)):

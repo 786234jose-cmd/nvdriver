@@ -62,6 +62,8 @@ CTL_MINOR = 255
 DEFAULT_CTL_NODE = "/dev/nvidia-rs-rmapi-ctl"
 DEFAULT_UVM_NODE = "/dev/nvidia-rs-uvm"
 DEFAULT_MODESET_NODE = "/dev/nvidia-rs-modeset"
+# "<major>:<minor>" of the Rust UVM node when it stands in for nvidia-uvm (absent while it is a misc device).
+RUST_UVM_RDEV_PATH = "/sys/class/nvidia-rs-compat/nvidia-rs-uvm/dev"
 MODPROBE = "/usr/bin/nvidia-modprobe"
 PARAMS_PATH = "/proc/driver/nvidia/params"
 MODULES = ("nvidia", "nvidia_uvm")
@@ -144,6 +146,7 @@ class HostFacts:
     module_initstate: Dict[str, Optional[str]]
     sys_module_entries: List[str]
     chrdev_majors: Dict[str, int]
+    rust_uvm_rdev: Optional[str]
     modprobe_exists: bool
     strace_path: Optional[str]
     env: Dict[str, str]
@@ -229,6 +232,7 @@ def gather_host_facts(config: Config) -> HostFacts:
         module_initstate=initstate,
         sys_module_entries=list_dir("/sys/module"),
         chrdev_majors=parse_chrdev_majors(read_text("/proc/devices") or ""),
+        rust_uvm_rdev=read_text(RUST_UVM_RDEV_PATH),
         modprobe_exists=os.path.lexists(MODPROBE),
         strace_path=shutil.which("strace"),
         env={name: os.environ[name] for name in REPORTED_ENV if name in os.environ},
@@ -253,10 +257,12 @@ def render_params(host_text: Optional[str]) -> str:
 
 
 def forbidden_majors(facts: HostFacts) -> List[int]:
-    """Majors owned by the original driver stack; no such node may be presented."""
+    """Majors owned by the original driver stack; no such node may be presented. The Rust driver
+    registers "nvidia-uvm" itself when it stands in for that module, and that major is its own."""
+    rust_uvm = int((facts.rust_uvm_rdev or "-1:").partition(":")[0])
     majors = {NVIDIA_MAJOR}
     majors.update(major for name, major in facts.chrdev_majors.items()
-                  if name in ORIGINAL_CHRDEV_NAMES)
+                  if name in ORIGINAL_CHRDEV_NAMES and major != rust_uvm)
     return sorted(majors)
 
 
@@ -294,14 +300,20 @@ def _symlink(path: str, target: str) -> Step:
 
 
 def _bind_node(stage_dev: str, name: str, source: str, node: NodeInfo, what: str) -> List[Step]:
-    """An empty file in the staged /dev and a bind mount of a host node over it."""
+    """An empty file in the staged /dev and a bind mount of a host node over it.
+
+    The mount is read-only: the libraries, run as root, can then not chown or chmod the host's node.
+    That does not affect opening a device node for writing.
+    """
     target = os.path.join(stage_dev, name)
     placeholder = _file(target, "", 0o644, "empty mount point for /dev/" + name)
     mount = _mount("bind %s (%s; %s) as /dev/%s" % (source, what, node.describe(), name),
                    source, target, None, ["bind"])
+    protect = _mount("make /dev/%s read-only: chown and chmod fail on it" % name,
+                     None, target, None, ["remount", "bind", "rdonly"])
     if not (node.exists and node.is_chr):
-        placeholder.status = mount.status = SOURCE_MISSING
-    return [placeholder, mount]
+        placeholder.status = mount.status = protect.status = SOURCE_MISSING
+    return [placeholder, mount, protect]
 
 
 def _cover_steps(parent: str, cover: str, host_entries: Sequence[str],
@@ -600,6 +612,10 @@ class Executor:
         flags = 0
         for name in detail["flags"]:
             flags |= MOUNT_FLAGS[name]
+        if "remount" in detail["flags"]:
+            # In a user namespace the kernel refuses a remount that drops one of these. statvfs() reports
+            # them with the values mount() takes.
+            flags |= os.statvfs(target).f_flag & (os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC)
         source, fstype, data = (None if detail[key] is None else str(detail[key]).encode()
                                 for key in ("source", "fstype", "data"))
         if self.libc.mount(source, target.encode(), fstype, ctypes.c_ulong(flags), data) != 0:
@@ -817,7 +833,7 @@ def self_check() -> None:
             module_initstate={"nvidia": "live", "nvidia_uvm": "live"},
             sys_module_entries=["kernel", "nvidia", "nvidia_uvm"],
             chrdev_majors={"misc": 10, "nvidia": 195, "nvidia-uvm": 510},
-            modprobe_exists=False, strace_path="/usr/bin/strace", env={})
+            rust_uvm_rdev=None, modprobe_exists=False, strace_path="/usr/bin/strace", env={})
         return dataclasses.replace(base, **changes)
 
     def config(**changes) -> Config:
@@ -864,7 +880,7 @@ def self_check() -> None:
                                      "/dev/rs-gpu0": NodeInfo(False)})
     plan = build_plan(config(), facts(nodes=missing))
     assert len(plan.problems) == 2, plan.problems
-    assert sum(s.status == SOURCE_MISSING for s in plan.steps) == 4
+    assert sum(s.status == SOURCE_MISSING for s in plan.steps) == 6
 
     # A node of the original driver is never presented.
     original = dict(facts().nodes, **{DEFAULT_CTL_NODE: NodeInfo(True, True, 195, 255, 0o666)})
@@ -939,6 +955,13 @@ def self_check() -> None:
                                "  8 sd\n") == {"misc": 10, "nvidia": 195}
     assert render_params("A: 1\n") == "ModifyDeviceFiles: 0\nA: 1\n"
     assert forbidden_majors(facts()) == [195, 510]
+    # The Rust driver stands in for nvidia-uvm: the same node is presented.
+    stand_in = facts(nodes=uvm_original, rust_uvm_rdev="510:0\n")
+    assert forbidden_majors(stand_in) == [195]
+    plan = build_plan(config(), stand_in)
+    assert plan.problems == []
+    assert [m["flags"] for m in mounts(plan) if m["target"] == work + "/dev/nvidia-uvm"] == \
+        [["bind"], ["remount", "bind", "rdonly"]]
 
     # Omitting --gpu-node fails with a clear usage error unless --allow-no-gpu is passed (#57).
     parser = build_parser()

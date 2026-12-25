@@ -356,7 +356,7 @@ cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
 # evaluates all later admin rules (73-..99-*.rules) before touching the node once;
 # covers boot, install-time refresh, reload, and subsequent PCI rebinds.
 ACTION!="add", GOTO="nv_rs_devnode_policy_end"
-SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*", GOTO="nv_rs_devnode_policy_apply"
+SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*|nvidia-rs-uvm", GOTO="nv_rs_devnode_policy_apply"
 SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset|nvidia-modeset", GOTO="nv_rs_devnode_policy_apply"
 GOTO="nv_rs_devnode_policy_end"
 LABEL="nv_rs_devnode_policy_apply"
@@ -378,7 +378,8 @@ if [ -d /sys/module/nvidia_rs ]; then
     udevadm trigger --action=add \
         --subsystem-match=nvidia-rs-compat \
         --sysname-match='nvidiactl' \
-        --sysname-match='nvidia[0-9]*' || true
+        --sysname-match='nvidia[0-9]*' \
+        --sysname-match='nvidia-rs-uvm' || true
     udevadm trigger --action=add \
         --subsystem-match=misc \
         --sysname-match='nvidia-rs-rmapi-ctl' \

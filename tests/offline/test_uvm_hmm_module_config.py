@@ -57,6 +57,7 @@ static int register_module_notifier(struct notifier_block *nb) { (void)nb; retur
 static int unregister_module_notifier(struct notifier_block *nb) { (void)nb; return 0; }
 #define pr_warn(...) ((void)0)
 static int misc_register(struct miscdevice *dev) { (void)dev; return 0; }
+static int nv_rs_uvm_chardev_create(void) { return -1; }
 static int sysfs_create_link_nowarn(struct kobject *parent, struct kobject *target, const char *name)
 {
     (void)parent; (void)target; (void)name;

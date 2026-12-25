@@ -51,11 +51,15 @@ fn heap_list_bytes(pages: u64) -> usize {
 }
 
 impl Ga10xGsp {
-    /// Allocates the save area. GSP-RM's own video memory begins after the client heap of `info`; `comptag_bytes` is
+    pub(crate) fn sleep_supported(&self) -> bool {
+        !self.gmc && fsp::boots_through_cot(self.fw_family) && !fw::is_zero_fb_family(self.fw_family)
+    }
+
+    /// Allocates the save area. GSP-RM's own video memory begins at `heap_end`; `comptag_bytes` is
     /// the size of its compression backing store.
     #[inline(never)]
-    pub(crate) fn sleep_prepare(&mut self, info: &fw::StaticInfo, comptag_bytes: u64) -> Result<(), i32> {
-        if self.gmc || !fsp::boots_through_cot(self.fw_family) || fw::is_zero_fb_family(self.fw_family) {
+    pub(crate) fn sleep_prepare(&mut self, heap_end: u64, comptag_bytes: u64) -> Result<(), i32> {
+        if !self.sleep_supported() {
             return Err(EOPNOTSUPP);
         }
         let mut page = Bytes::zeroed(gsp_sleep::SR_META_BYTES)?;
@@ -66,7 +70,7 @@ impl Ga10xGsp {
         }
         let [non_wpr_heap, frts] = self.wpr_offsets;
         gsp_sleep::set_layout_offsets(page, non_wpr_heap, frts);
-        let sizes = gsp_sleep::save_area_bytes(page).zip(gsp_sleep::heap_bytes(page, info.heap_limit + 1));
+        let sizes = gsp_sleep::save_area_bytes(page).zip(gsp_sleep::heap_bytes(page, heap_end));
         self.note(
             b"sleep: non-WPR heap, FRTS, WPR2 bytes to save, heap bytes to save\0",
             non_wpr_heap,
@@ -176,6 +180,13 @@ impl Ga10xGsp {
             self.dump(b"sleep: GSP-RM did not save itself\0");
             Err(EIO)
         }
+    }
+
+    /// After a sleep that kept this GSP-RM: powering the GPU on started a new generation of its DMA (`suspend_gen`). The
+    /// next teardown refuses to turn bus mastering off for another generation than its own, and quarantines the GPU.
+    pub(crate) fn sleep_adopt_dma_generation(&mut self) {
+        // SAFETY: `pci` is the live adapter handle of this transport.
+        self.suspend_gen = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(self.pci) };
     }
 
     /// Boots GSP-RM from the save area. It restores its queues and objects itself: no init RPC is sent

@@ -1244,6 +1244,36 @@ a new entry starts at SD-26.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`).
 - **Status**: Open.
 
+### SD-190: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
+
+- **Stock**: 580.178.04 always keeps the programs' objects in a suspend. What of their video memory is saved follows
+  `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
+  (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
+  revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM) the
+  programs are paused, all video memory is copied to system memory, allocated or not, and GSP-RM saves itself. If any
+  step fails the GPU is torn down as before. Hibernation still ends the programs, and one GPU at a time is saved.
+  A GPU without a CUDA program is torn down as before, also when a graphics program uses it, and so is every GPU while
+  video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
+  with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
+  is torn down. The entry gate (SD-39) stays closed while a GPU is asleep. When it does not power on, that is until the
+  second try after the sleep; an open of the per-GPU misc node gets `EAGAIN` meanwhile, and the ioctls, releases,
+  other opens and procfs files that enter the gate wait. It is one gate, so this holds for the other GPUs too. The control node's
+  open, `mmap` and `poll` do not enter it. Before the kernel
+  freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
+  running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
+  A restore that fails restarts the GPU without its programs. While an open of the diagnostic node holds the GPU
+  that is refused, so it is tried again every 5 s and the programs stay blocked until then.
+  A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. The page list of GSP-RM's own video memory
+  has to fit four RPC records (about 127 MiB); a GPU with more is torn down too.
+- **Stock's likely reason** (a guess): it tracks every allocation, so it can copy less, and it has to serve systems with
+  less free memory than video memory.
+- **Why**: a program with a GPU VA space in UVM is what cannot start over by itself.
+- **Suspect it when**: a suspend fails or takes long with little free system memory, or a program computes wrong results
+  after a sleep. A kernel of about 5 ms that the pause does interrupt never ends, with stock 580.196.07 neither.
+- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
+- **Status**: Open.
+
 ### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
 
 - **Stock**: `osHandleGpuLost` (580.178.04 `osinit.c`) runs wherever a register read finds the GPU gone. It logs

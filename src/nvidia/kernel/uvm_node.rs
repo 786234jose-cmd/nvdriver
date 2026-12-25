@@ -7725,14 +7725,26 @@ impl SysmemPageTree {
     }
 }
 
-/// HMM H3c: the HMM invalidation callback clears one PTE it recorded. True when written.
+/// Counts the PTEs in video memory that [`nv_rs_uvm_hmm_clear_pte`] clears, by the GPU's bus number. When the count of
+/// a GPU changes between the save and the restore of a sleep, the saved tables may still map a page that the kernel has
+/// taken back. GPUs that share a count only refuse more restores than needed.
+#[cfg(not(nv_rs_edu_guest))]
+static VID_PTE_CLEARS: [core::sync::atomic::AtomicU64; 32] = [const { core::sync::atomic::AtomicU64::new(0) }; 32];
+
+/// The count for `gpu_id`; odd while a clear is under way.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn vid_pte_clears(gpu_id: u32) -> &'static core::sync::atomic::AtomicU64 {
+    &VID_PTE_CLEARS[(gpu_id >> 8) as usize % 32]
+}
+
+/// HMM H3c: the HMM invalidation callback clears one PTE it recorded, of a tree on `gpu_id`. True when written.
 ///
 /// # Safety
 /// `slot` holds a slot [`nv_rs_uvm_hmm_resolved`] filled, of a tree `nv_rs_uvm_hmm_tree_gone` has not reported; the
 /// caller holds `nv_rs_hmm_lock` (which that report takes too).
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_hmm_clear_pte(slot: *const HmmPteSlot) -> bool {
+pub unsafe extern "C" fn nv_rs_uvm_hmm_clear_pte(slot: *const HmmPteSlot, gpu_id: u32) -> bool {
     // SAFETY: `slot` is a filled slot (see above).
     match unsafe { ptr::read(slot) }.table {
         HmmPteTable::Sys {
@@ -7746,7 +7758,13 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_clear_pte(slot: *const HmmPteSlot) -> boo
             unsafe { nv_rs_uvm_write64_for_dev(dev, cpu, dma, coherent, offset, 0) };
             true
         }
-        HmmPteTable::Vid { window, pa } => vid_pt_wr64(&window, pa, 0),
+        HmmPteTable::Vid { window, pa } => {
+            // before and after the write, so that a copy of the table that misses it always sees a change
+            vid_pte_clears(gpu_id).fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            let written = vid_pt_wr64(&window, pa, 0);
+            vid_pte_clears(gpu_id).fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            written
+        }
     }
 }
 

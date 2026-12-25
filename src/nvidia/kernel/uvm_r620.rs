@@ -175,6 +175,11 @@ fn slot_of(gpu_id: u32) -> Option<&'static Slot> {
         .find(|s| s.used.load(Ordering::Acquire) && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
 }
 
+/// Whether the fault poll worker may service `gpu_id`.
+pub(crate) fn published(gpu_id: u32) -> bool {
+    slot_of(gpu_id).is_some()
+}
+
 /// A free slot claimed for `gpu_id`. The caller holds the fault service mutex and checked that the GPU has none.
 fn claim(_l: &FaultService, gpu_id: u32) -> Option<&'static Slot> {
     let slot = SLOTS.iter().find(|s| !s.used.load(Ordering::Relaxed))?;

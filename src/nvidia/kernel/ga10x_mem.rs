@@ -1343,6 +1343,35 @@ impl Ga10xMem {
 
     // ---- kernel-side video memory: 4 KiB pages, first fit ----
 
+    /// The address of the first page of the area in use at or after `from`.
+    pub fn used_page_from(&self, from: u64) -> Option<u64> {
+        if self.map.is_null() {
+            return None;
+        }
+        let first = (from.max(self.int_floor) - self.int_floor).div_ceil(0x1000) as usize;
+        (first..self.int_pages)
+            .find(|&i| self.bit(i))
+            .map(|i| self.int_floor + ((i as u64) << 12))
+    }
+
+    /// Writes one 4 KiB page through the BAR0 window, which works without anything in video memory. [`Self::wr32_words`]
+    /// may go through BAR1, whose page tables are in this area.
+    pub fn window_write_page(&self, fb: u64, words: &[u32]) -> Result<(), i32> {
+        let a = self.try_window(fb)?;
+        for (i, &w) in words.iter().enumerate() {
+            self.regs.try_wr(a + (i as u32) * 4, w)?;
+        }
+        Ok(())
+    }
+
+    pub fn window_read_page(&self, fb: u64, words: &mut [u32]) -> Result<(), i32> {
+        let a = self.try_window(fb)?;
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = self.regs.try_rd(a + (i as u32) * 4)?;
+        }
+        Ok(())
+    }
+
     fn bit(&self, i: usize) -> bool {
         unsafe { *self.map.add(i / 64) >> (i % 64) & 1 != 0 }
     }
@@ -4160,6 +4189,24 @@ mod tests {
         mem.int_pages = 16;
         assert_eq!(mem.ctx_headroom(), 0x2000);
         mem
+    }
+
+    #[test]
+    fn a_sleep_walks_the_pages_in_use() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        let mut mem = small_area();
+        assert_eq!(mem.used_page_from(0), None);
+        mem.set_bits(2, 2, true);
+        mem.set_bits(15, 1, true);
+        let mut at = 0;
+        let mut pages = std::vec::Vec::new();
+        while let Some(page) = mem.used_page_from(at) {
+            pages.push((page - mem.int_floor) >> 12);
+            at = page + 0x1000;
+        }
+        assert_eq!(pages, [2, 3, 15]);
+        crate::ga10x_gsp::free(mem.map.cast());
     }
 
     #[test]

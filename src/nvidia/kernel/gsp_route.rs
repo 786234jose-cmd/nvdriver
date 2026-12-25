@@ -269,6 +269,29 @@ fn event_kernel_cb(
     }
 }
 
+/// The kernel callback of a semaphore-surface waiter: `status` 0, or [`ST_OPERATING_SYSTEM`] when the wait ends because
+/// the GPU goes away (stock divergence SD-181).
+fn semsurf_waiter_cb(
+    gpu: u32,
+    client: u32,
+    handle: u32,
+    (callback_fn, callback_arg): (u64, u64),
+    status: u32,
+) -> crate::ga10x_events::PendingKernelCb {
+    crate::ga10x_events::PendingKernelCb {
+        gpu,
+        client,
+        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+        h_event: handle,
+        data: 0,
+        status,
+        callback_fn,
+        callback_arg,
+        ev_data: [0, 0],
+        ev_data_words: 0,
+    }
+}
+
 /// Posts an OS event as both of stock's paths do (`os.c:1451-1509`): a dataless post when the
 /// event asked for no data (`NV01_EVENT_WITHOUT_EVENT_DATA`), else the data record with
 /// `info32`/`info16`. Returns false when the record could not be queued.
@@ -832,6 +855,7 @@ const ST_NO_MEMORY: u32 = 0x51;
 /// `NV_ERR_NOT_READY`: stock's answer to a submit that finds the mem-mapper queue full
 /// (`memmapperCtrlCmdSubmitOperations_IMPL`); userspace submits the rest again.
 const ST_NOT_READY: u32 = 0x55;
+const ST_OPERATING_SYSTEM: u32 = 0x59;
 const ST_TIMEOUT: u32 = 0x65;
 
 /// Confirmed GA10x PTE retirements performed during the current escape's `pre` hook (`0x58`
@@ -11851,9 +11875,10 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
         w += 1;
     }
     // All pumps on `mask` have drained (`firing == false` for every remaining waiter).
-    // Retire remaining waiters; on GPU teardown (`notify_gpu_teardown`), queue an error
-    // completion into `SEMSURF_KCB` for every armed `callback_fn != 0` waiter so DRM/KMS
-    // fence waiters still release their refcounts even if the GPU disappears before cancel.
+    // Retire remaining waiters; on GPU teardown (`notify_gpu_teardown`), queue a completion into
+    // `SEMSURF_KCB` for every armed `callback_fn != 0` waiter, without an error if its value was
+    // reached and else with one, so DRM/KMS fence waiters still release their refcounts even if
+    // the GPU disappears before cancel.
     let mut queued_teardown_kcb = false;
     {
         let _guard = FastSemSurfLockGuard::acquire();
@@ -11864,18 +11889,9 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
                 let s_idx = waiters[w_idx].surf_slot as usize;
                 if s_idx < MAX_FAST_SEMSURFS && (mask[s_idx >> 6] & (1u64 << (s_idx & 63))) != 0 {
                     if notify_gpu_teardown && waiters[w_idx].callback_fn != 0 {
-                        let cb = crate::ga10x_events::PendingKernelCb {
-                            gpu: waiters[w_idx].gpu,
-                            client: waiters[w_idx].client,
-                            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                            h_event: waiters[w_idx].handle,
-                            data: 0,
-                            status: 0x0000_0059, // NV_ERR_OPERATING_SYSTEM
-                            callback_fn: waiters[w_idx].callback_fn,
-                            callback_arg: waiters[w_idx].callback_arg,
-                            ev_data: [0, 0],
-                            ev_data_words: 0,
-                        };
+                        let w = &waiters[w_idx];
+                        let status = if w.satisfied { 0 } else { ST_OPERATING_SYSTEM };
+                        let cb = semsurf_waiter_cb(w.gpu, w.client, w.handle, (w.callback_fn, w.callback_arg), status);
                         let queued = if waiters[w_idx].kcb_reserved {
                             waiters[w_idx].kcb_reserved = false;
                             crate::ga10x_events::SEMSURF_KCB.queue_reserved(cb)
@@ -11956,9 +11972,53 @@ pub(crate) fn unpublish_fast_semsurf_client(client: u32) {
 
 /// Unpublishes every fast `0x00da` surface on `gpu`, notifies armed kernel-callback waiters
 /// via `SEMSURF_KCB` so callers release waiter/fence refcounts, and drains in-flight users.
+/// A waiter whose value was reached is completed as usual, the others with an error (stock divergence SD-181).
 #[inline(never)]
 pub(crate) fn unpublish_fast_semsurf_gpu(gpu: u32) {
+    unpublish_fast_semsurf_gpu_with(gpu, &mut AllocLockedSemMem);
+}
+
+fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
+    // One call follows a chain of advances only so far. Each that returns true took a waiter off the table.
+    for _ in 0..MAX_FAST_SEMSURF_WAITERS {
+        if !pump_fast_semsurf_waiters_inner(Some(gpu), None, false, true, os) {
+            break;
+        }
+    }
     unpublish_fast_semsurf_matching(|e| e.gpu == gpu, true);
+}
+
+/// The same for the waiters with a kernel callback that RM holds (those the fast table did not take), when the GSP-RM
+/// session of `gpu` has ended. One the full ring has no slot for (more than 1,000 waits were pending) gets nothing: its
+/// fence ends by its own timeout, but the reference that the waiter has on the fence is not released.
+#[inline(never)]
+pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
+    let ring = &crate::ga10x_events::SEMSURF_KCB;
+    let mut queued = false;
+    let mut queue = |w: nv_rs_core::rmapi::gpu::FiredSemWaiter, reached: bool| {
+        let status = if reached { 0 } else { ST_OPERATING_SYSTEM };
+        let callback = (w.callback_fn, w.callback_arg);
+        queued |= ring.queue_reserved(semsurf_waiter_cb(w.gpu, w.client, w.handle, callback, status));
+    };
+    // the slot first: a waiter that was taken must not find the ring filled by the fast table
+    node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
+    // the callbacks, and the normal poll for those that stay
+    if queued || node.classes.has_semsurf_waiters() {
+        schedule_engine_events_now();
+    }
+}
+
+/// The display module frees its surface `handle`, or its client if `handle` names that. It releases its waiters after
+/// that whatever RM answers, also when the surface went before, with its GPU. So their callbacks must not run any more.
+#[inline(never)]
+pub(crate) fn drop_semsurf_callbacks(node: &mut Node, client: u32, handle: u32) {
+    // most frees: RM still has the object, and it is no surface, so no callback came through it
+    let object = node.server.object(client, handle);
+    if handle != client && object.is_some_and(|o| o.class != nv_rs_core::rmapi::gpu::CLASS_SEMAPHORE_SURFACE) {
+        return;
+    }
+    crate::ga10x_events::SEMSURF_KCB.cancel(client, if handle == client { 0 } else { handle });
+    node.classes.drop_semsurf_callback_waiters(client, handle, &mut crate::rmapi_node::memory_os::KernelOs);
 }
 
 fn find_fast_semsurf_slot(
@@ -12834,18 +12894,7 @@ fn pump_fast_semsurf_waiters_inner(
                 }
             }
             if need_queued_kcb {
-                let cb = crate::ga10x_events::PendingKernelCb {
-                    gpu,
-                    client,
-                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                    h_event: handle,
-                    data: 0,
-                    status: 0,
-                    callback_fn,
-                    callback_arg,
-                    ev_data: [0, 0],
-                    ev_data_words: 0,
-                };
+                let cb = semsurf_waiter_cb(gpu, client, handle, (callback_fn, callback_arg), 0);
                 #[cfg(test)]
                 let outcome = if let Some(g) = ga10x::get(gpu) {
                     queue_or_defer_semsurf_kcb(g, gpu, cb, true)
@@ -13409,18 +13458,7 @@ fn poll_semsurf_waiters_and_queue(
             pass_fired = true;
             for f in &batch[..n] {
                 if f.callback_fn != 0 {
-                    let cb = crate::ga10x_events::PendingKernelCb {
-                        gpu: f.gpu,
-                        client: f.client,
-                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                        h_event: f.handle,
-                        data: 0,
-                        status: 0,
-                        callback_fn: f.callback_fn,
-                        callback_arg: f.callback_arg,
-                        ev_data: [0, 0],
-                        ev_data_words: 0,
-                    };
+                    let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
                     let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
@@ -20798,7 +20836,9 @@ mod tests {
         }
 
         let _test_guard = FastSemSurfTestGuard::acquire();
-        let mut node = std::boxed::Box::new(Node::new());
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test owns this node.
+        let mut node = unsafe { &mut *test_node.node };
         let pci_id = (0x2208u32 << 16) | 0x10de;
         let gpu = Gpu {
             card: CardInfo {
@@ -21155,6 +21195,69 @@ mod tests {
             }
             assert!(!node.classes.has_semsurf_waiters());
         }
+
+        // F. When the GSP-RM session of the GPU ends, each waiter with a kernel callback on it is completed: without an
+        //    error if its value was reached, else with one. One without a callback stays, and so do one on another GPU
+        //    and those the ring has no room for. Those with a callback go when the display module frees the surface.
+        extern "C" fn status_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            status: u32,
+        ) {
+            SEM_WAITER_CALLS.fetch_add(1 + (status << 8), Ordering::AcqRel);
+        }
+        let callback_fn = status_cb as *const () as usize as u64;
+        let mut register = |node: &mut Node, wait_val: u64, gpu: u32, callback_fn: u64| {
+            let waiter = SemSurfWaiter { gpu, callback_fn, ..mk_rm_waiter(wait_val, 0) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        };
+        let left = |node: &Node, wait_vals: core::ops::RangeInclusive<u64>| {
+            let waits = |&v: &u64| node.classes.oldest_semsurf_waiter_order(client, rec.id, 0, v, 0).is_some();
+            wait_vals.filter(waits).count()
+        };
+        // SAFETY: a switch of the test fixture for this thread: every read of a semaphore answers 6_000.
+        unsafe { nv_rs_test_fake_sem_memory(true, 6_000) };
+        register(&mut node, 7_000, rec.gpu, 0);
+        register(&mut node, 7_001, rec.gpu + 1, callback_fn);
+        const LOST: u32 = 1 + (0x59 << 8);
+        for (room, calls, kept) in [(1024, 1 + 11 * LOST, 0), (3, 1 + 2 * LOST, 9), (0, 0, 12)] {
+            for wait_val in 6_000..=6_011 {
+                register(&mut node, wait_val, rec.gpu, callback_fn);
+            }
+            fill_semsurf_kcb(room);
+            // SAFETY: the test owns the node, which is the global one; no reference into it is held during the call.
+            unsafe { crate::rmapi_node::on_gsp_gpu_teardown(rec.gpu, true) };
+            kcb.dispatch();
+            assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), calls, "room {room}");
+            assert_eq!(left(&node, 6_000..=6_011), kept, "room {room}");
+            assert_eq!(left(&node, 7_000..=7_001), 2);
+            for other in [0x105, 0x102] {
+                drop_semsurf_callbacks(&mut node, client, other);
+                assert_eq!(left(&node, 6_000..=6_011), kept, "another surface, or the subdevice");
+            }
+            drop_semsurf_callbacks(&mut node, client, if room == 3 { client } else { 0x104 });
+            assert_eq!(left(&node, 6_000..=6_011), 0);
+            assert_eq!(left(&node, 7_000..=7_001), 1, "only the one without a callback");
+            register(&mut node, 7_001, rec.gpu + 1, callback_fn);
+        }
+        // SAFETY: as above
+        unsafe { nv_rs_test_fake_sem_memory(false, 0) };
+
+        // A wait that is reached only by a chain of 100 advances, each registered before the one that leads to it.
+        let mut wait = |node: &mut Node, wait_val: u64, new_val: u64, callback_fn: u64| {
+            let waiter = SemSurfWaiter { callback_fn, ..mk_rm_waiter(wait_val, new_val) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        };
+        wait(&mut node, 8_100, 0, callback_fn);
+        for value in (8_000..8_100).rev() {
+            wait(&mut node, value, value + 1, 0);
+        }
+        assert_eq!(node.classes.write_semsurf_value(&rec, 0, 8_000, &mut rm_os), Ok(()));
+        end_rm_semsurf_callbacks(&mut node, rec.gpu, &mut rm_os);
+        kcb.dispatch();
+        assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), 1, "completed, without an error");
     }
 
     std::thread_local! {
@@ -23479,6 +23582,7 @@ mod tests {
     #[test]
     fn semsurf_kcb_cancel_scoped_and_gpu_unpublish_notifies_armed_waiters() {
         use core::sync::atomic::{AtomicU32, Ordering};
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         let _serial = FastSemSurfTestGuard::acquire();
 
         static FIRED_ARG: AtomicU32 = AtomicU32::new(0);
@@ -23541,30 +23645,67 @@ mod tests {
             max_size: 4096,
             slots: 128,
         };
-        assert!(publish_fast_semsurf_entry(&surf));
         let kcb: [u64; 2] = [record_cb as *const () as usize as u64, 0xcc];
         let mut reg = [0u8; 32];
-        reg[0..8].copy_from_slice(&0u64.to_le_bytes());
-        reg[8..16].copy_from_slice(&50u64.to_le_bytes());
-        reg[16..24].copy_from_slice(&0u64.to_le_bytes());
-        reg[24..32].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
-        assert_eq!(
-            fast_semsurf_control_with(0xc1d9_0002, 0x000b_0902, 0x00da_0003, &mut reg, false, &mut os),
-            Some(0)
-        );
-        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
-        TEST_RM_ENGINE_EVENTS_KICKS.store(0, Ordering::Release);
-        FIRED_COUNT.store(0, Ordering::Release);
-        FIRED_ARG.store(0, Ordering::Release);
-        FIRED_STATUS.store(0, Ordering::Release);
+        wr(&mut reg, 8, 50);
+        wr64(&mut reg, 24, kcb.as_ptr() as usize as u64);
+        let mut arm = |os: &mut MockSemOs| {
+            FIRED_COUNT.store(0, Ordering::Release);
+            assert!(publish_fast_semsurf_entry(&surf));
+            assert_eq!(fast_semsurf_control_with(surf.client, surf.handle, 0x00da_0003, &mut reg, false, os), Some(0));
+            assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+        };
+        // With an error only if the value was not reached, and the event pass is started for the callback. The
+        // unpublish queues the first two: the value of the first was not reached, and the pump finds no room for the
+        // second. The third one the pump queues itself, which the test build only counts.
+        for (value, ring_full, status) in [(49u64, true, 0x59), (50, true, 0), (50, false, 0)] {
+            os.wr64(0x1001, 0, 0);
+            arm(&mut os);
+            os.wr64(0x1001, 0, value);
+            TEST_RM_ENGINE_EVENTS_KICKS.store(0, Ordering::Release);
+            TEST_QUEUED_KCBS.store(0, Ordering::Release);
+            TEST_FORCE_KCB_FULL.store(ring_full, Ordering::Release);
+            unpublish_fast_semsurf_gpu_with(0x303, &mut os);
+            TEST_FORCE_KCB_FULL.store(false, Ordering::Release);
+            assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+            assert!(TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire) >= 1, "{value} {ring_full}");
+            crate::ga10x_events::SEMSURF_KCB.dispatch();
+            assert_eq!(FIRED_COUNT.load(Ordering::Acquire), u32::from(ring_full));
+            assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), u32::from(!ring_full));
+            assert_eq!(FIRED_ARG.load(Ordering::Acquire), 0xcc);
+            assert_eq!(FIRED_STATUS.load(Ordering::Acquire), status, "{value}");
+        }
 
-        unpublish_fast_semsurf_gpu(0x303);
-        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
-        assert!(TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire) >= 1);
+        // A wait that is reached only by a chain of advances, each registered before the one that leads to it.
+        os.wr64(0x1001, 0, 0);
+        arm(&mut os);
+        let mut advance = [0u8; 32];
+        for value in (43..50u64).rev() {
+            wr64(&mut advance, 8, value);
+            wr64(&mut advance, 16, value + 1);
+            let st = fast_semsurf_control_with(surf.client, surf.handle, 0x00da_0003, &mut advance, false, &mut os);
+            assert_eq!(st, Some(0));
+        }
+        os.wr64(0x1001, 0, 43);
+        TEST_QUEUED_KCBS.store(0, Ordering::Release);
+        unpublish_fast_semsurf_gpu_with(0x303, &mut os);
         crate::ga10x_events::SEMSURF_KCB.dispatch();
-        assert_eq!(FIRED_COUNT.load(Ordering::Acquire), 1);
-        assert_eq!(FIRED_ARG.load(Ordering::Acquire), 0xcc);
-        assert_eq!(FIRED_STATUS.load(Ordering::Acquire), 0x0000_0059);
+        assert_eq!((TEST_QUEUED_KCBS.load(Ordering::Acquire), FIRED_COUNT.load(Ordering::Acquire)), (1, 0));
+
+        // The display module frees the surface or its client after that, when RM no longer has the surface, and then
+        // releases the waiter: the callback must not come any more.
+        let _node = crate::rmapi_node::test_rmapi_node();
+        os.wr64(0x1001, 0, 0);
+        for freed in [surf.handle, surf.client] {
+            arm(&mut os);
+            unpublish_fast_semsurf_gpu_with(0x303, &mut os);
+            // opcode 0 (free), then NVOS00 from +8: hRoot, hObjectParent, hObjectOld, status
+            let mut op = [0u32, 0, surf.client, surf.parent, freed, 0];
+            // SAFETY: `op` holds the opcode and a whole NVOS00, all that this operation reads and writes.
+            unsafe { crate::rmapi_node::execute_kernel_rmapi_op(op.as_mut_ptr().cast()) };
+            crate::ga10x_events::SEMSURF_KCB.dispatch();
+            assert_eq!(FIRED_COUNT.load(Ordering::Acquire), 0, "{freed:#x}");
+        }
 
         // 3. Repeated teardown rounds without draining SEMSURF_KCB never drop an admitted
         //    waiter's teardown completion: once capacity + RM headroom is reached, new fast
@@ -23592,7 +23733,7 @@ mod tests {
                     break;
                 }
             }
-            unpublish_fast_semsurf_gpu(s.gpu);
+            unpublish_fast_semsurf_gpu_with(s.gpu, &mut os);
         }
         // Capacity capped at 1024 - RM_DEFERRED_KCB_RESERVE (8) = 1016 across all rounds.
         assert_eq!(admitted, 1024 - RM_DEFERRED_KCB_RESERVE);

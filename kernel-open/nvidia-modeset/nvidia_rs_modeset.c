@@ -8924,8 +8924,9 @@ static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event,
 	}
 	spin_unlock_irqrestore(&ss->lock, flags);
 
+	/* RM reports a status only for a waiter it gives up because the GPU goes away (stock divergence SD-181). */
 	if (cb)
-		cb(ctx);
+		cb(ctx, status ? -ENODEV : 0);
 	kms_semsurf_waiter_put(w);
 }
 
@@ -9044,7 +9045,7 @@ static void kms_semsurf_publish_unlock(struct nv_rs_kms_semsurf *ss, u64 index,
 		list_del_init(&w->link);
 		kms_semsurf_waiter_put(w);
 		if (cb)
-			cb(ctx);
+			cb(ctx, 0);
 	}
 }
 

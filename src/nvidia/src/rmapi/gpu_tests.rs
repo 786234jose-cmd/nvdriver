@@ -11569,6 +11569,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: u64,
         sem_buf: [u8; 4096],
         unmapped_io: u32,
+        kernel_writes: u32,
     }
     impl OsMemory for TestOs {
         fn alloc_pages(
@@ -11696,6 +11697,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
                 .ok_or(status::INVALID_ARGUMENT)
         }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+            self.kernel_writes += 1;
             let off = offset as usize;
             if off + bytes.len() <= self.sem_buf.len() {
                 self.sem_buf[off..off + bytes.len()].copy_from_slice(bytes);
@@ -11727,6 +11729,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: 0,
         sem_buf: [0u8; 4096],
         unmapped_io: 0,
+        kernel_writes: 0,
     };
     let mut engine = NoEngine;
     let mut writes = UserWrites::default();
@@ -12197,6 +12200,68 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
     assert!(node.classes.has_semsurf_waiters());
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(30));
+    // The kernel free drops the waiter before RM looks for the surface, and sets the threshold the same way: to the
+    // wait of the other client, which stays.
+    let surface = node.classes.find(kclient, 0x204).unwrap().instance;
+    let rec = node.classes.find_semsurf(surface).unwrap();
+    let waiter = super::gpu::SemSurfWaiter {
+        semsurf_id: rec.id,
+        gpu: rec.gpu,
+        client: uclient,
+        handle: 0,
+        index: 0,
+        wait_val: 35,
+        new_val: 0,
+        notify_handle: 0,
+        callback_fn: 0,
+        callback_arg: 0,
+        os_record: 0,
+        order: 0,
+        threshold_pending: false,
+    };
+    assert_eq!(
+        node.classes.register_semsurf_waiter(&rec, waiter, &mut os),
+        status::OK
+    );
+    node.classes
+        .drop_semsurf_callback_waiters(kclient, 0x204, &mut os);
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(35));
+    assert!(node
+        .classes
+        .remove_semsurf_waiter(uclient, rec.id, 0, 35, 0));
+    assert!(!node.classes.has_semsurf_waiters());
+    // Each slot's threshold is written once, also if its waiters are far apart in the table.
+    let indexes = [0].into_iter().chain(1..=33).chain([0, 1, 33]);
+    for index in indexes {
+        let of_kernel = super::gpu::SemSurfWaiter {
+            client: kclient,
+            handle: 0x204,
+            index,
+            callback_fn: cb_ptr,
+            ..waiter
+        };
+        assert_eq!(
+            node.classes
+                .register_semsurf_waiter(&rec, of_kernel, &mut os),
+            status::OK
+        );
+    }
+    os.kernel_writes = 0;
+    node.classes
+        .drop_semsurf_callback_waiters(kclient, 0x204, &mut os);
+    assert_eq!(os.kernel_writes, 34);
+    assert!(!node.classes.has_semsurf_waiters());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_CONTROL,
+        &mut ctrl_top,
+        &mut wait_20,
+        &mut writes,
+    );
     assert_eq!(os.kernel_read_u64(1, 0x10), Some(30));
     let mut free_ss = [0u8; 16];
     free_ss[0..4].copy_from_slice(&kclient.to_le_bytes());
@@ -13148,47 +13213,179 @@ fn check_semsurf_busy_retry(monitored: bool) {
     );
     assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
 
-    let mut mem_p = [0u8; crate::rmapi::memory::PARAMS];
-    mem_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
-    mem_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
-    mem_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
-    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
-    top[8..12].copy_from_slice(&0x103u32.to_le_bytes());
-    top[12..16].copy_from_slice(&crate::rmapi::memory::CLASS_SYSTEM.to_le_bytes());
-    top[24..28].copy_from_slice(&(mem_p.len() as u32).to_le_bytes());
-    exec(
-        &mut node,
-        &mut os,
-        &mut engine,
-        escape::RM_ALLOC,
-        &mut top,
-        &mut mem_p,
-        &mut writes,
-    );
-    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+    // A 32-bit semaphore surface (hMaxSubmitted = same backing so write reads maxSubmitted), over new memory unless
+    // `memory` is there.
+    let surface = |node: &mut Node, os: &mut BusyOs, memory: u32, handle: u32| {
+        let mut mem_p = [0u8; crate::rmapi::memory::PARAMS];
+        mem_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
+        mem_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+        mem_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut ss_p = [0u8; 16];
+        ss_p[0..4].copy_from_slice(&memory.to_le_bytes());
+        ss_p[4..8].copy_from_slice(&memory.to_le_bytes());
+        let objects = [
+            (
+                0x101u32,
+                memory,
+                crate::rmapi::memory::CLASS_SYSTEM,
+                &mut mem_p[..],
+            ),
+            (0x102, handle, CLASS_SEMAPHORE_SURFACE, &mut ss_p[..]),
+        ];
+        let known = usize::from(node.classes.memory.find(client, memory).is_some());
+        for (parent, object, class, params) in objects.into_iter().skip(known) {
+            let mut top = top;
+            top[4..8].copy_from_slice(&parent.to_le_bytes());
+            top[8..12].copy_from_slice(&object.to_le_bytes());
+            top[12..16].copy_from_slice(&class.to_le_bytes());
+            top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            let mut writes = UserWrites::default();
+            exec(
+                node,
+                os,
+                &mut NoEngine,
+                escape::RM_ALLOC,
+                &mut top,
+                params,
+                &mut writes,
+            );
+            assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+        }
+        let id = node.classes.find(client, handle).unwrap().instance;
+        node.classes.find_semsurf(id).unwrap()
+    };
+    let first = surface(&mut node, &mut os, 0x105, 0x106);
+    let rec = surface(&mut node, &mut os, 0x103, 0x104);
 
-    // 32-bit semaphore surface (hMaxSubmitted = same backing so write reads maxSubmitted).
-    let mut ss_p = [0u8; 16];
-    ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
-    ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
-    top[4..8].copy_from_slice(&0x102u32.to_le_bytes());
-    top[8..12].copy_from_slice(&0x104u32.to_le_bytes());
-    top[12..16].copy_from_slice(&CLASS_SEMAPHORE_SURFACE.to_le_bytes());
-    top[24..28].copy_from_slice(&16u32.to_le_bytes());
-    exec(
-        &mut node,
-        &mut os,
-        &mut engine,
-        escape::RM_ALLOC,
-        &mut top,
-        &mut ss_p,
-        &mut writes,
-    );
-    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
-    let rec = node
-        .classes
-        .find_semsurf(node.classes.find(client, 0x104).unwrap().instance)
-        .unwrap();
+    // The GPU goes away while waits are pending on four slots of three surfaces, one of them already gone.
+    let session_end = |node: &mut Node, os: &mut BusyOs| {
+        let second = surface(node, os, 0x107, 0x108);
+        // takes the place of the first one in the table, before the two with lower ids
+        let mut free = [0u8; 16];
+        for (at, word) in [(0, client), (4, 0x102), (8, 0x106)] {
+            free[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut writes = UserWrites::default();
+        exec(
+            node,
+            os,
+            &mut NoEngine,
+            escape::RM_FREE,
+            &mut free,
+            &mut [],
+            &mut writes,
+        );
+        assert!(node.classes.find_semsurf(first.id).is_none());
+        let third = surface(node, os, 0x109, 0x10a);
+        assert!(first.id < rec.id && rec.id < second.id && second.id < third.id);
+
+        // Two surfaces over one memory: only without thresholds.
+        let same = if monitored {
+            rec
+        } else {
+            surface(node, os, 0x103, 0x10c)
+        };
+
+        let ended = rec.gpu;
+        for (surface, index, value) in [(rec, 0, 6u64), (rec, 1, 5), (second, 2, 3), (third, 3, 2)]
+        {
+            assert_eq!(
+                node.classes.write_semsurf_value(&surface, index, value, os),
+                Ok(())
+            );
+        }
+        // surface, slot, GPU, value, advance, whether it has a callback
+        type Waiter = (u32, u64, u32, u64, u64, bool);
+        let register = |node: &mut Node, os: &mut BusyOs, waiter: Waiter| {
+            let (semsurf_id, index, gpu, wait_val, new_val, callback) = waiter;
+            let waiter = super::gpu::SemSurfWaiter {
+                semsurf_id,
+                gpu,
+                client: 1,
+                handle: 0,
+                index,
+                wait_val,
+                new_val,
+                notify_handle: 0,
+                callback_fn: u64::from(callback),
+                callback_arg: index << 8 | wait_val,
+                os_record: 0,
+                order: 0,
+                threshold_pending: false,
+            };
+            let registered = node.classes.register_semsurf_waiter(&rec, waiter, os);
+            assert_eq!(registered, status::OK);
+        };
+        let end = |node: &mut Node, os: &mut BusyOs, room: usize| {
+            let used = core::cell::Cell::new(0);
+            let has_room = || used.replace(used.get() + 1) < room;
+            let mut calls = std::vec::Vec::new();
+            let mut queue = |w: FiredSemWaiter, reached| calls.push((w.callback_arg, reached));
+            let classes = &mut node.classes;
+            classes.end_semsurf_callbacks(ended, &has_room, &mut queue, os);
+            calls
+        };
+        for waiter in [
+            (third.id, 3, ended, 2, 0, true),
+            (second.id, 2, ended, 4, 0, true),
+            (rec.id, 1, ended + 1, 5, 50, true),
+            (rec.id, 1, ended, 8, 0, true),
+            (rec.id, 1, ended, 5, 7, true),
+            (same.id, 0, ended, 10, 0, true),
+            (rec.id, 0, ended, 9, 0, true),
+            (rec.id, 0, ended, 8, 9, false),
+            (same.id, 0, ended, 7, 8, true),
+            (rec.id, 0, ended, 6, 7, false),
+            (first.id, 0, ended, 1, 0, true),
+        ] {
+            register(node, os, waiter);
+        }
+        let slots = [(rec, 0), (rec, 1), (second, 2), (third, 3)];
+        // room for four, then for all: what is taken, and the thresholds that are left
+        let left = u64::MAX;
+        for (room, taken, thresholds) in [
+            (
+                4,
+                &[(1, false), (7, true), (9, true), (10, false)][..],
+                [6, 5, 4, 2],
+            ),
+            (
+                9,
+                &[(0x105, true), (0x108, false), (0x204, false), (0x302, true)],
+                [6, 5, left, left],
+            ),
+        ] {
+            for (surface, index) in slots {
+                node.classes.update_semsurf_threshold(&surface, index, os);
+            }
+            assert_eq!(end(node, os, room), taken);
+            for ((surface, index), value) in slots.into_iter().zip([9, 7, 3, 2]) {
+                assert_eq!(
+                    node.classes.read_semsurf_value(&surface, index, os),
+                    Ok(value)
+                );
+            }
+            let threshold = |(_, index): (_, u64)| {
+                os.kernel_read_u64_status(ended, 1, index * 0x20 + 0x10)
+                    .unwrap()
+            };
+            let now = slots.map(threshold);
+            assert!(!monitored || now == thresholds, "{now:?}");
+        }
+
+        // A slot that cannot be read, or not written for an advance: what depends on it stays for the normal poll.
+        for (wait_val, new_val) in [(20, 0), (7, 20), (6, 0)] {
+            register(node, os, (rec.id, 1, ended, wait_val, new_val, true));
+        }
+        for (busy_read, busy_write, taken) in [
+            (true, false, &[][..]),
+            (false, true, &[(0x106, true)]),
+            (false, false, &[(0x107, true), (0x114, true)]),
+        ] {
+            (os.busy_read, os.busy_write) = (busy_read, busy_write);
+            assert_eq!(end(node, os, 9), taken);
+        }
+    };
 
     assert_eq!(rec.monitored_fence, monitored);
     os.busy_write = monitored;
@@ -13233,7 +13430,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
             0
         );
         assert_eq!(threshold(&mut os), 5);
-        assert!(node.classes.has_semsurf_waiters());
+        assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 5, 0));
+        session_end(&mut node, &mut os);
         return;
     }
 
@@ -13301,6 +13499,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(5));
     let _ = node.classes.poll_semsurf_waiters(None, &mut os, &mut fired);
     assert!(!node.classes.has_semsurf_waiters());
+    session_end(&mut node, &mut os);
 }
 
 #[test]

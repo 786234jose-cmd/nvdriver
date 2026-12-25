@@ -1767,6 +1767,27 @@ a new entry starts at SD-26.
   `nv_rs_ioctl_syncobj_get_syncfd`).
 - **Status:** open.
 
+### SD-181: a fence that waits for a semaphore ends with an error when the GPU's GSP-RM session ends
+- **Stock:** a suspend keeps the semaphore surface and its waiters. When the surface goes, RM deletes the pending
+  waiters and tells nobody (`semsurfDestruct_IMPL`, 580.178.04 `sem_surf.c:904-971`). The fence of nvidia-drm ends when
+  its value is reached, else at its own timeout with `-ETIMEDOUT` (`nvidia-drm-fence.c:896`, `:762`).
+- **nvdriver:** when the session ends while the display module has the GPU open, which is what a suspend does, each
+  waiter with a kernel callback gets it: with status 0 if its value was reached, else with `NV_ERR_OPERATING_SYSTEM`,
+  and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
+  1,000 waits were pending) gets nothing: its fence ends by its own timeout and is not released. A value that is reached
+  while the session ends, or only through a waiter in the other of the two tables, can count as not reached. So can one
+  in the fast table that cannot be read at that moment, because the DMA mapping of its page on another GPU is being
+  removed. In the other table the waiters of such a slot stay for the normal poll, and a fence whose value is not reached
+  then either ends by its own timeout. When a GPU is removed, `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
+- **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
+  compositor for its whole timeout.
+- **Stock's likely reason:** guess: its channels come back after a suspend and go on with their work.
+- **Suspect it when:** a fence or a `sync_file` reports `-ENODEV` after a suspend.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`unpublish_fast_semsurf_gpu`, `end_rm_semsurf_callbacks`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_semsurf_rm_callback_ex`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_semsurf_waiter_fired`).
+- **Status:** open.
+
 ### SD-95: another device's DMA-BUF attach fails for memory without system pages
 - **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
   succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.

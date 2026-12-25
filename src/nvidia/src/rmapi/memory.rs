@@ -600,6 +600,23 @@ pub struct Extent {
 }
 
 pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+    heapsort_with(items, key, |items, a, b| items.swap(a, b));
+}
+
+/// [`heapsort_by_key`] for items of 65 to 128 bytes. LLVM makes a call of `memmove` of `swap` for them, which the kernel
+/// object must not have, and moves inline what does not come straight from the other item.
+pub(crate) fn heapsort_large_by_key<T: Copy, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+    use core::hint::black_box;
+    heapsort_with(items, key, |items, a, b| {
+        (items[a], items[b]) = (black_box(items[b]), black_box(items[a]));
+    });
+}
+
+fn heapsort_with<T, K: Ord>(
+    items: &mut [T],
+    key: impl Fn(&T) -> K,
+    swap: impl Fn(&mut [T], usize, usize),
+) {
     let n = items.len();
     let sift_down = |a: &mut [T], mut root: usize, end: usize| loop {
         let left = root * 2 + 1;
@@ -617,7 +634,7 @@ pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K)
         if largest == root {
             break;
         }
-        a.swap(root, largest);
+        swap(a, root, largest);
         root = largest;
     };
     let mut start = n / 2;
@@ -628,7 +645,7 @@ pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K)
     let mut end = n;
     while end > 1 {
         end -= 1;
-        items.swap(0, end);
+        swap(items, 0, end);
         sift_down(items, 0, end);
     }
 }

@@ -1633,7 +1633,7 @@ static void nv_rs_semsurf_fence_init(struct nv_rs_semsurf_fence *nf, u64 wait_va
 #endif
 }
 
-static void nv_rs_semsurf_waiter_fired(void *ctx)
+static void nv_rs_semsurf_waiter_fired(void *ctx, int err)
 {
 	struct nv_rs_semsurf_fence *nf = ctx;
 	unsigned long flags;
@@ -1648,9 +1648,12 @@ static void nv_rs_semsurf_waiter_fired(void *ctx)
 	spin_unlock_irqrestore(&nf->lock, flags);
 
 	nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_SIGNAL, nf->base.context, nf->sem_index,
-			    nf->wait_value, nf->base.seqno, do_signal ? 0 : -EALREADY);
-	if (do_signal)
+			    nf->wait_value, nf->base.seqno, do_signal ? err : -EALREADY);
+	if (do_signal) {
+		if (err)
+			dma_fence_set_error(&nf->base, err);
 		dma_fence_signal(&nf->base);
+	}
 	if (cancel_timeout && cancel_delayed_work(&nf->timeout_work))
 		dma_fence_put(&nf->base); /* Drop timeout_work ref. */
 	dma_fence_put(&nf->base); /* Drop waiter ref. */

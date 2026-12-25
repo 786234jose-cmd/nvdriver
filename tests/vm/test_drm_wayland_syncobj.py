@@ -910,8 +910,9 @@ static bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *
     return true;
 }
 
+static int g_reg_waiter_err;
 static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u64 wv,
-                                        void (*cb)(void *), void *ctx,
+                                        void (*cb)(void *, int), void *ctx,
                                         struct nv_rs_kms_semsurf_waiter **out_w) {
     (void)ss; (void)idx; (void)wv;
     *out_w = NULL;
@@ -919,7 +920,7 @@ static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u
     if (g_reg_waiter_mode == 2) return -EAGAIN;
     if (g_reg_waiter_mode == 3) {
         /* Waiter fires synchronously BEFORE create arms timeout_work! */
-        cb(ctx);
+        cb(ctx, g_reg_waiter_err);
         return 0;
     }
     g_waiter_live = true;
@@ -945,7 +946,7 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
 static int mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx, u64 *v) { (void)ss; (void)idx; *v = 0; return 0; }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
-                                   void (*)(void *), void *,
+                                   void (*)(void *, int), void *,
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
@@ -1115,15 +1116,21 @@ int main(void) {
 
     /* 7a. LEAK #3a: waiter fires synchronously BEFORE timeout_work is armed -> no dangling timer! */
     init_semsurf_ctx(&gem, &ss);
-    g_reg_waiter_mode = 3;
-    struct dma_fence *sf = nv_rs_create_semsurf_fence(&gem, 10ULL, 5000U);
-    g_reg_waiter_mode = 0;
-    assert(!IS_ERR(sf) && sf->signaled && g_mod_refs == 1);
-    struct nv_rs_semsurf_fence *snf = container_of(sf, struct nv_rs_semsurf_fence, base);
-    assert(!snf->timeout_work.pending && !snf->timeout_armed && list_empty(&nv_rs_active_fences));
-    dma_fence_put(sf);
-    flush_workqueue(nv_rs_fence_wq);
-    assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
+    struct dma_fence *sf;
+    /* The error of a wait that the loss of the GPU ended is the fence's. */
+    for (g_reg_waiter_err = -ENODEV; ; g_reg_waiter_err = 0) {
+        g_reg_waiter_mode = 3;
+        sf = nv_rs_create_semsurf_fence(&gem, 10ULL, 5000U);
+        g_reg_waiter_mode = 0;
+        assert(!IS_ERR(sf) && sf->signaled && sf->error == g_reg_waiter_err && g_mod_refs == 1);
+        struct nv_rs_semsurf_fence *snf = container_of(sf, struct nv_rs_semsurf_fence, base);
+        assert(!snf->timeout_work.pending && !snf->timeout_armed && list_empty(&nv_rs_active_fences));
+        dma_fence_put(sf);
+        flush_workqueue(nv_rs_fence_wq);
+        assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
+        if (!g_reg_waiter_err)
+            break;
+    }
 
     /* 7b. LEAK #3b: concurrent close during semsurf_register_waiter cancels timeout & waiter! */
     init_semsurf_ctx(&gem, &ss);
@@ -1863,7 +1870,7 @@ static bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *
     return removed;
 }
 static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u64 wv,
-                                        void (*cb)(void *), void *ctx,
+                                        void (*cb)(void *, int), void *ctx,
                                         struct nv_rs_kms_semsurf_waiter **out_w) {
     (void)ss; (void)idx; (void)wv; (void)cb; (void)ctx;
     pthread_mutex_lock(&g_waiter_lock);
@@ -1891,7 +1898,7 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
 static int mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx, u64 *v) { (void)ss; (void)idx; *v = 0; return 0; }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
-                                   void (*)(void *), void *,
+                                   void (*)(void *, int), void *,
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);

@@ -25,7 +25,9 @@ use super::gsp_rpc::{
     NVDM_TYPE_RM_RPC,
 };
 use crate::gpu::gr_golden::is_pri_error;
-use crate::gpu::gsp_boot::{riscv_reg, GspFirmwareChipFamily, GspFwWprMeta};
+use crate::gpu::gsp_boot::{
+    calculate_fw_heap_size, riscv_reg, FwHeapSizeParams, GspFirmwareChipFamily, GspFwWprMeta,
+};
 use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
 use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
 
@@ -2402,21 +2404,20 @@ impl FbLayout {
     }
 
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
-    /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`): the heap is the
-    /// OS carveout (LibOS3 22 MiB, Turing's LibOS2 0) + 8 MiB + 96 KiB per GB of FB + 96 MiB of client allocations,
-    /// at least 88 MiB (LibOS2 64 MiB), and inside the 256 MiB at the top of FB the VBIOS scrubbed.
-    pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64, libos2: bool) -> Result<()> {
-        let gb = self.fb_size.div_ceil(1 << 30);
-        let (carveout, min) = if libos2 {
-            (0, 64u64 << 20)
-        } else {
-            (22u64 << 20, 88u64 << 20)
-        };
-        let heap = (carveout
-            + (8u64 << 20)
-            + align_up((96u64 << 10) * gb, 1 << 20)
-            + align_up((48u64 << 10) * 2048, 1 << 20))
-        .max(min);
+    /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`).
+    ///
+    /// Heap size comes from [`calculate_fw_heap_size`] with `heap` ([`FwHeapSizeParams::for_chip`] /
+    /// [`FwHeapSizeParams::for_fw_family`]). A `prescrubbed_window`
+    /// ([`GspFirmwareChipFamily::prescrubbed_heap_window`]) caps the heap so WPR2 stays inside the VBIOS-scrubbed
+    /// top of FB (`kgspGetFwHeapSize_IMPL` `maxScrubbedHeapSizeMB`); `None` leaves it uncapped.
+    pub fn place_wpr2(
+        &mut self,
+        boot_size: u64,
+        elf_size: u64,
+        heap: &FwHeapSizeParams,
+        prescrubbed_window: Option<u64>,
+    ) -> Result<()> {
+        let mut size = calculate_fw_heap_size(self.fb_size, heap);
         self.boot_size = boot_size;
         self.boot_addr = align_down(
             self.frts_addr
@@ -2431,12 +2432,14 @@ impl FbLayout {
                 .ok_or(Error::BadLayout)?,
             0x1_0000,
         );
-        let scrubbed = (256u64 << 20)
-            .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
-            .ok_or(Error::BadLayout)?;
-        let heap = heap.min(align_down(scrubbed, 1 << 20));
+        if let Some(window) = prescrubbed_window {
+            let scrubbed = window
+                .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
+                .ok_or(Error::BadLayout)?;
+            size = size.min(align_down(scrubbed, 1 << 20));
+        }
         self.heap_addr = align_down(
-            self.elf_addr.checked_sub(heap).ok_or(Error::BadLayout)?,
+            self.elf_addr.checked_sub(size).ok_or(Error::BadLayout)?,
             0x10_0000,
         );
         self.heap_size = align_down(self.elf_addr - self.heap_addr, 0x10_0000);
@@ -5530,7 +5533,13 @@ mod tests {
         l.cap_wpr_end(0x9_fec0_0000);
         assert_eq!((l.frts_addr, l.frts_size), (0x9_fec0_0000, 0));
         assert_eq!((l.vga_addr, l.vga_size), (0x9_fff0_0000, 0x10_0000));
-        l.place_wpr2(0x1000, 0x1d0_eea0, true).unwrap();
+        l.place_wpr2(
+            0x1000,
+            0x1d0_eea0,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert!(l.boot_addr + l.boot_size <= 0x9_fec0_0000);
         // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
         assert_eq!(l.heap_size, 108 << 20);
@@ -5566,15 +5575,145 @@ mod tests {
         // an 8 GiB TU104 with the VGA workspace at the end of FB and a 30 MB GSP-RM image
         let mut l = fb_layout(8192, 0).unwrap();
         assert_eq!(l.frts_addr, 0x1_ffe0_0000);
-        l.place_wpr2(0x1000, 30_000_000, true).unwrap();
+        l.place_wpr2(
+            0x1000,
+            30_000_000,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert_eq!((l.boot_addr, l.elf_addr), (0x1_ffdf_f000, 0x1_fe16_0000));
-        // 0 + 8 + 1 + 96 MiB
+        // 580.178.04: 0 + 8 + 1 + 96 MiB (no ucode reclaim)
         assert_eq!((l.heap_addr, l.heap_size), (0x1_f780_0000, 0x690_0000));
         assert_eq!((l.wpr2_addr, l.nonwpr_addr), (0x1_f770_0000, 0x1_f760_0000));
         // a heap that would reach below the scrubbed 256 MiB is cut to fit
         let mut l = fb_layout(8192, 0).unwrap();
-        l.place_wpr2(0x1000, 200 << 20, true).unwrap();
+        l.place_wpr2(
+            0x1000,
+            200 << 20,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert_eq!(l.heap_size, 51 << 20);
+    }
+
+    #[test]
+    fn fw_heap_size_pins_tu104_8gib_and_ad102_24gib_per_profile() {
+        use crate::gpu::gsp_boot::calculate_fw_heap_size;
+        use crate::profile::{request, Request, PROFILES};
+
+        fn profile(ver: &[u8]) -> &'static crate::profile::DriverProfile {
+            match request(ver) {
+                Request::Profile(i) => PROFILES[i],
+                _ => panic!("no compiled-in profile for this release"),
+            }
+        }
+
+        // 580.178.04 / 615.71.09: no ucode reclaim
+        assert_eq!(
+            calculate_fw_heap_size(
+                8 << 30,
+                &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false)
+            ),
+            105 << 20
+        ); // TU104: 0+8+1+96
+        assert_eq!(
+            calculate_fw_heap_size(
+                24 << 30,
+                &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false)
+            ),
+            129 << 20
+        ); // AD102: 22+8+3+96
+        let p615 = profile(b"615.71.09");
+        assert_eq!(
+            calculate_fw_heap_size(
+                8 << 30,
+                &FwHeapSizeParams::from_profile(&p615.layout.fw_heap, true, false)
+            ),
+            105 << 20
+        );
+        assert_eq!(
+            calculate_fw_heap_size(
+                24 << 30,
+                &FwHeapSizeParams::from_profile(&p615.layout.fw_heap, false, false)
+            ),
+            129 << 20
+        );
+
+        // 620.73.04 / 620.85.02 / 621.73.03: +7 MiB TU reclaim / +55 MiB GA10x reclaim, carveout 7
+        for ver in [b"620.73.04", b"620.85.02", b"621.73.03"] {
+            let dp = profile(ver);
+            assert_eq!(
+                calculate_fw_heap_size(
+                    8 << 30,
+                    &FwHeapSizeParams::from_profile(&dp.layout.fw_heap, true, false)
+                ),
+                112 << 20,
+                "TU104 8 GiB"
+            ); // 0+8+1+96+7
+            assert_eq!(
+                calculate_fw_heap_size(
+                    24 << 30,
+                    &FwHeapSizeParams::from_profile(&dp.layout.fw_heap, false, false)
+                ),
+                169 << 20,
+                "AD102 24 GiB"
+            ); // 7+8+3+96+55
+        }
+
+        // Scrubbed 256 MiB cap still binds a huge calculated heap (stock kgspGetFwHeapSize_IMPL).
+        let mut l = fb_layout(8192, 0).unwrap();
+        let huge = FwHeapSizeParams {
+            os_carveout: 0,
+            base_rm: 8 << 20,
+            size_per_gb: 96 << 10,
+            client_alloc: (48 << 10) * 2048,
+            ucode_reclaim: 200 << 20,
+            min_mb: 28,
+        };
+        let uncapped = calculate_fw_heap_size(8 << 30, &huge);
+        l.place_wpr2(
+            0x1000,
+            30_000_000,
+            &huge,
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
+        assert!(l.heap_size < uncapped); // scrubbed window cut the 305 MiB ask
+        assert!(l.heap_size <= 256 << 20);
+        // PARITY: no window (AD10x scrubber ucode, GA100, FMC chips): the whole calculated heap.
+        let mut ada = fb_layout(8192, 0).unwrap();
+        ada.place_wpr2(0x1000, 30_000_000, &huge, None).unwrap();
+        assert_eq!(ada.heap_size, uncapped & !0xf_ffff); // 1 MiB-aligned as place_wpr2 stores
+        use GspFirmwareChipFamily as F;
+        for (family, window) in [
+            (F::Tu10x, Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB)),
+            (F::Tu11x, Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB)),
+            (F::Ga10x, Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB)),
+            (F::Ad10x, None), // scrubber ucode
+            (F::Ga100, None),
+            (F::Gb20x, None),
+        ] {
+            assert_eq!(family.prescrubbed_heap_window(), window, "{family:?}");
+        }
+        // A GA100 VBIOS lock deep below the FB end (row remapper): stock limits nothing (NV_U64_MAX), so the
+        // heap keeps its full size; the 256 MiB window would have left 256 - 2 - 159 = 95 MiB.
+        let mut ga100 = fb_layout(40 << 10, 0).unwrap();
+        ga100.cap_wpr_end(ga100.fb_size - (128 << 20));
+        let heap = FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false);
+        ga100
+            .place_wpr2(
+                0x1000,
+                30 << 20,
+                &heap,
+                GspFirmwareChipFamily::Ga100.prescrubbed_heap_window(),
+            )
+            .unwrap();
+        assert_eq!(
+            ga100.heap_size,
+            calculate_fw_heap_size(40 << 30, &heap) & !0xf_ffff
+        );
     }
 
     #[test]
@@ -5606,7 +5745,13 @@ mod tests {
         let mut l = fb_layout(24576, 1).unwrap();
         assert_eq!((l.vga_addr, l.vga_size), (0x5_fff0_0000, 0x10_0000));
         assert_eq!(l.frts_addr, 0x5_ffe0_0000);
-        l.place_wpr2(0x6000, 74_985_472, false).unwrap();
+        l.place_wpr2(
+            0x6000,
+            74_985_472,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert_eq!(l.boot_addr, 0x5_ffdf_a000);
         assert_eq!(l.elf_addr, 0x5_fb67_0000);
         assert_eq!((l.heap_addr, l.heap_size), (0x5_f350_0000, 0x810_0000));
@@ -6031,7 +6176,14 @@ mod tests {
             assert_eq!(layout.fb_size, u64::from(mb) << 20);
             assert_eq!(layout.frts_size, if has_frts { 0x10_0000 } else { 0 });
             let libos2 = mb == 22_528;
-            layout.place_wpr2(64 << 10, 64 << 20, libos2).unwrap();
+            layout
+                .place_wpr2(
+                    64 << 10,
+                    64 << 20,
+                    &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, libos2, false),
+                    Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+                )
+                .unwrap();
             assert!(layout.wpr2_addr < layout.fb_size);
             assert!(layout.wpr2_addr + layout.wpr2_size <= layout.fb_size);
             assert!(layout.heap_size >= if libos2 { 64 << 20 } else { 128 << 20 });
@@ -6040,7 +6192,13 @@ mod tests {
         // Verify clamping a 64 GiB CMP 170HX down to 40 GiB (40960 MiB) keeps WPR2 at
         // physical 64 GiB top-of-VRAM while restricting client_last to 40 GiB.
         let mut phys = fb_layout_for_family(65_536, 1, false).unwrap();
-        phys.place_wpr2(64 << 10, 64 << 20, false).unwrap();
+        phys.place_wpr2(
+            64 << 10,
+            64 << 20,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         let heap_base = 0x20_0000u64;
         let natural_last = phys.nonwpr_addr - 1;
         let clamped_last =
@@ -7884,7 +8042,13 @@ mod tests {
         assert_eq!(l.frts_addr, l.vga_addr - 0x10_0000);
 
         let boot_len = gsp_ucode::bootloader_for(family).unwrap().image.len() as u64;
-        l.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        l.place_wpr2(
+            boot_len,
+            74_985_472,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert!(l.nonwpr_addr < l.wpr2_addr);
         assert!(l.wpr2_addr < l.heap_addr);
         assert!(l.heap_addr + l.heap_size <= l.elf_addr);
@@ -7896,7 +8060,14 @@ mod tests {
 
         // 4092 MiB usable FB variant (NV_USABLE_FB_SIZE_IN_MB trimmed by 4 MiB).
         let mut l_trim = fb_layout_for_family(4092, 0, true).unwrap();
-        l_trim.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        l_trim
+            .place_wpr2(
+                boot_len,
+                74_985_472,
+                &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false),
+                Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+            )
+            .unwrap();
         assert_eq!(l_trim.fb_size, 4092u64 << 20);
         assert!(l_trim.nonwpr_addr > (3500u64 << 20));
 

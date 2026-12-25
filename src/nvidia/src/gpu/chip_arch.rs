@@ -684,6 +684,37 @@ pub struct ChipProfile {
     pub gsp_default: bool,
 }
 
+impl ChipProfile {
+    /// GA100 (`boot42_impl == 0`): LibOS2 / TU falcons, no VBIOS FRTS.
+    pub const fn is_ga100(self) -> bool {
+        matches!(self.family, ArchFamily::Ampere) && self.boot42_impl == 0
+    }
+
+    /// Blackwell Tegra: Blackwell1 `boot42_impl == 0xb`, or Blackwell2 `0xb`/`0xc`
+    /// (GB20B/GB20C). Zero non-WPR / PMU reserved.
+    pub const fn is_gb_tegra(self) -> bool {
+        (matches!(self.family, ArchFamily::Blackwell1) && self.boot42_impl == 0xb)
+            || (matches!(self.family, ArchFamily::Blackwell2)
+                && matches!(self.boot42_impl, 0xb | 0xc))
+    }
+
+    /// LibOS2 OS carveout + min (Turing and GA100).
+    pub const fn libos2(self) -> bool {
+        matches!(self.family, ArchFamily::Turing) || self.is_ga100()
+    }
+
+    /// GH100+ base RM size (`fwHeapParamBaseSize` Hopper+ arm).
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self.family,
+            ArchFamily::Hopper
+                | ArchFamily::Blackwell1
+                | ArchFamily::Blackwell2
+                | ArchFamily::Rubin
+        )
+    }
+}
+
 /// Exact `_nv000100rm` GPFIFO channel class recognition for NVIDIA 580.178.04.
 ///
 /// `0xa06f` and `0xa16f` are the Kepler-era channel classes (`GPFIFO A` and

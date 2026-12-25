@@ -219,7 +219,7 @@ def published_class_selection(version: str):
         if data["source_version"] != version:
             return None
         gmc_class_db.chip_ids(data)
-        return set(data["chips"]) - set(gmc_class_db.CHIPS)
+        return set(data["chips"]) - set(gmc_class_db.DEFAULT_CHIPS)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
 
@@ -1114,7 +1114,16 @@ def render_profile(version: str) -> str:
               f"    driver_changelist: {ident['official_changelist']},",
               "    firmware: Firmware {",
               f"        gsp_ga10x: {rust_bytes(f'nvidia/{version}/gsp_ga10x.bin', nul=True)},",
-              f"        ucodes_ga10x: {rust_bytes(f'nvidia/{version}/ucodes_ga10x.bin', nul=True)},",
+              f"        ucodes_ga10x: {rust_bytes(f'nvidia/{version}/ucodes_ga10x.bin', nul=True)},"]
+    # GB20x FSP/FMC request paths from analysis/driver-profiles/<ver>/gb20x-firmware.json (NUL paths),
+    # filled when the release ships those images — never a version == '…' branch in this renderer.
+    gb20x = {}
+    gb20x_path = DATA / version / "gb20x-firmware.json"
+    if gb20x_path.is_file():
+        gb20x = json.loads(gb20x_path.read_text())
+    fmc, bootloader = (rust_bytes(gb20x[k], nul=True) if gb20x.get(k) else 'b""' for k in ("fmc", "bootloader"))
+    lines += [f"        gsp_fmc_gb20x: {fmc},",
+              f"        gsp_bootloader_gb20x: {bootloader},",
               "    },",
               "    layout: Layout {"]
     lines += render_struct("layout", values["layout"], 8)

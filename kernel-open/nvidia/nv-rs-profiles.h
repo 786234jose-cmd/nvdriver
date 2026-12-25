@@ -2,5 +2,5 @@
 #ifndef NV_RS_PROFILES_H
 #define NV_RS_PROFILES_H
 /* The releases of the driver profiles compiled into src/nvidia/src/profile.rs, oldest first. */
-#define NV_RS_PROFILES "615.71.09 620.85.02 621.73.03"
+#define NV_RS_PROFILES "615.71.09 620.73.04 620.85.02 621.73.03"
 #endif

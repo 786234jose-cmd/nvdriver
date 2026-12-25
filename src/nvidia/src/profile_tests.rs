@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::chip_arch::BootId;
 
 #[test]
 fn profiles_are_ordered_and_selectable() {
@@ -33,6 +34,15 @@ fn every_profile_is_consistent() {
         assert_eq!(p.identity.driver_version, p.version.as_bytes());
         assert!(p.firmware.gsp_ga10x.ends_with(b"/gsp_ga10x.bin\0"));
         assert!(p.firmware.ucodes_ga10x.ends_with(b"/ucodes_ga10x.bin\0"));
+        // GB20x boot files: both of the release's own, or neither
+        if p.firmware.gsp_fmc_gb20x.is_empty() {
+            assert!(p.firmware.gsp_bootloader_gb20x.is_empty(), "{}", p.version);
+        } else {
+            let name =
+                |file| std::format!("nvidia/gb202/gsp/{file}-{}.bin\0", p.version).into_bytes();
+            assert_eq!(p.firmware.gsp_fmc_gb20x, name("fmc"));
+            assert_eq!(p.firmware.gsp_bootloader_gb20x, name("bootloader"));
+        }
         // the tables are sorted by (class, id) and the resource list names each class once
         for pair in p.tables.methods.windows(2) {
             assert!((pair[0].class, pair[0].id) < (pair[1].class, pair[1].id));
@@ -215,4 +225,23 @@ fn the_615_profile_equals_the_former_constants() {
         p.firmware.ucodes_ga10x,
         b"nvidia/615.71.09/ucodes_ga10x.bin\0"
     );
+    assert!(p.firmware.gsp_fmc_gb20x.is_empty());
+    assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
+}
+
+/// `PMC_BOOT_42` of a GB202 and a GR100 (architecture `0x1b`/`0x1c`, implementation 2/0).
+const GB202: BootId = BootId::decode(0, 0x1b2 << 20);
+const GR100: BootId = BootId::decode(0, 0x1c0 << 20);
+
+/// GB20x boots under every profile, with or without GB20x names of its own (the 580 files stand in).
+#[test]
+fn every_profile_boots_gb20x() {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    // GR100 shares the GB20x firmware family but not its heap base: refused
+    assert_eq!(F::from_boot_id(&GR100), F::Gb20x);
+    for p in PROFILES {
+        assert!(p.boots(&GB202), "{}", p.version);
+        assert!(p.boots(&BootId::decode(0, 0x192 << 20)), "{}", p.version); // AD102
+        assert!(!p.boots(&GR100), "{}", p.version);
+    }
 }

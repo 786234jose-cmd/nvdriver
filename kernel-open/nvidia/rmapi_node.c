@@ -195,6 +195,11 @@ extern bool nv_rs_rmapi_driver_version_supported(void);
 #ifndef NV_RS_PCI_TEST_EDU
 extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
 extern bool nv_rs_ga10x_gsp_enabled(void);
+/* nv_rs_profile_select result bits for a selected profile (PROFILE_* in src/nvidia/kernel/rmapi_node.rs) */
+#define NV_RS_PROFILE_SELECTED    0x1
+#define NV_RS_PROFILE_GA10X       0x2 /* nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin installed */
+#define NV_RS_PROFILE_GB20X_NAMED 0x4 /* the profile names GB20x FMC and bootloader files */
+#define NV_RS_PROFILE_GB20X       0x8 /* both installed */
 extern const char *nv_rs_ga10x_gsp_rm(void);
 #endif
 /* the release of the selected driver profile (ga10x_gsp_rm), empty on the 580.178.04 path */
@@ -15851,13 +15856,17 @@ int nv_rs_rmapi_node_init(void)
             int sel = nv_rs_profile_select((const u8 *)want, strlen(want), (u8 *)nv_rs_profile_version,
                                            sizeof(nv_rs_profile_version), &open_items);
 
-            if (sel == 1 || sel == 2)
+            if (sel > 0)
                 pr_info("nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n", want, nv_rs_profile_version);
-            if (sel == 2)
+            if (sel > 0 && !(sel & NV_RS_PROFILE_GA10X))
                 pr_warn("nvidia_rs: driver profile %s: its firmware (nvidia/%s/gsp_ga10x.bin, ucodes_ga10x.bin) is not "
                         "installed; the first open of an AD10x GPU fails until it is\n",
                         nv_rs_profile_version, nv_rs_profile_version);
-            if ((sel == 1 || sel == 2) && open_items)
+            if (sel > 0 && (sel & NV_RS_PROFILE_GB20X_NAMED) && !(sel & NV_RS_PROFILE_GB20X))
+                pr_warn("nvidia_rs: driver profile %s: its GB20x FMC and bootloader files (nvidia/gb202/gsp/, see "
+                        "docs/DRIVER_PROFILES.md) are not installed; the first open of a GB20x GPU fails until they "
+                        "are\n", nv_rs_profile_version);
+            if (sel > 0 && open_items)
                 pr_warn("nvidia_rs: driver profile %s: %u open item(s) not ported or reviewed yet, inherited ones "
                         "included: see reports/driver-profiles/%s.md and its base's report (the first profile has "
                         "none: `python3 tools/driver_profile.py report %s` prints its items and writes nothing)\n",

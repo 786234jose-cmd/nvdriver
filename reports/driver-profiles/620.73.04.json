@@ -1,0 +1,646 @@
+{
+ "release": "620.73.04",
+ "base": "615.71.09",
+ "items": [
+  {
+   "section": "data",
+   "id": "data:defaults.timeout_us_compute_mode",
+   "text": "`defaults.timeout_us_compute_mode`: 0 -> 30000000",
+   "blocking": false,
+   "detail": "",
+   "evidence": "ef15ed88b02dd68c"
+  },
+  {
+   "section": "data",
+   "id": "data:defaults.timeout_us_graphics_mode",
+   "text": "`defaults.timeout_us_graphics_mode`: 0 -> 4000000",
+   "blocking": false,
+   "detail": "",
+   "evidence": "d255a3bf2de709d6"
+  },
+  {
+   "section": "data",
+   "id": "data:defaults.timeout_us_vgpu",
+   "text": "`defaults.timeout_us_vgpu`: 0 -> 1800000",
+   "blocking": false,
+   "detail": "",
+   "evidence": "1e8ec55d8bf9c759"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.boot_gsp_rm_params",
+   "text": "`layout.fmc.boot_gsp_rm_params`: 0 -> 64",
+   "blocking": false,
+   "detail": "",
+   "evidence": "c9fdedbca3f293e6"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.bytes",
+   "text": "`layout.fmc.bytes`: 0 -> 256",
+   "blocking": false,
+   "detail": "",
+   "evidence": "dad4bcc557fb2e68"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.gsp_rm_mem_params",
+   "text": "`layout.fmc.gsp_rm_mem_params`: 0 -> 192",
+   "blocking": false,
+   "detail": "",
+   "evidence": "0de2df740b3dec3e"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.gsp_rm_params",
+   "text": "`layout.fmc.gsp_rm_params`: 0 -> 128",
+   "blocking": false,
+   "detail": "",
+   "evidence": "470a24dbeec45c22"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.gsp_tdisp_params",
+   "text": "`layout.fmc.gsp_tdisp_params`: 0 -> 248",
+   "blocking": false,
+   "detail": "",
+   "evidence": "c81f576a80e18044"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.libos2_min_mb",
+   "text": "`layout.fw_heap.libos2_min_mb`: 64 -> 28",
+   "blocking": false,
+   "detail": "",
+   "evidence": "1db7070abcb2642d"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.libos3_baremetal_max_mb",
+   "text": "`layout.fw_heap.libos3_baremetal_max_mb`: 280 -> 265",
+   "blocking": false,
+   "detail": "",
+   "evidence": "87089ba7ae5ae794"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.libos3_baremetal_min_mb",
+   "text": "`layout.fw_heap.libos3_baremetal_min_mb`: 88 -> 37",
+   "blocking": false,
+   "detail": "",
+   "evidence": "faa2852f44842530"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.os_size_libos3_baremetal",
+   "text": "`layout.fw_heap.os_size_libos3_baremetal`: 23068672 -> 7340032",
+   "blocking": false,
+   "detail": "",
+   "evidence": "5c7b3fbc918d2cde"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.ucode_reclaim_ga10x",
+   "text": "`layout.fw_heap.ucode_reclaim_ga10x`: 0 -> 57671680",
+   "blocking": false,
+   "detail": "",
+   "evidence": "e248af217649d571"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.ucode_reclaim_tu10x",
+   "text": "`layout.fw_heap.ucode_reclaim_tu10x`: 0 -> 7340032",
+   "blocking": false,
+   "detail": "",
+   "evidence": "354f34ee0bbba105"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.oom_report_bytes",
+   "text": "`layout.oom_report_bytes`: 0 -> 16384",
+   "blocking": false,
+   "detail": "",
+   "evidence": "b9d6730298ee7146"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.queue.status_queue_bytes",
+   "text": "`layout.queue.status_queue_bytes`: 262144 -> 524288",
+   "blocking": false,
+   "detail": "",
+   "evidence": "22ef97db9144ff47"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.rm.channel_group_alloc_bytes",
+   "text": "`layout.rm.channel_group_alloc_bytes`: 28 -> 32",
+   "blocking": false,
+   "detail": "",
+   "evidence": "6387f442eead5983"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.rm.device_info_entry_bytes",
+   "text": "`layout.rm.device_info_entry_bytes`: 104 -> 108",
+   "blocking": false,
+   "detail": "",
+   "evidence": "37608f45372fecb9"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.rm.device_info_table_bytes",
+   "text": "`layout.rm.device_info_table_bytes`: 3340 -> 3468",
+   "blocking": false,
+   "detail": "",
+   "evidence": "5c0d40f3e53c96a8"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.rm.gpu_info_max_list_size",
+   "text": "`layout.rm.gpu_info_max_list_size`: 72 -> 73",
+   "blocking": false,
+   "detail": "",
+   "evidence": "6583c9b7a188932a"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.rm_args.bytes",
+   "text": "`layout.rm_args.bytes`: 184 -> 200",
+   "blocking": false,
+   "detail": "",
+   "evidence": "428493f70e1d5eb2"
+  },
+  {
+   "section": "data",
+   "id": "data:rusd.poll_interval_default_ms",
+   "text": "`rusd.poll_interval_default_ms`: 500 -> 250",
+   "blocking": false,
+   "detail": "",
+   "evidence": "6771b3e91a8a142f"
+  },
+  {
+   "section": "data",
+   "id": "data:uvm_faults.prefetch_fatal",
+   "text": "`uvm_faults.prefetch_fatal`: True -> False",
+   "blocking": false,
+   "detail": "",
+   "evidence": "120edf925b058cd2"
+  },
+  {
+   "section": "data",
+   "id": "identity:build_version",
+   "text": "identity `build_version`: 'rel/gpu_drv/r615/r616_69-202' -> 'rel/gpu_drv/r620/r621_20-187'",
+   "blocking": false,
+   "detail": "",
+   "evidence": "84434e66afc5f3d1"
+  },
+  {
+   "section": "data",
+   "id": "identity:branch",
+   "text": "identity `branch`: 'r616_69' -> 'r621_20'",
+   "blocking": false,
+   "detail": "",
+   "evidence": "2cf87c1ef8f4a93e"
+  },
+  {
+   "section": "data",
+   "id": "identity:title",
+   "text": "identity `title`: 'Private r616_69 rel/gpu_drv/r615/r616_69-202 unknown' -> 'Private r621_20 rel/gpu_drv/r620/r621_20-187 unknown'",
+   "blocking": false,
+   "detail": "",
+   "evidence": "08d4664552058cc8"
+  },
+  {
+   "section": "data",
+   "id": "identity:official_changelist",
+   "text": "identity `official_changelist`: 38888698 -> 39357056",
+   "blocking": false,
+   "detail": "",
+   "evidence": "7f9d30989a45174d"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db-coverage",
+   "text": "Class database coverage: 615.71.09: AD102, AD103, AD104, AD106, AD107; 620.73.04: AD102, AD103, AD104, AD106, AD107, GB202, GB203, GB205, GB206, GB207. Only extracted chip definitions are compared; unlisted chips are unknown.",
+   "blocking": false,
+   "detail": "",
+   "evidence": "005c3a41addabdce"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB202",
+   "text": "Per-chip class database `GB202` added; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/615.71.09/class-db.json -> analysis/driver-profiles/620.73.04/class-db.json",
+   "evidence": "a101c45aca9707c4"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB203",
+   "text": "Per-chip class database `GB203` added; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/615.71.09/class-db.json -> analysis/driver-profiles/620.73.04/class-db.json",
+   "evidence": "ac5f6c0b732e59c7"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB205",
+   "text": "Per-chip class database `GB205` added; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/615.71.09/class-db.json -> analysis/driver-profiles/620.73.04/class-db.json",
+   "evidence": "fcbd0ef632446582"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB206",
+   "text": "Per-chip class database `GB206` added; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/615.71.09/class-db.json -> analysis/driver-profiles/620.73.04/class-db.json",
+   "evidence": "fcbd0ef632446582"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB207",
+   "text": "Per-chip class database `GB207` added; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/615.71.09/class-db.json -> analysis/driver-profiles/620.73.04/class-db.json",
+   "evidence": "c29098c31e68baf3"
+  },
+  {
+   "section": "vectors",
+   "id": "vectors:gmcapi.rs",
+   "text": "`vectors/gmcapi.rs` differs from 615.71.09: the reference procedure behaves differently",
+   "blocking": true,
+   "detail": "diff -u src/nvidia/src/profile/v615_71_09/vectors/gmcapi.rs src/nvidia/src/profile/v620_73_04/vectors/gmcapi.rs",
+   "evidence": "2793b85fca507834"
+  },
+  {
+   "section": "vectors",
+   "id": "vectors:sysinfo.rs",
+   "text": "`vectors/sysinfo.rs` differs from 615.71.09: the reference procedure behaves differently",
+   "blocking": true,
+   "detail": "diff -u src/nvidia/src/profile/v615_71_09/vectors/sysinfo.rs src/nvidia/src/profile/v620_73_04/vectors/sysinfo.rs",
+   "evidence": "3fc6b6b1eebf844a"
+  },
+  {
+   "section": "keys",
+   "id": "key:si:DEFAULT_TIMEOUT_US_COMPUTE_MODE",
+   "text": "`NVGMC_SI_DEFAULT_TIMEOUT_US_COMPUTE_MODE` new (new system-info key: does stock send it?)",
+   "blocking": true,
+   "detail": "",
+   "evidence": "9c4f1bae8392f7c9"
+  },
+  {
+   "section": "keys",
+   "id": "key:si:DEFAULT_TIMEOUT_US_GRAPHICS_MODE",
+   "text": "`NVGMC_SI_DEFAULT_TIMEOUT_US_GRAPHICS_MODE` new (new system-info key: does stock send it?)",
+   "blocking": true,
+   "detail": "",
+   "evidence": "89859e696307597b"
+  },
+  {
+   "section": "keys",
+   "id": "key:si:DEFAULT_TIMEOUT_US_VGPU",
+   "text": "`NVGMC_SI_DEFAULT_TIMEOUT_US_VGPU` new (nvdriver uses it)",
+   "blocking": true,
+   "detail": "",
+   "evidence": "94e12b1ae3e74914"
+  },
+  {
+   "section": "keys",
+   "id": "key:si:FEATURE_FLAGS_DEFAULT_CHANNEL_INTERLEAVED_SCHED",
+   "text": "`NVGMC_SI_FEATURE_FLAGS_DEFAULT_CHANNEL_INTERLEAVED_SCHED` new (nvdriver uses it)",
+   "blocking": true,
+   "detail": "",
+   "evidence": "6dadae4da79eb564"
+  },
+  {
+   "section": "keys",
+   "id": "key:si:FEATURE_FLAGS_TDISP_ENABLED",
+   "text": "`NVGMC_SI_FEATURE_FLAGS_TDISP_ENABLED` new (nvdriver uses it)",
+   "blocking": true,
+   "detail": "",
+   "evidence": "44be6f7ae9fb1787"
+  },
+  {
+   "section": "keys",
+   "id": "key:sc:ENGINE_COUNT",
+   "text": "`NVGMC_SC_ENGINE_COUNT` new",
+   "blocking": false,
+   "detail": "",
+   "evidence": "2730f3b444baa29a"
+  },
+  {
+   "section": "keys",
+   "id": "key:sc:ENGINE_FLAGS",
+   "text": "`NVGMC_SC_ENGINE_FLAGS` new",
+   "blocking": false,
+   "detail": "",
+   "evidence": "53e643998206be39"
+  },
+  {
+   "section": "keys",
+   "id": "key:sc:ENGINE_FLAGS_IS_HOST_DRIVEN",
+   "text": "`NVGMC_SC_ENGINE_FLAGS_IS_HOST_DRIVEN` new",
+   "blocking": false,
+   "detail": "",
+   "evidence": "f8c4ed689328fec4"
+  },
+  {
+   "section": "keys",
+   "id": "key:sc:ENGINE_ID",
+   "text": "`NVGMC_SC_ENGINE_ID` new",
+   "blocking": false,
+   "detail": "",
+   "evidence": "939d1bbad255987b"
+  },
+  {
+   "section": "keys",
+   "id": "gmcapi:0x30002",
+   "text": "GMCAPI command 0x30002 SCHED_RC_DONE: None -> {'id': 196610, 'kernel': False, 'name': 'SCHED_RC_DONE', 'request_size': 4, 'response_size': 0, 'flags': 0}",
+   "blocking": true,
+   "detail": "",
+   "evidence": "65d539dd7ac937a4"
+  },
+  {
+   "section": "keys",
+   "id": "gmcapi:0x30003",
+   "text": "GMCAPI command 0x30003 SCHED_RC_RECOVER_RUNLIST: None -> {'id': 196611, 'kernel': False, 'name': 'SCHED_RC_RECOVER_RUNLIST', 'request_size': 4, 'response_size': 0, 'flags': 0}",
+   "blocking": true,
+   "detail": "",
+   "evidence": "d80ff28605208b9e"
+  },
+  {
+   "section": "keys",
+   "id": "gmcapi:0x50001",
+   "text": "GMCAPI command 0x50001 GR_GET_GOLDEN_CTX_IMAGE_INFO: None -> {'id': 327681, 'kernel': False, 'name': 'GR_GET_GOLDEN_CTX_IMAGE_INFO', 'request_size': 0, 'response_size': 24, 'flags': 0}",
+   "blocking": true,
+   "detail": "",
+   "evidence": "963785715861a12d"
+  },
+  {
+   "section": "keys",
+   "id": "gmcapi:0x50002",
+   "text": "GMCAPI command 0x50002 GR_COPY_GOLDEN_CTX_IMAGE: None -> {'id': 327682, 'kernel': False, 'name': 'GR_COPY_GOLDEN_CTX_IMAGE', 'request_size': 4294967295, 'response_size': 0, 'flags': 0}",
+   "blocking": true,
+   "detail": "",
+   "evidence": "f80e37692952b9a0"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x2b5b80:0xa06c0107",
+   "text": "control 0xa06c0107 (class 0x2b5b80) (flags, access, size) (65576, 2, 4) -> (65544, 0, 4); nvdriver names it in src/nvidia/kernel/gsp_route.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "73a14759ece1d2e4"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x20800102",
+   "text": "control 0x20800102 (class 0x4b01b3) (flags, access, size) (196888, 0, 580) -> (196888, 0, 588); nvdriver names it in src/nvidia/kernel/gsp_route.rs, src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "61c37946546ec384"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x2080012f",
+   "text": "control 0x2080012f (class 0x4b01b3) (flags, access, size) (328024, 0, 1664) -> (328024, 0, 1824); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "729c8adeda62c77f"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x20801112",
+   "text": "control 0x20801112 (class 0x4b01b3) (flags, access, size) (376896, 0, 3340) -> (376896, 0, 3468); nvdriver names it in src/nvidia/kernel/ga10x.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "d900b8e376435214"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x20801303",
+   "text": "control 0x20801303 (class 0x4b01b3) (flags, access, size) (65816, 0, 1028) -> (196888, 0, 1028); nvdriver names it in src/nvidia/kernel/gsp_route.rs, src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "76df97d3041b8f11"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x20803001",
+   "text": "control 0x20803001 (class 0x4b01b3) (flags, access, size) (65816, 0, 48) -> (65816, 0, 64); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "da7a9a3bab9fb673"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x20803002",
+   "text": "control 0x20803002 (class 0x4b01b3) (flags, access, size) (65800, 0, 13864) -> (65800, 0, 27704); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "9ffc787a39d7e12f"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x2080300c",
+   "text": "control 0x2080300c (class 0x4b01b3) (flags, access, size) (64, 0, 8) -> (16777280, 0, 8); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "666d21c84d3babb6"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x2080300e",
+   "text": "control 0x2080300e (class 0x4b01b3) (flags, access, size) (72, 0, 8) -> (16777288, 0, 8); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "c953155ca7fa1f29"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x20803023",
+   "text": "control 0x20803023 (class 0x4b01b3) (flags, access, size) (64, 0, 8) -> (16777280, 0, 8); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "cccef162a71297bf"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x2080303a",
+   "text": "control 0x2080303a (class 0x4b01b3) (flags, access, size) (64, 0, 0) -> (16777280, 0, 0); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "43eef299e6e48a39"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x4b01b3:0x20803083",
+   "text": "control 0x20803083 (class 0x4b01b3) (flags, access, size) (72, 0, 39) -> (16777288, 0, 40); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "42246ddac221cbdd"
+  },
+  {
+   "section": "controls",
+   "id": "control:0x5d8d70:0xa06f0109",
+   "text": "control 0xa06f0109 (class 0x5d8d70) (flags, access, size) (65576, 2, 4) -> (65544, 0, 4); nvdriver names it in src/nvidia/kernel/gsp_route.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "9e55272fd7bb7b81"
+  },
+  {
+   "section": "controls",
+   "id": "controls:table",
+   "text": "111 exported method(s) changed in the RM API tables (carried by the profile; only the ones nvdriver names are listed above)",
+   "blocking": false,
+   "detail": "",
+   "evidence": "b76178fc2243fae1"
+  },
+  {
+   "section": "functions",
+   "id": "function:_gpushareddataGetPollDataUnion",
+   "text": "`_gpushareddataGetPollDataUnion` body changed (src/nvidia/src/kernel/gpu/gpu_user_shared_data.c); cited in src/nvidia/src/rmapi/rusd.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "1056ab018322ac63"
+  },
+  {
+   "section": "functions",
+   "id": "function:_issueRpcLarge",
+   "text": "`_issueRpcLarge` body changed (src/nvidia/src/kernel/vgpu/rpc.c); cited in src/nvidia/kernel/ga10x_gsp.rs, src/nvidia/src/gpu/fake_gsp/tests.rs, src/nvidia/src/gpu/ga10x_gsp.rs, src/nvidia/src/gpu/gsp_rpc.rs, src/nvidia/src/gpu/gsp_transport.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "7066a82f278f7f41"
+  },
+  {
+   "section": "functions",
+   "id": "function:embeddedParamCopyIn",
+   "text": "`embeddedParamCopyIn` body changed (src/nvidia/src/kernel/rmapi/embedded_param_copy.c); cited in src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/rmapi/gpu_tests.rs, src/nvidia/src/rmapi/node.rs, src/nvidia/src/rmapi/server.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "613819df306d95fe"
+  },
+  {
+   "section": "functions",
+   "id": "function:gmcapiDispatch",
+   "text": "`gmcapiDispatch` body changed (src/nvidia/src/kernel/core/gmcapi_impl.c); cited in src/nvidia/src/gpu/gsp_gmc.rs, src/nvidia/src/gpu/gsp_gmc_tests.rs, src/nvidia/src/profile/gmc_keys.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "d158600f7155a136"
+  },
+  {
+   "section": "functions",
+   "id": "function:nvGpuOpsRetainChannel",
+   "text": "`nvGpuOpsRetainChannel` body changed (src/nvidia/src/kernel/rmapi/nv_gpu_ops.c); cited in src/nvidia/kernel/ga10x_objects.rs, src/nvidia/src/rmapi/channel.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "4185a9dc1a0b6879"
+  },
+  {
+   "section": "functions",
+   "id": "function:nvUvmInterfaceSessionCreate",
+   "text": "`nvUvmInterfaceSessionCreate` body changed (kernel-open/nvidia/nv_uvm_interface.c); cited in src/nvidia/src/uvm/interface_dispatch.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e0ab6b58d1672f75"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcRmApiControl_GSP",
+   "text": "`rpcRmApiControl_GSP` body changed (src/nvidia/src/kernel/vgpu/rpc.c); cited in src/nvidia/kernel/gsp_bringup.rs, src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "0573e784e00b6d0f"
+  },
+  {
+   "section": "functions",
+   "id": "function:translateAllocFlagsToVASpaceFlags",
+   "text": "`translateAllocFlagsToVASpaceFlags` body changed (src/nvidia/src/kernel/gpu/mem_mgr/vaspace_api.c); cited in src/nvidia/src/rmapi/vaspace.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "86bd390ff013ca0d"
+  },
+  {
+   "section": "functions",
+   "id": "function:vgpuGspSetupBuffers",
+   "text": "`vgpuGspSetupBuffers` body changed (src/nvidia/src/kernel/vgpu/rpc.c); cited in src/nvidia/src/vgpu_mediator.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "674bfe9780795653"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:functions:RESERVED_58",
+   "text": "`NV_VGPU_MSG_FUNCTION_RESERVED_58` new",
+   "blocking": false,
+   "detail": "",
+   "evidence": "66188a32bf04272d"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:functions:RESET_CURRENT_GR_CONTEXT",
+   "text": "`NV_VGPU_MSG_FUNCTION_RESET_CURRENT_GR_CONTEXT` removed",
+   "blocking": false,
+   "detail": "",
+   "evidence": "28503b3ef132b42e"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:functions:SEND_GUEST_STUN_COMPLETION",
+   "text": "`NV_VGPU_MSG_FUNCTION_SEND_GUEST_STUN_COMPLETION` new",
+   "blocking": false,
+   "detail": "",
+   "evidence": "8cfdecac8ea2fb03"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:dispatch:NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE",
+   "text": "`NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`: handler `_kgspRpcNvlinkAbmFabricHealthMaskUpdate` body changed",
+   "blocking": true,
+   "detail": "",
+   "evidence": "45ed95b60acd79cb"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:dispatch:OS_ERROR_LOG",
+   "text": "`OS_ERROR_LOG`: handler `_kgspRpcOsErrorLog` body changed",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e15880226a67c5f9"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:dispatch:POST_EVENT",
+   "text": "`POST_EVENT`: handler `_kgspRpcPostEvent` body changed",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e3fccece0e939d5e"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:dispatch:RC_TRIGGERED",
+   "text": "`RC_TRIGGERED`: handler `_kgspRpcRCTriggered` body changed",
+   "blocking": true,
+   "detail": "",
+   "evidence": "c28377eb00f237b2"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:request:rpc_init_gsp_trace_crash_buffer",
+   "text": "request `rpc_init_gsp_trace_crash_buffer` layout changed (rpc_init_gsp_trace_crash_buffer_v03_00 -> rpc_init_gsp_trace_crash_buffer_v03_00) (sender encodes the base layout)",
+   "blocking": true,
+   "detail": "",
+   "evidence": "7be14a67662e7d85"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:boot:vgx_version",
+   "text": "kgspInitRm `vgx_version`: [47, 6] -> [48, 12]",
+   "blocking": false,
+   "detail": "",
+   "evidence": "2e1797d20d2562cc"
+  }
+ ]
+}

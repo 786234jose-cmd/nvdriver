@@ -1,0 +1,1693 @@
+{
+ "boot": {
+  "guest_system_info": false,
+  "trace_record_bytes": 32,
+  "trace_records": 50,
+  "vgx_version": [
+   48,
+   12
+  ]
+ },
+ "bootup_unlocked": [
+  "UCODE_LIBOS_PRINT",
+  "GSP_LOCKDOWN_NOTICE",
+  "GSP_POST_NOCAT_RECORD",
+  "OS_ERROR_LOG",
+  "PFM_REQ_HNDLR_STATE_SYNC_CALLBACK"
+ ],
+ "bugcodes": [
+  "Unknown Error",
+  "Nv Internal Testing",
+  "Bus Error",
+  "Reserved",
+  "Reserved",
+  "Invalid Bindata Access",
+  "BSOD on Assert or Breakpoint",
+  "Display Underflow"
+ ],
+ "dispatch": [
+  {
+   "body_sha256": "bc51f1fd603e449b107e17dcf2fe809ca335a2da8a4ba36ebd6ecd707f0b8542",
+   "event": "POST_EVENT",
+   "handler": "_kgspRpcPostEvent",
+   "structure": "rpc_post_event_v17_00"
+  },
+  {
+   "body_sha256": "42af55b17daa74bee05e307b67b2fddfad94d20aca11a89c7d86fd0e353b1ae5",
+   "event": "RC_TRIGGERED",
+   "handler": "_kgspRpcRCTriggered",
+   "structure": "rpc_rc_triggered_v17_02"
+  },
+  {
+   "body_sha256": "67b9d3fb3526096e119044aa8480149e9b43ea8236f020b7631be70b127e04ca",
+   "event": "ECC_POSSIBLE_ERR_FAST_PATH",
+   "handler": "_kgspRpcEccPossibleErrFastPath",
+   "structure": null
+  },
+  {
+   "body_sha256": "2279b48c4ed9eb2404dacd3a6b9ab672f9eb569b044cc65dd6ebcc8c5df09548",
+   "event": "SIM_READ",
+   "handler": "_kgspRpcSimRead",
+   "structure": "rpc_sim_read_v1E_01"
+  },
+  {
+   "body_sha256": "c35aaa683d324d0aa8889b48ac8212e958da81f09f38d57f15636e309b910992",
+   "event": "SIM_WRITE",
+   "handler": "_kgspRpcSimWrite",
+   "structure": "rpc_sim_write_v1E_01"
+  },
+  {
+   "body_sha256": "23c62b7a8ef0ba483c14686e8371895ca8b45edc414dfc07bc6d566fb305bcbe",
+   "event": "OS_ERROR_LOG",
+   "handler": "_kgspRpcOsErrorLog",
+   "structure": "rpc_os_error_log_v17_00"
+  },
+  {
+   "body_sha256": "aa58b3a5330441f43e3067d66c58460cbe189b2cf9adc32d010f608a081366e4",
+   "event": "GPUACCT_PERFMON_UTIL_SAMPLES",
+   "handler": "_kgspRpcGpuacctPerfmonUtilSamples",
+   "structure": "rpc_gpuacct_perfmon_util_samples_v1F_0E"
+  },
+  {
+   "body_sha256": "b07cd0c7bfdc4211a636bbb7e92246deb64756584e301119a8a40db70aa61c27",
+   "event": "PERF_GPU_BOOST_SYNC_LIMITS_CALLBACK",
+   "handler": "_kgspRpcPerfGpuBoostSyncLimitsCallback",
+   "structure": "rpc_perf_gpu_boost_sync_limits_callback_v17_00"
+  },
+  {
+   "body_sha256": "c04fe17ff14499f87cd5e56608627a8e1357383ae74afdc4188aa3f1fca32c47",
+   "event": "PERF_BRIDGELESS_INFO_UPDATE",
+   "handler": "_kgspRpcPerfBridgelessInfoUpdate",
+   "structure": "rpc_perf_bridgeless_info_update_v17_00"
+  },
+  {
+   "body_sha256": "6cf07fe741d604b24e55730d4c93daba3c37b7bc207c753d9eeaa32af1279cd9",
+   "event": "SEMAPHORE_SCHEDULE_CALLBACK",
+   "handler": "_kgspRpcSemaphoreScheduleCallback",
+   "structure": "rpc_semaphore_schedule_callback_v17_00"
+  },
+  {
+   "body_sha256": "c2dfe706c72b49942f38757986b7e5dea6a7e8b2163c1f15f180f1b49d8db5ed",
+   "event": "TIMED_SEMAPHORE_RELEASE",
+   "handler": "_kgspRpcTimedSemaphoreRelease",
+   "structure": "rpc_timed_semaphore_release_v01_00"
+  },
+  {
+   "body_sha256": "533e959b3d3809a4a1aae6a3dcbe324cb1b21c054a626cb097475d80edf13913",
+   "event": "NVLINK_FAULT_UP",
+   "handler": "_kgspRpcNvlinkFaultUpCallback",
+   "structure": "rpc_nvlink_fault_up_v17_00"
+  },
+  {
+   "body_sha256": "9035e3d34d28d0fad6ccd54b7d400092394d05917d2a281bf9d94dfa5c63fa4d",
+   "event": "NVLINK_INBAND_RECEIVED_DATA_256",
+   "handler": "_kgspRpcNvlinkInbandReceivedData256Callback",
+   "structure": "rpc_nvlink_inband_received_data_256_v17_00"
+  },
+  {
+   "body_sha256": "a499bd554fce1cb29a98810500f35f7a9e39485c2d0e0e61fe30c556982093b6",
+   "event": "NVLINK_INBAND_RECEIVED_DATA_512",
+   "handler": "_kgspRpcNvlinkInbandReceivedData512Callback",
+   "structure": "rpc_nvlink_inband_received_data_512_v17_00"
+  },
+  {
+   "body_sha256": "a37a15e611d09c1c10b23974175875449a1d45cadf3a0b4dce363329a10a8bda",
+   "event": "NVLINK_INBAND_RECEIVED_DATA_1024",
+   "handler": "_kgspRpcNvlinkInbandReceivedData1024Callback",
+   "structure": "rpc_nvlink_inband_received_data_1024_v17_00"
+  },
+  {
+   "body_sha256": "25c32bea4992da4568cb8c36be6e8e4ee14e030c448ace39166ff3bd105d3297",
+   "event": "NVLINK_INBAND_RECEIVED_DATA_2048",
+   "handler": "_kgspRpcNvlinkInbandReceivedData2048Callback",
+   "structure": "rpc_nvlink_inband_received_data_2048_v17_00"
+  },
+  {
+   "body_sha256": "595b99103fd24fffcdee5dd92b16848a109c97994239aed189bd80111e028e39",
+   "event": "NVLINK_INBAND_RECEIVED_DATA_4096",
+   "handler": "_kgspRpcNvlinkInbandReceivedData4096Callback",
+   "structure": "rpc_nvlink_inband_received_data_4096_v17_00"
+  },
+  {
+   "body_sha256": "365a8879a5edef8e39d6a75250873ee95134cc24a142bdb8e0dce93ff8e9d81d",
+   "event": "NVLINK_FATAL_ERROR_RECOVERY",
+   "handler": "_kgspRpcNvlinkFatalErrorRecoveryCallback",
+   "structure": "rpc_nvlink_fatal_error_recovery_v17_00"
+  },
+  {
+   "body_sha256": "fb6ba4502c8cb574be130a5c62c7cd494b6e49af5aa48f11ccc32e4acc5153ea",
+   "event": "NVLINK_IS_GPU_DEGRADED",
+   "handler": "_kgspRpcEventIsGpuDegradedCallback",
+   "structure": "rpc_nvlink_is_gpu_degraded_v17_00"
+  },
+  {
+   "body_sha256": "94ffdfd026e56c4b7a79af11b91155203ad4c82e15f4a282ae25d1f5530c1fc7",
+   "event": "NVLINK_TRAFFIC_QUIESCE_NOTIFY",
+   "handler": "_kgspRpcNvlinkTrafficQuiesceNotifyCallback",
+   "structure": "rpc_nvlink_traffic_quiesce_notify_v17_00"
+  },
+  {
+   "body_sha256": "13ef7c3a5a4300b9794ea9e628194921f5d897814af3ffc0d5f7677bdbec6522",
+   "event": "GPU_GFM_STATE_CHANGE",
+   "handler": "_kgspRpcEventGfmStateChangeCallback",
+   "structure": "rpc_gpu_gfm_state_change_v17_00"
+  },
+  {
+   "body_sha256": "f7b2a63925cc04f7d3bda78b137148b644ccc381198e60476cb2c3fd41457ef7",
+   "event": "UCODE_LIBOS_PRINT",
+   "handler": "_kgspRpcUcodeLibosPrint",
+   "structure": "rpc_ucode_libos_print_v1E_08"
+  },
+  {
+   "body_sha256": "ab5c55ec372ab71da98c231017e98d22419a235b70d4a71d97917051f4ca7f90",
+   "event": "VGPU_CONFIG",
+   "handler": "_kgspRpcGspVgpuConfig",
+   "structure": "rpc_vgpu_config_event_v17_00"
+  },
+  {
+   "body_sha256": "245a91aecb4b178055e45176f2f08753407e202d5dae9d8e1566b1619425caee",
+   "event": "EXTDEV_INTR_SERVICE",
+   "handler": "_kgspRpcGspExtdevIntrService",
+   "structure": "rpc_extdev_intr_service_v17_00"
+  },
+  {
+   "body_sha256": "f171367dc627ceffd62cc021b4508a05181927042f5f77a63f7aa4986c60d976",
+   "event": "PFM_REQ_HNDLR_STATE_SYNC_CALLBACK",
+   "handler": "_kgspRpcEventPlatformRequestHandlerStateSyncCallback",
+   "structure": "rpc_pfm_req_hndlr_state_sync_callback_v21_04"
+  },
+  {
+   "body_sha256": "91aeedf2827cf856e98dbcff54ffd8a6a53044710bc3829c1dd34afec69692ea",
+   "event": "MIG_CI_CONFIG_UPDATE",
+   "handler": "_kgspRpcMigCiConfigUpdate",
+   "structure": "rpc_vgpu_gsp_mig_ci_config_v21_03"
+  },
+  {
+   "body_sha256": "e74db814ece28c13be9d87cfb8869e6be453db042bdff24b1a962556c0f32d4f",
+   "event": "GSP_LOCKDOWN_NOTICE",
+   "handler": "_kgspRpcGspLockdownNotice",
+   "structure": "rpc_gsp_lockdown_notice_v17_00"
+  },
+  {
+   "body_sha256": "3bd6a74b868e5dd325fae9ed164b2c7c94acf3a37d815b6aed503d26ce8d4960",
+   "event": "UPDATE_GSP_TRACE",
+   "handler": "_kgspRpcGspUpdateTrace",
+   "structure": "rpc_update_gsp_trace_v01_00"
+  },
+  {
+   "body_sha256": "64b07b597b1fa5f4fd7ce0a7ad43088e8318e17e06f6535a383e22db25dcd16e",
+   "event": "GSP_POST_NOCAT_RECORD",
+   "handler": "_kgspRpcGspPostNocatRecord",
+   "structure": "rpc_gsp_post_nocat_record_v01_00"
+  },
+  {
+   "body_sha256": "4a7a013ac612d04bd291e5ca31faa8f97f8b3c1fbcf2af03ddd4d228041e7ed7",
+   "event": "FECS_ERROR",
+   "handler": "_kgspRpcGspEventFecsError",
+   "structure": "rpc_fecs_error_v26_02"
+  },
+  {
+   "body_sha256": "8f04a5790835974e4dfe5607e94161cba89296c92714731020940efd24ae050f",
+   "event": "PMU_HALTED",
+   "handler": "_kgspRpcGspEventPmuHalted",
+   "structure": null
+  },
+  {
+   "body_sha256": "3efa4cee02a0276415a67a7efbe029e191d3d266323ab4d2046f80d6017cad2c",
+   "event": "RECOVERY_ACTION",
+   "handler": "_kgspRpcGspEventRecoveryAction",
+   "structure": "rpc_recovery_action_v28_01"
+  },
+  {
+   "body_sha256": "5a59ffd0e176229234668b338a17e11f4e66c7b05c8fb6792d403c416a97b897",
+   "event": "TRIGGER_BUGCHECK",
+   "handler": "_kgspRpcGspTriggerBugcheck",
+   "structure": "rpc_trigger_bugcheck_v01_00"
+  },
+  {
+   "body_sha256": "7e573598dab75d81b7074e793be0f5d2a83621de2d1d8af8d263e8544e84dfab",
+   "event": "UPDATE_GRID_DISPLAYLESS_PARAMS",
+   "handler": "_kgspRpcGspUpdateGridDisplaylessParams",
+   "structure": "rpc_update_grid_displayless_params_v01_00"
+  },
+  {
+   "body_sha256": "d9cce0265543ca5e1a8dec98d3fd927dbe0faa6c5f52e4025120e1878b259ef0",
+   "event": "FORCED_DRIVER_SHUTDOWN",
+   "handler": "_kgspRpcGspForcedDriverShutdown",
+   "structure": null
+  },
+  {
+   "body_sha256": "87cfa034cc9fe2b11e5e6abfd508cb2d69557e65c9d93a50fabc15812557ca73",
+   "event": "NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE",
+   "handler": "_kgspRpcNvlinkAbmFabricHealthMaskUpdate",
+   "structure": null
+  }
+ ],
+ "events": {
+  "BIND_BAR2": 4132,
+  "DISPLAY_MODESET": 4113,
+  "ECC_POSSIBLE_ERR_FAST_PATH": 4138,
+  "EXTDEV_INTR_SERVICE": 4114,
+  "FECS_ERROR": 4129,
+  "FIRST_EVENT": 4096,
+  "FORCED_DRIVER_SHUTDOWN": 4133,
+  "GPUACCT_PERFMON_UTIL_SAMPLES": 4104,
+  "GPU_GFM_STATE_CHANGE": 4140,
+  "GSP_INIT_DONE": 4097,
+  "GSP_LOAD_EXEC_GENERIC_BOOTLOADER": 4134,
+  "GSP_LOAD_EXEC_HS_BINARY": 4135,
+  "GSP_LOCKDOWN_NOTICE": 4124,
+  "GSP_POST_NOCAT_RECORD": 4128,
+  "GSP_RUN_CPU_SEQUENCER": 4098,
+  "MIG_CI_CONFIG_UPDATE": 4125,
+  "MMU_FAULT_QUEUED": 4101,
+  "NUM_EVENTS": 4142,
+  "NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE": 4141,
+  "NVLINK_FATAL_ERROR_RECOVERY": 4127,
+  "NVLINK_FAULT_UP": 4123,
+  "NVLINK_INBAND_RECEIVED_DATA_1024": 4117,
+  "NVLINK_INBAND_RECEIVED_DATA_2048": 4118,
+  "NVLINK_INBAND_RECEIVED_DATA_256": 4115,
+  "NVLINK_INBAND_RECEIVED_DATA_4096": 4119,
+  "NVLINK_INBAND_RECEIVED_DATA_512": 4116,
+  "NVLINK_IS_GPU_DEGRADED": 4121,
+  "NVLINK_TRAFFIC_QUIESCE_NOTIFY": 4139,
+  "OS_ERROR_LOG": 4102,
+  "PERF_BRIDGELESS_INFO_UPDATE": 4111,
+  "PERF_GPU_BOOST_SYNC_LIMITS_CALLBACK": 4110,
+  "PFM_REQ_HNDLR_STATE_SYNC_CALLBACK": 4122,
+  "PMU_HALTED": 4137,
+  "POST_EVENT": 4099,
+  "RC_TRIGGERED": 4100,
+  "RECOVERY_ACTION": 4130,
+  "RG_LINE_INTR": 4103,
+  "SEMAPHORE_SCHEDULE_CALLBACK": 4107,
+  "SIM_READ": 4105,
+  "SIM_WRITE": 4106,
+  "TIMED_SEMAPHORE_RELEASE": 4120,
+  "TRIGGER_BUGCHECK": 4131,
+  "UCODE_LIBOS_PRINT": 4108,
+  "UPDATE_GRID_DISPLAYLESS_PARAMS": 4136,
+  "UPDATE_GSP_TRACE": 4126,
+  "VGPU_CONFIG": 4112,
+  "VGPU_GSP_PLUGIN_TRIGGERED": 4109
+ },
+ "functions": {
+  "ALLOC_CHANNEL_DMA": 6,
+  "ALLOC_CTX_DMA": 5,
+  "ALLOC_DEVICE": 3,
+  "ALLOC_DISP_CHANNEL": 17,
+  "ALLOC_DISP_OBJECT": 18,
+  "ALLOC_DYNAMIC_MEMORY": 20,
+  "ALLOC_EVENT": 23,
+  "ALLOC_MEMORY": 4,
+  "ALLOC_OBJECT": 9,
+  "ALLOC_ROOT": 2,
+  "ALLOC_SHARE_DEVICE": 32,
+  "ALLOC_SUBDEVICE": 19,
+  "ALLOC_VIDMEM": 12,
+  "ALLOC_VIRTMEM": 52,
+  "BIND_ARBITRARY_CTX_DMA": 29,
+  "BIND_CTX_DMA": 8,
+  "CLEANUP_SURFACE": 46,
+  "CONTINUATION_RECORD": 71,
+  "CREATE_FB_SEGMENT": 30,
+  "CTRL_ALLOC_PMA_STREAM": 140,
+  "CTRL_B0CC_EXEC_REG_OPS": 130,
+  "CTRL_BIND_PM_RESOURCES": 131,
+  "CTRL_BUS_SET_P2P_MAPPING": 192,
+  "CTRL_BUS_UNSET_P2P_MAPPING": 193,
+  "CTRL_CIPHER_AES_ENCRYPT": 105,
+  "CTRL_CIPHER_SESSION_KEY": 106,
+  "CTRL_CIPHER_SESSION_KEY_STATUS": 107,
+  "CTRL_CLK_GET_EXTENDED_INFO": 91,
+  "CTRL_CMD_GET_CHIPLET_HS_CREDIT_POOL": 224,
+  "CTRL_CMD_GET_HS_CREDITS_MAPPING": 225,
+  "CTRL_CMD_INTERNAL_CONTROL_GSP_TRACE": 213,
+  "CTRL_CMD_INTERNAL_GPU_CHECK_CTS_ID_VALID": 227,
+  "CTRL_CMD_INTERNAL_GPU_START_FABRIC_PROBE": 205,
+  "CTRL_CMD_NVLINK_INBAND_SEND_DATA": 211,
+  "CTRL_DBG_CLEAR_ALL_SM_ERROR_STATES": 108,
+  "CTRL_DBG_CLEAR_SINGLE_SM_ERROR_STATE": 137,
+  "CTRL_DBG_EXEC_REG_OPS": 134,
+  "CTRL_DBG_GET_MODE_MMU_DEBUG": 203,
+  "CTRL_DBG_GET_MODE_MMU_GCC_DEBUG": 218,
+  "CTRL_DBG_READ_ALL_SM_ERROR_STATES": 109,
+  "CTRL_DBG_READ_SINGLE_SM_ERROR_STATE": 136,
+  "CTRL_DBG_RESUME_CONTEXT": 133,
+  "CTRL_DBG_SET_EXCEPTION_MASK": 110,
+  "CTRL_DBG_SET_MODE_ERRBAR_DEBUG": 138,
+  "CTRL_DBG_SET_MODE_MMU_DEBUG": 135,
+  "CTRL_DBG_SET_MODE_MMU_GCC_DEBUG": 217,
+  "CTRL_DBG_SET_NEXT_STOP_TRIGGER_TYPE": 139,
+  "CTRL_DBG_SET_SINGLE_SM_SINGLE_STEP": 157,
+  "CTRL_DBG_SUSPEND_CONTEXT": 132,
+  "CTRL_DMA_SET_DEFAULT_VASPACE": 120,
+  "CTRL_EVENT_BUFFER_UPDATE_GET": 170,
+  "CTRL_EXEC_PARTITIONS_CREATE": 184,
+  "CTRL_EXEC_PARTITIONS_DELETE": 185,
+  "CTRL_EXEC_PARTITIONS_EXPORT": 226,
+  "CTRL_FABRIC_MEMORY_DESCRIBE": 179,
+  "CTRL_FABRIC_MEM_STATS": 180,
+  "CTRL_FB_GET_FS_INFO": 147,
+  "CTRL_FB_GET_INFO_V2": 142,
+  "CTRL_FIFO_CLEAR_FAULTED_BIT": 117,
+  "CTRL_FIFO_DISABLE_CHANNELS": 100,
+  "CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB": 155,
+  "CTRL_FIFO_SET_CHANNEL_PROPERTIES": 143,
+  "CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE": 231,
+  "CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT": 230,
+  "CTRL_FLA_SETUP_INSTANCE_MEM_BLOCK": 194,
+  "CTRL_FLCN_GET_CTX_BUFFER_INFO": 177,
+  "CTRL_FLCN_GET_CTX_BUFFER_SIZE": 176,
+  "CTRL_FREE_PMA_STREAM": 153,
+  "CTRL_GET_CE_PCE_MASK": 121,
+  "CTRL_GET_HS_CREDITS": 197,
+  "CTRL_GET_LATEST_ECC_ADDRESSES": 118,
+  "CTRL_GET_MMU_DEBUG_MODE": 174,
+  "CTRL_GET_NVLINK_PEER_ID_MASK": 123,
+  "CTRL_GET_NVLINK_STATUS": 124,
+  "CTRL_GET_P2P_CAPS": 125,
+  "CTRL_GET_P2P_CAPS_MATRIX": 126,
+  "CTRL_GET_P2P_CAPS_V2": 104,
+  "CTRL_GET_TOTAL_HS_CREDITS": 196,
+  "CTRL_GET_ZBC_CLEAR_TABLE": 94,
+  "CTRL_GET_ZBC_CLEAR_TABLE_ENTRY": 122,
+  "CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN": 186,
+  "CTRL_GPFIFO_SCHEDULE": 97,
+  "CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX": 187,
+  "CTRL_GPU_EVICT_CTX": 146,
+  "CTRL_GPU_GET_INFO_V2": 209,
+  "CTRL_GPU_HANDLE_VF_PRI_FAULT": 90,
+  "CTRL_GPU_INITIALIZE_CTX": 115,
+  "CTRL_GPU_MIGRATABLE_OPS": 195,
+  "CTRL_GPU_PROMOTE_CTX": 111,
+  "CTRL_GPU_QUERY_ECC_STATUS": 201,
+  "CTRL_GPU_SET_MIGRATION_BLOCK": 229,
+  "CTRL_GRMGR_GET_GR_FS_INFO": 148,
+  "CTRL_GR_CTXSW_PREEMPTION_BIND": 112,
+  "CTRL_GR_CTXSW_ZCULL_BIND": 114,
+  "CTRL_GR_GET_CTX_BUFFER_INFO": 144,
+  "CTRL_GR_GET_TPC_PARTITION_MODE": 158,
+  "CTRL_GR_PC_SAMPLING_MODE": 150,
+  "CTRL_GR_SET_CTXSW_PREEMPTION_MODE": 113,
+  "CTRL_GR_SET_TPC_PARTITION_MODE": 159,
+  "CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED": 183,
+  "CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS": 175,
+  "CTRL_INTERNAL_QUIESCE_PMA_CHANNEL": 167,
+  "CTRL_INTERNAL_SRIOV_PROMOTE_PMA_STREAM": 173,
+  "CTRL_KGR_GET_CTX_BUFFER_PTES": 145,
+  "CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK": 189,
+  "CTRL_MC_SERVICE_INTERRUPTS": 119,
+  "CTRL_NVENC_SW_SESSION_UPDATE_INFO": 87,
+  "CTRL_NVFBC_SW_SESSION_UPDATE_INFO": 86,
+  "CTRL_NVLINK_GET_INBAND_RECEIVED_DATA": 206,
+  "CTRL_PERF_BOOST": 92,
+  "CTRL_PERF_LIMITS_SET_STATUS_V2": 172,
+  "CTRL_PERF_RATED_TDP_GET_STATUS": 151,
+  "CTRL_PERF_RATED_TDP_SET_CONTROL": 152,
+  "CTRL_PERF_VPSTATES_GET_CONTROL": 93,
+  "CTRL_PMA_STREAM_UPDATE_GET_PUT": 141,
+  "CTRL_PM_AREA_PC_SAMPLER": 199,
+  "CTRL_PREEMPT": 99,
+  "CTRL_RELEASE_CCU_PROF": 222,
+  "CTRL_RELEASE_HES": 220,
+  "CTRL_RESERVE_CCU_PROF": 221,
+  "CTRL_RESERVE_HES": 219,
+  "CTRL_RESERVE_HWPM_LEGACY": 129,
+  "CTRL_RESERVE_PM_AREA_SMPC": 128,
+  "CTRL_RESET_CHANNEL": 88,
+  "CTRL_RESET_ISOLATED_CHANNEL": 89,
+  "CTRL_SET_CHANNEL_INTERLEAVE_LEVEL": 102,
+  "CTRL_SET_HS_CREDITS": 198,
+  "CTRL_SET_TIMESLICE": 98,
+  "CTRL_SET_TSG_INTERLEAVE_LEVEL": 101,
+  "CTRL_SET_VGPU_FB_USAGE": 85,
+  "CTRL_SET_ZBC_COLOR_CLEAR": 95,
+  "CTRL_SET_ZBC_DEPTH_CLEAR": 96,
+  "CTRL_SET_ZBC_STENCIL_CLEAR": 214,
+  "CTRL_STOP_CHANNEL": 149,
+  "CTRL_SUBDEVICE_GET_LIBOS_HEAP_STATS": 216,
+  "CTRL_SUBDEVICE_GET_P2P_CAPS": 191,
+  "CTRL_SUBDEVICE_GET_VGPU_HEAP_STATS": 215,
+  "CTRL_TIMER_SET_GR_TICK_FREQ": 154,
+  "CTRL_VASPACE_COPY_SERVER_RESERVED_PDES": 116,
+  "DCE_RM_INIT": 168,
+  "DEFERRED_API_CONTROL": 33,
+  "DESTROY_FB_SEGMENT": 31,
+  "DISABLE_CHANNELS": 178,
+  "DMA_CONTROL": 26,
+  "DMA_FILL_PTE_MEM": 27,
+  "DUMP_PROTOBUF_COMPONENT": 78,
+  "DUP_OBJECT": 21,
+  "ECC_NOTIFIER_WRITE_ACK": 202,
+  "FREE": 10,
+  "FREE_VIDMEM_VIRT": 38,
+  "GET_BRAND_CAPS": 210,
+  "GET_CONSOLIDATED_GR_STATIC_INFO": 156,
+  "GET_CONSOLIDATED_STATIC_INFO": 80,
+  "GET_EDID": 16,
+  "GET_ENCODER_CAPACITY": 62,
+  "GET_ENGINE_UTILIZATION": 60,
+  "GET_GSP_STATIC_INFO": 65,
+  "GET_PLCABLE_ADDRESS_KIND": 171,
+  "GET_STATIC_DATA": 207,
+  "GET_STATIC_INFO": 51,
+  "GET_STATIC_INFO2": 77,
+  "GET_STATIC_PSTATE_INFO": 55,
+  "GMMU_REGISTER_CLIENT_SHADOW_FAULT_BUFFER": 83,
+  "GMMU_REGISTER_FAULT_BUFFER": 81,
+  "GMMU_UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER": 84,
+  "GMMU_UNREGISTER_FAULT_BUFFER": 82,
+  "GPU_EXEC_REG_OPS": 50,
+  "GSP_INIT_POST_OBJGPU": 74,
+  "GSP_RM_ALLOC": 103,
+  "GSP_RM_CONTROL": 76,
+  "GSP_SET_SYSTEM_INFO": 72,
+  "IDLE_CHANNELS": 22,
+  "INIT_GSP_TRACE_CRASH_BUFFER": 228,
+  "INVALIDATE_TLB": 200,
+  "LOG": 11,
+  "MANAGE_HW_RESOURCE": 28,
+  "MAP_MEMORY": 7,
+  "MAP_MEMORY_DMA": 14,
+  "MAP_SEMA_MEMORY": 43,
+  "NOP": 0,
+  "NUM_FUNCTIONS": 233,
+  "PERF_GET_LEVEL_INFO": 42,
+  "PERF_GET_PERFMON_SAMPLE": 40,
+  "PERF_GET_PSTATE_INFO": 39,
+  "PERF_GET_VIRTUAL_PSTATE_INFO": 41,
+  "PMA_SCRUBBER_SHARED_BUFFER_GUEST_PAGES_OPERATION": 188,
+  "REGISTER_VIRTUAL_EVENT_BUFFER": 169,
+  "REMAPPER_CONTROL": 25,
+  "REMOVE_DEFERRED_API": 34,
+  "RESERVED_0": 127,
+  "RESERVED_190": 190,
+  "RESERVED_208": 208,
+  "RESERVED_57": 57,
+  "RESERVED_58": 58,
+  "RESTORE_HIBERNATION_DATA": 182,
+  "RMFS_CLEANUP": 68,
+  "RMFS_CLOSE_QUEUE": 67,
+  "RMFS_INIT": 66,
+  "RMFS_TEST": 69,
+  "RM_API_CONTROL": 204,
+  "SAVE_HIBERNATION_DATA": 181,
+  "SEND_EVENT": 24,
+  "SEND_GUEST_STUN_COMPLETION": 232,
+  "SETUP_HIBERNATION_BUFFER": 223,
+  "SET_GUEST_SYSTEM_INFO": 1,
+  "SET_GUEST_SYSTEM_INFO_EXT": 64,
+  "SET_PAGE_DIRECTORY": 54,
+  "SET_REGISTRY": 73,
+  "SET_SEMA_MEM_VALIDATION_STATE": 59,
+  "SET_SURFACE_PROPERTIES": 45,
+  "SIM_ESCAPE_READ": 35,
+  "SIM_ESCAPE_WRITE": 36,
+  "SIM_MANAGE_DISPLAY_CONTEXT_DMA": 37,
+  "SUBDEV_EVENT_SET_NOTIFICATION": 75,
+  "SWITCH_TO_VGA": 49,
+  "TDR_SET_TIMEOUT_STATE": 48,
+  "TRANSLATE_GUEST_GPU_PTES": 56,
+  "UNLOADING_GUEST_DRIVER": 47,
+  "UNMAP_MEMORY": 13,
+  "UNMAP_MEMORY_DMA": 15,
+  "UNMAP_SEMA_MEMORY": 44,
+  "UNSET_PAGE_DIRECTORY": 79,
+  "UPDATE_BAR_PDE": 70,
+  "UPDATE_GPM_GUEST_BUFFER_INFO": 212,
+  "UPDATE_GPU_PDES": 61,
+  "UPDATE_PDE_2": 53,
+  "UVM_METHOD_STREAM_GUEST_PAGES_OPERATION": 166,
+  "UVM_PAGING_CHANNEL_ALLOCATE": 160,
+  "UVM_PAGING_CHANNEL_DESTROY": 161,
+  "UVM_PAGING_CHANNEL_MAP": 162,
+  "UVM_PAGING_CHANNEL_PUSH_STREAM": 164,
+  "UVM_PAGING_CHANNEL_SET_HANDLES": 165,
+  "UVM_PAGING_CHANNEL_UNMAP": 163,
+  "VGPU_PF_REG_READ32": 63
+ },
+ "layouts": {
+  "idle_channel_list_v03_00": {
+   "align": 4,
+   "bytes": 12,
+   "fields": [
+    {
+     "count": 1,
+     "name": "phClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "phDevice",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "phChannel",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_dump_protobuf_component_v18_12": {
+   "align": 4,
+   "bytes": 16,
+   "fields": [
+    {
+     "count": 1,
+     "name": "component",
+     "offset": 0,
+     "size": 2,
+     "type": "NvU16"
+    },
+    {
+     "count": 1,
+     "name": "nvDumpType",
+     "offset": 2,
+     "size": 1,
+     "type": "NvU8"
+    },
+    {
+     "count": 1,
+     "name": "countOnly",
+     "offset": 3,
+     "size": 1,
+     "type": "NvBool"
+    },
+    {
+     "count": 1,
+     "name": "bugCheckCode",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "internalCode",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "bufferSize",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 0,
+     "flexible": true,
+     "name": "blob",
+     "offset": 16,
+     "size": 1,
+     "type": "NvU8"
+    }
+   ]
+  },
+  "rpc_extdev_intr_service_v17_00": {
+   "align": 1,
+   "bytes": 4,
+   "fields": [
+    {
+     "count": 1,
+     "name": "lossRegStatus",
+     "offset": 0,
+     "size": 1,
+     "type": "NvU8"
+    },
+    {
+     "count": 1,
+     "name": "gainRegStatus",
+     "offset": 1,
+     "size": 1,
+     "type": "NvU8"
+    },
+    {
+     "count": 1,
+     "name": "miscRegStatus",
+     "offset": 2,
+     "size": 1,
+     "type": "NvU8"
+    },
+    {
+     "count": 1,
+     "name": "rmStatus",
+     "offset": 3,
+     "size": 1,
+     "type": "NvBool"
+    }
+   ]
+  },
+  "rpc_fecs_error_v26_02": {
+   "align": 4,
+   "bytes": 8,
+   "fields": [
+    {
+     "count": 1,
+     "name": "grIdx",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "error_type",
+     "offset": 4,
+     "size": 1,
+     "type": "NvU8"
+    }
+   ]
+  },
+  "rpc_gpu_exec_reg_ops_v12_01": {
+   "align": 8,
+   "bytes": 56,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hObject",
+     "offset": 4,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 8,
+     "size": 48,
+     "type": "gpu_exec_reg_ops_v12_01"
+    }
+   ]
+  },
+  "rpc_gpu_gfm_state_change_v17_00": {
+   "align": 4,
+   "bytes": 4,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 4,
+     "type": "NV2080_CTRL_GPU_GFM_STATE_CHANGE_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_gpuacct_perfmon_util_samples_v1F_0E": {
+   "align": 8,
+   "bytes": 4048,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 4048,
+     "type": "NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2_PARAMS_v1F_0E"
+    }
+   ]
+  },
+  "rpc_gsp_lockdown_notice_v17_00": {
+   "align": 1,
+   "bytes": 1,
+   "fields": [
+    {
+     "count": 1,
+     "name": "bLockdownEngaging",
+     "offset": 0,
+     "size": 1,
+     "type": "NvBool"
+    }
+   ]
+  },
+  "rpc_gsp_post_nocat_record_v01_00": {
+   "align": 4,
+   "bytes": 4,
+   "fields": [
+    {
+     "count": 1,
+     "name": "data",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_idle_channels_v03_00": {
+   "align": 4,
+   "bytes": 12,
+   "fields": [
+    {
+     "count": 1,
+     "name": "flags",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "timeout",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "nchannels",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 0,
+     "flexible": true,
+     "name": "channel_list",
+     "offset": 12,
+     "size": 12,
+     "type": "idle_channel_list_v03_00"
+    }
+   ]
+  },
+  "rpc_init_gsp_trace_crash_buffer_v03_00": {
+   "align": 8,
+   "bytes": 32,
+   "fields": [
+    {
+     "count": 1,
+     "name": "pa",
+     "offset": 0,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "size",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "libosPa",
+     "offset": 16,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "libosSize",
+     "offset": 24,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_log_v03_00": {
+   "align": 4,
+   "bytes": 8,
+   "fields": [
+    {
+     "count": 1,
+     "name": "level",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "log_len",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 0,
+     "flexible": true,
+     "name": "log_msg",
+     "offset": 8,
+     "size": 1,
+     "type": "char"
+    }
+   ]
+  },
+  "rpc_nvlink_fatal_error_recovery_v17_00": {
+   "align": 1,
+   "bytes": 2,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 2,
+     "type": "NV2080_CTRL_NVLINK_FATAL_ERROR_RECOVERY_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_nvlink_fault_up_v17_00": {
+   "align": 4,
+   "bytes": 4,
+   "fields": [
+    {
+     "count": 1,
+     "name": "linkId",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_nvlink_inband_received_data_1024_v17_00": {
+   "align": 4,
+   "bytes": 1028,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 1028,
+     "type": "NV2080_CTRL_NVLINK_INBAND_RECEIVED_DATA_1024_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_nvlink_inband_received_data_2048_v17_00": {
+   "align": 4,
+   "bytes": 2052,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 2052,
+     "type": "NV2080_CTRL_NVLINK_INBAND_RECEIVED_DATA_2048_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_nvlink_inband_received_data_256_v17_00": {
+   "align": 4,
+   "bytes": 260,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 260,
+     "type": "NV2080_CTRL_NVLINK_INBAND_RECEIVED_DATA_256_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_nvlink_inband_received_data_4096_v17_00": {
+   "align": 4,
+   "bytes": 4100,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 4100,
+     "type": "NV2080_CTRL_NVLINK_INBAND_RECEIVED_DATA_4096_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_nvlink_inband_received_data_512_v17_00": {
+   "align": 4,
+   "bytes": 516,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 516,
+     "type": "NV2080_CTRL_NVLINK_INBAND_RECEIVED_DATA_512_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_nvlink_is_gpu_degraded_v17_00": {
+   "align": 4,
+   "bytes": 8,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 8,
+     "type": "NV2080_CTRL_NVLINK_IS_GPU_DEGRADED_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_nvlink_traffic_quiesce_notify_v17_00": {
+   "align": 4,
+   "bytes": 4,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 4,
+     "type": "NV2080_CTRL_NVLINK_TRAFFIC_QUIESCE_NOTIFY_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_os_error_log_v17_00": {
+   "align": 4,
+   "bytes": 272,
+   "fields": [
+    {
+     "count": 1,
+     "name": "exceptType",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "preemptiveRemovalPreviousXid",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "runlistId",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "chid",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 256,
+     "name": "errString",
+     "offset": 16,
+     "size": 1,
+     "type": "char"
+    }
+   ]
+  },
+  "rpc_perf_bridgeless_info_update_v17_00": {
+   "align": 8,
+   "bytes": 8,
+   "fields": [
+    {
+     "count": 1,
+     "name": "bBridgeless",
+     "offset": 0,
+     "size": 8,
+     "type": "NvU64"
+    }
+   ]
+  },
+  "rpc_perf_gpu_boost_sync_limits_callback_v17_00": {
+   "align": 4,
+   "bytes": 16,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 16,
+     "type": "NV2080_CTRL_INTERNAL_PERF_GPU_BOOST_SYNC_SET_LIMITS_PARAMS_v17_00"
+    }
+   ]
+  },
+  "rpc_pfm_req_hndlr_state_sync_callback_v21_04": {
+   "align": 4,
+   "bytes": 16,
+   "fields": [
+    {
+     "count": 1,
+     "name": "params",
+     "offset": 0,
+     "size": 16,
+     "type": "NV2080_CTRL_INTERNAL_PFM_REQ_HNDLR_STATE_SYNC_PARAMS_v21_04"
+    }
+   ]
+  },
+  "rpc_post_event_v17_00": {
+   "align": 4,
+   "bytes": 32,
+   "fields": [
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 0,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hEvent",
+     "offset": 4,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "notifyIndex",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "data",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "info16",
+     "offset": 16,
+     "size": 2,
+     "type": "NvU16"
+    },
+    {
+     "count": 1,
+     "name": "status",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "eventDataSize",
+     "offset": 24,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "bNotifyList",
+     "offset": 28,
+     "size": 1,
+     "type": "NvBool"
+    },
+    {
+     "count": 0,
+     "flexible": true,
+     "name": "eventData",
+     "offset": 29,
+     "size": 1,
+     "type": "NvU8"
+    }
+   ]
+  },
+  "rpc_rc_triggered_v17_02": {
+   "align": 4,
+   "bytes": 68,
+   "fields": [
+    {
+     "count": 1,
+     "name": "nv2080EngineType",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "chid",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "gfid",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "exceptLevel",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "exceptType",
+     "offset": 16,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "scope",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "partitionAttributionId",
+     "offset": 24,
+     "size": 2,
+     "type": "NvU16"
+    },
+    {
+     "count": 1,
+     "name": "mmuFaultAddrLo",
+     "offset": 28,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "mmuFaultAddrHi",
+     "offset": 32,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "mmuFaultType",
+     "offset": 36,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "bCallbackNeeded",
+     "offset": 40,
+     "size": 1,
+     "type": "NvBool"
+    },
+    {
+     "count": 1,
+     "name": "rcChannelInfoType",
+     "offset": 44,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "instblkAddrLo",
+     "offset": 48,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "instblkAddrHi",
+     "offset": 52,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "instblkAperture",
+     "offset": 56,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "bHangDebugDumpStaged",
+     "offset": 60,
+     "size": 1,
+     "type": "NvBool"
+    },
+    {
+     "count": 1,
+     "name": "rcJournalBufferSize",
+     "offset": 64,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 0,
+     "flexible": true,
+     "name": "rcJournalBuffer",
+     "offset": 68,
+     "size": 1,
+     "type": "NvU8"
+    }
+   ]
+  },
+  "rpc_recovery_action_v28_01": {
+   "align": 4,
+   "bytes": 8,
+   "fields": [
+    {
+     "count": 1,
+     "name": "type",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "value",
+     "offset": 4,
+     "size": 1,
+     "type": "NvBool"
+    }
+   ]
+  },
+  "rpc_semaphore_schedule_callback_v17_00": {
+   "align": 8,
+   "bytes": 32,
+   "fields": [
+    {
+     "count": 1,
+     "name": "GPUVA",
+     "offset": 0,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "hVASpace",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "ReleaseValue",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "Flags",
+     "offset": 16,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "completionStatus",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 24,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hEvent",
+     "offset": 28,
+     "size": 4,
+     "type": "NvHandle"
+    }
+   ]
+  },
+  "rpc_set_guest_system_info_v03_00": {
+   "align": 4,
+   "bytes": 792,
+   "fields": [
+    {
+     "count": 1,
+     "name": "vgxVersionMajorNum",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "vgxVersionMinorNum",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "guestDriverVersionBufferLength",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "guestVersionBufferLength",
+     "offset": 12,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "guestTitleBufferLength",
+     "offset": 16,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "guestClNum",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 256,
+     "name": "guestDriverVersion",
+     "offset": 24,
+     "size": 1,
+     "type": "char"
+    },
+    {
+     "count": 256,
+     "name": "guestVersion",
+     "offset": 280,
+     "size": 1,
+     "type": "char"
+    },
+    {
+     "count": 256,
+     "name": "guestTitle",
+     "offset": 536,
+     "size": 1,
+     "type": "char"
+    }
+   ]
+  },
+  "rpc_sim_read_v1E_01": {
+   "align": 4,
+   "bytes": 264,
+   "fields": [
+    {
+     "count": 256,
+     "name": "path",
+     "offset": 0,
+     "size": 1,
+     "type": "char"
+    },
+    {
+     "count": 1,
+     "name": "index",
+     "offset": 256,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "count",
+     "offset": 260,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_sim_write_v1E_01": {
+   "align": 4,
+   "bytes": 268,
+   "fields": [
+    {
+     "count": 256,
+     "name": "path",
+     "offset": 0,
+     "size": 1,
+     "type": "char"
+    },
+    {
+     "count": 1,
+     "name": "index",
+     "offset": 256,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "count",
+     "offset": 260,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "data",
+     "offset": 264,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_timed_semaphore_release_v01_00": {
+   "align": 8,
+   "bytes": 40,
+   "fields": [
+    {
+     "count": 1,
+     "name": "semaphoreVA",
+     "offset": 0,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "notifierVA",
+     "offset": 8,
+     "size": 8,
+     "type": "NvU64"
+    },
+    {
+     "count": 1,
+     "name": "hVASpace",
+     "offset": 16,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "releaseValue",
+     "offset": 20,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "completionStatus",
+     "offset": 24,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "hClient",
+     "offset": 28,
+     "size": 4,
+     "type": "NvHandle"
+    },
+    {
+     "count": 1,
+     "name": "hDevice",
+     "offset": 32,
+     "size": 4,
+     "type": "NvHandle"
+    }
+   ]
+  },
+  "rpc_trigger_bugcheck_v01_00": {
+   "align": 4,
+   "bytes": 4,
+   "fields": [
+    {
+     "count": 1,
+     "name": "bugCode",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_ucode_libos_print_v1E_08": {
+   "align": 4,
+   "bytes": 8,
+   "fields": [
+    {
+     "count": 1,
+     "name": "ucodeEngDesc",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "libosPrintBufSize",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 0,
+     "flexible": true,
+     "name": "libosPrintBuf",
+     "offset": 8,
+     "size": 1,
+     "type": "NvU8"
+    }
+   ]
+  },
+  "rpc_update_bar_pde_v15_00": {
+   "align": 8,
+   "bytes": 24,
+   "fields": [
+    {
+     "count": 1,
+     "name": "info",
+     "offset": 0,
+     "size": 24,
+     "type": "UpdateBarPde_v15_00"
+    }
+   ]
+  },
+  "rpc_update_grid_displayless_params_v01_00": {
+   "align": 8,
+   "bytes": 24,
+   "fields": [
+    {
+     "count": 1,
+     "name": "numHeads",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "maxHResolution",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "maxVResolution",
+     "offset": 8,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "maxPixels",
+     "offset": 16,
+     "size": 8,
+     "type": "NvU64"
+    }
+   ]
+  },
+  "rpc_update_gsp_trace_v01_00": {
+   "align": 4,
+   "bytes": 8,
+   "fields": [
+    {
+     "count": 1,
+     "name": "records",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "data",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_vgpu_config_event_v17_00": {
+   "align": 4,
+   "bytes": 4,
+   "fields": [
+    {
+     "count": 1,
+     "name": "notifyIndex",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    }
+   ]
+  },
+  "rpc_vgpu_gsp_mig_ci_config_v21_03": {
+   "align": 4,
+   "bytes": 44,
+   "fields": [
+    {
+     "count": 1,
+     "name": "execPartCount",
+     "offset": 0,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 8,
+     "name": "execPartId",
+     "offset": 4,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "gfid",
+     "offset": 36,
+     "size": 4,
+     "type": "NvU32"
+    },
+    {
+     "count": 1,
+     "name": "bDelete",
+     "offset": 40,
+     "size": 1,
+     "type": "NvBool"
+    }
+   ]
+  }
+ },
+ "recovery_types": [
+  [
+   "REFRESH",
+   0
+  ],
+  [
+   "GPU_DRAIN_P2P",
+   1
+  ],
+  [
+   "SYS_OS_REBOOT",
+   2
+  ],
+  [
+   "SYS_SYSTEM_REBOOT",
+   3
+  ],
+  [
+   "GPU_BUS_RESET",
+   4
+  ]
+ ],
+ "sent": {
+  "idle_channel_list": "idle_channel_list_v03_00",
+  "rpc_dump_protobuf_component": "rpc_dump_protobuf_component_v18_12",
+  "rpc_gpu_exec_reg_ops": "rpc_gpu_exec_reg_ops_v12_01",
+  "rpc_idle_channels": "rpc_idle_channels_v03_00",
+  "rpc_init_gsp_trace_crash_buffer": "rpc_init_gsp_trace_crash_buffer_v03_00",
+  "rpc_log": "rpc_log_v03_00",
+  "rpc_set_guest_system_info": "rpc_set_guest_system_info_v03_00",
+  "rpc_update_bar_pde": "rpc_update_bar_pde_v15_00"
+ }
+}

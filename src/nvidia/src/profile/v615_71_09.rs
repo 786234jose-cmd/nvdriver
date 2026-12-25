@@ -45,6 +45,8 @@ pub static PROFILE: DriverProfile = DriverProfile {
     firmware: Firmware {
         gsp_ga10x: b"nvidia/615.71.09/gsp_ga10x.bin\0",
         ucodes_ga10x: b"nvidia/615.71.09/ucodes_ga10x.bin\0",
+        gsp_fmc_gb20x: b"",
+        gsp_bootloader_gb20x: b"",
     },
     layout: Layout {
         fmc: FmcLayout {

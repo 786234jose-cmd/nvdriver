@@ -1,0 +1,214 @@
+{
+ "control:0x2b5b80:0xa06c0107": {
+  "evidence": "73a14759ece1d2e4",
+  "note": "SET_INTERLEAVE_LEVEL dropped RS_ACCESS_NICE (acc=2) and 0x20 from the export table (0x10028 -> 0x10008); access control moved to kfifoValidateInterleaveLevelAccess_IMPL (kernel_fifo.c:4408-4449), allowing unprivileged LOW/MEDIUM while still requiring CAP_SYS_NICE or global HIGH policy for HIGH. Added interleave_table_requires_nice + interleave_level_permitted in gpu_nice.rs, wired into gsp_route.rs, rmapi_node.rs, and gsp_bringup.rs, and verified across 580/615/620/621 tables. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20800102": {
+  "evidence": "61c37946546ec384",
+  "note": "GPU_GET_INFO_V2 grew 580 -> 588 B (NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE 72 -> 73), adding index 0x48 GPU_CXL_DEVICE (ctrl2080gpu.h:128, subdevice_ctrl_gpu_kernel.c:494-500: osGpuIsCxlDevice -> NO = 0 on PCIe GPUs). Profile tables/layout size v1->v2 translation and validation to 588 B / 73 entries; added GPU_INFO_INDEX_GPU_CXL_DEVICE -> Some(0) in cpu_rm_info.rs and 0x48 -> 0 in rmapi/gpu.rs, with unit tests. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x2080012f": {
+  "evidence": "729c8adeda62c77f",
+  "note": "GPU_QUERY_ECC_STATUS grew 1664 -> 1824 B (NV2080_CTRL_GPU_ECC_UNIT_COUNT 41 -> 45, ctrl2080gpu.h). ROUTE_TO_PHYSICAL is set; profile table validates 1824 B and forwards directly to GSP-RM 620+, while abi::native_body_applies(Abi::Gmc, 0x2080_012f, 1824) is false so the 580 1464 B fallback never runs. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20801112": {
+  "evidence": "d900b8e376435214",
+  "note": "FIFO_GET_DEVICE_INFO_TABLE grew 3340 -> 3468 B (entry 104 -> 108 B, engineData 17 -> 18). ga10x.rs already sizes the RPC and entry stride from rm_layout::device_info_table_bytes() (3468) and device_info_entry_bytes() (108), and RM_ENGINE_TYPE/RUNLIST field offsets are unchanged; native_body_applies is false. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20801303": {
+  "evidence": "76df97d3041b8f11",
+  "note": "FB_GET_INFO_V2 added RMCTRL_FLAGS_CACHEABLE_BY_INPUT (0x20000: flags 0x10118 -> 0x30118, size 1028 B unchanged) for per-index caching of TOTAL_RAM_SIZE in stock rmapi_cache.c:722-731. gsp_route::validate ignores 0x20000, and nvdriver's ControlCache only hits by-input on CMD_BYTE_TABLE so 0x2080_1303 safely misses cache and always reaches live GSP/host handling (never returning stale HEAP_FREE). Verified in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20803001": {
+  "evidence": "da7a9a3bab9fb673",
+  "note": "NVLINK_GET_NVLINK_CAPS grew 48 -> 64 B (NV2080_CTRL_NVLINK_MAX_MASK_SIZE 1 -> 2, two NV2080_CTRL_NVLINK_LINK_MASK fields grew 16 -> 24 B each). Profile table validates 64 B and forwards to GSP-RM 620+; abi::native_body_applies(Abi::Gmc, 0x2080_3001, 64) is false so the 580 48 B handler never runs. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20803002": {
+  "evidence": "9ffc787a39d7e12f",
+  "note": "NVLINK_GET_NVLINK_STATUS grew 13864 -> 27704 B (NV2080_CTRL_NVLINK_MAX_ARR_SIZE doubled to 128). Profile table validates 27704 B and forwards to GSP-RM 620+ (stock 620 returns NV_OK in captures/golden/controls.tsv); abi::native_body_applies(Abi::Gmc, 0x2080_3002, 27704) is false so the 580 13344 B handler never runs. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x2080300c": {
+  "evidence": "666d21c84d3babb6",
+  "note": "NVLINK_SETUP_EOM added informational category flag RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x40 -> 0x1000040); access_right (0) and size (8 B) unchanged. gsp_route::validate ignores 0x1000000 and preserves kernel-only privilege enforcement. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x2080300e": {
+  "evidence": "c953155ca7fa1f29",
+  "note": "NVLINK_READ_TP_COUNTERS added informational category flag RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x48 -> 0x1000048); access_right (0) and size (8 B) unchanged. gsp_route::validate ignores 0x1000000 and preserves non-privileged forwarding. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20803023": {
+  "evidence": "cccef162a71297bf",
+  "note": "NVLINK_GET_ERR_INFO added informational category flag RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x40 -> 0x1000040); access_right (0) and size (8 B) unchanged. gsp_route::validate ignores 0x1000000 and preserves kernel-only privilege enforcement. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x2080303a": {
+  "evidence": "43eef299e6e48a39",
+  "note": "NVLINK_GET_LPWR_CAPS added informational category flag RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x40 -> 0x1000040); access_right (0) and size (0 B) unchanged. gsp_route::validate ignores 0x1000000 and preserves kernel-only privilege enforcement. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20803083": {
+  "evidence": "42246ddac221cbdd",
+  "note": "NVLINK_GET_PLATFORM_INFO added RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x48 -> 0x1000048) and grew 39 -> 40 B (trailing NvU8 flags). Under Abi::Gmc, profile table validates 40 B (ROUTE_TO_PHYSICAL) and forwards directly to GSP-RM 620+, while abi::native_body_applies(Abi::Gmc, 0x2080_3083, 40) is false so the 580 39 B body never runs. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x5d8d70:0xa06f0109": {
+  "evidence": "9e55272fd7bb7b81",
+  "note": "CHANNEL_SET_INTERLEAVE_LEVEL dropped RS_ACCESS_NICE (acc=2) and 0x20 from the export table (0x10028 -> 0x10008); access control moved to kfifoValidateInterleaveLevelAccess_IMPL (kernel_fifo.c:4408-4449), allowing unprivileged LOW/MEDIUM while still requiring CAP_SYS_NICE or global HIGH policy for HIGH. Added interleave_table_requires_nice + interleave_level_permitted in gpu_nice.rs, wired into gsp_route.rs, rmapi_node.rs, and gsp_bringup.rs, and verified across 580/615/620/621 tables. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "function:_gpushareddataGetPollDataUnion": {
+  "evidence": "1056ab018322ac63",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gpu_user_shared_data.c: 620 walks the GPU's own RUSD object list (pGpu->userSharedData.rusdObjList, under the GPU-group lock) instead of every client's GpuUserSharedData descendants filtered by pGpu. The result is unchanged: the union of the masks and the minimum of the intervals of the RUSD objects on that GPU, starting from the default interval. rusd.rs keeps that rule (objects filtered by GPU, mask union, interval minimum; Rusd::update adds the kernel side's own mask where stock adds its permanent one); no code change."
+ },
+ "function:_issuePteDescRpc": {
+  "evidence": "3fc2d1625b11455c",
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:2313/2542/2542); 580.178.04:2252 differs only vgpu_rpc_message_header_v -> rpcGetVgpuMessageHeader(pRpc). No wire-format change; no port."
+ },
+ "function:_issueRpcLarge": {
+  "evidence": "7066a82f278f7f41",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/vgpu/rpc.c: 620 adds controlCmd to the timeout prints and, for GSP_RM_CONTROL, returns NV_ERR_NO_MEMORY when the first reply is header-only with rpc_result NV_ERR_NO_MEMORY (GSP-RM could not reassemble the request). gpu/ga10x_gsp.rs rpc_large_for already ends on that short record without waiting for continuation records, hands rpc_result 0x51 to the caller and marks the outstanding continuation replies stale (test gmc_large_rpc_mctp_nvdm_tx_fragmentation_and_rx_reassembly, case 2). Only the log text differs; no code change."
+ },
+ "function:_vgpuGspSendRequest": {
+  "evidence": "373b2631f2dd1953",
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (rpc.c:1248/1277/1348/1348)."
+ },
+ "function:_vgpuGspTeardownCommunicationWithPlugin": {
+  "evidence": "bd61596fd202028e",
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (rpc.c:1288/1319/1390/1390)."
+ },
+ "function:embeddedParamCopyIn": {
+  "evidence": "613819df306d95fe",
+  "note": "embedded_param_copy.c (620.73.04/620.85.02 identical body_sha256): diff added PRIVILEGED_SIZE_LIMIT on 0x0000_0602 / 0x2080_2402 and added 0xa083_0103 (VIRTUAL_DISPLAY_GET_DEFAULT_EDID) and 0x2080_01f2 (GSP_CRYPTO_CONTROL). All four are already in NVP64_CONTROLS_620 (gsp_pointer_controls.rs:50,68,74,88); verified with tools/check_pointer_controls.py against ogkm-620.73.04 (53 NvP64 + 13 pointer controls: ok). (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "function:gmcapiDispatch": {
+  "evidence": "d158600f7155a136",
+  "note": "gmcapi_impl.c:47-147 (620.73.04/620.85.02 identical body_sha256): gmcapiDispatch now passes GMCAPI_CONTEXT directly to gpuSendGmcRpc (which also enforces maxOutParamSize <= largeRpcSize - sizeof(GMCAPI_HEADER) and returns pRpcHdr->response.status). Ported max_response_size check to stage_gmc_request and added check_gmc_request in gsp_gmc.rs; gsp_gmc_tests replays every profile's full vectors/gmcapi.rs (Event, Request, Drain). (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "function:kcrashcatEngineGetScratchOffsets_TU102": {
+  "evidence": "b3e7d25d07200012",
+  "note": "Master ga10x_gsp.rs dump_gmc cites this TU102 scratch layout. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (kernel_crashcat_engine_tu102.c:60)."
+ },
+ "function:kgspGetBinArchiveGspRmBoot_GA100": {
+  "evidence": "a91575c132e1815f",
+  "note": "Master gsp_ucode.rs cites g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c at 580.178.04. Getter body is `return &archive` in all four releases. Compressed UCODE_IMAGE payload (811 B) is byte-identical across 580.178.04/615.71.09/620.73.04/620.85.02; 615+ only re-encodes the array as NvU64. No firmware update; no port."
+ },
+ "function:nvGpuOpsRetainChannel": {
+  "evidence": "4185a9dc1a0b6879",
+  "note": "nv_gpu_ops.c (620.73.04/620.85.02 identical body_sha256): diff switched to dual-client lock, populated Hopper-only pWorkSubmissionToken (NULL on Ada/Blackwell+), and replaced pRunlistPRIBaseRegister with workSubmissionOffset. Cited only in rmapi/channel.rs:4688 (channel_info for nvdriver's in-tree UVM, which does not export the external 620 KAPI struct); no behavioral gap on Ada/Volta. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "function:nvUvmInterfaceSessionCreate": {
+  "evidence": "e0ab6b58d1672f75",
+  "note": "nv_uvm_interface.c (620.73.04/620.85.02 identical body_sha256): diff added READ_ONCE and nonAtsDevicePresent/cdmmEnabled/tdispEnabled fields to 620 UvmPlatformInfo. Cited in uvm/interface_dispatch.rs:511 for the 580 uvm_bridge ABI (size_of::<UvmPlatformInfo>() == 2 asserted in interface_abi.rs:250 and checked by check_uvm_symbol_conformance.py); nvdriver implements /dev/nvidia-uvm in-tree and does not link external 620 nvidia-uvm.ko. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "function:rpcRmApiAlloc_GSP": {
+  "evidence": "cc2b0c289b593d90",
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:10941/11716/11716); vs 580.178.04:11138 the only delta is late rpc_params = &rpcGetVgpuMessageData(pRpc)->gsp_rm_alloc_v03_00 after rpcWriteCommonHeader (same cleanup as rpcRmApiControl_GSP). Zero wire-format change; no port."
+ },
+ "function:rpcRmApiControl_GSP": {
+  "evidence": "0573e784e00b6d0f",
+  "note": "rpc.c (620.73.04/620.85.02 identical body_sha256): diff is C-side cleanup only (pCallContext = NULL, bFreeSerializeStructures, NV_ASSERT_OR_ELSE goto done, late rpc_params assignment after rpcWriteCommonHeader). Zero wire-format, FINN serialization, or routing change. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "function:rpcRmApiDupObject_GSP": {
+  "evidence": "9a5e0c750a2bf433",
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:11063/11838/11838); vs 580.178.04:11259 only late rpc_params via rpcGetVgpuMessageData. Zero wire-format change; no port."
+ },
+ "function:rpcRmApiFree_GSP": {
+  "evidence": "bc7a7a0e38ad4187",
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:11116/11891/11891); vs 580.178.04:11311 only late rpc_params via rpcGetVgpuMessageData. Zero wire-format change; no port."
+ },
+ "function:rpcWriteCommonHeader": {
+  "evidence": "3c8c2112be62a870",
+  "note": "Master ga10x_gsp.rs zeros/writes rpc_message_header_v before large RPC records. Body in rmapi/rpc_common.c identical in 615.71.09/620.73.04/620.85.02 (:124); vs 580.178.04:124 only vgpu_rpc_message_header_v -> rpcGetVgpuMessageHeader(pRpc). Same header fields written; no port."
+ },
+ "function:translateAllocFlagsToVASpaceFlags": {
+  "evidence": "86bd390ff013ca0d",
+  "note": "vaspace_api.c:545-638 (620.73.04/620.85.02 identical body_sha256): 620 deleted NV_VASPACE_ALLOCATION_FLAGS_IS_MIRRORED (0x20) and IS_FLA and removed the IS_EXTERNALLY_OWNED && SET_MIRRORED rejection; non-test ATS checks remain unchanged. Gated FLAG_MIRRORED checks in rmapi/vaspace.rs on active profile major < 620 (mirrored_flag_supported) with unit tests across 580/615/620/621. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "function:vgpuGspMakeBufferAddress": {
+  "evidence": "ff919274547e89d8",
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c:1283. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:1212/1283/1283); vs 580.178.04:1184 adds VGPU_SHARED_MEMORY_BUFFER_SIZE_8K and early-return on invalid space/size. Our make_buffer_address follows the 615+ body; no further port."
+ },
+ "function:vgpuGspSetupBuffers": {
+  "evidence": "674bfe9780795653",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/vgpu/rpc.c: 620 adds the vGPU guest's MCTP RPC setup, GSP RPC path configuration and MCTP event enable. vGPU guest only. vgpu_mediator.rs is a protocol engine with no kernel-side user and cites the function for the buffer layout only; the new steps are not modelled and nvidia_rs runs no vGPU guest. No code change; to be ported with any 6xx vGPU guest support."
+ },
+ "gmcapi:0x30002": {
+  "evidence": "65d539dd7ac937a4",
+  "note": "SCHED_RC_DONE (GMCAPI_PHYSICAL, 4 B GmcApiSchedRcDoneParams in, 0 B out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::SCHED_RC_DONE, SchedRcParams codec, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "gmcapi:0x30003": {
+  "evidence": "d80ff28605208b9e",
+  "note": "SCHED_RC_RECOVER_RUNLIST (GMCAPI_PHYSICAL, 4 B GmcApiSchedRcRecoverRunlistParams in, 0 B out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::SCHED_RC_RECOVER_RUNLIST, SchedRcParams codec, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "gmcapi:0x50001": {
+  "evidence": "963785715861a12d",
+  "note": "GR_GET_GOLDEN_CTX_IMAGE_INFO (GMCAPI_PHYSICAL, 0 B in, 24 B GmcApiGrGoldenCtxImageInfo out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::GR_GET_GOLDEN_CTX_IMAGE_INFO, GrGoldenCtxImageInfo codec, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "gmcapi:0x50002": {
+  "evidence": "f80e37692952b9a0",
+  "note": "GR_COPY_GOLDEN_CTX_IMAGE (GMCAPI_PHYSICAL, DYNAMIC NVKV in per gmcapi_gr.h, 0 B out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::GR_COPY_GOLDEN_CTX_IMAGE, gr_copy_keys + encode_gr_copy_golden_ctx_image NVKV encoder, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "hardware:class-db:GB202": {
+  "evidence": "a101c45aca9707c4",
+  "note": "Intentional #995 scope: 620.73.04 class-db.json includes discrete GB202..GB207; tools/gmc_class_db.py CHIPS/ENG_SEC2 and profile class_db.rs emit them for Blackwell2 FMC GMCAPI boot. AD10x rows match 620.85.02 entry-for-entry."
+ },
+ "hardware:class-db:GB203": {
+  "evidence": "ac5f6c0b732e59c7",
+  "note": "Intentional #995 scope: 620.73.04 class-db.json includes discrete GB202..GB207; tools/gmc_class_db.py CHIPS/ENG_SEC2 and profile class_db.rs emit them for Blackwell2 FMC GMCAPI boot. AD10x rows match 620.85.02 entry-for-entry."
+ },
+ "hardware:class-db:GB205": {
+  "evidence": "fcbd0ef632446582",
+  "note": "Intentional #995 scope: 620.73.04 class-db.json includes discrete GB202..GB207; tools/gmc_class_db.py CHIPS/ENG_SEC2 and profile class_db.rs emit them for Blackwell2 FMC GMCAPI boot. AD10x rows match 620.85.02 entry-for-entry."
+ },
+ "hardware:class-db:GB206": {
+  "evidence": "fcbd0ef632446582",
+  "note": "Intentional #995 scope: 620.73.04 class-db.json includes discrete GB202..GB207; tools/gmc_class_db.py CHIPS/ENG_SEC2 and profile class_db.rs emit them for Blackwell2 FMC GMCAPI boot. AD10x rows match 620.85.02 entry-for-entry."
+ },
+ "hardware:class-db:GB207": {
+  "evidence": "c29098c31e68baf3",
+  "note": "Intentional #995 scope: 620.73.04 class-db.json includes discrete GB202..GB207; tools/gmc_class_db.py CHIPS/ENG_SEC2 and profile class_db.rs emit them for Blackwell2 FMC GMCAPI boot. AD10x rows match 620.85.02 entry-for-entry."
+ },
+ "key:si:DEFAULT_TIMEOUT_US_COMPUTE_MODE": {
+  "evidence": "9c4f1bae8392f7c9",
+  "note": "d3742889: encode_system_info sends it as _kgspEncodeSystemInfo 620.85.02 does (kernel_gsp.c 6165-6168); values are the profile facts defaults.timeout_us_* from g_gpu_nvoc.h (third word of the SEQ32_3U) (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "key:si:DEFAULT_TIMEOUT_US_GRAPHICS_MODE": {
+  "evidence": "89859e696307597b",
+  "note": "d3742889: encode_system_info sends it as _kgspEncodeSystemInfo 620.85.02 does (kernel_gsp.c 6165-6168); values are the profile facts defaults.timeout_us_* from g_gpu_nvoc.h (second word of the SEQ32_3U) (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "key:si:DEFAULT_TIMEOUT_US_VGPU": {
+  "evidence": "94e12b1ae3e74914",
+  "note": "d3742889: encode_system_info sends it as _kgspEncodeSystemInfo 620.85.02 does (kernel_gsp.c 6165-6168); values are the profile facts defaults.timeout_us_* from g_gpu_nvoc.h (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "key:si:FEATURE_FLAGS_DEFAULT_CHANNEL_INTERLEAVED_SCHED": {
+  "evidence": "6dadae4da79eb564",
+  "note": "d3742889: set to !!RMCFG_FEATURE_PLATFORM_UNIX = 1 as kernel_gsp.c 6250 does on Unix (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "key:si:FEATURE_FLAGS_TDISP_ENABLED": {
+  "evidence": "44be6f7ae9fb1787",
+  "note": "d3742889: gpuIsTdispFeatureEnabled (gpu.c 6244) is the TdispMgr property, false without a TdispMgr; nvdriver has none, SystemInfo::tdisp_enabled stays false (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "rpc:dispatch:NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE": {
+  "evidence": "45ed95b60acd79cb",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c: only the work item's lock flags change (bLockGpus -> bLockGpuGroupDevice). nvidia_rs does not act on this event on any release (no KernelNvlink on the GSP path; ga10x_gsp.rs has no arm for it). No code change. The handler reads no structure (rpc.json)."
+ },
+ "rpc:dispatch:OS_ERROR_LOG": {
+  "evidence": "e15880226a67c5f9",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c: 620 also passes the channel's FIFO_CHANNEL_INFO (kchannelGetInfo) in the Xid context, so krcReportXid can still name the channel after it is gone (kernel_rc.c:317-320). rpc_os_error_log_v17_00 keeps its layout (exceptType, preemptiveRemovalPreviousXid, runlistId, chid, errString at the same offsets in 580.178.04 to 621.73.03, rpc.json). nvidia_rs prints the Xid line from GSP-RM's text with runlist and chid (gsp_xid::OsErrorLog, ga10x_gsp.rs os_error_log) and keeps no per-channel Xid context, as for 615.71.09. No code change."
+ },
+ "rpc:dispatch:POST_EVENT": {
+  "evidence": "e3fccece0e939d5e",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c: rpc_post_event_v17_00 keeps its layout (rpc.json). NV2080_NOTIFIERS_ECC_DBE now hands eventDataSize to _kgspProcessEccNotifier, which refuses data shorter than Nv2080EccDbeNotification before heapStorePendingBlackList (dynamic page offlining). nvidia_rs does no dynamic page offlining or blacklisting on the GSP path; the post itself is delivered as before. No code change."
+ },
+ "rpc:dispatch:RC_TRIGGERED": {
+  "evidence": "c28377eb00f237b2",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c and g_rpc-structures.h: rpc_rc_triggered_v17_02 gains bHangDebugDumpStaged after instblkAddrHi, and the handler collects the ctxsw hang-debug journal (_kgspCtxswDumpJournal) when it is set. nvidia_rs decodes the record by field name in each release's layout (gsp_event::decode); the Xid line uses nv2080EngineType..mmuFaultAddrHi (gsp_xid::RcTriggered), which keep their offsets in 580.178.04 to 621.73.03 (rpc.json). The journal is diagnostics only; nvidia_rs keeps no RC journal (rcdbAddRcDiagRecFromGsp is not done for 615.71.09 either). No code change. Layout in rpc.json: bHangDebugDumpStaged at +0x3c, rcJournalBufferSize +0x3c -> +0x40, rcJournalBuffer +0x40 -> +0x44, 64 -> 68 B; +0x00..+0x24 unchanged."
+ },
+ "rpc:request:rpc_init_gsp_trace_crash_buffer": {
+  "evidence": "7be14a67662e7d85",
+  "note": "[OGKM 615.71.09 / 620.85.02] g_rpc-structures.h: rpc_init_gsp_trace_crash_buffer_v03_00 grows libosPa/libosSize after pa/size. nvidia_rs does not send INIT_GSP_TRACE_CRASH_BUFFER on any release (only its number is defined, gsp_rpc::func / gsp_rpc_codec), so no sender encodes the base layout; a sender added later must use the release layout. No code change."
+ },
+ "vectors:gmcapi.rs": {
+  "evidence": "2793b85fca507834",
+  "note": "Ported 620+ gpuSendGmcRpc_KERNEL max_response_size check to stage_gmc_request and upgraded gsp_gmc_tests::gmcapi_events_and_drains_match_every_profile to replay every Event, Request, and Drain step of v615_71_09, v620_85_02, and v621_73_03 vectors/gmcapi.rs line-for-line. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "vectors:sysinfo.rs": {
+  "evidence": "3fc6b6b1eebf844a",
+  "note": "d3742889: the only change is the DEFAULT_TIMEOUT_US SEQ32_3U after HOST_PAGE_SIZE; encode_system_info ported, and system_info_follows_reference_call_sequence now replays every profile's vectors/sysinfo.rs under that profile (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ }
+}

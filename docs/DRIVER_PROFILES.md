@@ -18,7 +18,7 @@ that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.r
 | Part | Source in the release |
 |---|---|
 | version, build identity, changelists | `version.mk`, `nvBldVer.h` (open-kernel build: `changelistNumber` 0) |
-| firmware names | `nvidia/<release>/gsp_ga10x.bin`, `ucodes_ga10x.bin` |
+| firmware names | `nvidia/<release>/gsp_ga10x.bin`, `ucodes_ga10x.bin`; GB20x FMC and bootloader names from `analysis/driver-profiles/<release>/gb20x-firmware.json` when the release has one ([Adding a release](#adding-a-release)) |
 | layouts: queue parameters, `GSP_ARGUMENTS_CACHED`, GMCAPI limits and errors, `GspLoadExecHsBinaryParams`, RM blocks the kernel side fills (`NV_CHANNEL_ALLOC_PARAMS`, KGR info, device info table, `GR_GET_INFO_V2`) | headers compiled with the tree's own Makefile flags (`tools/gmc_facts.py`) |
 | NVKV keys, engine map, GMCAPI command table | `interface/gmcapi/*.h`, `gpu_engine_type.c`, `gmcapi_table.h` (`tools/gmc_keys.py`) |
 | RM API tables (methods, NVOC ancestry, resources) | the open-kernel `nv-kernel.o_binary` (`tools/decode_rmapi_tables.py`) |
@@ -53,10 +53,13 @@ Module parameter `ga10x_gsp_rm` (string; it needs `ga10x_gsp=1`, without which t
 A release without a profile keeps the 580 path and logs the pipeline command. The selected profile is logged at
 load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release>`), with a warning when its report still has open items
 and, for an explicit `<release>` / `<major>`, when its firmware is not installed (the profile is selected anyway: the
-firmware is loaded at the first open).
+firmware is loaded at the first open). The GPU is not known at load, so a profile that names GB20x FMC and bootloader
+files is selected without them too, with a warning that a GB20x GPU's first open fails until they are installed
+(under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). Under
+a profile that names none, GB20x boots with the 580 files, `fmc-580.bin` and `bootloader-580.bin`.
 
 The profile sets the RM API interface of the whole module, as a stock driver serves one release: every GPU it runs
-is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x only. A machine with other GPUs
+is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x and GB20x only. A machine with other GPUs
 keeps `ga10x_gsp_rm=580`.
 With a profile, `rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version,
 the firmware names and the RM API all follow it.
@@ -89,6 +92,12 @@ checkout has `src/nvidia/src/profile.rs`; otherwise it says that this step was l
 puts the release's previous files back; concurrent `add` runs publish one at a time (a lock on
 `analysis/driver-profiles`), so a rollback never undoes another run's files. It stops with `MISSING ...` when the
 release changed a structure or a function a profile value is read from: that is code to port first.
+
+`add` does not look for GB20x boot files. For a release whose GSP-RM boots GB20x through the FMC, write
+`analysis/driver-profiles/<release>/gb20x-firmware.json` before `generate`, with the two paths below `/lib/firmware`
+the boot requests: `{"fmc": "nvidia/gb202/gsp/fmc-<release>.bin", "bootloader":
+"nvidia/gb202/gsp/bootloader-<release>.bin"}` (620.73.04's is the example). Without it the profile names no GB20x
+files and GB20x boots with the 580 ones.
 
 The tree passed to `--ogkm` is trusted input: `add` compiles and runs probes and NVIDIA's reference functions
 from it as they are, so use a clean clone of NVIDIA's tag for the release (`git status` empty), not a working

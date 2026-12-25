@@ -615,10 +615,6 @@ mod tests {
         assert!(!pairs.iter().any(|(n, _)| n == b"RMElcg\0"));
     }
 
-    mod static_vectors {
-        include!("../profile/v615_71_09/vectors/static_info.rs");
-    }
-
     /// The value the reference harness printed for `name`, from the Rust decoder's result.
     fn field(o: &StaticInfo, name: &str) -> std::string::String {
         use std::format;
@@ -733,16 +729,36 @@ mod tests {
 
     #[test]
     fn static_info_matches_reference_key_handler() {
+        /// Every profile's `vectors/static_info.rs`, with the profile it was recorded from.
+        macro_rules! static_info_vectors {
+            ($($m:ident),*) => {
+                $(mod $m {
+                    include!(concat!("../profile/", stringify!($m), "/vectors/static_info.rs"));
+                })*
+                // (case, NVKV words, NV_STATUS, fields): each file's `Case`
+                #[allow(clippy::type_complexity)]
+                const STATIC_INFO_PROFILES: &[(
+                    &crate::profile::DriverProfile,
+                    &[(&str, &[u64], u32, &[(&str, &str)])],
+                )] = &[$((&crate::profile::$m::PROFILE, $m::CASES)),*];
+            };
+        }
+        crate::profile::with_profiles!(static_info_vectors);
         let mut o = std::boxed::Box::new(StaticInfo::ZERO);
-        for &(case, words, status, fields) in static_vectors::CASES {
-            let kv: std::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let r = decode_static_info(&kv, words.len() as u64, &mut o);
-            let got_status = r.err().map_or(0, |e| e.nv_status());
-            assert_eq!(got_status, status, "{case}: status");
-            for &(name, value) in fields {
-                assert_eq!(field(&o, name), value, "{case}: {name}");
+        for &(profile, cases) in STATIC_INFO_PROFILES {
+            crate::profile::set_thread_override(Some(Some(profile)));
+            let v = profile.version;
+            for &(case, words, status, fields) in cases {
+                let kv: std::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let r = decode_static_info(&kv, words.len() as u64, &mut o);
+                let got_status = r.err().map_or(0, |e| e.nv_status());
+                assert_eq!(got_status, status, "{v} {case}: status");
+                for &(name, value) in fields {
+                    assert_eq!(field(&o, name), value, "{v} {case}: {name}");
+                }
             }
         }
+        crate::profile::set_thread_override(None);
     }
 }
 

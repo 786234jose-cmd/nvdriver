@@ -13579,13 +13579,24 @@ unsafe fn nv_rs_firmware_installed(name: *const u8) -> bool {
     false
 }
 
+/// `nv_rs_profile_select` result bits for a selected profile (the `NV_RS_PROFILE_*` of `kernel-open/nvidia/rmapi_node.c`).
+const PROFILE_SELECTED: i32 = 1;
+/// The profile's GA10x container pair (`gsp_ga10x.bin`, `ucodes_ga10x.bin`) is installed.
+const PROFILE_GA10X: i32 = 2;
+/// The profile names GB20x FMC and bootloader files.
+const PROFILE_GB20X_NAMED: i32 = 4;
+/// Both of those files are installed.
+const PROFILE_GB20X: i32 = 8;
+
 /// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
 /// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GSP firmware is installed. Writes
-/// the selected release (NUL-terminated) to `version` and its open report items to `open_items`. Returns 1 with a
-/// profile, 2 with an explicitly requested profile whose firmware is not installed (selected all the same: the
-/// firmware is loaded at the first open, so the operator may still install it; the caller warns), 0 for the 580 path,
-/// -1 for a release no profile covers, -2 for `auto` without installed firmware (both keep the 580 path). Called once during module init, before `nv_rs_rmapi_set_driver_version` (whose `auto` default
-/// follows the interface) and before the device nodes are registered.
+/// the selected release (NUL-terminated) to `version` and its open report items to `open_items`. With a profile it
+/// returns `PROFILE_SELECTED` and the `PROFILE_*` bits of the firmware that is installed (an explicitly requested
+/// profile is selected even without any: the firmware is loaded at the first open, so the operator may still install
+/// it; the caller warns about what is missing). Otherwise 0 for the 580 path, -1 for a release no profile covers,
+/// -2 for `auto` without installed firmware (both keep the 580 path). Called once during module init, before
+/// `nv_rs_rmapi_set_driver_version` (whose `auto` default follows the interface) and before the device nodes are
+/// registered.
 ///
 /// # Safety
 /// `value` is `len` readable bytes (or null with `len` 0); `version` is `version_len` writable bytes or null;
@@ -13606,21 +13617,30 @@ pub unsafe extern "C" fn nv_rs_profile_select(
     } else {
         unsafe { core::slice::from_raw_parts(value, len) }
     };
+    // an empty name (no such file in the release) is not installed
+    let installed = |name: &[u8]| !name.is_empty() && unsafe { nv_rs_firmware_installed(name.as_ptr()) };
     // the whole firmware set the AD10x/GA10x boot loads (GSP-RM image and the boot ucodes): a partial install
     // would commit the release's userspace interface and then fail at the first open
-    let installed = |i: usize| {
+    let ga10x = |i: usize| {
         let fw = &PROFILES[i].firmware;
-        unsafe {
-            nv_rs_firmware_installed(fw.gsp_ga10x.as_ptr())
-                && nv_rs_firmware_installed(fw.ucodes_ga10x.as_ptr())
-        }
+        installed(fw.gsp_ga10x) && installed(fw.ucodes_ga10x)
+    };
+    // GB20x also needs the FMC and bootloader; the GPU is not known yet, so they are reported, not required
+    let readiness = |i: usize| {
+        let fw = &PROFILES[i].firmware;
+        let named = !fw.gsp_fmc_gb20x.is_empty() && !fw.gsp_bootloader_gb20x.is_empty();
+        let gb20x = installed(fw.gsp_fmc_gb20x) && installed(fw.gsp_bootloader_gb20x);
+        PROFILE_SELECTED
+            | if ga10x(i) { PROFILE_GA10X } else { 0 }
+            | if named { PROFILE_GB20X_NAMED } else { 0 }
+            | if gb20x { PROFILE_GB20X } else { 0 }
     };
     let (index, result) = match profile::request(value) {
         Request::R580 => (None, 0),
         Request::Unknown => (None, -1),
-        Request::Profile(i) => (Some(i), if installed(i) { 1 } else { 2 }),
-        Request::Auto => match profile::newest_first().find(|&i| installed(i)) {
-            Some(i) => (Some(i), 1),
+        Request::Profile(i) => (Some(i), readiness(i)),
+        Request::Auto => match profile::newest_first().find(|&i| ga10x(i)) {
+            Some(i) => (Some(i), readiness(i)),
             None => (None, -2),
         },
     };

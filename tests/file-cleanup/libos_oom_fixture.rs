@@ -86,16 +86,20 @@ struct Ga10xGsp {
     #[cfg(zero_fb_heap)]
     zero_fb_heap: DmaBuf,
     gmc: bool,
+    strict: bool,
     turing: bool,
 }
 impl Ga10xGsp {
     fn tu_falcons(&self) -> bool { self.turing }
     fn queues_init_gmc(&mut self) -> Result<(), i32> { self.dma.step() }
     fn note(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
+    #[allow(dead_code)]
+    fn error(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
 }
 include!("libos_oom_production.inc");
 
-fn run(profile: Option<usize>, turing: bool, zero_fb: bool, fail: usize) -> usize {
+/// The calls made, and whether a failure was absorbed (boot continued without the OOM region).
+fn run(profile: Option<usize>, turing: bool, zero_fb: bool, fail: usize, strict: bool) -> (usize, bool) {
     nv_rs_core::profile::select(profile);
     let state = Rc::new(RefCell::new(State { fail, ..Default::default() }));
     let mut scratch = vec![0x5a; fw::MAX_ELEMENT_BYTES];
@@ -112,12 +116,19 @@ fn run(profile: Option<usize>, turing: bool, zero_fb: bool, fail: usize) -> usiz
         },
         #[cfg(zero_fb_heap)]
         zero_fb_heap: DmaBuf::default(),
-        gmc: profile.is_some(), turing,
+        gmc: profile.is_some(), strict, turing,
     };
     assert!(!zero_fb || cfg!(zero_fb_heap));
     let result = g.libos_init();
     let s = state.borrow();
-    if fail != 0 {
+    // As stock, a failed OOM report setup only leaves the region out; gsp_strict=1 fails the boot instead.
+    let absorbed = fail != 0 && result.is_ok();
+    if absorbed {
+        assert!(!strict, "gsp_strict=1 absorbed failure {fail} (profile={profile:?})");
+        assert!(!s.published, "OOMRPT published after its setup failed");
+        let args = &s.pages[&g.libos.addr()];
+        assert!(args.chunks_exact(fw::LIBOS_ARG_BYTES).all(|e| fw::rd64(e, 0).unwrap() != fw::libos_id8(b"OOMRPT")));
+    } else if fail != 0 {
         assert_eq!(result, Err(-5), "profile={profile:?} failure={fail}");
         assert_eq!(s.calls, fail, "continued after failure");
     } else {
@@ -137,7 +148,8 @@ fn run(profile: Option<usize>, turing: bool, zero_fb: bool, fail: usize) -> usiz
         assert_eq!(fw::rd64(rmarg, 0).unwrap(), fw::libos_id8(b"RMARGS"));
         assert_eq!(fw::rd64(rmarg, 8).unwrap(), g.rmargs.addr());
         let entry = &args[(logs + 1) * 32..(logs + 2) * 32];
-        if profile == Some(1) {
+        // every R620+ release appends the region (GSP_OOM_REPORT_BUFFER_SIZE), 615.71.09 has none
+        if profile.is_some_and(|i| !nv_rs_core::profile::PROFILES[i].version.starts_with("615.")) {
             assert_eq!(fw::rd64(entry, 0).unwrap(), fw::libos_id8(b"OOMRPT"), "R620 missing OOMRPT");
             assert_eq!(fw::rd64(entry, 8).unwrap(), g.oom_report.addr());
             assert_ne!(g.oom_report.addr(), 0);
@@ -152,19 +164,27 @@ fn run(profile: Option<usize>, turing: bool, zero_fb: bool, fail: usize) -> usiz
     // The actual owner holds partial backing through an error. This fixture
     // never pretends to prove GPU quiescence or executes the native destructor.
     if g.oom_report.addr() != 0 { assert!(s.pages.contains_key(&g.oom_report.addr())); }
-    s.calls
+    (s.calls, absorbed)
 }
 fn main() {
     let mut runs = 0;
-    let cases = [None, Some(0), Some(1), Some(2)].into_iter()
+    let mut absorbed = 0;
+    let cases = core::iter::once(None)
+        .chain((0..nv_rs_core::profile::PROFILES.len()).map(Some))
         .flat_map(|profile| [false, true].map(|turing| (profile, turing, false)));
     #[cfg(zero_fb_heap)]
     let cases = cases.chain([(None, false, true)]);
     for (profile, turing, zero_fb) in cases {
-        let calls = run(profile, turing, zero_fb, 0);
-        runs += 1;
-        for fail in 1..=calls { run(profile, turing, zero_fb, fail); runs += 1; }
+        for strict in [true, false] {
+            let (calls, _) = run(profile, turing, zero_fb, 0, strict);
+            runs += 1;
+            for fail in 1..=calls {
+                absorbed += usize::from(run(profile, turing, zero_fb, fail, strict).1);
+                runs += 1;
+            }
+        }
     }
     nv_rs_core::profile::select(None);
-    println!("actual LibOS/OOM builder: {runs} success/failure cases passed; CPU backing only");
+    assert!(absorbed > 0, "no OOM report setup failure was left out of the arguments");
+    println!("actual LibOS/OOM builder: {runs} success/failure cases passed ({absorbed} OOM setup failures left the region out); CPU backing only");
 }

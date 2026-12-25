@@ -352,12 +352,120 @@ pub fn init_wpr_meta_gb10b(inp: &Gh100WprInputs) -> GspFwWprMeta {
     m
 }
 
-/// Exact GSP-RM WPR heap size calculation matching `_nv041332rm` (`kgspCalculateWprHeapSize`).
+/// `kgspGetPrescrubbedTopFbSize_13afc5`: the 256 MiB at the end of FB the VBIOS scrubs before GSP-RM boots.
+pub const PRESCRUBBED_TOP_FB: u64 = 256 << 20;
+
+/// `GSP_FW_HEAP_PARAM_SIZE_PER_GB` (`gsp_fw_heap.h`): 96 KiB, all architectures.
+pub const GSP_FW_HEAP_PARAM_SIZE_PER_GB: u64 = 96 << 10;
+/// `GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE` (`gsp_fw_heap.h`): 48 KiB for each of 2048 channels.
+pub const GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE: u64 = (48 << 10) * 2048;
+
+/// Chip-resolved inputs for OGKM `_kgspCalculateFwHeapSize` (`gsp_fw_heap.h` + HAL carveout/base/reclaim).
 ///
-/// When `override_mb != 0`, clamps `override_mb` into `[min_mb, min(max_mb, cap_mb)]` and returns
-/// bytes (`<< 20`). Otherwise computes:
-/// `fb_scale = (((fb_size + 0x3fff_ffff) >> 30) * 0x18000 + 0xf_ffff) & !0xf_ffff`,
-/// adds `0x600_0000 + extra_bytes + vgpu_extra_bytes`, and clamps to `[min_mb << 20, cap_mb << 20]`.
+/// Baremetal max (`libos*_max_mb`) is not a field: stock only applies it to registry overrides
+/// (`kgspGetFwHeapSize_IMPL`); the scrubbed-top-of-FB cap is a separate capability on the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FwHeapSizeParams {
+    pub os_carveout: u64,
+    pub base_rm: u64,
+    pub size_per_gb: u64,
+    pub client_alloc: u64,
+    pub ucode_reclaim: u64,
+    pub min_mb: u32,
+}
+
+impl FwHeapSizeParams {
+    /// Select carveout / base / reclaim / min from a driver-profile `FwHeap` for one boot.
+    ///
+    /// `libos2`: TU10x/TU11x/GA100 (LibOS2 OS carveout + LibOS2 min, TU10x reclaim).
+    /// `hopper_plus`: GH100+ (GH100 base RM size); otherwise Turing-thru-Ada base.
+    ///
+    /// GR10x (`fwHeapParamBaseSize` 32 MiB, `GSP_FW_HEAP_PARAM_BASE_RM_SIZE_GR10X`) is not a profile fact, so
+    /// [`crate::profile::DriverProfile::boots`] refuses Rubin rather than give it the GH100 base.
+    pub const fn from_profile(
+        fw: &crate::profile::FwHeap,
+        libos2: bool,
+        hopper_plus: bool,
+    ) -> Self {
+        if libos2 {
+            Self {
+                os_carveout: fw.os_size_libos2 as u64,
+                base_rm: fw.base_rm_size_tu10x as u64,
+                size_per_gb: fw.size_per_gb as u64,
+                client_alloc: fw.client_alloc_size as u64,
+                ucode_reclaim: fw.ucode_reclaim_tu10x as u64,
+                min_mb: fw.libos2_min_mb,
+            }
+        } else {
+            Self {
+                os_carveout: fw.os_size_libos3_baremetal as u64,
+                base_rm: if hopper_plus {
+                    fw.base_rm_size_gh100 as u64
+                } else {
+                    fw.base_rm_size_tu10x as u64
+                },
+                size_per_gb: fw.size_per_gb as u64,
+                client_alloc: fw.client_alloc_size as u64,
+                ucode_reclaim: fw.ucode_reclaim_ga10x as u64,
+                min_mb: fw.libos3_baremetal_min_mb,
+            }
+        }
+    }
+
+    /// Active driver profile's `FwHeap`, or [`crate::profile::R580_FW_HEAP`] when none is selected.
+    pub fn for_chip(chip: &super::chip_arch::ChipProfile) -> Self {
+        let fw = active_fw_heap();
+        Self::from_profile(fw, chip.libos2(), chip.hopper_plus())
+    }
+
+    /// Like [`Self::for_chip`] from a [`GspFirmwareChipFamily`] (Booter path has the family, not a
+    /// [`super::chip_arch::ChipProfile`]).
+    pub fn for_fw_family(family: GspFirmwareChipFamily) -> Self {
+        let fw = active_fw_heap();
+        Self::from_profile(fw, family.libos2(), family.hopper_plus())
+    }
+}
+
+/// The active driver profile's `FwHeap`, or [`crate::profile::R580_FW_HEAP`] when none is selected.
+fn active_fw_heap() -> &'static crate::profile::FwHeap {
+    match crate::profile::active() {
+        Some(dp) => &dp.layout.fw_heap,
+        None => &crate::profile::R580_FW_HEAP,
+    }
+}
+
+/// OGKM `_kgspCalculateFwHeapSize` (no registry override): carveout + base + per-GB + client alloc +
+/// ucode reclaim, floored to `min_mb` MiB. The scrubbed-top-of-FB / registry upper bound is applied
+/// by the caller (`kgspGetFwHeapSize_IMPL` / [`super::ga10x_gsp::FbLayout::place_wpr2`]).
+pub const fn calculate_fw_heap_size(fb_size: u64, p: &FwHeapSizeParams) -> u64 {
+    let gb = (fb_size.wrapping_add((1 << 30) - 1)) >> 30;
+    let per_gb = super::ga10x_gsp::align_up(p.size_per_gb.wrapping_mul(gb), 1 << 20);
+    let client = super::ga10x_gsp::align_up(p.client_alloc, 1 << 20);
+    let mut heap = p
+        .os_carveout
+        .wrapping_add(p.base_rm)
+        .wrapping_add(per_gb)
+        .wrapping_add(client)
+        .wrapping_add(p.ucode_reclaim);
+    let min_bytes = (p.min_mb as u64) << 20;
+    if heap < min_bytes {
+        heap = min_bytes;
+    }
+    heap
+}
+
+/// The GSP-RM heap of an FMC boot: the active release's [`calculate_fw_heap_size`], uncapped. Stock
+/// `kgspPopulateWprMeta_GH100` passes `kgspGetFwHeapSize(pGpu, pKernelGsp, 0, 0)` (620.73.04
+/// `kernel_gsp_gh100.c`), so neither the pre-scrubbed window nor the registry maximum applies.
+pub fn fmc_fw_heap_size(fb_size: u64, chip: &super::chip_arch::ChipProfile) -> u64 {
+    calculate_fw_heap_size(fb_size, &FwHeapSizeParams::for_chip(chip))
+}
+
+/// GSP-RM WPR heap size: registry override, or the same stock formula as [`calculate_fw_heap_size`].
+///
+/// When `override_mb != 0`, clamps into `[min_mb, min(max_mb, cap_mb)]` MiB. Otherwise `extra_bytes +
+/// vgpu_extra_bytes` stands for carveout + base + reclaim, with `GSP_FW_HEAP_PARAM_{SIZE_PER_GB,
+/// CLIENT_ALLOC_SIZE}` from `gsp_fw_heap.h`, then clamps to `cap_mb` when it is not `u32::MAX`.
 pub const fn calculate_wpr_heap_size(
     fb_size: u64,
     override_mb: u32,
@@ -382,17 +490,20 @@ pub const fn calculate_wpr_heap_size(
         };
         return (clamped as u64) << 20;
     }
-    let gb_ceil = (fb_size.wrapping_add(0x3fff_ffff) >> 30) as u32;
-    let fb_scale = (gb_ceil.wrapping_mul(0x1_8000).wrapping_add(0xf_ffff)) & 0xfff0_0000;
-    let raw = (fb_scale
-        .wrapping_add(0x0600_0000)
-        .wrapping_add(extra_bytes)
-        .wrapping_add(vgpu_extra_bytes)) as u64;
-    let min_bytes = (min_mb as u64) << 20;
-    let mut size = if raw <= min_bytes { min_bytes } else { raw };
-    let cap_bytes = (cap_mb as u64) * 0x10_0000;
-    if cap_bytes <= size {
-        size = cap_bytes;
+    let p = FwHeapSizeParams {
+        os_carveout: 0,
+        base_rm: (extra_bytes as u64).wrapping_add(vgpu_extra_bytes as u64),
+        size_per_gb: GSP_FW_HEAP_PARAM_SIZE_PER_GB,
+        client_alloc: GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE,
+        ucode_reclaim: 0,
+        min_mb,
+    };
+    let mut size = calculate_fw_heap_size(fb_size, &p);
+    if cap_mb != u32::MAX {
+        let cap_bytes = (cap_mb as u64) << 20;
+        if size > cap_bytes {
+            size = cap_bytes;
+        }
     }
     size
 }
@@ -427,11 +538,8 @@ pub const fn wpr_params_for_profile(
     vgpu_host: bool,
 ) -> GspFamilyWprParams {
     use super::chip_arch::ArchFamily;
-    let is_ga100 = matches!(profile.family, ArchFamily::Ampere) && profile.boot42_impl == 0x0;
-    let is_gb_tegra = (matches!(profile.family, ArchFamily::Blackwell1)
-        && profile.boot42_impl == 0xb)
-        || (matches!(profile.family, ArchFamily::Blackwell2)
-            && matches!(profile.boot42_impl, 0xb | 0xc));
+    let is_ga100 = profile.is_ga100();
+    let is_gb_tegra = profile.is_gb_tegra();
 
     match profile.family {
         ArchFamily::Turing => GspFamilyWprParams {
@@ -572,7 +680,7 @@ pub const fn gsp_classes_for_profile(
     profile: &super::chip_arch::ChipProfile,
 ) -> Option<GspArchClasses> {
     use super::chip_arch::ArchFamily;
-    let is_ga100 = matches!(profile.family, ArchFamily::Ampere) && profile.boot42_impl == 0x0;
+    let is_ga100 = profile.is_ga100();
     match profile.family {
         ArchFamily::Turing => Some(GspArchClasses {
             gpfifo: 0xc46f,
@@ -1609,6 +1717,15 @@ mod tests {
             ),
             134 << 20
         );
+        // The FMC heap is the active release's formula, uncapped (kgspGetFwHeapSize(.., 0, 0)): 580 at 16 GiB
+        // is 22 + 14 + 2 + 96; 620.73.04 is 7 + 18 + 2 + 96 + 55, and at 2 TiB 7 + 18 + 192 + 96 + 55, above
+        // its 280 MiB registry maximum.
+        crate::profile::set_thread_override(Some(None));
+        assert_eq!(fmc_fw_heap_size(16 << 30, &gb202), 134 << 20);
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_73_04::PROFILE)));
+        assert_eq!(fmc_fw_heap_size(16 << 30, &gb202), 178 << 20);
+        assert_eq!(fmc_fw_heap_size(2 << 40, &gb202), 368 << 20);
+        crate::profile::set_thread_override(None);
 
         assert_eq!(gsp_classes_for_profile(&tu102).unwrap().compute, 0xc5c0);
         assert_eq!(gsp_classes_for_profile(&ga100).unwrap().compute, 0xc6c0);
@@ -1764,6 +1881,36 @@ impl GspFirmwareChipFamily {
             Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y => {
                 Some(GspBootMode::Fmc)
             }
+        }
+    }
+
+    /// LibOS2 OS carveout + min: the families that boot through the TU10x falcons (Turing and GA100).
+    pub const fn libos2(self) -> bool {
+        super::ga10x_gsp::uses_tu_falcons(self)
+    }
+
+    /// GH100+ base RM size arm of `fwHeapParamBaseSize`.
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self,
+            Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y
+        )
+    }
+
+    /// `bScrubberUcodeSupported` (ogkm `g_kernel_gsp_nvoc.c`): AD102–AD107 only in 580/615/620.
+    pub const fn scrubber_ucode(self) -> bool {
+        matches!(self, Self::Ad10x)
+    }
+
+    /// The pre-scrubbed top of FB that limits a Booter boot's GSP-RM heap (`kgspGetFwHeapSize_IMPL`), `None` when
+    /// nothing does: stock `kgspGetPrescrubbedTopFbSize` is 256 MiB on TU10x/TU11x/GA102–GA107/AD10x and
+    /// `NV_U64_MAX` elsewhere (GA100, FMC chips; 580.178.04 and 620.73.04 `g_kernel_gsp_nvoc.c`), and is not
+    /// consulted at all with scrubber ucode ([`Self::scrubber_ucode`]).
+    pub const fn prescrubbed_heap_window(self) -> Option<u64> {
+        match self {
+            _ if self.scrubber_ucode() => None,
+            Self::Tu10x | Self::Tu11x | Self::Ga10x | Self::Ad10x => Some(PRESCRUBBED_TOP_FB),
+            _ => None,
         }
     }
 

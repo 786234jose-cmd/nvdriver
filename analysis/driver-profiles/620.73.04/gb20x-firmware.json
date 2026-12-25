@@ -1,0 +1,1 @@
+{"bootloader":"nvidia/gb202/gsp/bootloader-620.73.04.bin","fmc":"nvidia/gb202/gsp/fmc-620.73.04.bin","note":"Installed under /lib/firmware; recorded so generate does not hard-code a release version."}

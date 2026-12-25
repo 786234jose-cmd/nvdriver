@@ -14644,9 +14644,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if !self.classes.channels.channels.is_empty()
             && self.classes.channels.channels.iter().flatten().any(|ch| {
                 ch.client == client
-                    && (ch.handle == handle
-                        || ch.share == handle
-                        || ch.notifier.is_some_and(|n| n.memory == handle))
+                    && (ch.share == handle || ch.notifier.is_some_and(|n| n.memory == handle))
             })
         {
             return true;
@@ -14714,15 +14712,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 return true;
             }
         }
-        // Physical channel (0xc572) depends on its channel (0xc36f).
-        if candidate.class == channel::CLASS_PHYSICAL_CHANNEL
-            && channels
-                .channel(client, object.handle)
-                .is_some_and(|ch| ch.physical == candidate.handle)
-        {
-            return true;
-        }
-        // Engine objects (0xc3b5, etc.) on a channel depend on its physical channel (0xc572).
+        // Engine objects (0xc3b5, etc.) on a channel depend on its physical channel (0xc572), which
+        // is a child of the channel like them.
         if object.class == channel::CLASS_PHYSICAL_CHANNEL
             && channels
                 .channel(client, candidate.parent)

@@ -4024,22 +4024,15 @@ fn teardown_follows_the_original_order() {
     ] {
         assert!(log.iter().any(|l| l == step), "missing {step} in {log:?}");
     }
+    // The channel took its physical channel along: the handle is gone with it.
+    assert!(world.node.server.object(world.client, ch0_phys).is_none());
     // A group free takes its remaining channel (and objects + physical), context share,
     // internal context objects, then the group.
     world.node.classes.destroyed.clear();
     assert_eq!(world.free(TSG), 0);
     assert_eq!(
         world.node.classes.destroyed,
-        [
-            ch0_phys,
-            0x5c00_0051,
-            ch1_phys,
-            CH1,
-            SHARE,
-            ctx_93,
-            gr_90,
-            TSG
-        ]
+        [0x5c00_0051, ch1_phys, CH1, SHARE, ctx_93, gr_90, TSG]
     );
     let log = world.engine.take();
     assert_eq!(log[0], "gr-free group=0 ch=1 last=1");
@@ -4167,9 +4160,11 @@ fn dependants_are_invalidated_with_their_subtrees() {
     put(&mut request, 0, 1);
     world.control_nested(DEVICE, channel::CMD_CHANNEL_LIST, &request, &mut nested);
     assert_eq!(word(&nested, 0), channel::INVALID_CHANNEL);
+    // Freeing the invalidated channel takes the handles of its whole subtree, the physical channel's too.
     world.node.classes.destroyed.clear();
     assert_eq!(world.free(CH0), 0);
-    assert_eq!(world.node.classes.destroyed, [0x5c00_0050, CH0]);
+    assert_eq!(world.node.classes.destroyed, [ch0_phys, 0x5c00_0050, CH0]);
+    assert!(world.node.server.object(world.client, ch0_phys).is_none());
     // The context share goes: the channel that uses it is invalidated.
     world.node.classes.destroyed.clear();
     assert_eq!(world.free(SHARE), 0);
@@ -4218,6 +4213,46 @@ fn dependants_are_invalidated_with_their_subtrees() {
         .channels
         .group(world.client, TSG)
         .is_some());
+}
+
+/// A channel allocated straight under the device leaves nothing behind when it is freed: its physical channel is its
+/// child, and the group that the RM allocated for it goes with it. The device lives on, so whatever stayed under it
+/// would pile up, one object per channel, until the client goes.
+#[test]
+fn a_freed_device_parented_channel_leaves_no_object_behind() {
+    let mut world = World::new();
+    let client = world.client;
+    let before = world.node.server.resource_count();
+    for round in 0..3 {
+        let params = ChannelParams {
+            space: SPACE,
+            ..ChannelParams::workload(round, NOTIFIER, 0)
+        };
+        assert_eq!(world.channel(DEVICE, CH0, &params).0, 0);
+        assert_eq!(
+            world
+                .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+                .0,
+            0
+        );
+        let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+        let (physical, group) = (channel.physical, channel.rm_group);
+        assert_ne!(group, 0);
+        world.node.classes.destroyed.clear();
+        assert_eq!(world.free(CH0), 0);
+        for handle in [physical, group] {
+            assert!(
+                world.node.server.object(client, handle).is_none(),
+                "round {round}: {handle:#x} left"
+            );
+        }
+        assert_eq!(world.node.server.resource_count(), before, "round {round}");
+        // the engine object, the physical channel it depends on, then the channel
+        assert_eq!(
+            world.node.classes.destroyed[..3],
+            [0x5c00_0050, physical, CH0]
+        );
+    }
 }
 
 #[test]

@@ -3892,3 +3892,17 @@ a new entry starts at SD-26.
 - **Suspect it when**: A GP100 query hits `0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`. Or `nvidia-smi -q -d ECC` on a Tesla P100 shows `N/A` for the register file or L2, where stock shows a count.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ecc_enabled_mask`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`).
 - **Status**: Open.
+
+## Pascal `GR_GET_INFO`
+
+### SD-209: Pascal `GR_GET_INFO` answers 8 clip rectangles on every board
+
+- **Stock:** index 0 (`MAXCLIPS`) is 8 or 1 by a board property that `_nv030821rm` takes from fuses and the VBIOS
+  (`_nv033663rm` sets the value). Stock 580.178.04, emulated with the public trace and
+  VBIOS of a Tesla P40, answers 1.
+- **nvdriver:** answers 8 on every Pascal GPU.
+- **Why:** nvdriver does not read that board property.
+- **Stock's likely reason:** Guess: the value separates product classes of one chip.
+- **Suspect it when:** a program on a Pascal GPU gets another clip rectangle limit than with stock.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`pascal_gr_info`, comment `stock divergence SD-209`).
+- **Status:** open.

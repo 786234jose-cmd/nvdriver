@@ -15892,6 +15892,52 @@ fn gr_info_unit_limits_follow_the_chip() {
     assert_eq!(got, CHIPS.map(|(_, expected)| expected));
 }
 
+/// The unit and subcontext limits of each Pascal chip group, as stock 580.178.04 has them: GP102 run offline, GP100 and
+/// GP107/GP108 from stock's unit tables. GM107 (the GTX 850M above) and GV100 keep their values.
+#[test]
+fn gr_info_pascal_limits_follow_the_chip_group() {
+    use crate::rmapi::gpu::gr_info_for_arch;
+
+    #[rustfmt::skip]
+    const INDEXES: [u8; 15] = [0x14, 0x15, 0x17, 0x19, 0x1b, 0x1c, 0x1e, 0x1f, 0x20, 0x25, 0x28, 0x2b, 0x2c, 0x2d, 0x2e];
+    #[rustfmt::skip]
+    const GP100: [u32; 15] = [6, 8, 5, 4, 16, 2, 3, 8, 1, 16, 0, 0, 2, 2, 2];
+    #[rustfmt::skip]
+    const GP102: [u32; 15] = [6, 6, 5, 4, 6, 3, 2, 2, 1, 12, 0, 0, 2, 2, 2];
+    #[rustfmt::skip]
+    const GP107: [u32; 15] = [2, 2, 3, 4, 2, 1, 3, 2, 1, 4, 0, 0, 2, 2, 2];
+    #[rustfmt::skip]
+    const CHIPS: [([u32; 3], [u32; 15]); 8] = [
+        ([0x110, 7, 0xa2], [1, 2, 5, 4, 2, 2, 3, 1, 1, 2, 0, 0, 1, 1, 1]),
+        ([0x130, 0, 0xa1], GP100),
+        ([0x130, 2, 0xa1], GP102),
+        ([0x130, 4, 0xa1], GP102),
+        ([0x130, 6, 0xa1], GP102),
+        ([0x130, 7, 0xa1], GP107),
+        ([0x130, 8, 0xa1], GP107),
+        ([0x140, 0, 0xa1], [6, 8, 7, 8, 16, 3, 3, 8, 2, 16, 2, 2, 64, 2, 64]),
+    ];
+    let fs = GrFloorsweeping {
+        gpc_mask: 0x1,
+        tpc_masks: [0x1, 0, 0, 0, 0, 0, 0, 0],
+    };
+    for (arch, expected) in CHIPS {
+        let mut params = [0u8; 16];
+        params[0] = INDEXES.len() as u8;
+        params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut nested = [0u8; 8 * INDEXES.len()];
+        for (i, index) in INDEXES.into_iter().enumerate() {
+            nested[8 * i] = index;
+        }
+        assert_eq!(
+            gr_info_for_arch(arch, &fs, &params, &mut nested),
+            status::OK
+        );
+        let got: [u32; 15] = core::array::from_fn(|i| word(&nested, 8 * i + 4));
+        assert_eq!(got, expected, "{arch:x?}");
+    }
+}
+
 #[test]
 fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     let gv11b = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);

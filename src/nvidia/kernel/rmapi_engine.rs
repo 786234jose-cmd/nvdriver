@@ -27633,8 +27633,9 @@ mod tests {
             };
             reported.push((f.inst_ptr, f.page_va));
         }
-        assert_eq!(reported.len(), total);
-        assert!(reported.contains(&(0, retired_va)));
+        // The scrubbed packet is consumed without a cancel or a report.
+        assert_eq!(reported.len(), total - 1);
+        assert!(!reported.iter().any(|&(_, va)| va == retired_va));
         assert!(!reported.iter().any(|&(inst, _)| inst == retired_inst));
     }
 

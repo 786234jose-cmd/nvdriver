@@ -163,6 +163,7 @@ pub mod instances;
 pub mod intr_init;
 pub mod intr_table;
 pub mod kchan;
+pub mod kepler_clk_1371c0;
 pub mod kepler_gr_bundle;
 pub mod kepler_gr_idle;
 pub mod kernel_mc;

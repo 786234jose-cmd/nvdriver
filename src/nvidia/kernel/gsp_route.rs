@@ -5174,6 +5174,9 @@ pub(crate) fn pre_for_file(
         }
     }
     if copied_back {
+        if cmd == nv_rs_core::rmapi::ctrl_ext5::CMD_MC_0808 && m.class == 0x2080 && !g.gmc() {
+            bios_sku_info_r620_on_580(|| node.negotiated_major(file_owner), params);
+        }
         answer_cpu_rm_entries(g, cmd, params);
         answer_cpu_rm_device_dma(node, m_slot, cmd, params);
         g.rm_ctrl_cache
@@ -5251,6 +5254,17 @@ fn rewrite_r620_reply_on_580(
     }
     if r620_caller() {
         r620::zbc_table_size_reply_r620(params);
+    }
+}
+
+/// `NV2080_CTRL_CMD_BIOS_GET_SKU_INFO` as 580 GSP-RM answered it, rewritten for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later:
+/// stock 620 copies its zeroed static info, so the padding is 0 (`r620_translate::bios_sku_info_reply_r620`). Every
+/// other caller keeps 580 GSP-RM's answer: stock 580 copies 580 GSP-RM's own static info, whose padding is not known
+/// here.
+fn bios_sku_info_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &mut [u8]) {
+    if userspace_major().is_some_and(|major| major >= 620) {
+        nv_rs_core::rmapi::r620_translate::bios_sku_info_reply_r620(params);
     }
 }
 
@@ -23307,6 +23321,34 @@ mod tests {
                     drop_client(gpu, client);
                 })
             });
+        }
+    }
+
+    /// BIOS_GET_SKU_INFO from 580 GSP-RM: an R620+ caller gets stock 620's zero padding (bytes 18..20, 42..44) and its
+    /// fields untouched; an R580 caller, or one with no release, keeps 580 GSP-RM's answer with its own padding.
+    #[test]
+    fn bios_sku_info_padding_follows_the_caller_release() {
+        let reply = {
+            let mut p = [0xa5u8; 48];
+            for (i, b) in p.iter_mut().enumerate() {
+                if !(18..20).contains(&i) && !(42..44).contains(&i) {
+                    *b = i as u8;
+                }
+            }
+            p
+        };
+        for major in [Some(620), Some(630)] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            let mut expected = reply;
+            expected[18..20].fill(0);
+            expected[42..44].fill(0);
+            assert_eq!(p, expected, "{major:?}");
+        }
+        for major in [Some(580), Some(615), None] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            assert_eq!(p, reply, "{major:?}");
         }
     }
 

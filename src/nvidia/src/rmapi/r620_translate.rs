@@ -388,6 +388,21 @@ pub const SIZE_620_FB_REMAPPED_BANKS: usize = 8_208;
 pub const SIZE_580_NVLINK_PLATFORM_INFO: usize = 39;
 pub const SIZE_620_NVLINK_PLATFORM_INFO: usize = 40;
 
+/// Rewrites a 580 GSP-RM reply to `0x2080_0808` (`BIOS_GET_SKU_INFO`, `ctrl_ext5::CMD_MC_0808`, 48 B in 580 and 620)
+/// into stock 620's answer, for R620+ userspace on the 580 firmware. Stock 620 answers it on the CPU
+/// (`subdeviceCtrlCmdBiosGetSKUInfo_KERNEL`, flags 0x1000a, no ROUTE_TO_PHYSICAL; `subdevice_ctrl_gpu_kernel.c:3793-3810`)
+/// with a copy of the whole `SKUInfo` of its GSP static info, which `_kgspDecodeGspStaticInfo` zeroes before it decodes
+/// the fields one by one (`kernel_gsp.c:9423`, `9296-9307`), so the struct padding (`ctrl2080bios.h:376-386`) is 0:
+/// the 2 bytes after `chipSKUMod[5]` and the 2 after `projectSKUMod[2]`. 580 GSP-RM's handler writes the fields and
+/// leaves the padding, which would give the caller its own bytes there. A block of another size is left alone.
+pub fn bios_sku_info_reply_r620(params: &mut [u8]) {
+    if params.len() != 48 {
+        return;
+    }
+    zero(&mut params[18..20]);
+    zero(&mut params[42..44]);
+}
+
 /// `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (`ctrl9096.h:379`, 12 B: `indexStart`, `indexEnd`, `tableType`).
 pub const CMD_GET_ZBC_CLEAR_TABLE_SIZE: u32 = 0x9096_0106;
 
@@ -2979,6 +2994,21 @@ mod tests {
         assert_eq!(rd32(&r620, 0xd3f0), 1);
         assert_eq!(rd32(&r620, 0xd410), 0x7abf);
         assert_eq!(rd32(&r620, 0xd430), 0x301f);
+    }
+
+    /// BIOS_GET_SKU_INFO for an R620 caller: stock 620's copy of its zeroed static info has 0 in the padding (bytes
+    /// 18..20 and 42..44); every field byte stays as 580 GSP-RM wrote it, and a block of another size is left alone.
+    #[test]
+    fn bios_sku_info_r620_has_zero_padding() {
+        let mut p = vec![0xa5u8; 48];
+        bios_sku_info_reply_r620(&mut p);
+        let mut expected = vec![0xa5u8; 48];
+        expected[18..20].copy_from_slice(&[0, 0]);
+        expected[42..44].copy_from_slice(&[0, 0]);
+        assert_eq!(p, expected);
+        let mut short = vec![0xa5u8; 44];
+        bios_sku_info_reply_r620(&mut short);
+        assert!(short.iter().all(|&b| b == 0xa5));
     }
 
     #[test]

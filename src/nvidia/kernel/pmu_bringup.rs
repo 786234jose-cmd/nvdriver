@@ -3414,6 +3414,19 @@ fn run_runtime_engines(
                                         if gpc_step.retuned {
                                             tick_aux.applied_gpc_ndiv = gpc_step.applied;
                                             p0_state.boost_dirty = false;
+                                            // A lower clock takes the rail down with it, after the clock as in stock
+                                            // (step 0xd of `_nv050280rm`). The power-limit block of this tick does
+                                            // it once the clock reads back, and tries again after a failure.
+                                            if volt_raised && p0_state.pmu_volt_loaded {
+                                                let rail_uv = runtime_rail_uv_for_ndiv(
+                                                    (vbios_vmin, vbios_vmax),
+                                                    override_uv,
+                                                    p0_state.pending_pmu_volt.as_ref(),
+                                                    gpc_step.applied,
+                                                );
+                                                tick_aux.pending_volt_drop_uv =
+                                                    waiting_volt_drop(rail_uv, tick_aux.live_volt_uv);
+                                            }
                                             if let Some(ref mut st) = p0_state.restore {
                                                 st.max_gpc_ndiv = gpc_step.applied;
                                                 st.cur_gpc_ndiv = gpc_step.applied;
@@ -4668,25 +4681,18 @@ fn run_runtime_engines(
                                                 // frequency on ramp-up; lower voltage AFTER lowering
                                                 // frequency on ramp-down (#543, #853).
                                                 let desired_volt_uv = if volt_raised && p0_state.pmu_volt_loaded {
-                                                    let base_floor = base_volt_floor
-                                                        .max(vbios_vmin)
-                                                        .min(vbios_vmax);
-                                                    if override_uv != 0 {
-                                                        Some(volt_ceil)
-                                                    } else {
-                                                        pmu_volt::required_volt_uv_for_ndiv(
-                                                            eff_pl_gpc,
-                                                            base_floor,
-                                                            vbios_vmax,
-                                                        )
-                                                    }
+                                                    runtime_rail_uv_for_ndiv(
+                                                        (vbios_vmin, vbios_vmax),
+                                                        override_uv,
+                                                        p0_state.pending_pmu_volt.as_ref(),
+                                                        eff_pl_gpc,
+                                                    )
                                                 } else {
                                                     None
                                                 };
                                                 let mut volt_up_ok = true;
                                                 if eff_pl_gpc > prev_gpc {
                                                     if volt_raised && p0_state.pmu_volt_loaded {
-                                                        tick_aux.pending_volt_drop_uv = None;
                                                         #[cfg(not(nv_rs_edu_guest))]
                                                         {
                                                             volt_up_ok = runtime_pmu_volt_ensure_for_ndiv(
@@ -4700,6 +4706,9 @@ fn run_runtime_engines(
                                                                 &mut tick_aux.live_volt_uv,
                                                             );
                                                         }
+                                                        // The rail can still be that of an even higher clock.
+                                                        tick_aux.pending_volt_drop_uv =
+                                                            waiting_volt_drop(desired_volt_uv, tick_aux.live_volt_uv);
                                                     }
                                                     // When PMU FBQ has permanently failed (with or
                                                     // without `pmu_volt_loaded` still set), authorize
@@ -8106,6 +8115,32 @@ fn retry_startup_volt(
     raised
 }
 
+/// The rail voltage for `ndiv`: `v100_p0_volt_uv` if it is set, else what the clock needs, but not below the boot rail
+/// that the unload restores. `None` if the VBIOS ceiling is too low for `ndiv`.
+#[inline]
+fn runtime_rail_uv_for_ndiv(
+    (vbios_vmin, vbios_vmax): (u32, u32),
+    override_uv: u32,
+    pending_pmu_volt: Option<&crate::gpu::PendingPmuVoltRestore>,
+    ndiv: u16,
+) -> Option<u32> {
+    if override_uv != 0 {
+        return Some(pmu_volt::clamp_safe_volt_uv(override_uv));
+    }
+    let base_floor = pending_pmu_volt
+        .map_or(vbios_vmin, |p| p.target_uv.max(vbios_vmin))
+        .min(vbios_vmax);
+    pmu_volt::required_volt_uv_for_ndiv(ndiv, base_floor, vbios_vmax)
+}
+
+/// The voltage drop that the retry step of the power limit has to make after a change of the clock: down to `rail_uv`,
+/// the rail for the new clock, if the rail is above it. An unknown rail counts as above: that step measures it first
+/// and never raises it.
+#[inline]
+fn waiting_volt_drop(rail_uv: Option<u32>, live_volt_uv: Option<u32>) -> Option<u32> {
+    rail_uv.filter(|&rail| live_volt_uv.is_none_or(|live| rail < live))
+}
+
 /// Ensures the live LOGIC rail meets the calibrated voltage required for `target_ndiv`,
 /// stepping up via PMU VOLT when needed and updating `pending_pmu_volt` + `live_volt_uv`.
 /// Returns `false` if the VBIOS ceiling cannot authorize `target_ndiv`, same-session PMU
@@ -8126,17 +8161,13 @@ fn runtime_pmu_volt_ensure_for_ndiv(
     let vbios_vmax = vbios_bounds_packed as u32;
     let override_uv = (override_and_ndiv >> 32) as u32;
     let target_ndiv = override_and_ndiv as u16;
-    let base_floor = pending_pmu_volt
-        .map_or(vbios_vmin, |p| p.target_uv.max(vbios_vmin))
-        .min(vbios_vmax);
-    let dst_v = if override_uv != 0 {
-        pmu_volt::clamp_safe_volt_uv(override_uv)
-    } else {
-        let Some(v) = pmu_volt::required_volt_uv_for_ndiv(target_ndiv, base_floor, vbios_vmax)
-        else {
-            return false;
-        };
-        v
+    let Some(dst_v) = runtime_rail_uv_for_ndiv(
+        (vbios_vmin, vbios_vmax),
+        override_uv,
+        pending_pmu_volt.as_ref(),
+        target_ndiv,
+    ) else {
+        return false;
     };
     if !pmu_volt_cached_uv_eligible(parts_ptr) {
         // stock divergence SD-47: never authorize from cached `live_volt_uv` while

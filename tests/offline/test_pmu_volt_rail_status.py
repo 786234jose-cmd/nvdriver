@@ -58,6 +58,8 @@ FUNCTIONS = [
     "pmu_volt_cached_uv_eligible",
     "retry_startup_volt",
     "runtime_startup_pmu_volt_and_pmgr",
+    "runtime_rail_uv_for_ndiv",
+    "waiting_volt_drop",
     "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_dir",
     "runtime_pmu_volt_step_live",
@@ -153,6 +155,8 @@ def extract_production(bringup_path: Path) -> str:
         if name == "retry_startup_volt":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
             body = body.replace("        regs,\n", "        io,\n")
+        if name == "runtime_rail_uv_for_ndiv":
+            body = body.replace("crate::gpu::", "gpu::")
         if name == "runtime_startup_pmu_volt_and_pmgr":
             body = body.replace("crate::gpu::", "gpu::").replace("nv_rs_v100_pmu_power()", "true")
         if name == "runtime_pmu_volt_ensure_for_ndiv":

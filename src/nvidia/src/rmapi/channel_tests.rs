@@ -4440,6 +4440,12 @@ fn vid_heap_free_handle_decode() {
         assert_eq!(super::node::vid_heap_free_handle(&top), None);
     }
     assert_eq!(super::node::vid_heap_free_handle(&top[..0x20]), None);
+    // the heap of a guest: the call is refused
+    put(&mut top, 8, 20);
+    put(&mut top, 0x10, 1);
+    assert_eq!(super::node::vid_heap_free_handle(&top), None);
+    put(&mut top, 0x10, 0xffff);
+    assert_eq!(super::node::vid_heap_free_handle(&top), Some(0x5678));
 }
 
 #[test]

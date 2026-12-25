@@ -349,9 +349,10 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 /// The handle an `NVOS32_PARAMETERS` block (`NV_ESC_RM_VID_HEAP_CONTROL`) frees: FREE (3) with
 /// FREE_HANDLE_PROVIDED names `hMemory` (+0x2c), HW_FREE (20) names `hResourceHandle` (+0x28).
 /// Stock (`rmapi_deprecated_vidheapctrl.c` `_nvos32FunctionFree`, `_nvos32FunctionHwFree`)
-/// frees it with RmFree, like NV_ESC_RM_FREE; the GA10x route runs its free hooks on it.
+/// frees it with RmFree, like NV_ESC_RM_FREE; the GA10x route runs its free hooks on it. None for the
+/// heap of a guest, which [`Node::vid_heap_control`] refuses.
 pub fn vid_heap_free_handle(top: &[u8]) -> Option<u32> {
-    if top.len() < 0xb8 {
+    if top.len() < 0xb8 || names_guest_heap(top) {
         return None;
     }
     match word(top, 0x08) {
@@ -360,6 +361,12 @@ pub fn vid_heap_free_handle(top: &[u8]) -> Option<u32> {
         _ => None,
     }
 }
+
+/// Whether `ivcHeapNumber` of an `NVOS32_PARAMETERS` block names the heap of a guest (embedded platforms only).
+fn names_guest_heap(top: &[u8]) -> bool {
+    crate::le::idx::u16(top, 0x10) as i16 > 0
+}
+
 fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
@@ -3797,11 +3804,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let h_parent = word(top, 0x04);
         let func = word(top, 0x08);
         let h_vaspace = word(top, 0x0c);
-        let ivc_heap = i16::from_le_bytes([top[0x10], top[0x11]]);
         if self.server.client_owner(h_root) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
-        if ivc_heap > 0 {
+        if names_guest_heap(top) {
             return status::NOT_SUPPORTED;
         }
         const FLAG_HANDLE_PROVIDED: u32 = 0x0000_4000;

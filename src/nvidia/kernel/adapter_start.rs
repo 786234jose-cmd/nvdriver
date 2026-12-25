@@ -2793,6 +2793,12 @@ const fn pascal_pmu_i2c_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> b
     }
 }
 
+/// Chips routed through the Pascal PMU Devinit cold-POST path (`devinit_bringup::gp104_runtime_vram`).
+#[cfg(not(nv_rs_edu_guest))]
+const fn pascal_cold_post_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
+    nv_rs_core::gpu::vbios_devinit::PascalDevinitChip::from_chip_id(id).is_some()
+}
+
 /// Decoded GM107 GR netlist (`0x1147e08`, `_nv032796rm`) held in heap storage so
 /// `boot_maxwell_pascal_pre_gsp_inner` keeps its stack frame small.
 struct Gm107NetlistStorage {
@@ -3079,15 +3085,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(nv_rs_edu_guest)]
     let posted_vram = None;
     #[cfg(not(nv_rs_edu_guest))]
-    let posted_vram = if runtime
-        && matches!(
-            profile.id,
-            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
-                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
-                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
-                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
-        )
-    {
+    let posted_vram = if runtime && pascal_cold_post_chip(profile.id) {
         // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) takes no arguments and only
         // returns a read-only (0400) module parameter that is fixed once the module is loaded.
         let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
@@ -4899,6 +4897,32 @@ mod pm_verify_tests {
             ChipId::Gp108,
         ] {
             assert!(!pascal_pmu_i2c_chip(chip), "{chip:?}");
+        }
+    }
+
+    #[test]
+    fn pascal_cold_post_routing_includes_gp102_through_gp108() {
+        use super::pascal_cold_post_chip;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        for chip in [
+            ChipId::Gp102,
+            ChipId::Gp104,
+            ChipId::Gp106,
+            ChipId::Gp107,
+            ChipId::Gp108,
+        ] {
+            assert!(pascal_cold_post_chip(chip), "{chip:?}");
+        }
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm108,
+            ChipId::Gm200,
+            ChipId::Gm204,
+            ChipId::Gm206,
+            ChipId::Gp100,
+        ] {
+            assert!(!pascal_cold_post_chip(chip), "{chip:?}");
         }
     }
 }

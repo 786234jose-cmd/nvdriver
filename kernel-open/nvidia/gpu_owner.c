@@ -217,7 +217,7 @@ MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
-MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
+MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on unverified GP102, GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1080 Ti, GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
 bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
 static bool gp100_cold_post;
 module_param(gp100_cold_post, bool, 0400);

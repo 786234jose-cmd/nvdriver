@@ -40,14 +40,45 @@ impl PascalDevinitChip {
         }
     }
 
+    /// Map a legacy [`ChipId`](crate::gpu::legacy_hal::chip::ChipId) that uses the Pascal PMU
+    /// Devinit cold-POST path (`GP102`–`GP108`).
+    pub const fn from_chip_id(chip: crate::gpu::legacy_hal::chip::ChipId) -> Option<Self> {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        match chip {
+            ChipId::Gp102 => Some(Self::Gp102),
+            ChipId::Gp104 => Some(Self::Gp104),
+            ChipId::Gp106 => Some(Self::Gp106),
+            ChipId::Gp107 => Some(Self::Gp107),
+            ChipId::Gp108 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
     pub const fn uses_gp107_sequence(self) -> bool {
         matches!(self, Self::Gp107 | Self::Gp108)
     }
 
+    /// Single mapping from bare-metal-verified PCI device IDs to their expected Pascal
+    /// `PMC_BOOT_0` architecture for default PMU cold POST:
+    /// GTX 1080 Ti (`0x1b06`, GP102), GTX 1070 (`0x1b81`, GP104), Tesla P4 (`0x1bb3`, GP104),
+    /// and Quadro P400 (`0x1cb3`, GP107).
+    pub const fn verified_chip_for_device(device: u16) -> Option<Self> {
+        match device {
+            0x1b06 => Some(Self::Gp102),
+            0x1b81 | 0x1bb3 => Some(Self::Gp104),
+            0x1cb3 => Some(Self::Gp107),
+            _ => None,
+        }
+    }
+
+    pub const fn is_verified_device(device: u16) -> bool {
+        Self::verified_chip_for_device(device).is_some()
+    }
+
     pub const fn matches_verified_device(self, device: u16) -> bool {
         matches!(
-            (device, self),
-            (0x1b81 | 0x1bb3, Self::Gp104) | (0x1cb3, Self::Gp107)
+            Self::verified_chip_for_device(device),
+            Some(expected) if expected as u8 == self as u8
         )
     }
 }
@@ -56,16 +87,22 @@ impl PascalDevinitChip {
 /// index in stock's device-name table). #545 reports a cold GTX 1080 failing on the legacy path.
 pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
 
-/// Whether the selected unverified Pascal cold-POST path admits this device and identity.
+/// Whether the Pascal PMU cold-POST path admits this device and live `PMC_BOOT_0` identity.
+/// Verified boards run by default; unverified GP102/GP104/GP106/GP107/GP108 boards (including
+/// Tesla P40 `0x1b38`) require `pascal_cold_post_unverified=1`; GTX 1080 stays refused.
 pub const fn cold_post_admitted(
     device: u16,
     chip: PascalDevinitChip,
     allow_unverified: bool,
 ) -> bool {
-    if is_gtx_1080(device) || matches!(chip, PascalDevinitChip::Gp102) {
+    if is_gtx_1080(device) {
         return false;
     }
-    chip.matches_verified_device(device) || allow_unverified
+    if PascalDevinitChip::is_verified_device(device) {
+        chip.matches_verified_device(device)
+    } else {
+        allow_unverified
+    }
 }
 
 pub const fn is_gtx_1080(device: u16) -> bool {
@@ -1735,21 +1772,51 @@ mod tests {
 
     #[test]
     fn verified_pascal_devices_keep_their_architecture_cross_checks() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+
+        assert_eq!(
+            PascalDevinitChip::from_chip_id(ChipId::Gp102),
+            Some(PascalDevinitChip::Gp102)
+        );
+        assert_eq!(PascalDevinitChip::from_chip_id(ChipId::Gp100), None);
+        assert_eq!(PascalDevinitChip::from_chip_id(ChipId::Gm204), None);
+
+        assert!(PascalDevinitChip::is_verified_device(0x1b06));
+        assert!(PascalDevinitChip::is_verified_device(0x1b81));
+        assert!(PascalDevinitChip::is_verified_device(0x1bb3));
+        assert!(PascalDevinitChip::is_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::is_verified_device(0x1b38));
+
+        assert!(PascalDevinitChip::Gp102.matches_verified_device(0x1b06));
         assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1b81));
         assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1bb3));
         assert!(PascalDevinitChip::Gp107.matches_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b38));
         assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b81));
+        assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1b06));
         assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1cb3));
     }
 
     #[test]
-    fn unverified_cold_post_excludes_gp102_and_gtx_1080() {
-        for device in [0x1b06, 0x1b38, 0x1b07] {
-            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+    fn cold_post_admission_gates_unverified_gp102_and_refuses_gtx_1080() {
+        // Verified GTX 1080 Ti (10de:1b06) runs by default on GP102.
+        assert!(cold_post_admitted(0x1b06, PascalDevinitChip::Gp102, false));
+        assert!(cold_post_admitted(0x1b06, PascalDevinitChip::Gp102, true));
+        // Unverified GP102 boards (e.g. Tesla P40 0x1b38, P102-100 0x1b07) stay opt-in.
+        for device in [0x1b38, 0x1b07] {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, false));
+            assert!(cold_post_admitted(device, PascalDevinitChip::Gp102, true));
         }
+        // GTX 1080 stays refused even with pascal_cold_post_unverified=1.
         for device in GTX_1080_DEVICES {
             assert!(!cold_post_admitted(device, PascalDevinitChip::Gp104, true));
         }
+        // Verified devices with a mismatched live PMC_BOOT_0 architecture stay refused even with opt-in.
+        assert!(!cold_post_admitted(0x1b81, PascalDevinitChip::Gp102, true));
+        assert!(!cold_post_admitted(0x1b81, PascalDevinitChip::Gp102, false));
+        assert!(!cold_post_admitted(0x1b06, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b06, PascalDevinitChip::Gp104, false));
+        assert!(!cold_post_admitted(0x1cb3, PascalDevinitChip::Gp104, true));
         assert!(cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, true));
         assert!(!cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, false));
         assert!(cold_post_admitted(0x1b81, PascalDevinitChip::Gp104, false));

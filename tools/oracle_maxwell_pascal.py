@@ -656,7 +656,7 @@ def check_fifo_runlist_and_ccsr_mmio(emu: Emulator, hooks: MmioHooks) -> dict:
     if st_rl != 0 or hooks.writes != exp_rl:
         diffs.append(f"_nv028203rm: st=0x{st_rl:x} writes={hooks.writes}, expected st=0 {exp_rl}")
 
-    # 5. CCSR unbind (_nv027719rm), enable (_nv027818rm), disable (_nv040204rm)
+    # 5. CCSR unbind (_nv027719rm), enable (_nv040207rm), disable (_nv040204rm)
     ch_outer = _alloc_zero(emu, 0x600)
     ch_inner = _alloc_zero(emu, 0x400)
     emu.cpu.mem_write(ch_outer + 0x470, struct.pack("<Q", ch_inner))
@@ -668,9 +668,15 @@ def check_fifo_runlist_and_ccsr_mmio(emu: Emulator, hooks: MmioHooks) -> dict:
         diffs.append(f"_nv027719rm (CCSR unbind ch5): got {hooks.writes}, expected [(0x800028, 0)]")
 
     hooks.clear()
+    emu.call("_nv040207rm", gpu, fifo, ch_inner)
+    if hooks.writes != [(0x80002C, 0x400)]:
+        diffs.append(f"_nv040207rm (CCSR enable ch5): got {hooks.writes}, expected [(0x80002C, 0x400)]")
+
+    # _nv027818rm, beside it, writes FORCE_CTX_RELOAD, which does not enable the channel
+    hooks.clear()
     emu.call("_nv027818rm", gpu, fifo, ch_outer)
     if hooks.writes != [(0x80002C, 0x100)]:
-        diffs.append(f"_nv027818rm (CCSR enable ch5): got {hooks.writes}, expected [(0x80002C, 0x100)]")
+        diffs.append(f"_nv027818rm (CCSR reload ch5): got {hooks.writes}, expected [(0x80002C, 0x100)]")
 
     hooks.clear()
     emu.call("_nv040204rm", gpu, fifo, ch_inner)

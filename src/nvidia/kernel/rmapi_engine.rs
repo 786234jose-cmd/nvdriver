@@ -16860,14 +16860,12 @@ mod tests {
             pool.engines[0].arch_mode = mode;
             let gv100 = mode == EngineArchMode::VoltaGv100;
             for unreadable in [u32::MAX, 0xbad0_0200] {
-                // The Maxwell enable command of this driver is bit 8, not bit 10.
-                let enable = if mode.is_maxwell() { 0x100u32 } else { 0x400 };
-                for bit in [enable, 0x800] {
+                for bit in [0x400u32, 0x800] {
                     mock.with(|m| {
                         m.reg_writes.clear();
                         m.read_seq.insert(reg, [unreadable].into());
                     });
-                    let st = if bit == enable {
+                    let st = if bit == 0x400 {
                         pool.enable(TSG_GPU, 3)
                     } else {
                         pool.disable(TSG_GPU, 3)

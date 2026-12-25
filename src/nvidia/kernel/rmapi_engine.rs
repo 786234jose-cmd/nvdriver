@@ -28444,6 +28444,7 @@ mod tests {
                     runtime_gen,
                     inst,
                     XID_FIFO_CTXSW_TIMEOUT,
+                    0,
                     &mut chid,
                     &mut tsg,
                     diag.as_mut_ptr(),
@@ -28460,6 +28461,22 @@ mod tests {
             assert_eq!(table.channel(1, 0x101).unwrap().enabled, !torn_down, "{case}");
             assert!(table.channel(1, 0x201).unwrap().enabled, "{case}");
             assert_eq!(tsg, if torn_down { 0 } else { u32::MAX }, "{case}");
+
+            // An MMU fault of group B: its INFO word is kept for a debugger of that group only.
+            const INFO: u32 = 0x0001_0100;
+            const XID: u32 = nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+            let inst = table.channel(1, 0x201).unwrap().instance.address;
+            let none = core::ptr::null_mut::<u32>();
+            let no_flag = core::ptr::null_mut::<bool>();
+            // SAFETY: as above, without the optional outputs.
+            let table = unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    GPU, runtime_gen, inst, XID, INFO, none, none, none, no_flag, no_flag,
+                );
+                &(*node.node).classes.channels
+            };
+            let kept = [0x100, 0x200].map(|group| table.group(1, group).unwrap().mmu_fault);
+            assert_eq!(kept, [None, Some(INFO)], "{case}");
             pool.clear_test_engine();
         }
     }

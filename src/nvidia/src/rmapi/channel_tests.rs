@@ -9128,7 +9128,10 @@ fn promote_context(world: &mut World) {
     assert_eq!(result, status::OK);
 }
 
-/// Fault recovery of the group of `CH0`.
+/// INFO of a write to an address without a PDE, by GPC client T1_0 (`NV_PFAULT_*` of GP100).
+const WRITE_FAULT_INFO: u32 = 0x0001_0100;
+
+/// Recovery from an MMU fault of the group of `CH0`.
 fn recover(world: &mut World) {
     let faulted = record(world, CH0);
     let recovered = world.node.classes.channels.rc_recover_by_instance(
@@ -9140,6 +9143,8 @@ fn recover(world: &mut World) {
         1,
     );
     assert!(recovered.is_some());
+    let channels = &mut world.node.classes.channels;
+    channels.keep_mmu_fault(faulted.gpu, faulted.instance.address, WRITE_FAULT_INFO);
 }
 
 /// The logged engine steps that start or stop a channel, without the runlist image.
@@ -10357,8 +10362,10 @@ fn an_mmu_fault_is_reported_to_the_debugger_of_its_context_only() {
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
 
     recover(&mut world);
-    let [info, valid, same] = mmu_fault_of(&mut world, SESSION);
-    assert!(valid == 1 && info != 0 && info == same);
+    assert_eq!(
+        mmu_fault_of(&mut world, SESSION),
+        [WRITE_FAULT_INFO, 1, WRITE_FAULT_INFO]
+    );
     (world.client, world.who.owner) = first;
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
 

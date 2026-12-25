@@ -9995,6 +9995,7 @@ unsafe fn rc_recover_fault_inner(
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    mmu_fault_info: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -10163,6 +10164,10 @@ unsafe fn rc_recover_fault_inner(
                         }
                     }
                     node.classes.channels.keep_sm_errors(eng, gpu_id, inst_ptr);
+                    if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+                        let channels = &mut node.classes.channels;
+                        channels.keep_mmu_fault(gpu_id, inst_ptr, mmu_fault_info);
+                    }
                     (res, diag)
                 };
                 (
@@ -10246,6 +10251,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     diag_out: *mut u32,
     retry_out: *mut bool,
 ) -> u32 {
+    /// What a debugger session reads for an Xid 31 of this path, which has no INFO word: the same
+    /// for every fault. Laid out as `kgmmuGetFaultInfoFromFaultPckt_GV100` (open-gpu-kernel-modules)
+    /// does: valid (31), HUB client (20), atomic access (19:16), replayable (7), no PDE (4:0).
+    const NO_MMU_FAULT_INFO: u32 = 0x8012_0080;
     if !retry_out.is_null() {
         // SAFETY: caller passed an optional writable `bool` out-pointer.
         unsafe { ptr::write(retry_out, false) };
@@ -10272,6 +10281,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             0,
             inst_ptr,
             xid_code,
+            NO_MMU_FAULT_INFO,
             ch_out,
             tsg_out,
             diag_out,
@@ -10308,6 +10318,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
     }
 }
 
+/// `mmu_fault_info` is the INFO word of the fault for an Xid 31; the other Xids do not use it.
+///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, `stale_out`, and `retry_out`
 /// are optional writable pointers.
@@ -10319,6 +10331,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    mmu_fault_info: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -10332,6 +10345,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            mmu_fault_info,
             ch_out,
             tsg_out,
             diag_out,
@@ -10349,12 +10363,52 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            mmu_fault_info,
             ch_out,
             tsg_out,
             diag_out,
             stale_out,
             retry_out,
         )
+    }
+}
+
+/// Writes the log text of an MMU fault at `va` into `out` and ends it with a zero. The words come from
+/// `info`, the INFO word of the fault, on a Pascal GPU; other GPUs lay it out in another way and get
+/// the address only.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`. `out` is writable for `len` bytes.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
+    gpu_id: u32,
+    va: u64,
+    info: u32,
+    out: *mut u8,
+    len: usize,
+) {
+    #[cfg(nv_rs_edu_guest)]
+    let architecture = {
+        let _ = gpu_id;
+        0
+    };
+    // SAFETY: the caller holds the lock of the node.
+    #[cfg(not(nv_rs_edu_guest))]
+    let architecture = unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() { None } else { (&*ptr).gpus.facts(gpu_id) }
+    }
+    .map_or(0, |facts| facts.arch()[0]);
+    // SAFETY: the caller hands `len` writable bytes.
+    let out = unsafe { slice::from_raw_parts_mut(out, len) };
+    if let Some((end, out)) = out.split_last_mut() {
+        *end = 0;
+        let info = (architecture == 0x130).then_some(info);
+        let used = nv_rs_core::gpu::pascal_mmu_fault::text(out, va, info);
+        if let Some(end) = out.get_mut(used) {
+            *end = 0;
+        }
     }
 }
 
@@ -10770,6 +10824,33 @@ fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
     assert_eq!(unsafe { RMAPI_NODE_PTR }, node.node);
     assert!(unsafe { (&*engines).has_retained_recovery(GPU_ID) });
     unsafe { (&mut *engines).clear_test_engine() };
+}
+
+/// The words of the INFO word are for Pascal only; every text ends with a zero inside its buffer.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn an_mmu_fault_is_put_in_words_on_a_pascal_gpu_only() {
+    const VA: u64 = 0xde_adbe_0000;
+    const INFO: u32 = 0x0001_0100;
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let p100 = add_test_gpu(node.node, 0x5f, 0x15f8, 0x1300_00a1);
+    let m40 = add_test_gpu(node.node, 0x60, 0x17fd, 0x1200_00a1);
+    let text = |gpu_id: u32, len: usize| {
+        let mut out = [0xffu8; 160];
+        // SAFETY: the test owns the node; `out` has at least `len` bytes.
+        unsafe { nv_rs_rmapi_mmu_fault_text(gpu_id, VA, INFO, out.as_mut_ptr(), len) };
+        assert!(out[len..].iter().all(|&byte| byte == 0xff));
+        let text = core::ffi::CStr::from_bytes_until_nul(&out[..len]).unwrap();
+        std::string::String::from(text.to_str().unwrap())
+    };
+    let whole = "MMU Fault: ENGINE GRAPHICS GPC0 GPCCLIENT_T1_0 faulted @ 0xde_adbe0000. \
+                 Fault is of type FAULT_PDE ACCESS_TYPE_WRITE";
+    assert_eq!(text(p100, 160), whole);
+    assert_eq!(text(p100, 11), &whole[..10]);
+    for other in [m40, 0x6100] {
+        assert_eq!(text(other, 160), "MMU Fault: faulted @ 0xde_adbe0000");
+    }
 }
 
 /// The end of a runtime takes the GPU's NVLinks out of the facts, also when the GPU was removed

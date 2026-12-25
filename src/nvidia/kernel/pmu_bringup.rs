@@ -4475,6 +4475,7 @@ fn run_runtime_engines(
                                         .min(tick_aux.wake_fallback_cap)
                                     };
                                     let hw_util = tick_aux.last_hw_util;
+                                    let mut tick_limit_mw = effective_pl_mw;
                                     let hw_power_mw = ina3221_loc
                                         .and_then(|(port, addr)| {
                                             runtime_ina3221_poll(regs, port, addr)
@@ -4491,7 +4492,8 @@ fn run_runtime_engines(
                                                     parts: unsafe { &mut *parts_ptr },
                                                 };
                                                 let mw = pmu_power_read(&mut pio)?;
-                                                pmu_check_input_limits(&mut pio, mw);
+                                                tick_limit_mw =
+                                                    pmu_check_input_limits(&mut pio, tick_limit_mw, mw);
                                                 Some(mw)
                                             }
                                             #[cfg(nv_rs_edu_guest)]
@@ -4516,7 +4518,7 @@ fn run_runtime_engines(
                                         .as_ref()
                                         .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
                                     let power_cap = if power_capping {
-                                        tick_aux.power_cap_gov.tick(effective_pl_mw, new_gpc, hw_power_mw)
+                                        tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)
                                     } else {
                                         u16::MAX
                                     };
@@ -6647,30 +6649,38 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     record.map(|(mw, _)| mw)
 }
 
-/// Compares the power inputs that have a VBIOS limit with it, and logs the first one above it. Call
+/// The limit on the total for this tick: `limit_mw`, or less so that no power input stays above its
+/// VBIOS limit (stock divergence SD-186). Logs the first input above its limit. Call
 /// it right after the `pmu_power_read` that gave `total_mw`: it reads the other rows of the same
 /// copy-out and sends nothing. A row that the PMU was not asked for, or that cannot be read, is
 /// skipped. While `runtime_ina3221_poll` gives the total, the tick has no copy-out, and the inputs
 /// are not checked.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_check_input_limits(io: &mut PmuIo<'_, '_>, total_mw: u32) {
+fn pmu_check_input_limits(io: &mut PmuIo<'_, '_>, mut limit_mw: u32, total_mw: u32) -> u32 {
     let mask = field!(io, status_shape).map_or(0, |(mask, _)| mask);
     let inputs = *field!(io, input_limits);
     for input in inputs {
         if input.limit_mw != 0
             && gv100_pmu_tables::e32_contains(mask, input.channel)
             && let Ok((mw, _)) = pmu_status_record(io, input.channel)
-            && mw > input.limit_mw
-            && !*field!(io, input_limit_logged)
         {
-            *field!(io, input_limit_logged) = true;
-            // SAFETY: the locked GPU registers provide the live PCI token.
-            let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-            // SAFETY: the logger consumes only scalar values.
-            unsafe { nv_rs_pmu_power_log(gpu_id, 23, u32::from(input.channel), mw, total_mw) };
+            limit_mw = nv_rs_core::gpu::thermal_power::PowerCapGovernor::limit_with_input(
+                limit_mw,
+                total_mw,
+                input.limit_mw,
+                mw,
+            );
+            if mw > input.limit_mw && !*field!(io, input_limit_logged) {
+                *field!(io, input_limit_logged) = true;
+                // SAFETY: the locked GPU registers provide the live PCI token.
+                let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                // SAFETY: the logger consumes only scalar values.
+                unsafe { nv_rs_pmu_power_log(gpu_id, 23, u32::from(input.channel), mw, total_mw) };
+            }
         }
     }
+    limit_mw
 }
 
 /// Stock's boot sequence, built: the nine groups, each followed by its SET request, then

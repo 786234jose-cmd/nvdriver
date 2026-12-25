@@ -1777,20 +1777,21 @@ fn power_input_limits_use_the_rows_of_the_same_copy_out() {
         let posts = io.posts.len();
         let total = pmu_power_read(&mut io);
         assert_eq!(io.posts.len(), posts + 1);
-        if let Some(total) = total {
-            // Twice: one line in a session.
-            pmu_check_input_limits(&mut io, total);
-            pmu_check_input_limits(&mut io, total);
-        }
+        // Twice: one line in a session.
+        let limited = total.map(|total| {
+            let first = pmu_check_input_limits(&mut io, 250_000, total);
+            assert_eq!(pmu_check_input_limits(&mut io, 250_000, total), first);
+            first
+        });
         assert_eq!(io.posts.len(), posts + 1);
-        (total, POWER_LOGS.with(|logs| logs.borrow().clone()))
+        (limited, POWER_LOGS.with(|logs| logs.borrow().clone()))
     };
     let quadro = [limit(3, 66_000), limit(6, 175_000), limit(0, 0), limit(0, 0)];
     let rows = [(0, 250_000), (3, 50_000), (5, 131_000), (6, 200_000)];
-    let total = Some(250_000);
-    assert_eq!(read(0x83ff, quadro, &rows, None), (total, vec![(23, 6, 200_000, 250_000)]));
+    // 175 W is 7/8 of 200 W, and 40 W is 4/5 of 50 W.
+    assert_eq!(read(0x83ff, quadro, &rows, None), (Some(218_750), vec![(23, 6, 200_000, 250_000)]));
     let low = [limit(3, 40_000), quadro[1], limit(0, 0), limit(0, 0)];
-    assert_eq!(read(0x83ff, low, &rows, None), (total, vec![(23, 3, 50_000, 250_000)]));
+    assert_eq!(read(0x83ff, low, &rows, None), (Some(200_000), vec![(23, 3, 50_000, 250_000)]));
     // No limits, at the limit, inputs not asked for, not measured or not readable.
     let at_limit = [(0, 241_000), (3, 66_000), (6, 175_000)];
     for (mask, limits, rows, fails) in [

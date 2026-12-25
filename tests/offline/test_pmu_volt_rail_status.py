@@ -128,10 +128,12 @@ def extract_production(bringup_path: Path) -> str:
 class VoltRailStatusCallerTests(unittest.TestCase):
     def test_volt_rail_status_callers(self):
         production = extract_production(BRINGUP_RS)
-        # The start-up stores the limits, and the tick compares them right after the power read.
+        # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         source = " ".join(BRINGUP_RS.read_text(encoding="utf-8").split())
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
-        self.assertIn("mw = pmu_power_read(&mut pio)?; pmu_check_input_limits(&mut pio, mw);", source)
+        check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
+        self.assertIn("mw = pmu_power_read(&mut pio)?; " + check, source)
+        self.assertIn("power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)", source)
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),

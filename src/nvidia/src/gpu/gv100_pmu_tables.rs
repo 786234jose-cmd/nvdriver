@@ -2471,7 +2471,7 @@ pub struct PwrInputLimit {
 /// [V] The GV100 ROMs have two of these limits. A fifth one is left out.
 pub type PwrInputLimits = [PwrInputLimit; 4];
 
-/// Less than this is not taken for the limit of a power input.
+/// Less than this is not taken for the limit of a power input (stock divergence SD-186).
 const MIN_INPUT_LIMIT_MW: u32 = 25_000;
 
 /// The VBIOS limits of single power inputs: the policy rows of class 4 (`_nv013040rm`), each for the

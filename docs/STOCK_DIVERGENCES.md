@@ -1500,6 +1500,36 @@ a new entry starts at SD-26.
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
 - **Status:** open.
 
+### SD-241: BAR1 kernel `vmap` is restricted to `drm_fbdev_ttm`, refuses PRIME export, and retries forced system memory on `-ENOMEM`, dynamic BAR1, or other kernel clients
+- **Stock:** in 580.178.04 `nvidia-drm-drv.c:2074-2078` and `nvidia-drm-gem-nvkms-memory.c:194-209, 325-387` (and
+  620.85.02), `nv_drm_dumb_create` allocates every dumb buffer with `useVideoMemory = nv_dev->hasVideoMemory`, maps a
+  persistent write-combined BAR1 pointer (`pWriteCombinedIORemapAddress`) up front (failing `nv_drm_dumb_create`
+  outright if video-memory allocation or BAR1 mapping fails), and returns that BAR1 pointer from
+  `__nv_drm_gem_nvkms_prime_vmap` for any caller without active-vmap drain tracking or a system-memory retry.
+- **nvdriver:** `nv_rs_gem_vmap_locked` refuses direct BAR1 kernel `vmap` (`-EOPNOTSUPP`) on userspace and untagged GEM
+  objects (#1525). Only the DRM device's registered `drm_fbdev_ttm` `drm_fb_helper` client (`nv_rs_is_fbdev_ttm_client`,
+  whose damage worker copies from a `vzalloc` shadow buffer via transient `vmap_local`/`vunmap_local` pairs) is tagged
+  `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation waits for
+  in-flight blits to drain before `iounmap`, and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when the initial allocation
+  returns `-ENOMEM`, lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or returns unscannable system memory.
+  Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
+  with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
+  system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
+  single-segment DMA mapping (`fbdev_sgt`) cannot be built.
+- **Why:** prevents untrusted or persistent kernel BAR1 mappings from outliving BAR1 revocation or GPU hot-unplug (#1525)
+  and keeps the fbdev console working across suspend/resume on small-BAR1 GPUs and above `MAX_PAGE_ORDER` on static-BAR1
+  GPUs.
+- **Stock's likely reason:** Guess: stock assumes a GPU is not hot-unplugged or BAR1-revoked while a PRIME or kernel
+  `vmap` consumer holds `pWriteCombinedIORemapAddress`.
+- **Suspect it when:** a non-`fbdev_ttm` kernel DRM client (e.g. `drm_log`) or a `C97E+` forced-sysmem fallback fails
+  `-ENOMEM` above single-segment DMA / `MAX_PAGE_ORDER` contiguous system-memory limits, an importer of a userspace dumb
+  buffer receives `-EOPNOTSUPP` on kernel `vmap`, or `drm_fbdev_ttm` falls back to system memory on a small-BAR1 GPU
+  (`bar1_cookie != 0`).
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
+  `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
+  `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
+- **Status:** open.
+
 ### SD-88: from window class C97E on, the primary plane scans out an imported buffer with one DMA segment
 - **Stock:** on a GPU with video memory, a framebuffer outside it gets no NVKMS surface (580.178.04
   `nvidia-drm-fb.c:167-169`, `236-238`), and the plane check returns `-EINVAL` (`nvidia-drm-crtc.c:1178-1181`).

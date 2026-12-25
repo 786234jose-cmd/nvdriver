@@ -101,6 +101,7 @@ extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
+extern void nv_rs_uvm_lost_trees_stopped(u32 gpu_id);
 extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
 /* the R620 replayable buffers whose pushes need no BAR0 window, without the RM API node lock (uvm_r620.rs) */
@@ -1687,8 +1688,8 @@ void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space)
 /* GA10x end confirmed the GPU's DMA stopped (ga10x.rs, next to rmapi_node::on_ga10x_dma_quiesced): no translation
  * of this GPU can be used any more, so every block of it drops its pages now (also a kept tree's, and pages a CPU
  * invalidation callback was waiting to retire: its retry then finds nothing left), orphans left without pages go with
- * them, and so do the pages its unconfirmed HMM copies kept (nv_rs_hmm_kept_release). Called under the RM API node
- * lock; takes nv_rs_uvm_lock for the handle list. */
+ * them, and so do the pages its unconfirmed HMM copies kept (nv_rs_hmm_kept_release). Closed managed ranges stop
+ * waiting for its lost page trees. Called under the RM API node lock; takes nv_rs_uvm_lock for the handle list. */
 void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
 {
     struct nv_rs_uvm_handle *handle;
@@ -1717,6 +1718,7 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
             nv_rs_uvm_hmm_orphan_free(block);
     }
     nv_rs_hmm_unlock();
+    nv_rs_uvm_lost_trees_stopped(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
     /* and the system pages its unconfirmed HMM copies kept (H4) */
     nv_rs_hmm_kept_release(gpu_id);

@@ -2348,6 +2348,7 @@ static bool nv_rs_hmm_devmem_has_roots(struct nv_rs_hmm_devmem *devmem) { (void)
 static struct nv_rs_hmm_root *nv_rs_hmm_root_alloc(void) { return NULL; }
 static void nv_rs_hmm_root_free(struct nv_rs_hmm_root *root) { (void)root; }
 static void nv_rs_hmm_kept_release(u32 gpu_id) { (void)gpu_id; }
+static void nv_rs_uvm_lost_trees_stopped(u32 gpu_id) { (void)gpu_id; assert(nv_rs_uvm_lock.locked); }
 static int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out) {
     (void)gpu_id; (void)size; (void)out; return -EFAULT;
 }

@@ -513,6 +513,9 @@ struct SysmemPageTree {
     vid_lost: bool,
     /// Which loss that was, counted in [`VID_LOSSES`] from 1.
     vid_loss: u64,
+    /// The GPU was confirmed stopped after that ([`nv_rs_uvm_lost_trees_stopped`]): nothing walks the tables any more,
+    /// and no range waits for the tree.
+    stopped: bool,
     dev: *mut c_void,
     root_phys: u64,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
@@ -591,6 +594,7 @@ impl SysmemPageTree {
             ga10x_leaf: false,
             vid: None,
             vid_lost: false,
+            stopped: false,
             vid_loss: 0,
             dev: ptr::null_mut(),
             root_phys: 0,
@@ -950,6 +954,7 @@ impl SysmemPageTree {
         self.ga10x_leaf = ga10x_leaf(gpu_id);
         self.vid = None;
         self.vid_lost = false;
+        self.stopped = false;
         self.vid_loss = 0;
         self.generation = 0;
         self.closed_owner = 0;
@@ -1126,6 +1131,7 @@ impl SysmemPageTree {
         self.ga10x_leaf = false;
         self.vid = None;
         self.vid_lost = false;
+        self.stopped = false;
         self.vid_loss = 0;
         self.root_phys = 0;
         self.active = false;
@@ -6598,7 +6604,7 @@ impl ManagedRange {
         if tree.generation > self.closed_generation {
             return false;
         }
-        if tree.vid_lost && self.vid_losses >= tree.vid_loss {
+        if tree.vid_lost && (tree.stopped || self.vid_losses >= tree.vid_loss) {
             return false;
         }
         if self.closed_owner != 0 {
@@ -6914,7 +6920,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
 /// `channel_stop` describes, instead of losing PTEs under a running channel (#2089).
 ///
 /// The same goes for a tree that lost its video memory tables ([`SysmemPageTree::vid_lost`]): PTEs
-/// in them cannot be removed any more, so the backing waits until the tree is gone.
+/// in them cannot be removed any more, so the backing waits until the GPU is confirmed stopped or the tree is gone.
 fn managed_teardown_blocked(tree: &SysmemPageTree) -> bool {
     tree.vid_lost || matches!(tree.hold, TreeHold::Unstopped | TreeHold::Kept)
 }
@@ -9318,6 +9324,26 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
     unsafe { lose_vid_area((*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice(), gpu_id) }
+}
+
+/// The DMA of `gpu_id` is confirmed stopped (GA10x `end`): nothing walks the tables of the trees that
+/// [`nv_rs_uvm_vid_area_lost`] took any more, also once the GPU has booted again. The closed ranges that waited for them
+/// go with the drain this schedules.
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_lock` (`nv_rs_uvm_hmm_gpu_quiesced`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_lost_trees_stopped(gpu_id: u32) {
+    // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the trees change.
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let mut stopped = false;
+    for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid_lost) {
+        stopped |= !mem::replace(&mut tree.stopped, true);
+    }
+    if stopped {
+        // SAFETY: only queues the drain work, as in `publish_and_schedule_deferred_tlb_drain`.
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+    }
 }
 
 /// Whether a program with an open UVM file has a working GPU VA space on `gpu_id`.
@@ -12682,16 +12708,23 @@ mod tests {
     /// and one made since is freed at once.
     #[test]
     fn a_tree_that_lost_its_tables_does_not_refuse_its_files_ioctls() {
-        a_lost_tree_refuses_nothing(16);
+        a_lost_tree_refuses_nothing(16, false);
     }
 
     /// The same for a tree with every table in system memory.
     #[test]
     fn a_tree_in_system_memory_whose_gpu_ended_does_not_refuse_its_files_ioctls() {
-        a_lost_tree_refuses_nothing(0);
+        a_lost_tree_refuses_nothing(0, false);
     }
 
-    fn a_lost_tree_refuses_nothing(video_tables: usize) {
+    /// Once the GPU is confirmed stopped, a range from before the loss goes too, with the tree still there.
+    #[test]
+    fn a_lost_tree_of_a_stopped_gpu_holds_up_no_range() {
+        a_lost_tree_refuses_nothing(16, true);
+        a_lost_tree_refuses_nothing(0, true);
+    }
+
+    fn a_lost_tree_refuses_nothing(video_tables: usize, stop_confirmed: bool) {
         const LOST_GPU: u32 = 7;
         const GPU: u32 = 9;
         let ok = ((0, status::OK.0), false);
@@ -12740,10 +12773,17 @@ mod tests {
         }
         assert!(taken_flushes().is_empty() && !flush_flag());
 
-        // The program unregisters the lost GPU VA space. The GPU was confirmed stopped, so its tree goes at once, and the
-        // drain this schedules frees the range.
         let scheduled = drains_scheduled();
-        KernelUvmBackend::default().destroy_gpu_va_space(u64::from(LOST_GPU)).unwrap();
+        if stop_confirmed {
+            for gpu in [GPU, LOST_GPU, LOST_GPU] {
+                // SAFETY: single-threaded test, which stands in for the holder of the lock.
+                unsafe { nv_rs_uvm_lost_trees_stopped(gpu) };
+            }
+        } else {
+            // The program unregisters the lost GPU VA space, and its tree goes at once.
+            KernelUvmBackend::default().destroy_gpu_va_space(u64::from(LOST_GPU)).unwrap();
+        }
+        // The drain this schedules frees the range.
         assert_eq!(drains_scheduled(), scheduled + 1);
         assert!(managed_range(before).pending_free && taken_flushes().is_empty());
         // The other GPU gave the range up, and was flushed, when it was closed.

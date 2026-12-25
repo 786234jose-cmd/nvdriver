@@ -1020,6 +1020,12 @@ mod tests {
         let ending = body(adapter, "void nv_rs_uvm_vid_area_ending(u32 gpu_id)");
         let locked = ending.find("mutex_lock(&nv_rs_uvm_lock);").unwrap();
         assert!(locked < ending.find("nv_rs_uvm_vid_area_lost(gpu_id);").unwrap());
+        let stopped = body(adapter, "void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)");
+        let told = stopped
+            .find("nv_rs_uvm_lost_trees_stopped(gpu_id);")
+            .unwrap();
+        assert!(stopped.find("mutex_lock(&nv_rs_uvm_lock);").unwrap() < told);
+        assert!(told < stopped.find("mutex_unlock(&nv_rs_uvm_lock);").unwrap());
     }
 
     #[test]

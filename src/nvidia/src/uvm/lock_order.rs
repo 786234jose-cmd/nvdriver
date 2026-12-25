@@ -46,7 +46,8 @@ pub enum Lock {
     Block,
     /// `nv_rs_uvm_pt_mutex`: every reader and writer of `PAGE_TREES` and of a tree's pages.
     Pt,
-    /// `nv_rs_uvm_kchan_mutex`: the UVM kernel channel's ring producer.
+    /// `nv_rs_uvm_kchan_mutex<n>`: the producer of one GPU's UVM kernel channel ring, one mutex per push port as stock
+    /// has one lock per channel pool. A path takes at most one: a push goes to one GPU's channel.
     Producer,
     /// The DMA adapter's per-GPU `ctx->lock` (the live work-submit token read).
     CtxLock,
@@ -103,7 +104,7 @@ pub enum Step {
     /// invalidate did not complete (`flush_tree_tlb_*` with `uvm_r620_kchan` below 2 or after a failed push). It waits
     /// on the RM request slot, which an RPC may hold.
     WorkerFallback,
-    /// A push on the UVM kernel channel, waited for (takes and drops [`Lock::Producer`] itself).
+    /// A push on a GPU's UVM kernel channel, waited for (takes and drops that GPU's [`Lock::Producer`] itself).
     Push,
     /// `cancel_delayed_work_sync` of the fault poller: waits for a pass in progress.
     StopPoller,

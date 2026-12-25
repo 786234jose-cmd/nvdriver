@@ -1091,9 +1091,9 @@ a new entry starts at SD-26.
   fails with `ETIMEDOUT`: the channel's port takes no push any more (`ready` cleared, klog "uvm kchan: push not
   completed"), the GPU's pageable-fault service is withdrawn (`uvm_r620::kchan_broken`), the R620 pass ends early,
   and later passes skip the GPU. Its buffer stays registered until the GPU's teardown (`uvm_r620::unlink`).
-- **Why:** the wait holds the producer mutex and the fault service mutex (before #2071 step 2b also the RM API node
-  lock); an endless wait would stop every later push and pass, and the UVM kernel channel has no RC notifier here
-  that would end it.
+- **Why:** the wait holds the GPU's producer mutex and the fault service mutex (before #2071 step 2b also the RM API
+  node lock); an endless wait would stop every later push on that GPU and every later pass, and the UVM kernel channel
+  has no RC notifier here that would end it.
 - **Stock's likely reason:** a hung channel is reported by RC, which then sets the channel error the wait checks.
 - **Suspect it when:** after "uvm kchan: push not completed" a GA10x/AD10x GPU's replayable faults are no longer
   serviced (a faulting program waits, `UVM_PAGEABLE_MEM_ACCESS` reports 0 again) where stock would still be waiting.
@@ -1126,8 +1126,9 @@ a new entry starts at SD-26.
   `UVM_LOCK_ORDER_ISR`, open-gpu-kernel-modules 615.71.09) and no RM API lock; its pushes take the channel pool's
   lock (`UVM_LOCK_ORDER_CHANNEL`) to submit and not while they wait.
 - **nvdriver:** every GPU's pass, the publication of its buffer and its instance table take one
-  `nv_rs_uvm_r620_fault_mutex` (`Lock::FaultService`), and a push holds the producer mutex across its wait
-  (#2071 steps 2a and 2b). The fault poll worker runs the pass without the RM API node lock, except for a GPU whose
+  `nv_rs_uvm_r620_fault_mutex` (`Lock::FaultService`), and a push holds its GPU's producer mutex across its wait
+  (#2071 steps 2a and 2b; one producer mutex per GPU since the follow-up to #2708, so a push waited for on one GPU
+  holds up no push on another, only the other GPUs' passes through the fault service mutex). The fault poll worker runs the pass without the RM API node lock, except for a GPU whose
   UVM kernel channel has USERD in video memory (the sysmem USERD fell back, klog "uvm kchan: userd (in sysmem, addr,
   reason)" with 0): its pushes write GP_PUT through the stateful BAR0 window, so its pass runs in the worker's part
   under that lock. Until #2071 step 2c a GPU in mode 3 (`uvm_r620_faults=3`) is passed only when the worker gets

@@ -17,13 +17,15 @@
 //! run under the RM API node lock, which also keeps the GPU from being freed.
 //!
 //! The channel's build state stays in the GPU ([`UvmKchan`], under the RM API node lock); what a push needs and the
-//! push state are the GPU's [`Port`], changed only under the producer mutex (`nv_rs_uvm_kchan_lock`, stock's
-//! channel pool lock, `UVM_LOCK_ORDER_CHANNEL`, uvm_lock.h:461-467): published once the channel is built, withdrawn
-//! before its pages can go. Every push takes the mutex for its submit and its wait, so pushes stay one at a time
-//! whoever makes them (`nv_rs_core::uvm::lock_order`, `Lock::Producer`).
+//! push state are the GPU's [`Port`], changed only under that port's producer mutex (`nv_rs_uvm_kchan_lock`, one per
+//! port as stock has one channel pool lock per pool, `UVM_LOCK_ORDER_CHANNEL`, uvm_lock.h:461-467): claimed and
+//! published once the channel is built, withdrawn before its pages can go. Every push takes its GPU's mutex for its
+//! submit and its wait, so a GPU's pushes stay one at a time whoever makes them, and a push another GPU waits for does
+//! not hold them up (`nv_rs_core::uvm::lock_order`, `Lock::Producer`: no path holds two ports' mutexes).
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::ptr;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 
 use crate::ga10x::{Ga10xGpu, MAX_GPUS};
@@ -36,8 +38,8 @@ use nv_rs_core::gpu::uvm_push::{self, GpfifoSync, Push, PushError, Sink};
 
 unsafe extern "C" {
     fn nv_rs_uvm_kchan_enabled() -> bool;
-    fn nv_rs_uvm_kchan_lock();
-    fn nv_rs_uvm_kchan_unlock();
+    fn nv_rs_uvm_kchan_lock(port: u32) -> bool;
+    fn nv_rs_uvm_kchan_unlock(port: u32);
 }
 
 /// How long a push may take: `GPU_TIMEOUT_DEFAULT` in graphics mode (`osGetTimeoutParams`, `os.c`). Stock's
@@ -50,23 +52,34 @@ pub(crate) struct UvmKchan {
     pub ch: KernelCeChannel,
 }
 
-/// The producer mutex (`nv_rs_uvm_kchan_lock`, ga10x_adapter.c) for as long as this lives: the only way to a
-/// [`Port`]'s state.
-struct Producer;
+/// The producer mutex of [`Self::port`] (`nv_rs_uvm_kchan_lock`, ga10x_adapter.c) for as long as this lives: the only
+/// way to the port's state.
+struct Producer {
+    port: &'static Port,
+    index: u32,
+}
 
 impl Producer {
-    fn lock() -> Self {
-        // SAFETY: no arguments; a plain mutex that nothing holding it waits for another lock to take (a leaf below the
-        // RM API node lock, `nv_rs_uvm_lock` and the HMM locks).
-        unsafe { nv_rs_uvm_kchan_lock() };
-        Self
+    /// Takes `port`'s mutex; `None` for a port the C side has no mutex for (it then takes no push).
+    fn lock(port: &'static Port) -> Option<Self> {
+        let index = u32::try_from(PORTS.iter().position(|q| ptr::eq(q, port))?).ok()?;
+        // SAFETY: a scalar index the C side checks against its mutex array; a plain mutex that nothing holding it
+        // waits for another lock to take (a leaf below the RM API node lock, `nv_rs_uvm_lock` and the HMM locks), and
+        // no path holds two of them.
+        unsafe { nv_rs_uvm_kchan_lock(index) }.then_some(Self { port, index })
+    }
+
+    /// The mutex of `gpu_id`'s port, if it has one and it is still `gpu_id`'s once the mutex is held.
+    fn lock_gpu(gpu_id: u32) -> Option<Self> {
+        let p = Self::lock(port_of(gpu_id)?)?;
+        owned_by(p.port, gpu_id).then_some(p)
     }
 }
 
 impl Drop for Producer {
     fn drop(&mut self) {
-        // SAFETY: this token was made by `lock`, so the mutex is held here.
-        unsafe { nv_rs_uvm_kchan_unlock() };
+        // SAFETY: this token was made by `lock` for `index`, so that mutex is held here.
+        unsafe { nv_rs_uvm_kchan_unlock(self.index) };
     }
 }
 
@@ -105,8 +118,8 @@ impl PortState {
 }
 
 /// One GPU's push port. `used` and `gpu_id` name the GPU, `ready` says whether pushes may go (built, initialised, and
-/// no push failed to complete since); all three are set only under the producer mutex and may be read without it.
-/// `st` is read and written only under it.
+/// no push failed to complete since); all three are set only under the port's producer mutex and may be read without
+/// it (`gpu_id` before `used`, so a port seen in use names its GPU). `st` is read and written only under it.
 struct Port {
     used: AtomicBool,
     gpu_id: AtomicU32,
@@ -114,9 +127,9 @@ struct Port {
     st: UnsafeCell<PortState>,
 }
 
-// SAFETY: `st` is reached only under the producer mutex (`Producer`), the other fields are atomics; the raw pointers
-// in `st` name the GPU's BAR0 and a pushbuffer mapping that stays mapped while `ready` is set (`retire_port` clears it
-// before the pages can go).
+// SAFETY: `st` is reached only under the port's producer mutex (`Producer`), the other fields are atomics; the raw
+// pointers in `st` name the GPU's BAR0 and a pushbuffer mapping that stays mapped while `ready` is set (`retire_port`
+// clears it before the pages can go).
 unsafe impl Sync for Port {}
 
 const EMPTY_PORT: Port = Port {
@@ -128,40 +141,48 @@ const EMPTY_PORT: Port = Port {
 
 static PORTS: [Port; MAX_GPUS] = [EMPTY_PORT; MAX_GPUS];
 
-/// The port of `gpu_id`, if it has one.
-fn port_of(gpu_id: u32) -> Option<&'static Port> {
-    PORTS
-        .iter()
-        .find(|p| p.used.load(Ordering::Acquire) && p.gpu_id.load(Ordering::Relaxed) == gpu_id)
+/// Whether `port` is in use by `gpu_id`.
+fn owned_by(port: &Port, gpu_id: u32) -> bool {
+    port.used.load(Ordering::Acquire) && port.gpu_id.load(Ordering::Relaxed) == gpu_id
 }
 
-/// The port of `gpu_id`, claimed if it has none. The caller holds the producer mutex.
-fn claim_port(_p: &Producer, gpu_id: u32) -> Option<&'static Port> {
-    if let Some(p) = port_of(gpu_id) {
+/// The port of `gpu_id`, if it has one (read without a mutex: [`Producer::lock_gpu`] checks again under the port's).
+fn port_of(gpu_id: u32) -> Option<&'static Port> {
+    PORTS.iter().find(|p| owned_by(p, gpu_id))
+}
+
+/// The port of `gpu_id`, claimed if it has none, with its mutex held. A free port is taken under its own mutex, so two
+/// GPUs claiming at once take different ports. One GPU's boot claims for it alone.
+fn claim_port(gpu_id: u32) -> Option<Producer> {
+    if let Some(p) = Producer::lock_gpu(gpu_id) {
         return Some(p);
     }
-    let p = PORTS.iter().find(|p| !p.used.load(Ordering::Acquire))?;
-    p.ready.store(false, Ordering::Release);
-    p.gpu_id.store(gpu_id, Ordering::Relaxed);
-    p.used.store(true, Ordering::Release);
-    Some(p)
+    PORTS.iter().filter(|q| !q.used.load(Ordering::Acquire)).find_map(|q| {
+        let p = Producer::lock(q)?;
+        if q.used.load(Ordering::Acquire) {
+            return None;
+        }
+        q.ready.store(false, Ordering::Release);
+        q.gpu_id.store(gpu_id, Ordering::Relaxed);
+        q.used.store(true, Ordering::Release);
+        Some(p)
+    })
 }
 
-/// The state of `port`, for as long as the producer mutex is held.
-fn state<'a>(_p: &'a Producer, port: &'static Port) -> &'a mut PortState {
-    // SAFETY: `st` is reached only through this function, under the producer mutex the `Producer` token proves is
-    // held for `'a`; the callers take it once per token and do not keep two borrows of it.
-    unsafe { &mut *port.st.get() }
+/// The state of the port whose mutex `p` holds, for as long as it is held.
+fn state<'a>(p: &'a Producer) -> &'a mut PortState {
+    // SAFETY: `st` is reached only through this function, under the port's mutex the `Producer` token proves is held
+    // for `'a`; the callers take it once per token and do not keep two borrows of it.
+    unsafe { &mut *p.port.st.get() }
 }
 
 /// No push goes on `gpu_id`'s channel any more, and its port is free: called before the channel's pages can be freed or
-/// abandoned. Idempotent.
+/// abandoned; waits for a push in progress on it. Idempotent.
 fn retire_port(gpu_id: u32) {
-    let p = Producer::lock();
-    if let Some(port) = port_of(gpu_id) {
-        port.ready.store(false, Ordering::Release);
-        *state(&p, port) = PortState::NONE;
-        port.used.store(false, Ordering::Release);
+    if let Some(p) = Producer::lock_gpu(gpu_id) {
+        p.port.ready.store(false, Ordering::Release);
+        *state(&p) = PortState::NONE;
+        p.port.used.store(false, Ordering::Release);
     }
 }
 
@@ -205,7 +226,7 @@ impl Sink for Slot<'_> {
     }
 }
 
-/// Whether the GPU's channel takes pushes (read without the producer mutex: a push checks again under it).
+/// Whether the GPU's channel takes pushes (read without the port's mutex: a push checks again under it).
 pub(crate) fn ready(g: &Ga10xGpu) -> bool {
     ready_gpu(g.gpu_id)
 }
@@ -218,8 +239,7 @@ pub(crate) fn ready_gpu(gpu_id: u32) -> bool {
 /// Whether the channel of `gpu_id` has its USERD in video memory: its GP_PUT goes through the GPU's BAR0 window, so
 /// each push needs the GPU's memory and with it the RM API node lock ([`push_on`]). False without a port.
 pub(crate) fn userd_in_video(gpu_id: u32) -> bool {
-    let p = Producer::lock();
-    port_of(gpu_id).is_some_and(|port| !state(&p, port).userd_sysmem)
+    Producer::lock_gpu(gpu_id).is_some_and(|p| !state(&p).userd_sysmem)
 }
 
 /// Builds and initialises the channel once GSP-RM is up (`uvm_kchan=1`), in the boot's best-effort steps before the
@@ -259,24 +279,22 @@ pub(crate) fn bring_up(g: &mut Ga10xGpu) {
         ..PortState::NONE
     };
     let (r, queued) = {
-        let p = Producer::lock();
-        let Some(port) = claim_port(&p, g.gpu_id) else {
-            drop(p);
+        let Some(p) = claim_port(g.gpu_id) else {
             ga10x_gsp::error(g.pci, b"uvm kchan: no free push port\0", 0, 0, 0, 0);
             return;
         };
-        *state(&p, port) = st;
-        port.ready.store(true, Ordering::Release);
+        *state(&p) = st;
+        p.port.ready.store(true, Ordering::Release);
         // `channel_init`: the CE's SET_OBJECT, then GP100_UVM_SW on the SW subchannel
         let copy = copy.unwrap_or(0);
-        let r = push_locked(&p, port, Some(&g.mem), |p| {
+        let r = push_locked(&p, Some(&g.mem), |p| {
             p.ce_init(copy)?;
             p.host_init()
         });
         if r.is_err() {
-            port.ready.store(false, Ordering::Release);
+            p.port.ready.store(false, Ordering::Release);
         }
-        (r, state(&p, port).queued)
+        (r, state(&p).queued)
     };
     if r == Err(ETIMEDOUT) {
         crate::uvm_r620::kchan_broken(g.gpu_id);
@@ -315,9 +333,8 @@ pub(crate) fn push_on(
     f: impl FnOnce(&mut Push<Slot<'_>>) -> uvm_push::Result<()>,
 ) -> Result<(), i32> {
     let r = {
-        let p = Producer::lock();
-        let port = port_of(gpu_id).ok_or(EIO)?;
-        push_locked(&p, port, vram, f)
+        let p = Producer::lock_gpu(gpu_id).ok_or(EIO)?;
+        push_locked(&p, vram, f)
     };
     if r == Err(ETIMEDOUT) {
         // no push is served any more: pageable faults on this GPU are off now, not only when its r620 buffer unlinks
@@ -326,18 +343,18 @@ pub(crate) fn push_on(
     r
 }
 
-/// [`push_wait`] on `port` under the producer mutex. `vram` is the GPU's memory, through whose BAR0 window GP_PUT is
+/// [`push_wait`] on the port whose mutex `p` holds. `vram` is the GPU's memory, through whose BAR0 window GP_PUT is
 /// written when USERD is in video memory; without it such a channel refuses the push (`EIO`).
 fn push_locked(
     p: &Producer,
-    port: &'static Port,
     vram: Option<&Ga10xMem>,
     f: impl FnOnce(&mut Push<Slot<'_>>) -> uvm_push::Result<()>,
 ) -> Result<(), i32> {
+    let port = p.port;
     if !port.ready.load(Ordering::Acquire) {
         return Err(EIO);
     }
-    let u = state(p, port);
+    let u = state(p);
     let copy = u.copy.ok_or(EIO)?;
     if !u.userd_sysmem && vram.is_none() {
         return Err(EIO);
@@ -438,17 +455,35 @@ mod tests {
     #[test]
     fn a_port_takes_pushes_only_between_publish_and_retire() {
         let gpu_id = 0x00ab_0042;
-        {
-            let p = Producer::lock();
-            let port = claim_port(&p, gpu_id).expect("a free port");
-            assert!(!port.ready.load(Ordering::Acquire), "claimed, not yet published");
-            assert!(core::ptr::eq(port, claim_port(&p, gpu_id).expect("the same port")));
-            port.ready.store(true, Ordering::Release);
-        }
+        let port = {
+            let p = claim_port(gpu_id).expect("a free port");
+            assert!(!p.port.ready.load(Ordering::Acquire), "claimed, not yet published");
+            p.port.ready.store(true, Ordering::Release);
+            p.port
+        };
+        let again = claim_port(gpu_id).expect("the same port");
+        assert!(ptr::eq(port, again.port));
+        drop(again);
         assert!(port_of(gpu_id).is_some_and(|p| p.ready.load(Ordering::Acquire)));
         retire_port(gpu_id);
         assert!(port_of(gpu_id).is_none());
+        assert!(Producer::lock_gpu(gpu_id).is_none());
         retire_port(gpu_id);
+    }
+
+    /// Each GPU has its own port and mutex: one GPU's mutex held (a push waiting) leaves another GPU's free.
+    #[test]
+    fn a_gpu_holding_its_mutex_does_not_hold_another_gpus() {
+        let (a, b) = (0x00ab_0044, 0x00ab_0045);
+        let held = claim_port(a).expect("a port for a");
+        let other = claim_port(b).expect("a port for b, while a's mutex is held");
+        assert!(!ptr::eq(held.port, other.port));
+        assert_ne!(held.index, other.index);
+        drop(other);
+        assert!(Producer::lock_gpu(b).is_some(), "b's mutex is free again");
+        drop(held);
+        retire_port(a);
+        retire_port(b);
     }
 
     /// A GPU whose channel was never published refuses a push before anything is written.

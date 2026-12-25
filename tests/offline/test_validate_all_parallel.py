@@ -42,7 +42,7 @@ class ParallelTests(unittest.TestCase):
 
     def command(self, *args, **patterns):
         self.events.unlink(missing_ok=True)
-        env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV", "NV_RS_VALIDATE_JOBS")}
+        env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV", "NV_RS_VALIDATE_JOBS", "NV_RS_STOCK_KMODS_DIR")}
         env.update(dict.fromkeys(("HANG", "DEAF", "KILL", "SLOW", "FAIL"), ""), EVENTS=str(self.events), REA_PYTHON="python3",
                    NV_RS_VALIDATE_GIB="64",
                    HOME=str(self.root), PATH=f"{self.root / 'bin'}:/usr/bin:/bin", **patterns)
@@ -64,6 +64,17 @@ class ParallelTests(unittest.TestCase):
         matches = [at for line, at in self.spans().items() if re.search(pattern, line)]
         self.assertEqual(len(matches), 1, pattern)
         return matches[0]
+
+    @staticmethod
+    def wait_for_pids(run, pids, count):
+        deadline = time.monotonic() + 30
+        try:
+            while not (pids.exists() and len(pids.read_text().split()) == count) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        except KeyboardInterrupt:  # end the script before its directory is deleted
+            run.terminate()
+            run.wait(timeout=60)
+            raise
 
     @staticmethod
     def steps(output):
@@ -117,17 +128,68 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL board_reference (ended with status 137", result.stdout)
 
+    def test_a_killed_wrapper_or_scheduler_leaves_no_process_behind(self):
+        # the hanging command's parent is the step's own shell, and the parent of that is the scheduler
+        for levels, status in ((1, 1), (2, 2)):
+            with self.subTest(levels=levels):
+                pids = self.root / "events.pids"
+                pids.unlink(missing_ok=True)
+                argv, env = self.command("--jobs", "8", HANG="test_board_reference")
+                run = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.wait_for_pids(run, pids, 1)
+                hanging = target = int(pids.read_text())
+                for _ in range(levels):
+                    target = int(Path(f"/proc/{target}/stat").read_text().rsplit(")", 1)[1].split()[1])
+                self.assertNotEqual(target, run.pid)
+                try:
+                    os.kill(target, signal.SIGKILL)
+                    self.assertEqual(run.wait(timeout=60), status)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(hanging, 0)
+                finally:
+                    for pid in (run.pid, hanging):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    run.wait()
+
+    def test_a_reused_group_number_is_not_signalled(self):
+        script = SCRIPT.read_text()
+        functions = "".join(re.search(rf"^{name}\(\) {{\n.*?^}}\n", script, re.M | re.S).group()
+                            for name in ("start_time", "same_group", "stop_steps"))
+        # stopped: a group of ours, also when only a later process of it is left; alive: another start time was recorded
+        check = functions + """
+sleep() { /bin/sleep 0.01; } # the waits in stop_steps, ten times shorter
+set -m; declare -A PID_START
+trap 'for pid in $first $group; do kill -KILL -- -$pid; done 2>/dev/null' EXIT # also when the test is interrupted
+trap 'exit 1' INT TERM
+/bin/sleep 60 & first=$!
+start_time $first; PID_START[$first]=$RECORDED$STARTED
+if [ "$LATER" ]; then
+    (/bin/sleep 60 & echo $! >"$PIDFILE"; wait) & group=$!
+    until [ -s "$PIDFILE" ]; do /bin/sleep 0.05; done
+    start_time $group; PID_START[$group]=$STARTED; { kill -KILL $group; wait $group; } 2>/dev/null
+    stop_steps $group; kill -0 "$(cat "$PIDFILE")" 2>/dev/null && echo alive || echo stopped
+else
+    stop_steps $first; kill -0 $first 2>/dev/null && echo alive || echo stopped
+fi
+"""
+        for recorded, later, expected in (("", "", "stopped"), ("9", "", "alive"), ("", "1", "stopped")):
+            with self.subTest(recorded=recorded, later=later):
+                run = subprocess.run(["/bin/bash", "-c", check], capture_output=True, text=True, timeout=60,
+                                     env=dict(os.environ, RECORDED=recorded, LATER=later, PIDFILE=str(self.root / "pid")))
+                self.assertEqual(run.stdout.split(), [expected], run.stderr)
+
     def test_stopping_leaves_no_process_behind(self):
         for sig, status, deaf in ((signal.SIGINT, 130, ""), (signal.SIGTERM, 143, "fmt")):  # deaf: ignores SIGINT
             with self.subTest(sig=sig.name):
+                pids = self.root / "events.pids"
+                pids.unlink(missing_ok=True)
                 argv, env = self.command("--jobs", "8", HANG="fmt|clippy|test_board_reference", DEAF=deaf)
                 run = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-                pids = self.root / "events.pids"
-                pids.unlink(missing_ok=True)
-                deadline = time.monotonic() + 30
-                while not (pids.exists() and len(pids.read_text().split()) == 3) and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                self.wait_for_pids(run, pids, 3)
                 run.send_signal(sig)
                 self.assertEqual(run.wait(timeout=60), status)
                 started = pids.read_text().split()

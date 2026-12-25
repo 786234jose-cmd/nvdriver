@@ -433,6 +433,7 @@ class KernelModuleGate(unittest.TestCase):
 
     @unittest.skipIf(len(os.sched_getaffinity(0)) < 2, "one CPU: the disassembly is not split")
     def test_split_disassembly_finds_a_fault_in_any_part(self):
+        OUT.mkdir(parents=True, exist_ok=True)
         calls = OUT / "objdump-calls"
         with tempfile.TemporaryDirectory() as tools:
             wrapper = Path(tools) / "objdump"

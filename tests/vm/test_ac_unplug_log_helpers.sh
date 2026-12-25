@@ -6,6 +6,8 @@ SRC="$(cd "$(dirname "$0")/../.." && pwd)/tools/ac_unplug_log.sh"
 T=$(mktemp -d)
 ROOT=$T # set before the cleanup trap: an inherited ROOT must never reach it; T moves into the sandboxes
 UNITS=()
+RUN_PREFIX="actest-$$-$(date +%s)" # starts the name of every real unit of the unit cases, whichever group starts it
+GROUPS_STARTED=0
 E2E_PIDS=() # the end-to-end groups, each the leader of its own process group
 # TERM every process of each group, so that their loggers stop their own units, and wait for them to be gone
 stop_groups() {
@@ -19,9 +21,35 @@ stop_groups() {
 }
 # stop_units keeps unconfirmed names, so one retry (with the real SC, even if a test replaced it) can finish the job
 MOCK="actest-mock-$$-$(date +%s)" # every mock unit name starts with this run's unique prefix and is never a real unit
+# a group that had to be killed cannot stop its units any more: take over what systemd still lists under this run's name
+# or under the name of an end-to-end logger's output directory (acul-DIR, see UNIT_PREFIX in ac_unplug_log.sh)
+UNIT_NAMES=("$RUN_PREFIX-*")
+group_units() {
+  local list u _ d
+  UNIT_NAMES=("$RUN_PREFIX-*")
+  for d in "$ROOT"/*/out/*/ "$ROOT"/*/earlier/*/; do [ ! -d "$d" ] || UNIT_NAMES+=("acul-$(basename "$d" | tr -c 'A-Za-z0-9\n' '-')-*"); done
+  list=$(SC list-units --all --plain --no-legend "${UNIT_NAMES[@]}" 2>/dev/null) || return 1
+  while read -r u _; do [ -z "$u" ] || UNITS+=("$u"); done <<<"$list"
+}
 # the real SC is restored first; mock names (registered by the mock cases below) are dropped so a failed assertion
 # can never hand them to the real systemctl: only real units started by this run are stopped
-cleanup() { trap '' INT TERM; stop_groups; eval "$(sed -n '/^SC() /p' "$SRC")"; local k=() u; for u in "${UNITS[@]}"; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done; UNITS=(${k[@]+"${k[@]}"}); stop_units 2>/dev/null || { sleep 2; stop_units 2>/dev/null; }; rm -rf "$ROOT"; }
+cleanup() {
+  local rc=$? k=() u unresolved=0
+  trap '' INT TERM
+  stop_groups
+  eval "$(sed -n '/^SC() /p' "$SRC")"
+  [ "$GROUPS_STARTED" = 0 ] || group_units || { sleep 2; group_units; } || unresolved=1
+  for u in ${UNITS[@]+"${UNITS[@]}"}; do case $u in "$MOCK"-*) ;; *) k+=("$u");; esac; done
+  UNITS=(${k[@]+"${k[@]}"})
+  stop_units 2>/dev/null || { sleep 2; stop_units; } || unresolved=1
+  if [ "$unresolved" = 1 ]; then
+    echo "FAIL: units of this run may be left (logs kept in $ROOT); not confirmed stopped: ${UNITS[*]:-unknown, listing them failed}" >&2
+    echo "to look for them: systemctl --user list-units --all$(printf " '%s'" "${UNIT_NAMES[@]}")" >&2
+    exit 1
+  fi
+  rm -rf "$ROOT"
+  exit "$rc"
+}
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty tasks_empty stop_confirmed load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
@@ -118,7 +146,7 @@ GPU_IDX=2
 # The unit cases are groups too (run with the end-to-end ones below): each has its own directory and unit names, and
 # stops its own units however it ends, because the EXIT trap above does not reach into a group's subshell.
 units_env() { # NAME
-  T=$ROOT/$1; OUT=$T; mkdir -p "$T"; UNITS=(); UNIT_PREFIX="actest-$$-$(date +%s)-$1"; LOAD_UNIT=""
+  T=$ROOT/$1; OUT=$T; mkdir -p "$T"; UNITS=(); UNIT_PREFIX="$RUN_PREFIX-$1"; LOAD_UNIT=""
   trap 'trap "" INT TERM; eval "$(sed -n "/^SC() /p" "$SRC")"; stop_units 2>/dev/null || { sleep 2; stop_units; }' EXIT
   trap 'exit 143' TERM
 }
@@ -219,7 +247,8 @@ PY
 base_of() { basename "$(ls -d "$T"/out/*/ | tail -1)"; }
 units_left() { local o; o=$(systemctl --user list-units --all --plain --no-legend "acul-$(echo "$1" | tr -c 'A-Za-z0-9\n' '-')*") || { echo "?"; return; }; printf '%s\n' "$o" | grep -c .; } # "?" (never 0) when systemctl fails
 e2e() { # EXTRA_SH_FOR_LOAD ; runs the script with stubs, SIGNAL after N seconds if SIG is set
-  rm -rf "$T/out"/*; : > "$T/e2e.out"
+  mkdir -p "$T/earlier"; mv "$T/out"/* "$T/earlier"/ 2>/dev/null # kept: their names lead group_units to their units
+  : > "$T/e2e.out"
   python3 - "$SRC" "$T" "$STUB" "$1" "${SIG:-}" "${SIG_AFTER:-3}" <<'PY'
 import os, signal, subprocess, sys, time
 src, t, stub, load, sig, after = sys.argv[1:7]
@@ -422,6 +451,7 @@ sandbox "$ROOT/probe"
 noexec=0
 [ "$(PATH=$STUB:$PATH command -v nvidia-smi)" = "$STUB/nvidia-smi" ] || { noexec=1; GROUPS_E2E=""; }
 T=$ROOT
+GROUPS_STARTED=1
 # set -m: a process group per group, so that an interrupted run can stop everything a group started
 for g in $GROUPS_UNIT $GROUPS_E2E; do
   set -m

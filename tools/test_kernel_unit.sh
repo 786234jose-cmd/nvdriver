@@ -30,7 +30,8 @@ fi
 # The tests share process-wide fixtures, so a process runs them one at a time; separate processes share nothing.
 shards=$(nproc 2>/dev/null || echo 1)
 [ "$shards" -le 4 ] || shards=4
-"$out/kernel-tests" --list --format terse | sed -n 's/: test$//p' >"$out/tests"
+"$out/kernel-tests" --list --format terse >"$out/list" # not piped: a listing that dies halfway must stop the script
+sed -n 's/: test$//p' "$out/list" >"$out/tests"
 total=$(wc -l <"$out/tests")
 [ "$total" -gt 0 ] || { echo "error: the kernel test binary lists no tests" >&2; exit 1; }
 i=0

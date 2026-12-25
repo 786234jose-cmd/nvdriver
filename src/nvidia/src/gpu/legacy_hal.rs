@@ -2748,6 +2748,16 @@ pub mod fifo {
         (fields == 0).then_some(copy)
     }
 
+    /// `copy` without the logical copy engines that have no bit in `present`.
+    pub fn keep_copy_engines(mut copy: [Option<u8>; 9], present: u32) -> [Option<u8>; 9] {
+        for (lce, runlist) in copy.iter_mut().enumerate() {
+            if present >> lce & 1 == 0 {
+                *runlist = None;
+            }
+        }
+        copy
+    }
+
     /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
     pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
         [chid & 0x0fff, 0]
@@ -3017,6 +3027,21 @@ mod tests {
                 None,
                 None,
             ])
+        );
+        let present = crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+        assert_eq!(
+            fifo::keep_copy_engines(fifo::pascal_copy_runlists(gp100).unwrap(), present),
+            [
+                Some(6),
+                Some(7),
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
         );
         assert_eq!(
             fifo::pascal_copy_runlists(gp104),

@@ -11,6 +11,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ord
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
@@ -44,6 +45,7 @@ use nv_rs_core::rmapi::channel::{
     RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
 use nv_rs_core::rmapi::memory::Extent;
+use nv_rs_core::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
 use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot;
 use nv_rs_core::uvm::replayable_faults::{
@@ -2092,14 +2094,17 @@ impl LiveEngine {
     fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
         let words = (0..64).map(|index| {
             let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
-            let mut word = 0;
-            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
-                word
-            } else {
-                u32::MAX
-            }
+            self.pci_read32_checked(u64::from(offset))
+                .unwrap_or(u32::MAX)
         });
-        legacy_fifo::pascal_copy_runlists(words)
+        let copy = legacy_fifo::pascal_copy_runlists(words)?;
+        // The host accepts a channel on the runlist of an LCE without a PCE, but never runs it.
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
+            && self.read_pri_register(gp100_cold_post::PCI_ID)? == gp100_cold_post::P100_PCI_ID
+        {
+            return Some(legacy_fifo::keep_copy_engines(copy, GP100_PCIE_PRESENT));
+        }
+        Some(copy)
     }
 
     fn maxwell_copy_runlist_mask(&mut self) -> u32 {
@@ -17143,6 +17148,44 @@ mod tests {
             for (engine, runlist) in VIDEO.into_iter().chain(OTHER) {
                 assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
+        }
+    }
+
+    /// PTOP of a PCIe Tesla P100 lists six copy engines, and the board has PCEs for three. A bind
+    /// to one of the others is refused: its channel would never run.
+    #[test]
+    fn gp100_refuses_copy_engines_without_a_pce() {
+        // Nonzero PTOP words of a GP100, as in `pascal_copy_runlists_match_next_p100_and_p104`.
+        const PTOP: [u32; 36] = [
+            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e, 0x8000004f, 0x41040b5,
+            0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043, 0x84015, 0x8c679c3e, 0x80000037, 0x87095,
+            0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e, 0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5,
+            0xa525ae3e, 0x8000004f, 0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
+        ];
+        let mock = MockPraminGuard::install();
+        let mut runlists = |chip: ChipId, pci_id: u32| {
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+            eng.arch_mode = EngineArchMode::Pascal(chip);
+            for (index, word) in PTOP.into_iter().enumerate() {
+                set_reg(0x2_2700 + 4 * index as u64, word);
+            }
+            set_reg(0x8_8000, pci_id);
+            let found: Vec<_> = (9..=17).map(|engine| eng.engine_runlist(0, engine)).collect();
+            let found: [Option<u32>; 9] = found.try_into().unwrap();
+            // An id that did not read is asked for again.
+            set_reg(0x8_8000, 0x15f8_10de);
+            let again = eng.engine_runlist(0, 9);
+            eng.clear_and_free();
+            (found, again)
+        };
+        let three = [Some(6), Some(7), Some(0), None, None, None, None, None, None];
+        let six = [Some(6), Some(7), Some(0), Some(8), Some(9), Some(10), None, None, None];
+        assert_eq!(runlists(ChipId::Gp100, 0x15f8_10de), (three, Some(6)));
+        // The other GP100 boards keep their table; nobody has shown which engines they lack.
+        assert_eq!(runlists(ChipId::Gp100, 0x15f9_10de), (six, Some(6)));
+        assert_eq!(runlists(ChipId::Gp102, 0x15f8_10de), (six, Some(6)));
+        for bad in [u32::MAX, 0xbadf_1100] {
+            assert_eq!(runlists(ChipId::Gp100, bad), ([None; 9], Some(6)), "{bad:#x}");
         }
     }
 

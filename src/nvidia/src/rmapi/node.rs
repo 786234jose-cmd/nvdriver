@@ -7151,7 +7151,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
             // Publish one mapping for the CE caps and engine/class enumeration.
-            Some(CeMapping::from_present_mask(0x07, 0))
+            Some(CeMapping::from_present_mask(
+                kernel_ce::GP100_PCIE_PRESENT,
+                0,
+            ))
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };

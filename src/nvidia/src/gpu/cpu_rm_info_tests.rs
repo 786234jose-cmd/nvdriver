@@ -36,6 +36,7 @@ fn rtx4090_bus_info_of_the_615_cpu_rm() {
         gpu_ctrl_status: 0x1104_0040,
         root_ctrl_status: 0x3104_0040,
         irq: 37,
+        gen_regs: None,
     };
     patch_bus_info_list(&mut b, 4, entries.len(), None, || {
         asked += 1;
@@ -69,6 +70,7 @@ fn indices_left_to_gsp_rm_and_config_space_not_read_without_need() {
         gpu_ctrl_status: 9,
         root_ctrl_status: 10,
         irq: 37,
+        gen_regs: None,
     });
     assert_eq!((data(&b, 0), data(&b, 1), data(&b, 2)), (7, 8, 7));
     // a count past the buffer stops at its end
@@ -145,6 +147,7 @@ fn bus_info_link_ctrl_status_uses_gpu_and_root_config_regs() {
         gpu_ctrl_status: 0x1104_0040, // Gen4 x16 (bits 19:16=4, 25:20=16)
         root_ctrl_status: 0x3104_0040, // Root port Gen4 x16
         irq: 37,
+        gen_regs: None,
     };
     patch_bus_info_list(&mut b, 4, entries.len(), None, || {
         reads += 1;

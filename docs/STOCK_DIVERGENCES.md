@@ -3517,3 +3517,22 @@ a new entry starts at SD-26.
   channel that stock reports on a board with I2C/HBM2 sensors, or omits the hotspot channel after a BAR0 PRI fault.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`sampled_thermal_channel_mask`, `resolve_channel_offset_sw_fxp`).
 - **Status:** open.
+
+### SD-206: `PCIE_GEN_INFO` on GM107..GV100 does not apply every input that lowers the configured generation
+
+- **Stock:** `_nv017456rm` (`0x2d`) takes GEN (15:12) from two OBJBIF flags and limits CURR_LEVEL (19:16) to it.
+  `_nv017281rm` sets the flags at state load from BAR0 `0x88610`, a FUSE check (`0x21250`) and `0x8c1c0` bits 23:20.
+  It can also lower or force them from: a registry override (`OBJBIF+0xa34`, `+0xa38`); host bridge entries (an X79
+  without an IvyBridge-E host bridge and one Gigabyte board lose Gen3); and other object flags (`OBJBIF+0x959`,
+  `+0x95a`, `OBJGPU+0x91a`, `+0x940`, `+0x94c`, a mobile-type check and a VBIOS device id) whose meanings are not
+  established.
+- **nvdriver:** reads only the three registers. GEN is also never above the Link Capabilities speed. GPU_GEN is
+  taken from the registers only for a Gen3 strap with a clear FUSE bit; otherwise the reply is made from Link
+  Capabilities alone. Bit 24 of the reply stays clear.
+- **Why:** nvdriver has no copy of stock's host bridge list, registry override or those object flags.
+- **Stock's likely reason:** hosts and boards where a link speed is known to fail.
+- **Suspect it when:** `nvidia-smi -q` shows a "PCIe Generation / Max" above stock's on the same host, for example on
+  an X79 board or a notebook.
+- **Code:** `src/nvidia/src/gpu/cpu_rm_info.rs` (`PcieGenRegs`), `src/nvidia/src/rmapi/gpu.rs`
+  (`pcie_gen_info_from_caps`).
+- **Status:** open.

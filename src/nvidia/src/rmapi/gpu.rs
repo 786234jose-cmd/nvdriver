@@ -4768,14 +4768,23 @@ pub fn v1_info_list_nonzero_count(
 
 /// Encodes `NV2080_CTRL_BUS_INFO_INDEX_PCIE_GEN_INFO` (`0x2d`) matching 580.178.04
 /// `_nv017456rm`: bits `[23:20]` = GPU max gen - 1, `[19:16]` = current gen - 1,
-/// `[15:12]` = GPU cap max gen - 1 (each nibble `0 = Gen1 .. 5 = Gen6`).
+/// `[15:12]` = configured gen - 1 (each nibble `0 = Gen1 .. 5 = Gen6`). Stock limits the current gen to the
+/// configured one. Without [`cpu_rm_info::PcieGenRegs`] both max nibbles are the Link Capabilities speed.
 fn pcie_gen_info_from_caps(caps: cpu_rm_info::LinkCaps) -> Option<u32> {
     let gpu_max = caps.gpu & 0xf;
     let cur = (caps.gpu_ctrl_status >> 16) & 0xf;
     if !(1..=6).contains(&gpu_max) || !(1..=6).contains(&cur) {
         return None;
     }
-    Some(((gpu_max - 1) << 20) | ((cur - 1) << 16) | ((gpu_max - 1) << 12))
+    let (mut gpu_code, mut gen_code, mut cur_code) = (gpu_max - 1, gpu_max - 1, cur - 1);
+    if let Some((gpu_gen, configured)) = caps.gen_regs.and_then(cpu_rm_info::PcieGenRegs::stock_gen)
+    {
+        gpu_code = gpu_gen;
+        // Never above the Link Capabilities speed: an input not read here may have lowered it.
+        gen_code = gen_code.min(configured);
+        cur_code = cur_code.min(gen_code);
+    }
+    Some((gpu_code << 20) | (cur_code << 16) | (gen_code << 12))
 }
 
 fn bus_info_lookup(

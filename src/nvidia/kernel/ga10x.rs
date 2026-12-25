@@ -2589,6 +2589,7 @@ impl Ga10xGpu {
             gpu_ctrl_status,
             root_ctrl_status,
             irq,
+            gen_regs: None,
         }
     }
 

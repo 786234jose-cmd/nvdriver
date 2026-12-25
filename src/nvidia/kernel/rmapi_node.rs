@@ -6670,7 +6670,15 @@ fn refresh_live_pcie_link_caps(
     facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
     pci: *mut core::ffi::c_void,
 ) {
-    let caps = crate::ga10x::Ga10xGpu::link_caps_for_pci(pci);
+    let mut caps = crate::ga10x::Ga10xGpu::link_caps_for_pci(pci);
+    let family =
+        nv_rs_core::gpu::chip_arch::ArchFamily::from_boot42_arch(facts.arch()[0] >> 4);
+    caps.gen_regs = nv_rs_core::gpu::cpu_rm_info::PcieGenRegs::read_with(family, |off| {
+        let mut v = 0u32;
+        // SAFETY: `pci` is null or a live PCI handle, as for `link_caps_for_pci` above; the C accessor
+        // rejects null and `v` is a live local.
+        (unsafe { nv_rs_pci_read32(pci, u64::from(off), &mut v) } == 0).then_some(v)
+    });
     facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
 }
 

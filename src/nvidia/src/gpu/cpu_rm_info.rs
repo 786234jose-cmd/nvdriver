@@ -32,6 +32,7 @@
 //! 620.85.02 answered 0 on an RTX 3090 [O]), so the CPU-RM's answer wins on those families; other families keep
 //! GSP-RM's.
 
+use super::bar0_poll::is_pri_fault_word;
 use super::chip_arch::{ArchFamily, MmuFormat};
 
 /// The registers the CPU-RM reads from PCI config space for the link-capability and
@@ -48,6 +49,63 @@ pub struct LinkCaps {
     pub root_ctrl_status: u32,
     /// The GPU's Linux interrupt number (`pci_dev.irq`), not a register.
     pub irq: u32,
+    /// GM107..GV100 only: the BAR0 words behind `PCIE_GEN_INFO` (`0x2d`).
+    pub gen_regs: Option<PcieGenRegs>,
+}
+
+/// The BAR0 words stock reads for `PCIE_GEN_INFO` on GM107..GV100: `_nv017502rm` (`0x88610`, the FUSE word) and
+/// `_nv017281rm` (the same two and `0x8c1c0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcieGenRegs {
+    /// `0x88610`: Gen2 capable (bit 0), Gen3 capable (bit 12).
+    pub strap: u32,
+    /// FUSE `0x21250`: bit 0 set takes Gen3 away (`_nv017821rm`).
+    pub fuse: u32,
+    /// `0x8c1c0`: stock reads bits 23:20 and writes back what it read there.
+    pub speed_cap: u32,
+}
+
+impl PcieGenRegs {
+    /// `None` for a chip other than GM107..GV100, and for a word that cannot be read (failed read, all ones, PRI
+    /// error).
+    pub fn read_with(
+        family: Option<ArchFamily>,
+        mut rd: impl FnMut(u32) -> Option<u32>,
+    ) -> Option<Self> {
+        if !matches!(
+            family,
+            Some(
+                ArchFamily::Maxwell1
+                    | ArchFamily::Maxwell2
+                    | ArchFamily::Pascal
+                    | ArchFamily::Volta
+            )
+        ) {
+            return None;
+        }
+        let mut word = |off| rd(off).filter(|&v| !is_pri_fault_word(v));
+        Some(Self {
+            strap: word(0x8_8610)?,
+            fuse: word(0x2_1250)?,
+            speed_cap: word(0x8_c1c0)?,
+        })
+    }
+
+    /// Stock's `(GPU_GEN, GEN)` codes (0 = Gen1) for a GPU with the Gen3 strap and a clear FUSE bit
+    /// (`_nv017513rm`, `_nv017281rm`); `None` otherwise, where stock's GPU_GEN takes a branch not read here.
+    /// The host bridge, registry and object flags that lower stock's GEN further are not read (stock divergence
+    /// SD-206).
+    pub const fn stock_gen(self) -> Option<(u32, u32)> {
+        if self.strap & (1 << 12) == 0 || self.fuse & 1 != 0 {
+            return None;
+        }
+        let gen_code = match (self.speed_cap >> 20) & 0xf {
+            0 => 2,
+            1 => self.strap & 1,
+            _ => 0,
+        };
+        Some((2, gen_code))
+    }
 }
 
 pub const BUS_INFO_INDEX_INTLINE: u32 = 0x01;

@@ -33714,6 +33714,7 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
         gpu_ctrl_status: 0x1081_0040,  // Current Gen 1 x8
         root_ctrl_status: 0x1081_0040, // Root Current Gen 1 x8
         irq: 37,
+        gen_regs: None,
     };
     let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
     sub.facts().pcie_link_caps = Some(caps);
@@ -33749,6 +33750,99 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     assert_eq!(word(&clk, 16), 1);
     assert_eq!(word(&clk, 20), 1);
     assert_eq!(word(&clk, 28), 1);
+}
+
+/// `PCIE_GEN_INFO` against stock 580.178.04. A GTX 750 Ti in a slot that runs at Gen2 x4 answered `0x211000` with
+/// LNKSTA `0x1042` and these three words; the other expected words are stock `_nv017281rm` then `_nv017456rm` run
+/// offline with that value of `0x8c1c0`. `0x222000` is a V100's recorded reply, with the words of another V100.
+#[test]
+fn pcie_gen_info_follows_stocks_strap_words() {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::cpu_rm_info::{LinkCaps, PcieGenRegs};
+    let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
+    let mut reply = |lnkcap: u32, lnksta: u32, family, strap, fuse, speed_cap| {
+        sub.facts().pcie_link_caps = Some(LinkCaps {
+            gpu: lnkcap,
+            gpu_ctrl_status: lnksta << 16,
+            gen_regs: PcieGenRegs::read_with(Some(family), |off| match off {
+                0x8_8610 => Some(strap),
+                0x2_1250 => Some(fuse),
+                0x8_c1c0 => Some(speed_cap),
+                _ => None,
+            }),
+            ..LinkCaps::default()
+        });
+        let mut v2 = std::vec![0u8; 420];
+        v2[0..4].copy_from_slice(&1u32.to_le_bytes());
+        v2[4..8].copy_from_slice(&0x2du32.to_le_bytes());
+        assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut v2), 0);
+        let mut top = [0u8; 16];
+        top[..4].copy_from_slice(&1u32.to_le_bytes());
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut v1 = [0u8; 8];
+        v1[..4].copy_from_slice(&0x2du32.to_le_bytes());
+        let call = Call {
+            caller: sub.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let status = capability_control(
+            &mut sub.node,
+            &mut super::channel::NoEngine,
+            &call,
+            [sub.client, sub.subdevice],
+            CMD_BUS_INFO,
+            &mut top,
+            &mut v1,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(word(&v1, 4), word(&v2, 8));
+        word(&v2, 8)
+    };
+    let gm107 = ArchFamily::Maxwell1;
+    // The Link Capabilities speed reads 3 early in stock's start and 2 later: the reply is the same.
+    for lnkcap in [0x0045_3d03, 0x0045_3d02] {
+        let got = reply(lnkcap, 0x1042, gm107, 0x1001, 0, 0x0012_0032);
+        assert_eq!(got, 0x0021_1000, "{lnkcap:#x}");
+    }
+    for (speed_cap, want) in [
+        (0x0002_0032, 0x0021_2000),
+        (0x0022_0032, 0x0020_0000),
+        (0x0032_0032, 0x0020_0000),
+    ] {
+        let got = reply(0x0045_3d03, 0x1042, gm107, 0x1001, 0, speed_cap);
+        assert_eq!(got, want, "{speed_cap:#x}");
+    }
+    let got = reply(
+        0x0045_4103,
+        0x1103,
+        ArchFamily::Volta,
+        0x1001,
+        0,
+        0x0003_0036,
+    );
+    assert_eq!(got, 0x0022_2000);
+    // GEN is never above the Link Capabilities speed, whatever the field allows.
+    let got = reply(0x0045_3d02, 0x1042, gm107, 0x1001, 0, 0x0003_0036);
+    assert_eq!(got, 0x0021_1000);
+    for bad in [u32::MAX, 0xbadf_1100] {
+        for (strap, fuse, speed_cap) in [
+            (bad, 0, 0x0012_0032),
+            (0x1001, bad, 0x0012_0032),
+            (0x1001, 0, bad),
+        ] {
+            let got = reply(0x0045_3d03, 0x1042, gm107, strap, fuse, speed_cap);
+            assert_eq!(got, 0x0021_2000, "{bad:#x}");
+        }
+    }
+    // No Gen3 strap, the FUSE bit, an unreadable word, or a chip stock answers from GSP-RM: the caps speed as before.
+    let before = 0x0021_2000;
+    let mut lnk =
+        |family, strap, fuse, speed_cap| reply(0x0045_3d03, 0x1042, family, strap, fuse, speed_cap);
+    assert_eq!(lnk(gm107, 0x0001, 0, 0x0012_0032), before);
+    assert_eq!(lnk(gm107, 0x1001, 1, 0x0012_0032), before);
+    assert_eq!(lnk(ArchFamily::Turing, 0x1001, 0, 0x0012_0032), before);
+    assert_eq!(PcieGenRegs::read_with(Some(gm107), |_| None), None);
 }
 
 /// `0x20809004` (`CMD_CLK_GET_INFO_V2`) writes the domain frequency to actualFreq (+0x08),

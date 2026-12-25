@@ -49,8 +49,15 @@ pub const EOPNOTSUPP: i32 = -95;
 /// Largest parameter block the adapter is asked to copy. Every command with a table entry
 /// needs its exact size (e.g., `0x2080a0a4` `PERF_VPSTATES_GET_INFO` is 67,396 bytes, and
 /// `0x00fe0101` `NV00FE_CTRL_CMD_SUBMIT_OPERATIONS` is 229,392 bytes); the bound only limits
-/// commands that have none, where the original would allocate what the caller asked for.
+/// commands that have none, where the original would allocate what the caller asked for. A larger
+/// block is not copied (the adapter's pre-copy holds to the same bound): a control refused whatever
+/// it holds is answered unread (`Server::control_refusal`), any other with INVALID_ARGUMENT.
 pub const MAX_PARAMS: usize = 0x4_0000;
+
+/// The external and NVOC class of the `Server` resource a forwarded GSP-RM `0x0080` device and `0x2080` subdevice
+/// (recorded only in `GpuClasses`) are mirrored to (`Node::ensure_server_host_target`).
+const MIRRORED_DEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_DEVICE, 0xe0ac20);
+const MIRRORED_SUBDEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3);
 
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
 /// device node, in this order: the two words of the original's attach-time display fuse
@@ -876,12 +883,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// with R620 (the controls `server::r620_resized_control` lists, `NV_CHANNEL_ALLOC_PARAMS`) are
     /// selected by it, since the parameter sizes in [`resources`] and the control table are R580's.
     pub fn negotiated_major(&self, owner: u64) -> Option<u32> {
+        self.negotiated_major_for(owner, owner)
+    }
+
+    /// [`Self::negotiated_major`] for a request issued on `file_owner` (the physical fd) on behalf of
+    /// `caller_owner` (a `NV_ESC_REGISTER_FD` target, or the same file): the version
+    /// [`Self::copy_negotiated_version_for`] finds, else the driver's active version.
+    pub fn negotiated_major_for(&self, file_owner: u64, caller_owner: u64) -> Option<u32> {
         let mut buf = [0u8; 64];
-        let mut len = self.copy_negotiated_version(owner, &mut buf);
+        let mut len = self.copy_negotiated_version_for(file_owner, caller_owner, &mut buf);
         if len == 0 {
             len = self.version_store().copy_version(&mut buf);
         }
         parse_version_major(&buf[..len])
+    }
+
+    /// The version a request's userspace negotiated in `NV_ESC_CHECK_VERSION_STR` (`0xd2`): the issuing file
+    /// `file_owner`'s own record, else, when that file never negotiated (a file registered via `NV_ESC_REGISTER_FD`
+    /// to a control fd, such as a device node fd `/dev/nvidia0`, which cannot run `0xd2` itself), `caller_owner`'s.
+    /// Its length, `0` when neither file negotiated.
+    fn copy_negotiated_version_for(
+        &self,
+        file_owner: u64,
+        caller_owner: u64,
+        out: &mut [u8; 64],
+    ) -> usize {
+        let len = self.copy_negotiated_version(file_owner, out);
+        if len == 0 && file_owner != caller_owner {
+            return self.copy_negotiated_version(caller_owner, out);
+        }
+        len
     }
 
     /// `true` when the issuing file explicitly negotiated R620 or later (`620.x`, `630.x`, ...),
@@ -891,8 +922,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// negotiated R580 does not inherit a different version from `caller_owner`. When `file_owner`
     /// never negotiated (e.g. a device node fd `/dev/nvidia0` registered via `NV_ESC_REGISTER_FD`
     /// to a control fd, which cannot run `0xd2` itself), falls back to `caller_owner`'s explicit
-    /// negotiation. Never falls back to the driver's advertised version, so an unnegotiated legacy
-    /// caller keeps the 368-byte R580 layout even on a host advertising R620.
+    /// negotiation ([`Self::copy_negotiated_version_for`]). Never falls back to the driver's
+    /// advertised version, so an unnegotiated legacy caller keeps the 368-byte R580 layout even on
+    /// a host advertising R620.
     pub fn userspace_from_r620_for_caller(
         &self,
         file_owner: u64,
@@ -901,10 +933,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         build_major: Option<u32>,
     ) -> bool {
         let mut buf = [0u8; 64];
-        let mut len = self.copy_negotiated_version(file_owner, &mut buf);
-        if len == 0 && file_owner != caller_owner {
-            len = self.copy_negotiated_version(caller_owner, &mut buf);
-        }
+        let len = self.copy_negotiated_version_for(file_owner, caller_owner, &mut buf);
         if len > 0 {
             return parse_version_major(&buf[..len]).is_some_and(|major| major >= 620);
         }
@@ -1047,6 +1076,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// [`Server::control_plan`] for an `NV_ESC_RM_CONTROL` block of the file `file_owner`. The server accepts both the
+    /// 580 and the R620 size of a control that no caller outside the kernel may run
+    /// (`server::r620_refused_resized_control`); here the size is held to the one of the file's own release (that of
+    /// the control file it is registered to when it negotiated none, [`Self::negotiated_major_for`]), as
+    /// stock's `_rmapiRmControl` does (INVALID_ARGUMENT before the INTERNAL or privilege refusal); stock divergence
+    /// SD-191 for a release between 580 and 620.
+    fn control_plan_for_file(&self, caller: &Caller, file_owner: u64, top: &[u8]) -> ControlPlan {
+        let request = control_request(top);
+        let plan = self.server.control_plan(caller, &request);
+        // the file's release is looked up only for those controls
+        if let ControlPlan::Copy(len) = plan
+            && server::r620_refused_resized_control(request.cmd).is_some()
+            && !server::control_size_accepted(
+                request.cmd,
+                len as u32,
+                caller.is_kernel(),
+                self.negotiated_major_for(file_owner, caller.owner),
+            )
+        {
+            return ControlPlan::Done(status::INVALID_ARGUMENT);
+        }
+        plan
+    }
+
     pub fn prepare(&self, call: &Call, top: &mut [u8]) -> Step {
         self.prepare_with_file_owner(call, call.caller.owner, None, top)
     }
@@ -1136,13 +1189,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     len: word(top, 24) as usize,
                 }
             }
-            escape::RM_CONTROL => match self.server.control_plan(&caller, &control_request(top)) {
+            escape::RM_CONTROL => match self.control_plan_for_file(&caller, file_owner, top) {
                 ControlPlan::Done(status) => {
                     set_word(top, 28, status.0);
                     Step::Finish(0)
                 }
                 ControlPlan::Copy(len) if len > MAX_PARAMS => {
-                    set_word(top, 28, status::INVALID_ARGUMENT.0);
+                    // a block that is not copied: a control refused whatever it holds (`0x2080_4003`,
+                    // INTERNAL, 694,280 bytes in 580 and 695,432 in 620) is answered unread, as the adapter
+                    // copies nothing above the bound either (`rmapi_node.c`); stock divergence SD-191
+                    // a forwarded GSP-RM device or subdevice is refused as the resource it would be mirrored to
+                    let request = control_request(top);
+                    let refusal = self
+                        .server
+                        .control_refusal(&caller, &request, || {
+                            self.host_target_mirror(request.client, request.object)?
+                                .ok_or(status::OBJECT_NOT_FOUND)
+                        })
+                        .unwrap_or(status::INVALID_ARGUMENT);
+                    set_word(top, 28, refusal.0);
                     Step::Finish(0)
                 }
                 ControlPlan::Copy(len) => Step::Copy {
@@ -5987,10 +6052,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .is_some_and(|e| e.kind == Kind::Device)
         {
             let mut dev_h = device;
-            if let Err(st) = self
-                .server
-                .import_resource(caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
-            {
+            let (class, internal_class) = MIRRORED_DEVICE;
+            if let Err(st) = self.server.import_resource(
+                caller,
+                client,
+                client,
+                &mut dev_h,
+                class,
+                internal_class,
+                false,
+            ) {
                 return st;
             }
         }
@@ -6012,45 +6083,74 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.server.resource_meta(client, object).is_some() {
             return status::OK;
         }
-        let Some(entry) = self.classes.find(client, object) else {
-            return status::OBJECT_NOT_FOUND;
+        let mirror = match self.host_target_mirror(client, object) {
+            Ok(Some(mirror)) => mirror,
+            Ok(None) => return status::OK,
+            Err(st) => return st,
         };
-        match entry.kind {
-            Kind::Device => self.ensure_server_device(caller, client, object),
+        if mirror.class != MIRRORED_SUBDEVICE.0 {
+            return self.ensure_server_device(caller, client, object);
+        }
+        let parent_dev = mirror.parent;
+        let had_parent = self.server.resource_meta(client, parent_dev).is_some();
+        let st = self.ensure_server_device(caller, client, parent_dev);
+        if st != status::OK {
+            return st;
+        }
+        let mut sub_h = object;
+        if let Err(st) = self.server.import_resource(
+            caller,
+            client,
+            parent_dev,
+            &mut sub_h,
+            mirror.class,
+            mirror.internal_class,
+            false,
+        ) {
+            if !had_parent {
+                self.server.remove_resource(client, parent_dev);
+            }
+            return st;
+        }
+        status::OK
+    }
+
+    /// The `Server` resource [`Self::ensure_server_host_target`] creates for a forwarded GSP-RM device or subdevice
+    /// recorded only in `self.classes`, found without creating it: `Ok(None)` for an object of another kind (nothing is
+    /// mirrored), OBJECT_NOT_FOUND for a handle `self.classes` does not hold, INVALID_OBJECT_PARENT for a subdevice
+    /// whose device is in neither table. [`Self::prepare_with_file_owner`] refuses a block above the copy bound on it
+    /// (`Server::control_refusal`) without the mirror.
+    fn host_target_mirror(
+        &self,
+        client: u32,
+        object: u32,
+    ) -> Result<Option<server::ObjectRef>, NvStatus> {
+        let entry = self
+            .classes
+            .find(client, object)
+            .ok_or(status::OBJECT_NOT_FOUND)?;
+        let (parent, (class, internal_class)) = match entry.kind {
+            Kind::Device => (client, MIRRORED_DEVICE),
             Kind::Subdevice => {
-                let parent_dev = entry.parent;
-                let had_parent = self.server.resource_meta(client, parent_dev).is_some();
-                if !had_parent
+                if self.server.resource_meta(client, entry.parent).is_none()
                     && !self
                         .classes
-                        .find(client, parent_dev)
+                        .find(client, entry.parent)
                         .is_some_and(|p| p.kind == Kind::Device)
                 {
-                    return status::INVALID_OBJECT_PARENT;
+                    return Err(status::INVALID_OBJECT_PARENT);
                 }
-                let st = self.ensure_server_device(caller, client, parent_dev);
-                if st != status::OK {
-                    return st;
-                }
-                let mut sub_h = object;
-                if let Err(st) = self.server.import_resource(
-                    caller,
-                    client,
-                    parent_dev,
-                    &mut sub_h,
-                    crate::rmapi::gpu::CLASS_SUBDEVICE,
-                    0x4b01b3,
-                    false,
-                ) {
-                    if !had_parent {
-                        self.server.remove_resource(client, parent_dev);
-                    }
-                    return st;
-                }
-                status::OK
+                (entry.parent, MIRRORED_SUBDEVICE)
             }
-            _ => status::OK,
-        }
+            _ => return Ok(None),
+        };
+        Ok(Some(server::ObjectRef {
+            client,
+            handle: object,
+            parent,
+            class,
+            internal_class,
+        }))
     }
 
     /// Copyout happens outside the node lock. A concurrent free and reuse
@@ -7485,6 +7585,211 @@ mod version_negotiation_tests {
         let rc = node.execute(&call, &mut buf, &mut [], &mut writes);
         let decoded = RmApiVersion::decode(&buf).unwrap();
         (rc, decoded)
+    }
+
+    /// The module parameters of the RTX 3090 run (`driver_version=620.85.02`, `ga10x_gsp=1`, and `ga10x_gsp_rm` left at
+    /// its default `580`, `ga10x_adapter.c`) select no driver profile: `driver_version` only sets the reported
+    /// version, and `nv_rs_profile_select` reads `ga10x_gsp_rm` alone. The 580.178.04 firmware runs, so the 580 tables
+    /// size every control on the live entry (`nv_rs_rmapi_prepare` -> `prepare_with_file_owner`), for a file that
+    /// negotiated nothing as for one that negotiated 620.85.02. A refused control then takes the 620 size
+    /// (`server::r620_refused_resized_control`); a user-runnable one whose layout changed keeps the 580 size
+    /// (`0x20801228` GR_GET_INFO_V2, 488 bytes in 580, 528 in 620): its block goes to 580 GSP-RM, so a 620 size
+    /// needs a translation (`r620_translate`), not the 620 table.
+    #[test]
+    fn driver_version_620_without_a_profile_sizes_controls_by_the_580_tables() {
+        use crate::profile::{self, Request};
+        assert!(matches!(profile::request(b"580"), Request::R580));
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, false, b"620.85.02");
+        let (plain, r620) = (0x6201u64, 0x6202u64);
+        assert_eq!(
+            run_version_ioctl(&mut node, r620, true, 0, b"620.85.02").0,
+            0
+        );
+        let clients = [(plain, 0xc100_0021u32), (r620, 0xc100_0022)];
+        for (owner, client) in clients {
+            alloc_root(&mut node, owner, client);
+        }
+        profile::set_thread_override(Some(None));
+        assert_eq!(crate::rmapi::abi::current(), crate::rmapi::abi::Abi::R580);
+        let step = |node: &ControlNode<0, 0>, owner: u64, client: u32, cmd: u32, size: u32| {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, cmd);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            set_word(&mut top, 24, size);
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            match node.prepare_with_file_owner(&call, owner, None, &mut top) {
+                Step::Copy { len, .. } => Ok(len),
+                Step::Finish(_) => Err(word(&top, 28)),
+            }
+        };
+        let got = clients.map(|(owner, client)| {
+            (
+                [32, 36].map(|size| step(&node, owner, client, 0x2080_0a01, size)),
+                [488, 528].map(|size| step(&node, owner, client, 0x2080_1228, size)),
+            )
+        });
+        profile::set_thread_override(None);
+        let invalid = Err(status::INVALID_ARGUMENT.0);
+        for (i, (a01, gr)) in got.into_iter().enumerate() {
+            assert_eq!(a01, [Ok(32), invalid], "file {i}");
+            assert_eq!(gr, [Ok(488), invalid], "file {i}");
+        }
+    }
+
+    /// Under the 580.178.04 interface, the size of a control that no caller outside the kernel may run and whose
+    /// size changed with R620 is the one of the issuing file's release, as stock's `_rmapiRmControl` checks it before
+    /// the INTERNAL refusal: `NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO` (0x2080_0a01) is 32 bytes from R620
+    /// (`bFbRemapperEnabled` removed) and 36 in R580. A copied block then meets the INTERNAL refusal (0x56); a block of
+    /// the other release's size ends with INVALID_ARGUMENT (0x1f) before any copy. A kernel caller keeps the 580 size.
+    #[test]
+    fn refused_resized_control_size_follows_the_file_release() {
+        use crate::rmapi::abi::{self, Abi};
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        let (r620, r580, plain, kernel) = (
+            0x6101u64,
+            0x6102u64,
+            0x6103u64,
+            server::KERNEL_MODESET_OWNER,
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, r620, true, 0, b"620.85.02").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, r580, true, 0, b"580.178.04").0,
+            0
+        );
+        let clients = [
+            (r620, 0xc100_0011u32),
+            (r580, 0xc100_0012),
+            (plain, 0xc100_0013),
+            (kernel, 0xc100_0014),
+        ];
+        for (owner, client) in clients {
+            alloc_root(&mut node, owner, client);
+        }
+        let plan = |node: &ControlNode<0, 0>, owner: u64, client: u32, cmd: u32, size: u32| {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, cmd);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            set_word(&mut top, 24, size);
+            node.control_plan_for_file(&caller_for(owner), owner, &top)
+        };
+        abi::set_thread_override(Some(Abi::R580));
+        let got = clients.map(|(owner, client)| {
+            [32, 36].map(|size| plan(&node, owner, client, 0x2080_0a01, size))
+        });
+        // a control outside the list keeps the server's plan: 0x2080_0a02 is 16 bytes in both releases
+        let unlisted = [16, 20].map(|size| plan(&node, r620, 0xc100_0011, 0x2080_0a02, size));
+        abi::set_thread_override(None);
+        let invalid = ControlPlan::Done(status::INVALID_ARGUMENT);
+        assert_eq!(got[0], [ControlPlan::Copy(32), invalid], "R620 file");
+        assert_eq!(got[1], [invalid, ControlPlan::Copy(36)], "R580 file");
+        // a file that negotiated nothing is served the driver's version (580.178.04 here)
+        assert_eq!(
+            got[2],
+            [invalid, ControlPlan::Copy(36)],
+            "unnegotiated file"
+        );
+        assert_eq!(got[3], [invalid, ControlPlan::Copy(36)], "kernel caller");
+        assert_eq!(unlisted, [ControlPlan::Copy(16), invalid]);
+    }
+
+    /// A file registered (`NV_ESC_REGISTER_FD`) to a control file issues its controls for that file's owner
+    /// (`rmapi_node.c` resolves `context->control`). When it never ran `NV_ESC_CHECK_VERSION_STR` itself, the size of
+    /// a refused control whose size changed with R620 follows the control file's release, as
+    /// `userspace_from_r620_for_caller` selects it, before the driver's advertised version: with an R580 control
+    /// file a 36-byte `0x2080_0a01` meets the INTERNAL refusal (NOT_SUPPORTED) and a 32-byte one ends with
+    /// INVALID_ARGUMENT, as for the R580 file itself, whatever `driver_version` says; an R620 control file the reverse.
+    #[test]
+    fn refused_resized_control_size_follows_the_registered_control_file_release() {
+        use crate::rmapi::abi::{self, Abi};
+        let (unsupported, invalid) = (status::NOT_SUPPORTED.0, status::INVALID_ARGUMENT.0);
+        for advertised in [&b"620.85.02"[..], b"580.178.04"] {
+            let mut node: ControlNode<0, 0> = ControlNode::new();
+            node.configure_version_for_test(false, true, advertised);
+            let (ctl580, reg580, ctl620, reg620) = (0x6301u64, 0x6302u64, 0x6303u64, 0x6304u64);
+            assert_eq!(
+                run_version_ioctl(&mut node, ctl580, true, 0, b"580.178.04").0,
+                0
+            );
+            assert_eq!(
+                run_version_ioctl(&mut node, ctl620, true, 0, b"620.85.02").0,
+                0
+            );
+            let served = parse_version_major(advertised);
+            // the registered files negotiated nothing: alone, they are served the advertised version
+            assert_eq!(node.negotiated_major(reg580), served);
+            assert_eq!(node.negotiated_major(reg620), served);
+            assert_eq!(node.negotiated_major_for(reg580, ctl580), Some(580));
+            assert_eq!(node.negotiated_major_for(reg620, ctl620), Some(620));
+            // a file's own negotiation comes first
+            assert_eq!(node.negotiated_major_for(ctl580, ctl620), Some(580));
+            let files = [
+                (ctl580, reg580, 0xc100_0031u32),
+                (ctl620, reg620, 0xc100_0032),
+            ];
+            for (ctl, _, client) in files {
+                alloc_root(&mut node, ctl, client);
+            }
+            // the status a control on the registered file ends with, copied and run when the plan asks for it
+            let run = |node: &mut ControlNode<0, 0>, ctl: u64, reg: u64, client: u32, size: u32| {
+                let mut top = [0u8; 32];
+                set_word(&mut top, 0, client);
+                set_word(&mut top, 4, client);
+                set_word(&mut top, 8, 0x2080_0a01);
+                top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+                set_word(&mut top, 24, size);
+                let call = Call {
+                    caller: caller_for(ctl),
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                };
+                match node.prepare_with_file_owner(&call, reg, None, &mut top) {
+                    Step::Finish(rc) => assert_eq!(rc, 0),
+                    Step::Copy { len, .. } => {
+                        assert_eq!(len, size as usize);
+                        let mut params = [0u8; 36];
+                        let mut writes = UserWrites::default();
+                        let rc = node.execute_with_file_owner(
+                            &call,
+                            reg,
+                            &mut top,
+                            &mut params[..len],
+                            &mut writes,
+                        );
+                        assert_eq!(rc, 0);
+                    }
+                }
+                word(&top, 28)
+            };
+            abi::set_thread_override(Some(Abi::R580));
+            let got = files.map(|(ctl, reg, client)| {
+                [36, 32].map(|size| run(&mut node, ctl, reg, client, size))
+            });
+            abi::set_thread_override(None);
+            let who = core::str::from_utf8(advertised).unwrap();
+            assert_eq!(
+                got[0],
+                [unsupported, invalid],
+                "R580 control file, driver {who}"
+            );
+            assert_eq!(
+                got[1],
+                [invalid, unsupported],
+                "R620 control file, driver {who}"
+            );
+        }
     }
 
     /// The `NV_ESC_RM_ALLOC` copy length of a channel class follows the caller's negotiated userspace

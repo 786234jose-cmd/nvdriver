@@ -12,8 +12,8 @@
   "note": "GPU_QUERY_ECC_STATUS grew 1664 -> 1824 B (NV2080_CTRL_GPU_ECC_UNIT_COUNT 41 -> 45, ctrl2080gpu.h). ROUTE_TO_PHYSICAL is set; profile table validates 1824 B and forwards directly to GSP-RM 620+, while abi::native_body_applies(Abi::Gmc, 0x2080_012f, 1824) is false so the 580 1464 B fallback never runs. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
  "control:0x4b01b3:0x20801112": {
-  "evidence": "d900b8e376435214",
-  "note": "FIFO_GET_DEVICE_INFO_TABLE grew 3340 -> 3468 B (entry 104 -> 108 B, engineData 17 -> 18). ga10x.rs already sizes the RPC and entry stride from rm_layout::device_info_table_bytes() (3468) and device_info_entry_bytes() (108), and RM_ENGINE_TYPE/RUNLIST field offsets are unchanged; native_body_applies is false. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+  "evidence": "83d461fcdf476d52",
+  "note": "FIFO_GET_DEVICE_INFO_TABLE grew 3340 -> 3468 B (entry 104 -> 108 B, engineData 17 -> 18). ga10x.rs already sizes the RPC and entry stride from rm_layout::device_info_table_bytes() (3468) and device_info_entry_bytes() (108), and RM_ENGINE_TYPE/RUNLIST field offsets are unchanged; native_body_applies is false. Covered in abi_tests.rs. The new gsp_route.rs test checks that R620 user requests get INSUFFICIENT_PERMISSIONS at 3468 B and INVALID_ARGUMENT at the 580 size of 3212 B. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
  "control:0x4b01b3:0x20801303": {
   "evidence": "76df97d3041b8f11",

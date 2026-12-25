@@ -37709,6 +37709,245 @@ fn utilization_answers_the_graphics_domain_of_the_public_map() {
     }
 }
 
+/// A control that no caller outside the kernel may run is answered without its parameters when its block is above
+/// the adapter's copy bound (`node::MAX_PARAMS`, 256 KiB), as stock copies such a block (privileged limit 32 MiB,
+/// 620.85.02 `control.c:255-258`, `param_copy.c:83-99`) and refuses it unread (`serverControl_ValidateCookie`).
+/// `0x2080_4003` (INTERNAL) is 694,280 bytes in 580.178.04 and 695,432 in 620: a file is held to its own release's
+/// size (`Node::control_plan_for_file`), then refused NOT_SUPPORTED, administrator or not. The entry point is the one
+/// `nv_rs_rmapi_execute` takes (`prepare_with_file_owner`), and the adapter copies nothing above the bound.
+#[test]
+fn refused_control_above_the_copy_bound_is_answered_unread() {
+    use crate::rmapi::abi::{self, Abi};
+    use crate::rmapi::server::KERNEL_MODESET_OWNER;
+    use crate::rmapi::system::ESC_CHECK_VERSION_STR;
+    use nv_rs_abi::{RmApiVersion, Wire};
+
+    const CMD: u32 = 0x2080_4003;
+    const SIZE_580: u32 = 694_280;
+    const SIZE_620: u32 = 695_432;
+    let mut node = Box::new(Node::new());
+    node.configure_version_for_test(false, true, b"580.178.04");
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let negotiate = |node: &mut Node, who: &Caller, text: &[u8]| {
+        let mut version_string = [0u8; 64];
+        version_string[..text.len()].copy_from_slice(text);
+        let mut buf = [0u8; 72];
+        RmApiVersion {
+            cmd: 0,
+            reply: 0,
+            version_string,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        let call = Call {
+            caller: *who,
+            escape: ESC_CHECK_VERSION_STR,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute(&call, &mut buf, &mut [], &mut UserWrites::default()),
+            0
+        );
+    };
+    let (r620, r580) = (caller(1, true, 1), caller(2, false, 1));
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..caller(3, false, 1)
+    };
+    negotiate(&mut node, &r620, b"620.85.02");
+    negotiate(&mut node, &r580, b"580.178.04");
+    let subdevice_of = |node: &mut Node, who: &Caller| {
+        let client = root(node, who);
+        let (rc, device) = alloc_for_client(
+            node,
+            who,
+            client,
+            client,
+            CLASS_DEVICE,
+            &device_block(client),
+        );
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc_for_client(node, who, client, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        (client, subdevice)
+    };
+    let targets = [r620, r580, kernel].map(|who| (who, subdevice_of(&mut node, &who)));
+    // the status `prepare_with_file_owner` answers with, or the length it asks the adapter to copy
+    let plan = |node: &Node, who: &Caller, object: Option<u32>, cmd: u32, size: u32| {
+        let (_, (client, subdevice)) = *targets.iter().find(|(w, _)| w.owner == who.owner).unwrap();
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&object.unwrap_or(subdevice).to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&size.to_le_bytes());
+        let call = Call {
+            caller: *who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        match node.prepare_with_file_owner(&call, who.owner, None, &mut top) {
+            Step::Finish(0) => Err(word(&top, 28)),
+            Step::Finish(rc) => panic!("ioctl result {rc}"),
+            Step::Copy { len, .. } => Ok(len),
+        }
+    };
+    let (unsupported, invalid) = (
+        Err(status::NOT_SUPPORTED.0),
+        Err(status::INVALID_ARGUMENT.0),
+    );
+    abi::set_thread_override(Some(Abi::R580));
+    let got = [
+        // the R620 file (an administrator): 620 size refused, 580 size rejected
+        plan(&node, &r620, None, CMD, SIZE_620),
+        plan(&node, &r620, None, CMD, SIZE_580),
+        // the R580 file: the reverse
+        plan(&node, &r580, None, CMD, SIZE_580),
+        plan(&node, &r580, None, CMD, SIZE_620),
+        // the handle is looked up before the refusal, as for a copied block
+        plan(&node, &r620, Some(0x5eed_0001), CMD, SIZE_620),
+        // a kernel caller may run it: its block is needed, and the bound still rejects it
+        plan(&node, &kernel, None, CMD, SIZE_580),
+        // controls a user may run keep the bound's rejection: 0x2080_9022 (NON_PRIVILEGED, 623,112 bytes) and
+        // 0x2080_e0c9 (PRIVILEGED, 1,461,296 bytes, an administrator)
+        plan(&node, &r580, None, 0x2080_9022, 623_112),
+        plan(&node, &r620, None, 0x2080_e0c9, 1_461_296),
+        // whatever their handle says
+        plan(&node, &r580, Some(0x5eed_0001), 0x2080_9022, 623_112),
+    ];
+    abi::set_thread_override(None);
+    assert_eq!(
+        got,
+        [
+            unsupported,
+            invalid,
+            unsupported,
+            invalid,
+            Err(status::OBJECT_NOT_FOUND.0),
+            invalid,
+            invalid,
+            invalid,
+            invalid,
+        ]
+    );
+}
+
+/// [`refused_control_above_the_copy_bound_is_answered_unread`] for a forwarded GSP-RM subdevice, recorded only in
+/// `GpuClasses` (`on_gsp_legacy_object_alloc`) with no `Server` resource yet: stock holds every subdevice in its
+/// resource server, so the INTERNAL `0x2080_4003` at the R620 file's size is refused NOT_SUPPORTED there too, not
+/// OBJECT_NOT_FOUND. The target is the one `Node::ensure_server_host_target` would mirror, found without creating it
+/// (`prepare_with_file_owner` copies and changes nothing); an unknown handle stays OBJECT_NOT_FOUND and a subdevice
+/// without its device keeps that path's INVALID_OBJECT_PARENT.
+#[test]
+fn refused_control_above_the_copy_bound_resolves_a_forwarded_subdevice() {
+    use crate::rmapi::abi::{self, Abi};
+    use crate::rmapi::system::ESC_CHECK_VERSION_STR;
+    use nv_rs_abi::{RmApiVersion, Wire};
+
+    const CMD: u32 = 0x2080_4003;
+    const SIZE_620: u32 = 695_432;
+    let mut node = Box::new(Node::new());
+    node.configure_version_for_test(false, true, b"580.178.04");
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let r620 = caller(41, false, 1);
+    let mut version_string = [0u8; 64];
+    version_string[..9].copy_from_slice(b"620.85.02");
+    let mut buf = [0u8; 72];
+    RmApiVersion {
+        cmd: 0,
+        reply: 0,
+        version_string,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let negotiate = Call {
+        caller: r620,
+        escape: ESC_CHECK_VERSION_STR,
+        control_node: true,
+    };
+    assert_eq!(
+        node.execute(&negotiate, &mut buf, &mut [], &mut UserWrites::default()),
+        0
+    );
+    let client = root(&mut node, &r620);
+    let (dev, sub, orphan) = (0x80_0041u32, 0x2080_0041u32, 0x2080_0042u32);
+    for (handle, parent, kind) in [
+        (dev, client, Kind::Device),
+        (sub, dev, Kind::Subdevice),
+        (orphan, 0x80_0042, Kind::Subdevice),
+    ] {
+        node.classes
+            .insert_entry(Entry {
+                client,
+                handle,
+                parent,
+                kind,
+                gpu_id: 0xb300,
+                instance: 0,
+                cache_instance: None,
+                watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+                resource_locks: [0; 3],
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+    }
+    let plan = |node: &Node, object: u32| {
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&object.to_le_bytes());
+        top[8..12].copy_from_slice(&CMD.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&SIZE_620.to_le_bytes());
+        let call = Call {
+            caller: r620,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        match node.prepare_with_file_owner(&call, r620.owner, None, &mut top) {
+            Step::Finish(0) => Err(word(&top, 28)),
+            Step::Finish(rc) => panic!("ioctl result {rc}"),
+            Step::Copy { len, .. } => Ok(len),
+        }
+    };
+    for active in [Abi::R580, Abi::Gmc] {
+        abi::set_thread_override(Some(active));
+        let got = [
+            plan(&node, sub),
+            plan(&node, dev),
+            plan(&node, 0x5eed_0001),
+            plan(&node, orphan),
+        ];
+        abi::set_thread_override(None);
+        assert_eq!(
+            got,
+            [
+                Err(status::NOT_SUPPORTED.0),
+                // the device has no such method: NOT_SUPPORTED as well, from the method lookup
+                Err(status::NOT_SUPPORTED.0),
+                Err(status::OBJECT_NOT_FOUND.0),
+                Err(status::INVALID_OBJECT_PARENT.0),
+            ],
+            "{active:?}"
+        );
+    }
+    // nothing was mirrored
+    assert!(node.server.resource_meta(client, dev).is_none());
+    assert!(node.server.resource_meta(client, sub).is_none());
+}
+
 /// `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) copies a failed control's parameters out
 /// only when its method has `RMCTRL_FLAGS_COPYOUT_ON_ERROR`; the adapter asks `params_copy_out`.
 #[test]

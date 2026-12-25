@@ -3493,6 +3493,115 @@ fn share_resource_validates_policy_args_before_object_lookup() {
     );
 }
 
+/// Refused to every caller outside RM: INTERNAL, or none of PRIVILEGED, NON_PRIVILEGED and INTERNAL (kernel-only).
+fn refused_outside_rm(flags: u32) -> bool {
+    flags & 0x80 != 0 || flags & 0x8c == 0
+}
+
+/// `r620_refused_resized_control` is complete and exact against the closed tables: every control refused to callers
+/// outside RM in the 580.178.04 table and in an R620 profile's table, whose size differs between them, is listed with
+/// that profile's size, and every listed control is such a control in every R620 profile.
+#[test]
+fn r620_refused_resized_controls_match_the_profiles() {
+    use crate::profile::PROFILES;
+    use crate::rmapi::abi::{self, Abi};
+    let r580 = abi::tables(Abi::R580).methods;
+    let r620: Vec<_> = PROFILES.iter().filter(|p| p.major() >= 620).collect();
+    assert!(r620.len() >= 2, "the R620 profiles are compiled in");
+    // 4,104 bytes in 580.178.04 and 620.73.04, 4,112 in 620.85.02: a major names no one size (left out)
+    const EXCLUDED: u32 = 0x2080_0ac6;
+    let mut listed = 0;
+    for old in r580 {
+        let entry = r620_refused_resized_control(old.id);
+        if entry.is_some() {
+            listed += 1;
+            assert!(refused_outside_rm(old.flags), "{:#x} 580 flags", old.id);
+        }
+        for prof in &r620 {
+            let new = prof.tables.methods.iter().find(|m| m.id == old.id);
+            let changed = new.is_some_and(|new| {
+                refused_outside_rm(old.flags)
+                    && refused_outside_rm(new.flags)
+                    && new.param_size != old.param_size
+            });
+            if let Some(size) = entry {
+                let new = new.unwrap_or_else(|| panic!("{:#x} not in {}", old.id, prof.version));
+                assert!(
+                    refused_outside_rm(new.flags),
+                    "{:#x} {}",
+                    old.id,
+                    prof.version
+                );
+                assert_eq!(new.param_size, size, "{:#x} {}", old.id, prof.version);
+                assert_ne!(old.param_size, size, "{:#x}", old.id);
+            } else if changed && old.id != EXCLUDED {
+                panic!(
+                    "{:#x} changed size in {} and is not listed",
+                    old.id, prof.version
+                );
+            }
+        }
+    }
+    assert_eq!(listed, 31);
+    assert_eq!(r620_refused_resized_control(EXCLUDED), None);
+}
+
+/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO` (0x2080_0a01, INTERNAL) is 36 bytes in 580.178.04 and 32 in
+/// 620 (`bFbRemapperEnabled` removed). Under the 580.178.04 interface the server takes both sizes from a user caller,
+/// which is refused either way (the control node holds the size to the caller's release); a kernel caller, whose
+/// block reaches the 580 handler, has the 580 size alone. Under the 620.85.02 profile only 32 is the size.
+#[test]
+fn internal_display_static_info_size_follows_the_interface() {
+    use crate::profile::{self, v620_85_02};
+    use crate::rmapi::abi::{self, Abi};
+    const CMD: u32 = 0x2080_0a01;
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let user_root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let mut kernel_server = Server::<4, 64>::new();
+    let kernel_root = subdevice_tree(&mut kernel_server, &mut objects, &kernel);
+    objects.0 = 0;
+
+    abi::set_thread_override(Some(Abi::R580));
+    let r580 = [32, 36, 40].map(|size| {
+        (
+            subdevice_control(&mut server, &mut objects, &CALLER, user_root, CMD, size),
+            subdevice_control(
+                &mut kernel_server,
+                &mut objects,
+                &kernel,
+                kernel_root,
+                CMD,
+                size,
+            ),
+        )
+    });
+    let r580_reached = objects.0;
+    profile::set_thread_override(Some(Some(&v620_85_02::PROFILE)));
+    abi::set_thread_override(Some(Abi::Gmc));
+    let gmc = [32, 36]
+        .map(|size| subdevice_control(&mut server, &mut objects, &CALLER, user_root, CMD, size));
+    abi::set_thread_override(None);
+    profile::set_thread_override(None);
+
+    assert_eq!(
+        r580,
+        [
+            (status::NOT_SUPPORTED, status::INVALID_ARGUMENT),
+            (status::NOT_SUPPORTED, status::OK),
+            (status::INVALID_ARGUMENT, status::INVALID_ARGUMENT),
+        ]
+    );
+    // only the 36-byte kernel call reached the object layer
+    assert_eq!(r580_reached, 1);
+    assert_eq!(gmc, [status::NOT_SUPPORTED, status::INVALID_ARGUMENT]);
+    assert_eq!(objects.0, 1);
+}
+
 fn client_control(
     server: &mut Server<4, 64>,
     who: &Caller,

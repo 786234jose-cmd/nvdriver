@@ -3448,19 +3448,27 @@ fn remapped_banks_r620_on_580(
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
+///
+/// `userspace_major` is the release of the caller's userspace (`Node::negotiated_major_for`); it picks the size of a
+/// control whose size changed with R620 and that no caller outside the kernel may run
+/// (`server::control_size_accepted`, stock divergence SD-191).
 #[inline(never)]
 fn validate(
     cmd: u32,
     params_len: usize,
     kernel_caller: bool,
     allow_nice_boost: bool,
+    userspace_major: Option<u32>,
 ) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
     };
-    if m.param_size as usize != params_len
-        && !nv_rs_core::rmapi::server::extra_control_size_matches(cmd, params_len as u32)
-    {
+    if !nv_rs_core::rmapi::server::control_size_accepted(
+        cmd,
+        params_len as u32,
+        kernel_caller,
+        userspace_major,
+    ) {
         return Err(ST_INVALID_ARGUMENT);
     }
     // The prologue's last check, for every caller once the others pass. nvdriver has no `RmEnableRmTestOnlyCode`, so
@@ -3824,7 +3832,13 @@ pub(crate) fn pre_for_file(
                 && params.len() >= 4
                 && rd(params, 0) == 2
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
-    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost) {
+    // the caller's release matters only for the controls whose size changed with R620 and that it is refused
+    let userspace_major = if nv_rs_core::rmapi::server::r620_refused_resized_control(cmd).is_some() {
+        node.negotiated_major_for(file_owner, owner)
+    } else {
+        None
+    };
+    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost, userspace_major) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",
@@ -15419,7 +15433,8 @@ fn rusd_control(
     if find_root(gpu, client).is_none_or(|r| r.owner != owner) {
         return None;
     }
-    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false) {
+    // `0xde` commands are not among the controls whose size depends on the caller's release
+    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false, None) {
         return Some(st);
     }
     let st = if cmd == rusd::CMD_REQUEST_DATA_POLL {
@@ -15666,7 +15681,7 @@ mod tests {
         assert!(!gsp_only(0x2080));
         assert_eq!(control_info(0x208f_1105).unwrap().flags & 0x40, 0x40);
         assert!(!gsp_host_side_control(0x208f_1105));
-        assert!(validate(0x208f_1105, 8, false, false).is_ok());
+        assert!(validate(0x208f_1105, 8, false, false, None).is_ok());
     }
 
     #[test]
@@ -24401,10 +24416,10 @@ mod tests {
     /// test-only code is off, for a kernel caller too. `0x2080_01a9` is ROUTE_TO_PHYSICAL and test-only (0x100048).
     #[test]
     fn validate_refuses_test_only_commands() {
-        assert_eq!(validate(0x2080_01a9, 0, false, false), Err(0x7e));
-        assert_eq!(validate(0x2080_01a9, 0, true, false), Err(0x7e));
+        assert_eq!(validate(0x2080_01a9, 0, false, false, None), Err(0x7e));
+        assert_eq!(validate(0x2080_01a9, 0, true, false, None), Err(0x7e));
         // the earlier checks keep their order: a wrong size is still INVALID_ARGUMENT
-        assert_eq!(validate(0x2080_01a9, 4, true, false), Err(ST_INVALID_ARGUMENT));
+        assert_eq!(validate(0x2080_01a9, 4, true, false, None), Err(ST_INVALID_ARGUMENT));
     }
 
     #[test]
@@ -24438,13 +24453,13 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             assert_eq!(
-                validate(cmd, size as usize + 4, false, false),
+                validate(cmd, size as usize + 4, false, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             // Kernel callers (the boot-time offset path has its own clamp) pass the gate.
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
         }
@@ -24460,6 +24475,31 @@ mod tests {
         // Retired Pages as N/A (stock) instead of the CPU-RM zero fallback (0/0/No).
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_1322));
         assert!(!gsp_not_supported_is_final(0x0080, 0x2080_1322));
+    }
+
+    /// The hardware reply of stock 620.85.02 to a user caller on a GA10x GSP GPU (0xa5-filled buffer): 0x2080_0a01
+    /// (INTERNAL, 36 bytes in 580.178.04, 32 in 620) answers 32 -> NOT_SUPPORTED and 36 -> INVALID_ARGUMENT; 580
+    /// userspace the reverse. The size follows the caller's release; a kernel caller keeps the 580 size, and a
+    /// release between them (or an unknown one) is held to neither.
+    #[test]
+    fn refused_resized_control_size_follows_the_caller_release() {
+        const CMD: u32 = 0x2080_0a01;
+        for major in [620, 621] {
+            assert_eq!(validate(CMD, 32, false, false, Some(major)), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 36, false, false, Some(major)), Err(ST_INVALID_ARGUMENT));
+        }
+        assert_eq!(validate(CMD, 36, false, false, Some(580)), Err(ST_NOT_SUPPORTED));
+        assert_eq!(validate(CMD, 32, false, false, Some(580)), Err(ST_INVALID_ARGUMENT));
+        for major in [None, Some(610)] {
+            assert_eq!(validate(CMD, 32, false, false, major), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 36, false, false, major), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 40, false, false, major), Err(ST_INVALID_ARGUMENT));
+        }
+        assert_eq!(validate(CMD, 36, true, false, Some(620)), Ok(()));
+        assert_eq!(validate(CMD, 32, true, false, Some(620)), Err(ST_INVALID_ARGUMENT));
+        // kernel-only (flags 0x5c040): INSUFFICIENT_PERMISSIONS after the size check
+        assert_eq!(validate(0x2080_1112, 3_468, false, false, Some(620)), Err(ST_INSUFFICIENT_PERMISSIONS));
+        assert_eq!(validate(0x2080_1112, 3_212, false, false, Some(620)), Err(ST_INVALID_ARGUMENT));
     }
 
     #[test]
@@ -24481,8 +24521,8 @@ mod tests {
         use nv_rs_core::rmapi::ctrl_ext::CMD_BIOS_GET_TABLE_880A as CMD;
         // flags 0x48 (NON_PRIVILEGED | ROUTE_TO_PHYSICAL), 624 bytes: an unprivileged caller's
         // request is sent to GSP-RM as stock sends it, and only at the declared size.
-        assert_eq!(validate(CMD, 624, false, false), Ok(()));
-        assert_eq!(validate(CMD, 620, false, false), Err(ST_INVALID_ARGUMENT));
+        assert_eq!(validate(CMD, 624, false, false, None), Ok(()));
+        assert_eq!(validate(CMD, 620, false, false, None), Err(ST_INVALID_ARGUMENT));
         // GSP-RM without an OBJVBIOS answers NOT_SUPPORTED; that is the reply, not the CPU-side record.
         assert!(gsp_not_supported_is_final(0x2080, CMD));
         assert!(!gsp_not_supported_is_final(0x0080, CMD));
@@ -24521,9 +24561,9 @@ mod tests {
             assert!(ga10x_route_forwards_flat(cmd, true));
             assert!(!ga10x_route_forwards_flat(cmd, false));
             // Exact size only; a different size is INVALID_ARGUMENT even for a kernel caller.
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert_eq!(
-                validate(cmd, size as usize + 4, true, false),
+                validate(cmd, size as usize + 4, true, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             // GPU lock (`-lgc`) is root/admin (`RMCTRL_PRIVILEGED`, and GSS-legacy privileged);
@@ -24533,7 +24573,7 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             // GSP-RM's NOT_SUPPORTED is final for both controls (no CPU-RM fallback).
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
@@ -24617,9 +24657,9 @@ mod tests {
             }
             assert!(ga10x_route_forwards_flat(cmd, true));
             assert!(!ga10x_route_forwards_flat(cmd, false));
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert_eq!(
-                validate(cmd, size as usize + 4, true, false),
+                validate(cmd, size as usize + 4, true, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             let non_admin = if privileged {
@@ -24627,7 +24667,7 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
         }

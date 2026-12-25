@@ -17,8 +17,10 @@ With `--check`, pins nvdriver's Rust tables against the compiled stock sizes:
 - `src/nvidia/src/rmapi/server.rs::r620_resized_control` (every open-exported 620 entry matches
   stock 620 `sizeof` and differs from stock 580 `sizeof`),
 - `src/nvidia/src/rmapi/r620_translate.rs` (`SIZE_580_*` / `SIZE_620_*` constants for
-  open-exported controls), and
-- `src/nvidia/src/rmapi/control_table.rs` (`METHODS` sizes for every open-exported 580 control).
+  open-exported controls),
+- `src/nvidia/src/rmapi/control_table.rs` (`METHODS` sizes for every open-exported 580 control), and
+- `src/nvidia/src/rmapi/server.rs::r620_refused_resized_control` (complete: every control refused to
+  callers outside RM in both releases whose size changed, with its 620 size).
 
 Usage:
     OPEN_GPU_ROOT_580=/path/to/ogkm-580 NV_RS_OGKM_620=/path/to/ogkm-620 \\
@@ -69,6 +71,12 @@ TRANSLATE_SIZE_PINS = (
     (0x2080_3002, "SIZE_580_NVLINK_STATUS", "SIZE_620_NVLINK_STATUS"),
 )
 
+# Controls refused to every caller outside RM whose size changed between 580 and 620 but that
+# `server.rs::r620_refused_resized_control` leaves out: cmd -> reason.
+REFUSED_RESIZED_EXCLUDED = {
+    0x2080_0AC6: "4104 bytes in 580.178.04 and 620.73.04, 4112 in 620.85.02: a 620 major names no one size",
+}
+
 # Controls where the closed-580 binary (`control_table.rs`) legitimately differs from the open-580
 # SDK header because NVIDIA strips proprietary internal fields from the open source tree:
 #   cmd -> (closed_580_size, open_580_size, reason).
@@ -107,18 +115,28 @@ def read_release_version(tree: Path) -> str | None:
     return m.group(1) if m else None
 
 
-def read_route_to_physical_flag(tree: Path) -> int:
-    """Read `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` from `src/nvidia/inc/kernel/rmapi/control.h`."""
+def read_control_flag(tree: Path, name: str) -> int:
+    """Read `RMCTRL_FLAGS_<name>` from `src/nvidia/inc/kernel/rmapi/control.h`."""
     path = tree / "src/nvidia/inc/kernel/rmapi/control.h"
     text = path.read_text(encoding="utf-8", errors="replace")
     m = re.search(
-        r"^\s*#\s*define\s+RMCTRL_FLAGS_ROUTE_TO_PHYSICAL\s+\(?(0x[0-9a-fA-F]+)",
+        rf"^\s*#\s*define\s+RMCTRL_FLAGS_{name}\s+\(?(0x[0-9a-fA-F]+)",
         text,
         flags=re.M,
     )
     if not m:
-        raise ValueError(f"missing RMCTRL_FLAGS_ROUTE_TO_PHYSICAL in {path}")
+        raise ValueError(f"missing RMCTRL_FLAGS_{name} in {path}")
     return int(m.group(1), 16)
+
+
+def refused_outside_rm(flags: int, privileged: int, non_privileged: int, internal: int) -> bool:
+    """Whether stock refuses a control with export `flags` to every caller outside RM.
+
+    INTERNAL needs `bInternal` (`serverControl_ValidateCookie`, NOT_SUPPORTED); none of PRIVILEGED,
+    NON_PRIVILEGED and INTERNAL is RMCTRL_FLAGS_KERNEL_PRIVILEGED (0), which a user caller, root or not,
+    fails (`rmControlValidateClientPrivilegeAccess`, INSUFFICIENT_PERMISSIONS).
+    """
+    return bool(flags & internal) or not flags & (privileged | non_privileged | internal)
 
 
 def parse_param_size_expr(raw: str) -> tuple[str | None, int | None]:
@@ -140,12 +158,14 @@ def parse_nvoc_exports(tree: Path) -> tuple[dict[int, dict], set[str]]:
     - `flags`: list of integer flag masks across all class entries exporting the command,
     - `param_type`: C parameter struct name (or `None` for fixed-size/zero-param controls),
     - `fixed_size`: integer size for non-`sizeof(...)` entries (e.g. `0`), or `None`,
-    - `route_to_physical`: True iff every entry carries `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`.
+    - `route_to_physical`: True iff every entry carries `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`,
+    - `refused_outside_rm`: True iff every entry is refused to callers outside RM (`refused_outside_rm`).
     """
     gen_dir = tree / "src/nvidia/generated"
     if not gen_dir.is_dir():
         raise FileNotFoundError(f"missing NVOC generated directory: {gen_dir}")
-    route_flag = read_route_to_physical_flag(tree)
+    route_flag = read_control_flag(tree, "ROUTE_TO_PHYSICAL")
+    priv_flags = tuple(read_control_flag(tree, n) for n in ("PRIVILEGED", "NON_PRIVILEGED", "INTERNAL"))
     exports: dict[int, dict] = {}
     headers: set[str] = set()
 
@@ -183,6 +203,7 @@ def parse_nvoc_exports(tree: Path) -> tuple[dict[int, dict], set[str]]:
 
     for rec in exports.values():
         rec["route_to_physical"] = all(bool(f & route_flag) for f in rec["flags"])
+        rec["refused_outside_rm"] = all(refused_outside_rm(f, *priv_flags) for f in rec["flags"])
     return exports, headers
 
 
@@ -283,6 +304,7 @@ def compile_and_measure(tree: Path, exports: dict[int, dict], headers: set[str],
             "size": size,
             "layout_sha256": fp,
             "route_to_physical": rec["route_to_physical"],
+            "refused_outside_rm": rec["refused_outside_rm"],
         }
     return measured
 
@@ -350,16 +372,16 @@ def diff_exports(m580: dict[int, dict], m620: dict[int, dict]) -> dict:
     }
 
 
-def parse_rust_r620_resized_controls(server_rs: Path) -> dict[int, int]:
-    """Extract `r620_resized_control` `(cmd -> size)` entries from `server.rs`."""
+def parse_rust_r620_resized_controls(server_rs: Path, name: str = "r620_resized_control") -> dict[int, int]:
+    """Extract the `(cmd -> size)` entries of the `server.rs` size table `name`."""
     text = server_rs.read_text(encoding="utf-8")
     m_fn = re.search(
-        r"pub const fn r620_resized_control\(cmd: u32\) -> Option<u32> \{(.*?)\n\}",
+        rf"pub const fn {name}\(cmd: u32\) -> Option<u32> \{{(.*?)\n\}}",
         text,
         flags=re.S,
     )
     if not m_fn:
-        raise ValueError(f"missing r620_resized_control in {server_rs}")
+        raise ValueError(f"missing {name} in {server_rs}")
     entries: dict[int, int] = {}
     for m in re.finditer(r"(0x[0-9a-fA-F_]+)\s*=>\s*Some\(([0-9_]+)\)", m_fn.group(1)):
         cmd = int(m.group(1).replace("_", ""), 16)
@@ -405,6 +427,8 @@ def check_rust_pins(
         "r620_resized_non_nvoc": 0,
         "translate_consts_checked": 0,
         "control_table_580_checked": 0,
+        "r620_refused_checked": 0,
+        "r620_refused_open_620_only": 0,
     }
 
     resized = parse_rust_r620_resized_controls(server_rs)
@@ -449,6 +473,46 @@ def check_rust_pins(
                         f"r620_translate.rs::{name620} (0x{cmd:08x}): "
                         f"rust={tconsts[name620]} != stock620={m620[cmd]['size']}"
                     )
+
+    # Completeness: a control refused to every caller outside RM in both releases keeps the caller's own size check
+    # before the refusal (`_rmapiRmControl`), so each one whose size changed needs its 620 size in
+    # `r620_refused_resized_control`. The 580 size is the closed binary's where it differs from the open tree's.
+    refused = parse_rust_r620_resized_controls(server_rs, "r620_refused_resized_control")
+    for cmd in sorted(set(m580) & set(m620)):
+        a, b = m580[cmd], m620[cmd]
+        size580 = KNOWN_CLOSED_VS_OPEN_580.get(cmd, (a["size"],))[0]
+        wanted = (
+            a.get("refused_outside_rm", False)
+            and b.get("refused_outside_rm", False)
+            and size580 != b["size"]
+            and cmd not in REFUSED_RESIZED_EXCLUDED
+        )
+        if wanted:
+            stats["r620_refused_checked"] += 1
+            if refused.get(cmd) != b["size"]:
+                errors.append(
+                    f"server.rs::r620_refused_resized_control 0x{cmd:08x}: "
+                    f"rust={refused.get(cmd)} != stock620={b['size']} (580={size580}, refused outside RM)"
+                )
+        elif cmd in refused:
+            errors.append(
+                f"server.rs::r620_refused_resized_control 0x{cmd:08x}: not a control refused outside RM "
+                f"in both releases whose size changed"
+            )
+    # An entry the open 580 tree does not export (the closed binary does; `control_table.rs` holds its size) is held
+    # to the 620 tree alone; `server_tests::r620_refused_resized_controls_match_the_profiles` checks it against
+    # the closed tables.
+    for cmd in sorted(set(refused) - (set(m580) & set(m620))):
+        b = m620.get(cmd)
+        if cmd in m580 or b is None:
+            errors.append(f"server.rs::r620_refused_resized_control 0x{cmd:08x}: not exported by stock 620")
+            continue
+        stats["r620_refused_open_620_only"] += 1
+        if not b.get("refused_outside_rm", False) or refused[cmd] != b["size"]:
+            errors.append(
+                f"server.rs::r620_refused_resized_control 0x{cmd:08x}: rust={refused[cmd]} != stock620={b['size']} "
+                f"or not refused outside RM in 620"
+            )
 
     ct_sizes = parse_rust_control_table_sizes(control_table_rs)
     for cmd, info in sorted(m580.items()):
@@ -568,7 +632,9 @@ def main(argv: list[str] | None = None) -> int:
             f"pins: r620_resized={stats['r620_resized_checked']} "
             f"(+{stats['r620_resized_non_nvoc']} non-NVOC) "
             f"r620_translate={stats['translate_consts_checked']} "
-            f"control_table_580={stats['control_table_580_checked']}: "
+            f"control_table_580={stats['control_table_580_checked']} "
+            f"r620_refused={stats['r620_refused_checked']} "
+            f"(+{stats['r620_refused_open_620_only']} not in open 580): "
             f"{'FAIL' if errors else 'ok'}"
         )
         for err in errors:

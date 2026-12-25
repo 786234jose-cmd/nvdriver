@@ -413,10 +413,10 @@
   {
    "section": "controls",
    "id": "control:0x4b01b3:0x20801112",
-   "text": "control 0x20801112 (class 0x4b01b3) (flags, access, size) (376896, 0, 3340) -> (376896, 0, 3468); nvdriver names it in src/nvidia/kernel/ga10x.rs",
+   "text": "control 0x20801112 (class 0x4b01b3) (flags, access, size) (376896, 0, 3340) -> (376896, 0, 3468); nvdriver names it in src/nvidia/kernel/ga10x.rs, src/nvidia/kernel/gsp_route.rs",
    "blocking": true,
    "detail": "",
-   "evidence": "d900b8e376435214"
+   "evidence": "83d461fcdf476d52"
   },
   {
    "section": "controls",

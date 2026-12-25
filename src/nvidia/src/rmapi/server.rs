@@ -539,6 +539,109 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
+/// Controls that no caller outside RM may run, whose parameter size changed with R620: their size in 620.73.04,
+/// 620.85.02 and 621.73.03 (one size in all three).
+///
+/// Each is INTERNAL (0x80), or kernel-only (none of PRIVILEGED, NON_PRIVILEGED, INTERNAL), in both the 580.178.04
+/// and the 620.85.02 export tables (`g_*_nvoc.c`). Stock answers a user caller of one with INVALID_ARGUMENT when the
+/// size is not its own release's (`_rmapiRmControl`), and else with NOT_SUPPORTED (INTERNAL,
+/// `serverControl_ValidateCookie`) or INSUFFICIENT_PERMISSIONS (kernel-only,
+/// `rmControlValidateClientPrivilegeAccess`); no handler runs and nothing is forwarded, so no translation is needed.
+/// [`refused_control_size`] picks the size by the caller's release. `0x2080_270d` (GC6_ENTRY) is 20 bytes in the
+/// closed 580.178.04 binary and 12 in 620 (and in the open 580 tree). `0x2080_4003` (694,280 bytes in 580, 695,432 in
+/// 620) is above the adapter's copy bound (`node::MAX_PARAMS`): it is refused unread ([`Server::control_refusal`]),
+/// where stock copies it first (its limit for a method that is not NON_PRIVILEGED is 32 MiB). Not listed:
+/// `0x2080_0ac6`, 4,104 bytes in 580.178.04 and 620.73.04 but 4,112 in 620.85.02, so a 620 major does not name its
+/// size.
+/// `tools/oracle_rm_controls_620.py --check` and `server_tests::r620_refused_resized_controls_match_the_profiles`
+/// keep the list complete. A release between 580 and 620 and the left-out control are stock divergence SD-191.
+pub const fn r620_refused_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x0073_1158 => Some(16),
+        0x2080_0a01 => Some(32),
+        0x2080_0a0f => Some(1),
+        0x2080_0a22 => Some(81_952),
+        0x2080_0a26 => Some(11_392),
+        0x2080_0a2a => Some(4_032),
+        0x2080_0a30 => Some(2_048),
+        0x2080_0a41 => Some(20_492),
+        0x2080_0a4e => Some(40),
+        0x2080_0a5c => Some(2_128),
+        0x2080_0a62 => Some(32),
+        0x2080_0a83 => Some(32),
+        0x2080_0a85 => Some(536),
+        0x2080_0a86 => Some(40),
+        0x2080_0a87 => Some(2_136),
+        0x2080_0a8d => Some(32),
+        0x2080_0a90 => Some(160),
+        0x2080_0a93 => Some(7_728),
+        0x2080_0a95 => Some(520),
+        0x2080_0ab0 => Some(0),
+        0x2080_0ab8 => Some(5),
+        0x2080_1112 => Some(3_468),
+        0x2080_270d => Some(12),
+        0x2080_2a0f => Some(32),
+        0x2080_3028 => Some(224),
+        0x2080_3029 => Some(32),
+        0x2080_3039 => Some(224),
+        0x2080_4001 => Some(6_600),
+        0x2080_4003 => Some(695_432),
+        0x2080_4004 => Some(16_520),
+        0xc637_0106 => Some(104),
+        _ => None,
+    }
+}
+
+/// Whether `size` is the R620 size of a control of [`r620_refused_resized_control`] sent by a caller outside the
+/// kernel under the 580.178.04 interface. Such a caller is refused whatever it sends, so its size is accepted next to
+/// the table's; [`refused_control_size`] then holds it to its own release's. A kernel caller keeps the 580 size: its
+/// block reaches a 580 handler.
+fn r620_refused_size_matches(cmd: u32, size: u32, kernel_caller: bool) -> bool {
+    !kernel_caller
+        && abi::current() == abi::Abi::R580
+        && matches!(r620_refused_resized_control(cmd), Some(s) if s == size)
+}
+
+/// The size stock gives `cmd` for a caller outside the kernel whose userspace is release `userspace_major`, when
+/// `cmd` is one of [`r620_refused_resized_control`] under the 580.178.04 interface: the R620 size from R620 on,
+/// the 580 table's up to R580. `None` for every other control, for a release between them (595, 610: neither size
+/// is known to be theirs, so both stay accepted), for a kernel caller (the 580 size alone) and under a GMCAPI
+/// interface, whose table is exact (stock divergence SD-191).
+pub fn refused_control_size(
+    cmd: u32,
+    kernel_caller: bool,
+    userspace_major: Option<u32>,
+) -> Option<u32> {
+    if kernel_caller || abi::current() != abi::Abi::R580 {
+        return None;
+    }
+    let r620 = r620_refused_resized_control(cmd)?;
+    match userspace_major? {
+        major if major >= 620 => Some(r620),
+        major if major <= 580 => control_info(cmd).map(|m| m.param_size),
+        _ => None,
+    }
+}
+
+/// Whether `size` is a size of `cmd` for this caller: the one of the caller's release for a control of
+/// [`r620_refused_resized_control`] whose release is known ([`refused_control_size`]), else the table's or another
+/// release's ([`extra_control_size_matches`], [`r620_refused_size_matches`]).
+pub fn control_size_accepted(
+    cmd: u32,
+    size: u32,
+    kernel_caller: bool,
+    userspace_major: Option<u32>,
+) -> bool {
+    match refused_control_size(cmd, kernel_caller, userspace_major) {
+        Some(own) => own == size,
+        None => {
+            control_info(cmd).is_some_and(|m| m.param_size == size)
+                || extra_control_size_matches(cmd, size)
+                || r620_refused_size_matches(cmd, size, kernel_caller)
+        }
+    }
+}
+
 /// Whether `size` is the R620, R610 or R595 size of `cmd` (accepted next to the 580 table size).
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
@@ -3151,10 +3254,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // (`RmDeprecatedGetControlHandler` -> `RmGssLegacyRpcCmd`): an exported row of it sizes nothing
         let table_sized = !abi::gss_legacy(abi::current(), request.cmd);
         if (table_sized
-            && control_info(request.cmd).is_some_and(|method| {
-                method.param_size != request.params_size
-                    && !extra_control_size_matches(request.cmd, request.params_size)
-            }))
+            && control_info(request.cmd).is_some()
+            // the caller's release is not known here: the control node holds a refused control to it
+            // (`Node::control_plan_for_file`)
+            && !control_size_accepted(request.cmd, request.params_size, caller.is_kernel(), None))
             || (request.params_size != 0) != request.pointer_nonnull
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
@@ -3183,6 +3286,151 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::global_version_store(),
             None,
         )
+    }
+
+    /// The answer to a control that `caller`, outside the kernel, may not run whatever its parameters hold, found
+    /// without them: `cmd` is exported INTERNAL or kernel-only (refused to every such caller, administrator or not,
+    /// `ControlMethod::caller_check`) and the request fails [`Self::control_admission`]. `None` for every other
+    /// control or caller. The control node asks it for a block above the adapter's copy bound (`node::MAX_PARAMS`):
+    /// stock copies such a block in (up to `RMAPI_PARAM_COPY_MAX_PARAMS_SIZE_PRIVILEGED`, 32 MiB, for a method that
+    /// is not NON_PRIVILEGED; 620.85.02 `control.c:255-258`, `param_copy.c:83-99`) and then refuses it unread
+    /// (`serverControl_ValidateCookie`); here nothing is copied (stock divergence SD-191). `unmirrored` resolves a
+    /// handle of the client that has no resource here: the control node's forwarded GSP-RM device or subdevice, which
+    /// `Server::control` reaches only once the node has mirrored it (`Node::ensure_server_host_target`).
+    pub fn control_refusal(
+        &self,
+        caller: &Caller,
+        request: &Control,
+        unmirrored: impl FnOnce() -> Result<ObjectRef, NvStatus>,
+    ) -> Option<NvStatus> {
+        if caller.is_kernel()
+            || !control_info(request.cmd)
+                .is_some_and(|method| method.caller_check(PrivLevel::UserRoot).is_err())
+        {
+            return None;
+        }
+        let target = match self.control_target(request.client, request.object) {
+            Err(st)
+                if st == status::OBJECT_NOT_FOUND && self.client_slot(request.client).is_some() =>
+            {
+                unmirrored()
+            }
+            target => target,
+        };
+        // a control refused to every caller outside RM ends at the prologue's caller check, before the test-only
+        // check reads the system property
+        target
+            .and_then(|object| self.control_admission(caller, request, object, false))
+            .err()
+    }
+
+    /// The exported method of a control on `object` (the handle lookup's result, [`Self::control_target`]), after
+    /// every check the original makes before the handler runs that reads no parameter: the object's method, the
+    /// SERIALIZED flag, the interface's size rules, then the prologue's flag checks (`test_only_code`: the system
+    /// property the last of them reads, [`SystemView::test_only_code`]). `Err(status)` to answer with.
+    /// [`Self::control_with_version`] runs it after the parameter checks that come first; [`Self::control_refusal`]
+    /// alone, before any copy.
+    fn control_admission(
+        &self,
+        caller: &Caller,
+        request: &Control,
+        object: ObjectRef,
+        test_only_code: bool,
+    ) -> Result<(ObjectRef, ControlMethod), NvStatus> {
+        let mut converted = false;
+        // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
+        // e.g. the event classes', differ between 580 and 615)
+        let active = abi::current();
+        let tables = abi::tables(active);
+        let internal = active_internal_class(object.class, object.internal_class);
+        let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
+            method
+        } else if request.cmd == 0x0000_3d0f
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 4
+        {
+            &SYNTH_CMD_3D0F
+        } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
+            || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
+            || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
+            && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
+            && request.params_size == 16)
+            || (request.cmd == crate::rmapi::gpu::CMD_PCI_INFO_V2
+                && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
+                && request.params_size == 28)
+            || (request.cmd == 0x80_1b01
+                && object.class == crate::rmapi::gpu::CLASS_DEVICE
+                && request.params_size == 16)
+            || (request.cmd == 0x80_1c01
+                && object.class == crate::rmapi::gpu::CLASS_DEVICE
+                && request.params_size == 24)
+            || (request.cmd == 0x2080_2002
+                && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
+                && request.params_size == 24)
+        {
+            // Deprecated v1 converter commands (not in NVOC_EXPORTED_METHOD_DEF):
+            // 0x2080183c BUS_GET_PCI_INFO_V2 (28 B),
+            // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS,
+            // 0x00801c01 NVDEC_GET_CAPS (`_nv012973rm`, 24 B),
+            // 0x20802002 PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B).
+            converted = true;
+            &ControlMethod {
+                class: object.internal_class,
+                id: request.cmd,
+                flags: 0,
+                access_right: 0,
+                param_size: request.params_size,
+                handler: 0,
+            }
+        } else {
+            return Err(status::NOT_SUPPORTED);
+        };
+        if request.flags & CONTROL_FLAG_SERIALIZED != 0 {
+            return Err(status::LIB_RM_VERSION_MISMATCH);
+        }
+        if !abi::native_body_applies(active, request.cmd, request.params_size) {
+            return Err(status::NOT_SUPPORTED);
+        }
+        // R610-only parameter sizes (and the 595 and 620 ones in `gsp_only_size`) are translated onto
+        // the 580 layout by the GSP route
+        // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
+        // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
+        // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
+        // instead, keeping the plan admission that lets the GSP route translate it.
+        let gsp_only_size = r610_resized_control(request.cmd) == Some(request.params_size)
+            || (matches!(
+                request.cmd,
+                0x2080_852e | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
+            ) && r595_resized_control(request.cmd) == Some(request.params_size))
+            // The 620 THERMAL_DEVICE_GET_INFO and 0x2080_a0f1 layouts are translated
+            // only on the GSP route, like the R610 ones.
+            || (matches!(request.cmd, 0x2080_8536 | 0x2080_a0f1)
+                && r620_resized_control(request.cmd) == Some(request.params_size));
+        if active == abi::Abi::R580
+            && gsp_only_size
+            && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
+        {
+            return Err(status::NOT_SUPPORTED);
+        }
+        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
+        // privilege flags, and access_right of the exported method. The deprecated v1
+        // converters above have no exported method of their own; they keep their synthetic
+        // descriptor's answer.
+        if !converted {
+            method.caller_check(caller.priv_level())?;
+            if !caller.is_kernel() {
+                user_control_access(method, caller.admin)?;
+            }
+            // No MIG here: a MIG monitor client is let through only on a GSP-RM route that knows that MIG is on.
+            if crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd)
+                && !caller.is_kernel()
+                && !caller.admin
+            {
+                return Err(status::INSUFFICIENT_PERMISSIONS);
+            }
+            method.test_only_check(test_only_code)?;
+        }
+        Ok((object, *method))
     }
 
     /// [`Self::control`] with an explicit [`client::VersionStore`] and optional per-file
@@ -3249,113 +3497,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        let object = match self.control_target(request.client, request.object) {
-            Ok(object) => object,
+        let (object, method) = match self
+            .control_target(request.client, request.object)
+            .and_then(|object| {
+                self.control_admission(caller, request, object, system.test_only_code())
+            }) {
+            Ok(admitted) => admitted,
             Err(status) => return status,
         };
-        let synth;
-        let mut converted = false;
-        // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
-        // e.g. the event classes', differ between 580 and 615)
-        let active = abi::current();
-        let tables = abi::tables(active);
-        let internal = active_internal_class(object.class, object.internal_class);
-        let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
-            method
-        } else if request.cmd == 0x0000_3d0f
-            && object.internal_class == CLIENT_CLASS_ID
-            && request.params_size == 4
-        {
-            &SYNTH_CMD_3D0F
-        } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
-            || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
-            || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
-            && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
-            && request.params_size == 16)
-            || (request.cmd == crate::rmapi::gpu::CMD_PCI_INFO_V2
-                && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
-                && request.params_size == 28)
-            || (request.cmd == 0x80_1b01
-                && object.class == crate::rmapi::gpu::CLASS_DEVICE
-                && request.params_size == 16)
-            || (request.cmd == 0x80_1c01
-                && object.class == crate::rmapi::gpu::CLASS_DEVICE
-                && request.params_size == 24)
-            || (request.cmd == 0x2080_2002
-                && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
-                && request.params_size == 24)
-        {
-            // Deprecated v1 converter commands (not in NVOC_EXPORTED_METHOD_DEF):
-            // 0x2080183c BUS_GET_PCI_INFO_V2 (28 B),
-            // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS,
-            // 0x00801c01 NVDEC_GET_CAPS (`_nv012973rm`, 24 B),
-            // 0x20802002 PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B).
-            converted = true;
-            synth = ControlMethod {
-                class: object.internal_class,
-                id: request.cmd,
-                flags: 0,
-                access_right: 0,
-                param_size: request.params_size,
-                handler: 0,
-            };
-            &synth
-        } else {
-            return status::NOT_SUPPORTED;
-        };
-        if request.flags & CONTROL_FLAG_SERIALIZED != 0 {
-            return status::LIB_RM_VERSION_MISMATCH;
-        }
-        if !abi::native_body_applies(active, request.cmd, request.params_size) {
-            return status::NOT_SUPPORTED;
-        }
-        // R610-only parameter sizes (and the 595 and 620 ones in `gsp_only_size`) are translated onto
-        // the 580 layout by the GSP route
-        // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
-        // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
-        // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
-        // instead, keeping the plan admission that lets the GSP route translate it.
-        let gsp_only_size = r610_resized_control(request.cmd) == Some(request.params_size)
-            || (matches!(
-                request.cmd,
-                0x2080_852e | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
-            ) && r595_resized_control(request.cmd) == Some(request.params_size))
-            // The 620 THERMAL_DEVICE_GET_INFO and 0x2080_a0f1 layouts are translated
-            // only on the GSP route, like the R610 ones.
-            || (matches!(request.cmd, 0x2080_8536 | 0x2080_a0f1)
-                && r620_resized_control(request.cmd) == Some(request.params_size));
-        if active == abi::Abi::R580
-            && gsp_only_size
-            && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
-        {
-            return status::NOT_SUPPORTED;
-        }
-        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
-        // privilege flags, and access_right of the exported method. The deprecated v1
-        // converters above have no exported method of their own; they keep their synthetic
-        // descriptor's answer.
-        if !converted {
-            if let Err(status) = method.caller_check(caller.priv_level()) {
-                return status;
-            }
-            if !caller.is_kernel()
-                && let Err(status) = user_control_access(method, caller.admin)
-            {
-                return status;
-            }
-            // No MIG here: a MIG monitor client is let through only on a GSP-RM route that knows that MIG is on.
-            if crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd)
-                && !caller.is_kernel()
-                && !caller.admin
-            {
-                return status::INSUFFICIENT_PERMISSIONS;
-            }
-            if let Err(status) = method.test_only_check(system.test_only_code()) {
-                return status;
-            }
-        }
         if object.internal_class != CLIENT_CLASS_ID {
-            return objects.control(&object, method, params);
+            return objects.control(&object, &method, params);
         }
         match request.cmd {
             client::CMD_BUILD_VERSION_V2 => {

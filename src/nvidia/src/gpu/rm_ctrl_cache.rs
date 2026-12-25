@@ -1431,6 +1431,7 @@ mod tests {
         assert!(!is_cacheable_info_index(0x2080_1303, 0x09));
         assert!(!is_cacheable_info_index(0x2080_1303, 0x16));
         assert!(!is_cacheable_info_index(0x2080_1303, 0x1d));
+        assert!(!is_cacheable_info_index(0x2080_1303, 0x44));
 
         // 320 INFO_SLOTS holds >256 unique GET_INFO indices without eviction thrashing.
         // 0x2080_1228 carries a trailing 16-byte `grRouteInfo`, so a 1-entry buffer is >= 28 B.

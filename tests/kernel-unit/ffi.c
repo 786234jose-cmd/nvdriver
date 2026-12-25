@@ -378,6 +378,7 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
 static _Thread_local struct {
     int rc;
     u32 status;

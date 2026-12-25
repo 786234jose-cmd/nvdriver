@@ -1555,6 +1555,7 @@ int main(void)
         u64 c_wb = 0, c_wbho = 0, c_pat = 0;
 
         CHECK(nv_rs_rmapi_total_pool_pages() == 128, "sc5: 128p across all 3 pools");
+        CHECK(nv_rs_rmapi_reclaimable_pool_pages() == 96, "sc5: order-0 WB is not reclaimable");
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         CHECK(mock_reserve_reuse(NV_RS_POOL_WB, 16, &c_wb), "sc5: reserve WB o0");
         CHECK(mock_reserve_reuse(NV_RS_POOL_WB_HO, 16, &c_wbho), "sc5: reserve WB_HO");

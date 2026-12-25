@@ -414,6 +414,23 @@ a new entry starts at SD-26.
 - **Status:** open. A readback right after the payload was observed found no uncleared word on TU106 (GSP-RM 580.178.04)
   and AD102 (GSP-RM 620.85.02), 2026-12-22, PR #2165. It sampled `submit_range` pushes; other chips were not tested.
 
+### SD-255: a wait for the copy engine's scrubs ends after 2 s
+
+- **Stock:** `_scrubWaitAndSave`, `_waitForPayload` and `scrubberDestruct` (580.178.04 `mem_scrub.c`) wait
+  `GPU_TIMEOUT_DEFAULT`: 4 s, 30 s in compute mode, 1.8 s on a vGPU host (`osGetTimeoutParams`, `os.c:2005`). An
+  allocation or a free whose wait times out leaves the scrubber up.
+- **nvdriver:** every wait on the scrub channel of a GPU with GSP-RM ends after 2 s (`SCRUB_TIMEOUT_US`). An allocation
+  that waits for a frame, or a free that waits for room in the ring, fails its wait and leaves the channel up, as stock.
+  A zero or a copy that is itself waited for stops the channel. The CPU then zeroes what was pending, and the channel is
+  made anew.
+- **Why:** the waits hold the RM API node's lock. The queue is at most one zero of the video memory, 0.4 s on an RTX
+  4090.
+- **Stock's likely reason:** Guess: one limit for all waits on a GPU, without a scrubber in mind.
+- **Suspect it when:** klog has "CE scrubber timeout/error, retiring" or "CE copy timeout/error, retiring", and
+  allocations are slow or fail for a while after that, on a GPU or a link that needs more than 2 s for the queue.
+- **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`SCRUB_TIMEOUT_US`, comment `stock divergence SD-255`).
+- **Status:** open.
+
 ### SD-79: a DMA segment that is not made of whole pages below 2^64 is refused
 - **Stock:** `nv_load_dma_map_scatterlist` (580.178.04 `nv-dma.c:298-324`) reads one address per page from every DMA
   segment and checks neither its alignment nor its end.
@@ -2454,7 +2471,9 @@ a new entry starts at SD-26.
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
 - **Stock:** each GR context buffer is its own allocation from the whole FB heap. 580.178.04
   `kgrctxAllocMainCtxBuffer_IMPL` creates it with `ADDR_UNKNOWN` (`kernel_graphics_context.c:1159`) and allocates it
-  through `memdescTagAllocList` (`:1177`); the patch and PM buffers do the same (`:1246`, `:1335`).
+  through `memdescTagAllocList` (`:1177`); the patch and PM buffers do the same (`:1246`, `:1335`). It does not zero
+  them there. A falcon context buffer is zeroed by the CPU (`memmgrMemDescMemSet` with `TRANSFER_FLAGS_NONE`,
+  `kernel_falcon.c:159`; `memmgrGetMemTransferType`, `mem_utils.c:68`).
 - **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
   kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
   above the BAR1 window when there is a free chunk there, else anywhere in the heap)
@@ -2464,15 +2483,21 @@ a new entry starts at SD-26.
   `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps
   an eighth free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
 - **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
-  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator, and their context buffers are zeroed like the area's (`alloc_ctx_zeroed`).
+  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator. `alloc_ctx_zeroed`
+  zeroes every context buffer with the copy engine, since both can hold what an earlier context left. That waits behind
+  queued scrubs, so then the CPU zeroes a buffer of the area through the 1:1 BAR1 window. A lent chunk, or an area above a
+  small BAR1, still waits. So does a buffer whose window cannot be mapped.
 - **Stock's likely reason:** stock has one heap (PMA) for RM and clients, so there is no area to outgrow.
-- **Suspect it when:** free video memory reads up to 256 MiB lower than stock while context-heavy workloads run, a client
-  allocation of nearly all free memory fails while context buffers are live, or dmesg shows `could not lend a client-heap
-  chunk` or `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
+- **Suspect it when:** a context made right after a large free takes up to one zero of the video memory longer (0.4 s
+  on an RTX 4090) while chunks are lent or with the area above a small BAR1, free video memory reads up to 256 MiB lower
+  than stock while context-heavy workloads run, a client allocation of nearly all free memory fails while context
+  buffers are live, or dmesg shows `could not lend a client-heap chunk` or
+  `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
   `kernel-side video memory full (in use, wanted)` (a page table, instance block or USERD) while chunks are lent: the
   headroom was too small.
 - **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`SPILL_CHUNK`, `alloc_ctx`, `ctx_headroom`, `fits`, `spill_wanted`),
-  `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`), comments `stock divergence SD-102`.
+  `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`),
+  `src/nvidia/kernel/ga10x_objects.rs` (`alloc_ctx_zeroed`), comments `stock divergence SD-102`.
 - **Status:** open.
 
 ### SD-116: ACR unload image and PMU mappings kept after an unconfirmed PMU stop on GV100

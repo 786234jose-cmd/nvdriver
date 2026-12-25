@@ -43,13 +43,19 @@ const SCRUB_CE: u32 = 0xbaba_0146;
 /// before writing the single page again; async submission must not do that.
 const SCRUB_GPFIFO_VA: u64 = 0x0000_0002_0000_0000;
 const GPFIFO_OFF: u64 = 0x0000;
-const PB_OFF: u64 = 0x1000;
-const GPFIFO_ENTRIES: u32 = 512;
-const PB_SLOT_BYTES: u64 = (ce::MAX_PUSH_DWORDS * 4) as u64;
+/// Stock's ring: `NUM_COPY_BLOCKS` (580.178.04 `ce_utils_sizes.h:27`), as many as its scrub list holds
+/// (`MAX_SCRUB_ITEMS`, `mem_scrub.h:56`).
+const GPFIFO_ENTRIES: u32 = 4096;
+const PB_OFF: u64 = GPFIFO_OFF + (GPFIFO_ENTRIES as u64) * 8;
+/// A slot holds the longest zero and the longest copy of a system sleep ([`slot_scratch`] is no longer than that).
+const PB_SLOT_DWORDS: usize = ce::LONGEST_PIPELINED_PUSH_DWORDS;
+const PB_SLOT_BYTES: u64 = (PB_SLOT_DWORDS * 4) as u64;
 const PB_BYTES: u64 = PB_SLOT_BYTES * (GPFIFO_ENTRIES as u64);
 const SEM_OFF: u64 = PB_OFF + PB_BYTES;
+/// Behind the semaphore, in its page: a push of [`copy`] that is longer than a slot, since it names every run of host
+/// pages. [`copy`] waits for each push, so there is never more than one.
+const LONG_PUSH_OFF: u64 = SEM_OFF + 0x400;
 const RING_BYTES: u64 = SEM_OFF + 0x1000;
-const SCRUB_PB_VA: u64 = SCRUB_GPFIFO_VA + PB_OFF;
 const SCRUB_SEM_VA: u64 = SCRUB_GPFIFO_VA + SEM_OFF;
 
 /// `NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET + NV_VIRTUAL_FUNCTION_DOORBELL` (`0x00b8_0000 + 0x3_0090`),
@@ -59,6 +65,11 @@ pub(crate) const VF_DOORBELL: u32 = 0x00bb_0090;
 pub(crate) const USERD_GPPUT_OFF: u64 = 0x8c;
 
 const INIT_TIMEOUT_US: u64 = 500_000;
+/// For a wait on the queue, up to all of it. The length of the ring does not add to that: a queued frame is SCRUBBING, so
+/// it is not granted and freed again before its push has ended, and a full ring is at most one zero of the video
+/// memory, which every load queues. Stock's waits end after `GPU_TIMEOUT_DEFAULT` (`_scrubWaitAndSave`,
+/// `scrubberDestruct`): 4 s, or 30 s in compute mode (`osGetTimeoutParams`, `os.c:2005`; 1.8 s on a vGPU host):
+/// stock divergence SD-255.
 const SCRUB_TIMEOUT_US: u64 = 2_000_000;
 /// Minimum cooldown between `SCRUB_VAS` retirement retries once `SCRUB_CLIENT` is
 /// confirmed stopped, preventing ordinary allocator settlement from stalling other
@@ -69,18 +80,28 @@ const VAS_RETRY_COOLDOWN_NS: u64 = 1_000_000_000;
 static mut SCRUB_PB_WORDS: [u32; MAX_PUSH_DWORDS] = [0; MAX_PUSH_DWORDS];
 static mut SCRUB_PB_BYTES: [u8; MAX_PUSH_DWORDS * 4] = [0; MAX_PUSH_DWORDS * 4];
 
+/// The part of the scratch that a push for a slot is encoded in, so that no encoder can write more than a slot holds.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and keeps no other reference to the scratch.
+unsafe fn slot_scratch() -> &'static mut [u32] {
+    // SAFETY: the lock serializes every user of the scratch.
+    unsafe { &mut (&mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS))[..PB_SLOT_DWORDS] }
+}
+
 /// Chunks of the last successful [`submit_range`]. Consumed by the caller before the next
 /// submit. 128 entries is 128 GiB at [`ce::MAX_PUSH_BYTES`]. Heaps above that fail the submit
 /// before any push. The PMA spec does not mention this channel limit.
 const NOTED_MAX: usize = 128;
-/// Leave GPFIFO entries free. 512 slots; drain before a submit would pass 480 in flight.
-/// A slot is reused only after a full 512-entry lap, which is already complete when fewer
+/// Leave GPFIFO entries free: drain before a submit would pass this many in flight.
+/// A slot is reused only after a full lap, which is already complete when fewer
 /// than `GPFIFO_ENTRIES` pushes are outstanding. Not a PMA rule.
-const GPFIFO_ROOM: u32 = 480;
+const GPFIFO_ROOM: u32 = GPFIFO_ENTRIES - 32;
 
-const _: () = assert!(RING_BYTES % 0x1000 == 0);
-const _: () = assert!(GPFIFO_ENTRIES > GPFIFO_ROOM);
-const _: () = assert!(PB_SLOT_BYTES == (ce::MAX_PUSH_DWORDS * 4) as u64);
+const _: () = assert!(PB_OFF % 0x1000 == 0 && RING_BYTES % 0x1000 == 0);
+const _: () = assert!(GPFIFO_ENTRIES.is_power_of_two() && NOTED_MAX < GPFIFO_ROOM as usize);
+const _: () = assert!(ce::LONGEST_COPY_PUSH_DWORDS <= PB_SLOT_DWORDS);
+const _: () = assert!(LONG_PUSH_OFF + (MAX_PUSH_DWORDS as u64) * 4 <= RING_BYTES);
 
 #[derive(Clone, Copy)]
 struct NotedChunk {
@@ -306,8 +327,12 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
     }
     let pb_bytes = dwords * 4;
     let slot = u64::from(g.scrub.gp_put & (GPFIFO_ENTRIES - 1));
-    let pb_off = PB_OFF + slot * PB_SLOT_BYTES;
-    let pb_va = SCRUB_PB_VA + slot * PB_SLOT_BYTES;
+    let pb_off = if dwords > PB_SLOT_DWORDS {
+        LONG_PUSH_OFF
+    } else {
+        PB_OFF + slot * PB_SLOT_BYTES
+    };
+    let pb_va = SCRUB_GPFIFO_VA + pb_off;
     unsafe {
         let words = &*core::ptr::addr_of!(SCRUB_PB_WORDS);
         let bytes = &mut *core::ptr::addr_of_mut!(SCRUB_PB_BYTES);
@@ -406,9 +431,15 @@ fn inflight(g: &Ga10xGpu) -> Result<u32, i32> {
     Ok(g.scrub.last_submit.wrapping_sub(done))
 }
 
-/// Waits until `chunks` more pushes fit under [`GPFIFO_ROOM`]. A failed semaphore read fails closed.
-fn drain_for(g: &mut Ga10xGpu, chunks: u32) -> Result<(), i32> {
-    let room = GPFIFO_ROOM.saturating_sub(chunks);
+/// Pushes are queued on a working channel, and one more would wait for them.
+pub(crate) fn has_queued(g: &Ga10xGpu) -> bool {
+    is_active(g) && inflight(g).is_ok_and(|n| n != 0)
+}
+
+/// Waits until `chunks` more pushes make no more than `limit` in flight ([`GPFIFO_ROOM`] or less). A failed semaphore
+/// read fails closed.
+fn drain_for(g: &mut Ga10xGpu, chunks: u32, limit: u32) -> Result<(), i32> {
+    let room = limit.saturating_sub(chunks);
     if inflight(g)? <= room {
         return Ok(());
     }
@@ -499,7 +530,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     g.scrub.vas_space_id = space_id;
     g.scrub.vas_unretired = false;
 
-    // GPFIFO page, one pushbuffer slot per GPFIFO entry, and the semaphore page.
+    // The GPFIFO, one pushbuffer slot per GPFIFO entry, and the semaphore page.
     let pages = RING_BYTES / 0x1000;
     for page in 0..pages {
         g.mem.map4k(
@@ -558,9 +589,9 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     }
 
     // 6. Self-test: SET_OBJECT(copy_class) on subchannel 4 + 1-word semaphore release (seq = 1).
+    // SAFETY: the caller holds the RM API node's lock, and the scratch is not used past the encoding.
     let dwords = unsafe {
-        let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-        ce::encode_init_push_class(copy_class, SCRUB_SEM_VA, 1, words)
+        ce::encode_init_push_class(copy_class, SCRUB_SEM_VA, 1, slot_scratch())
     }
     .ok_or(EINVAL)?;
     submit_and_wait(g, dwords, 1, INIT_TIMEOUT_US)?;
@@ -601,7 +632,7 @@ fn ensure_init(g: &mut Ga10xGpu) {
 /// [`ce::encode_phys_memset_zero_push_pipelined`] for the completion rule and its evidence.
 fn encode_scrub_push(_g: &mut Ga10xGpu, phys: u64, bytes: u64, seq: u32) -> Option<(usize, u64)> {
     // SAFETY: Caller holds exclusive `&mut Ga10xGpu` under the RM API lock, serializing `SCRUB_PB_WORDS`.
-    let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };
+    let words = unsafe { slot_scratch() };
     ce::encode_phys_memset_zero_push_pipelined(phys, bytes, SCRUB_SEM_VA, seq, true, true, words)
 }
 
@@ -649,7 +680,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
         if dwords == 0 || covered == 0 {
             return g.mem.zero(cur, rem);
         }
-        if let Err(e) = drain_for(g, 1) {
+        if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
             let _ = retire(g);
             return if !g.scrub.client_live {
                 g.mem.zero(cur, rem)
@@ -706,7 +737,7 @@ pub(crate) fn copy(g: &mut Ga10xGpu, path: ce::CopyPath<'_>) -> ce::ScrubCeOutco
             return ce::ScrubCeOutcome::Unavailable;
         };
         if let Err(e) =
-            drain_for(g, 1).and_then(|()| submit_and_wait(g, dwords, seq, SCRUB_TIMEOUT_US))
+            drain_for(g, 1, GPFIFO_ROOM).and_then(|()| submit_and_wait(g, dwords, seq, SCRUB_TIMEOUT_US))
         {
             ga10x_gsp::error(
                 g.pci,
@@ -976,7 +1007,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     let chunks = ((bytes + ce::MAX_PUSH_BYTES - 1) / ce::MAX_PUSH_BYTES) as u32;
     // Nothing of this range is pushed yet, so the caller sync-zeros it and the CE
     // keeps the earlier spans.
-    if let Err(e) = drain_for(g, chunks) {
+    if let Err(e) = drain_for(g, chunks, GPFIFO_ROOM) {
         if e != ETIMEDOUT {
             let _ = retire(g);
         }
@@ -998,8 +1029,8 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
             return Err(EINVAL);
         }
         // A short chunk makes more pushes than `bytes / MAX_PUSH_BYTES`. Drain again so
-        // the 512-entry GPFIFO is not overrun. The PMA spec does not describe this ring.
-        if let Err(e) = drain_for(g, 1) {
+        // the GPFIFO is not overrun. The PMA spec does not describe this ring.
+        if let Err(e) = drain_for(g, 1, GPFIFO_ROOM) {
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
             let _ = retire(g);
             return Err(e);
@@ -1770,9 +1801,23 @@ mod tests {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_gsp_regs(on: bool);
+        fn fixture_bar1_zero_fails_after(calls: u32);
     }
 
     use crate::ga10x_mem::fixture_log::accesses;
+
+    fn ring_word(g: &Ga10xGpu, at: u64) -> u32 {
+        g.scrub.ring.try_rd32(g.sys.dma(), at).expect("ring word")
+    }
+
+    /// The push that GPFIFO entry `slot` names: its place in the ring's buffer and its words. The payload is the third
+    /// word from the end.
+    fn ring_push(g: &Ga10xGpu, slot: u64) -> (u64, std::vec::Vec<u32>) {
+        let entry = GPFIFO_OFF + slot * 8;
+        let (low, high) = (ring_word(g, entry), ring_word(g, entry + 4));
+        let push = (u64::from(high & 0xff) << 32 | u64::from(low)) - SCRUB_GPFIFO_VA;
+        (push, (0..u64::from(high >> 10)).map(|i| ring_word(g, push + i * 4)).collect())
+    }
 
     /// Each submit's bus accesses after the pushbuffer and GPFIFO entry (system memory, not on the bus): on Ampere with
     /// USERD in the BAR1 window, `GP_PUT` through the window and the doorbell, nothing read (stock
@@ -1780,6 +1825,196 @@ mod tests {
     /// Hopper and later the same BAR0 path, which flushes before the doorbell.
     #[test]
     fn submit_push_bus_accesses() {
+        const W: u8 = b'W';
+        const R: u8 = b'R';
+        const BW: u8 = b'w';
+        const BR: u8 = b'r';
+        with_test_ring(0x7777_00f4, |g| {
+            let gp_put_at = PRAMIN_TEST + 0x308c;
+            let dwords = {
+                // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
+                let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };
+                ce::encode_init_push_class(0xc7b5, SCRUB_SEM_VA, 1, words).expect("encode")
+            };
+
+            // Ampere, USERD in the BAR1 window: one write there, then the doorbell.
+            g.scrub.gp_put = 7;
+            submit_push(g, dwords, 8).expect("submit through BAR1");
+            assert_eq!(accesses(), [(W, 0x308c, 8), (BW, u64::from(VF_DOORBELL), 0x0002_0005)]);
+            assert_eq!((g.scrub.gp_put, g.scrub.last_submit), (8, 8));
+
+            // Ampere, no window: through the BAR0 window, read back, FB flush, doorbell.
+            g.mem.test_set_pt_window(None);
+            // SAFETY: a fixture switch without arguments.
+            unsafe { fixture_gsp_regs(true) };
+            submit_push(g, dwords, 9).expect("submit through BAR0");
+            assert_eq!(
+                accesses(),
+                [
+                    (BR, 0x1700, 0),
+                    (BW, 0x1700, 0x100),
+                    (BR, 0x1700, 0x100),
+                    (BW, gp_put_at, 9),
+                    (BR, 0x1700, 0x100),
+                    (BR, gp_put_at, 9),
+                    (BW, u64::from(fw::UFLUSH_FB_FLUSH), 1),
+                    (BR, u64::from(fw::UFLUSH_FB_FLUSH), 0),
+                    (BW, u64::from(VF_DOORBELL), 0x0002_0005),
+                ]
+            );
+
+            // Hopper and later, even with the window: the BAR0 path and its flush before the doorbell.
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            g.mem.test_set_pt_window(Some(RING_TEST_AREA));
+            // SAFETY: as above.
+            unsafe { fixture_gsp_regs(true) };
+            submit_push(g, dwords, 10).expect("submit on Hopper");
+            let log = accesses();
+            assert!(!log.iter().any(|a| a.0 == W), "{log:x?}");
+            let put = log.iter().position(|a| *a == (BW, gp_put_at, 10)).expect("GP_PUT through BAR0");
+            let drain = log.iter().position(|a| a.0 == R).expect("BAR1 drained");
+            let flush = log
+                .iter()
+                .position(|a| a.0 == BR && a.1 == u64::from(fw::XAL_UFLUSH_FB_FLUSH))
+                .expect("FB flush");
+            assert!(put < drain && drain < flush, "{log:x?}");
+            assert_eq!(log.last(), Some(&(BW, u64::from(VF_DOORBELL), 0x0002_0005)));
+        });
+    }
+
+    /// Frees queue without a wait for as many scrubs as stock's list holds (`MAX_SCRUB_ITEMS`, less the entries that
+    /// stay free), each push in a slot of its own, and later ones go round the ring as scrubs end.
+    #[test]
+    fn a_burst_of_frees_fills_the_ring_before_one_waits() {
+        const BURST: u32 = 4096 - 32;
+        const BYTES: u64 = 0x1_0000;
+        with_test_ring(0x7777_00f6, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            // no scrub ends: the semaphore stays 0
+            for i in 0..BURST {
+                let base = u64::from(i) * BYTES;
+                assert_eq!(submit_range(g, base, BYTES), Ok(()), "free {i}");
+                assert_eq!((noted_len(), noted_chunk(0)), (1, (base, BYTES, i + 1)));
+            }
+            for i in 0..BURST {
+                let (push, words) = ring_push(g, u64::from(i));
+                assert_eq!(push, PB_OFF + u64::from(i) * PB_SLOT_BYTES);
+                assert_eq!(words[words.len() - 3], i + 1, "push {i}");
+            }
+            for i in BURST..3 * GPFIFO_ENTRIES {
+                g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, i + 1 - BURST).expect("one scrub ends");
+                assert_eq!(submit_range(g, 0, BYTES), Ok(()), "free {i}");
+                assert_eq!(ring_word(g, SEM_OFF), i + 1 - BURST, "a push over the semaphore");
+            }
+            assert_eq!((g.scrub.gp_put, g.scrub.last_submit), (0, 3 * GPFIFO_ENTRIES));
+        });
+    }
+
+    /// A copy between video memory and scattered host pages names each run of pages. Such a push is longer than a slot,
+    /// so it has a place of its own and the slots around stay as they are.
+    #[test]
+    fn a_copy_of_scattered_pages_fills_a_long_push_of_its_own() {
+        with_test_ring(0x7777_00f9, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            // the semaphore says that every push has ended
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 4).expect("semaphore");
+            let pages: std::vec::Vec<u64> = (0..100).map(|i| 0x10_0000 + i * 0x2000).collect();
+            let path = ce::CopyPath::Evict {
+                vram: 0x1000,
+                pages: &pages,
+            };
+            assert!(copy(g, path) == ce::ScrubCeOutcome::Done);
+            assert_eq!(g.scrub.last_submit, 4, "pushes for 100 runs");
+            for i in 0..4 {
+                let (push, words) = ring_push(g, i);
+                assert_eq!((push, words.len() > PB_SLOT_DWORDS), (LONG_PUSH_OFF, true), "push {i}");
+                if i == 3 {
+                    assert_eq!(words[words.len() - 3], 4, "its payload");
+                }
+            }
+            assert!((0..8 * PB_SLOT_DWORDS as u64).all(|i| ring_word(g, PB_OFF + i * 4) == 0));
+            assert_eq!(ring_word(g, SEM_OFF), 4, "a push over the semaphore");
+        });
+    }
+
+    /// A context buffer in the kernel-side area does not wait behind the scrubs of a burst of frees where the CPU has a
+    /// window to zero it through. Elsewhere it takes its place in the queue.
+    #[test]
+    fn a_context_buffer_does_not_wait_for_queued_scrubs() {
+        with_test_ring(0x7777_00f8, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            g.mem.bar1_mapped = g.mem.int_top;
+            assert!(!has_queued(g));
+            // no scrub ends: the semaphore stays 0
+            assert_eq!(submit_range(g, 0, 0x1_0000), Ok(()));
+            assert!(has_queued(g));
+            let pa = objs::alloc_ctx_zeroed(g, 0x1800).expect("a context buffer");
+            assert_eq!(accesses().last(), Some(&(b'C', pa, 0x2000)));
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (1, STATE_ACTIVE));
+
+            // no window: the copy engine zeroes it, behind the scrub (the semaphore says that both have ended)
+            g.mem.bar1_mapped = 0;
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 2).expect("both end");
+            let (before, queued) = (accesses().iter().filter(|a| a.0 == b'C').count(), has_queued(g));
+            assert!(queued && objs::alloc_ctx_zeroed(g, 0x1800).is_some());
+            assert_eq!(accesses().iter().filter(|a| a.0 == b'C').count(), before);
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (2, STATE_ACTIVE));
+
+            let (floor, top) = (g.mem.int_floor, g.mem.int_top);
+            assert!(!g.mem.area_in_bar1(floor, 0x1000));
+            g.mem.bar1_mapped = top;
+            assert!(g.mem.area_in_bar1(floor, top - floor));
+            for (pa, bytes) in [(floor - 0x1000, 0x1000), (top - 0x1000, 0x2000), (top + 0x1000, 0x1000), (floor, u64::MAX)] {
+                assert!(!g.mem.area_in_bar1(pa, bytes), "{pa:#x} {bytes:#x}");
+            }
+            g.mem.bar1_mapped = pa + 0x1000;
+            assert!(g.mem.area_in_bar1(pa, 0x1000) && !g.mem.area_in_bar1(pa, 0x2000));
+
+            // the window shows the buffer, but only the part below 16 MiB can be mapped: the copy engine zeroes all of
+            // it, and nothing goes through the BAR0 window
+            let mut map = [0u64; 1];
+            g.mem.test_set_pool(RING_TEST_AREA - 0x8000, 16, map.as_mut_ptr());
+            g.mem.bar1_mapped = g.mem.int_top;
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 3).expect("the push ends");
+            assert!(has_queued(g));
+            // SAFETY: a fixture switch with a plain argument.
+            unsafe { fixture_bar1_zero_fails_after(1) };
+            let pa = objs::alloc_ctx_zeroed(g, 0x9000);
+            // SAFETY: as above.
+            unsafe { fixture_bar1_zero_fails_after(u32::MAX) };
+            assert_eq!(pa, Some(RING_TEST_AREA - 0x8000));
+            let log = accesses();
+            assert_eq!(log.iter().rfind(|a| a.0 == b'C'), Some(&(b'C', RING_TEST_AREA - 0x8000, 0x8000)));
+            assert!(!log.iter().any(|a| a.1 == 0x1700), "the BAR0 window was moved");
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (3, STATE_ACTIVE));
+            let pushed = ring_push(g, 2).1;
+            let (dwords, bytes) = encode_scrub_push(g, RING_TEST_AREA - 0x8000, 0x9000, 3).expect("a push");
+            // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
+            assert_eq!((pushed, bytes), (unsafe { slot_scratch() }[..dwords].to_vec(), 0x9000));
+
+            // an empty queue: the copy engine zeroes the buffer, also where the window shows it. This push never ends.
+            assert!(!has_queued(g));
+            assert!(objs::alloc_ctx_zeroed(g, 0x1000).is_some());
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (4, STATE_FAILED));
+            g.mem.bar1_mapped = 0;
+        });
+    }
+
+    /// The wait at the end of a sleep copy is for no more copies than end in time on a slow PCIe link.
+    #[test]
+    fn a_sleep_copy_does_not_fill_the_ring() {
+        with_test_ring(0x7777_00f7, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            let buffer = sleep_copy::SleepBuffer::new(g.pci, 4 << 30).expect("test buffer");
+            // no copy ends: the semaphore stays 0
+            assert_eq!(sleep_copy::copy(g, 0, &buffer, true), Err(ETIMEDOUT));
+            assert_eq!(g.scrub.last_submit, 480);
+        });
+    }
+
+    /// Runs `test` on a GPU with the scrubber's ring and its USERD, the fourth page of a 64 KiB area at 16 MiB
+    /// ([`RING_TEST_AREA`]) that the BAR1 window covers, as on Ampere.
+    fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {
         let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RegsReset;
         impl Drop for RegsReset {
@@ -1788,11 +2023,6 @@ mod tests {
                 unsafe { fixture_gsp_regs(false) };
             }
         }
-        const W: u8 = b'W';
-        const R: u8 = b'R';
-        const BW: u8 = b'w';
-        const BR: u8 = b'r';
-        let gpu = 0x7777_00f4u32;
         // SAFETY: a fresh fixture PCI handle, closed at the end of the test.
         let dma_pci = unsafe { fixture_pci_create() };
         assert!(!dma_pci.is_null());
@@ -1804,66 +2034,15 @@ mod tests {
                 g.sys
                     .alloc_dma_buf(&mut g.scrub.ring, RING_BYTES)
                     .expect("alloc test scrub ring");
-                // A 64 KiB area at 16 MiB; USERD is its fourth page.
                 let mut map = [0u64; 1];
-                let floor = 0x0100_0000u64;
-                g.mem.test_set_pool(floor, 16, map.as_mut_ptr());
-                g.scrub.userd_pa = floor + 0x3000;
+                g.mem.test_set_pool(RING_TEST_AREA, 16, map.as_mut_ptr());
+                g.scrub.userd_pa = RING_TEST_AREA + 0x3000;
                 g.scrub.work_token = 0x0002_0005;
-                let gp_put_at = PRAMIN_TEST + 0x308c;
-                let dwords = {
-                    // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
-                    let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };
-                    ce::encode_init_push_class(0xc7b5, SCRUB_SEM_VA, 1, words).expect("encode")
-                };
-
-                // Ampere, USERD in the BAR1 window: one write there, then the doorbell.
                 g.mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
-                g.mem.test_set_pt_window(Some(floor));
-                g.scrub.gp_put = 7;
+                g.mem.test_set_pt_window(Some(RING_TEST_AREA));
                 // SAFETY: a fixture switch without arguments.
                 unsafe { fixture_gsp_regs(true) };
-                submit_push(g, dwords, 8).expect("submit through BAR1");
-                assert_eq!(accesses(), [(W, 0x308c, 8), (BW, u64::from(VF_DOORBELL), 0x0002_0005)]);
-                assert_eq!((g.scrub.gp_put, g.scrub.last_submit), (8, 8));
-
-                // Ampere, no window: through the BAR0 window, read back, FB flush, doorbell.
-                g.mem.test_set_pt_window(None);
-                // SAFETY: as above.
-                unsafe { fixture_gsp_regs(true) };
-                submit_push(g, dwords, 9).expect("submit through BAR0");
-                assert_eq!(
-                    accesses(),
-                    [
-                        (BR, 0x1700, 0),
-                        (BW, 0x1700, 0x100),
-                        (BR, 0x1700, 0x100),
-                        (BW, gp_put_at, 9),
-                        (BR, 0x1700, 0x100),
-                        (BR, gp_put_at, 9),
-                        (BW, u64::from(fw::UFLUSH_FB_FLUSH), 1),
-                        (BR, u64::from(fw::UFLUSH_FB_FLUSH), 0),
-                        (BW, u64::from(VF_DOORBELL), 0x0002_0005),
-                    ]
-                );
-
-                // Hopper and later, even with the window: the BAR0 path and its flush before the doorbell.
-                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
-                g.mem.test_set_pt_window(Some(floor));
-                // SAFETY: as above.
-                unsafe { fixture_gsp_regs(true) };
-                submit_push(g, dwords, 10).expect("submit on Hopper");
-                let log = accesses();
-                assert!(!log.iter().any(|a| a.0 == W), "{log:x?}");
-                let put = log.iter().position(|a| *a == (BW, gp_put_at, 10)).expect("GP_PUT through BAR0");
-                let drain = log.iter().position(|a| a.0 == R).expect("BAR1 drained");
-                let flush = log
-                    .iter()
-                    .position(|a| a.0 == BR && a.1 == u64::from(fw::XAL_UFLUSH_FB_FLUSH))
-                    .expect("FB flush");
-                assert!(put < drain && drain < flush, "{log:x?}");
-                assert_eq!(log.last(), Some(&(BW, u64::from(VF_DOORBELL), 0x0002_0005)));
-
+                test(g);
                 g.mem.test_set_pt_window(None);
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
                 g.sys.free_dma_buf(&mut g.scrub.ring);
@@ -1914,4 +2093,5 @@ mod tests {
 
     /// `NV_PRAMIN`, the BAR0 window into video memory.
     const PRAMIN_TEST: u64 = 0x70_0000;
+    const RING_TEST_AREA: u64 = 0x0100_0000;
 }

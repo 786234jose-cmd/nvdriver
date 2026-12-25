@@ -20,6 +20,8 @@ pub trait SlotStorage<T>: Sized {
     fn as_slice(&self) -> &[Option<T>];
     fn as_mut_slice(&mut self) -> &mut [Option<T>];
     fn push_none(&mut self) -> Option<usize>;
+    /// Drops the last slot.
+    fn pop_slot(&mut self);
 }
 
 /// Backing contiguous vector storage for `DynVec<T, A>`.
@@ -66,6 +68,8 @@ impl<T> SlotStorage<T> for EmptySlots<T> {
     fn push_none(&mut self) -> Option<usize> {
         None
     }
+    #[inline]
+    fn pop_slot(&mut self) {}
 }
 
 impl<T> VecStorage<T> for EmptyVec<T> {
@@ -155,6 +159,10 @@ impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
         self.push(None);
         Some(idx)
     }
+    #[inline]
+    fn pop_slot(&mut self) {
+        self.pop();
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +239,10 @@ impl<T, const N: usize> SlotStorage<T> for LimitedSlots<T, N> {
             return None;
         }
         self.0.push_none()
+    }
+
+    fn pop_slot(&mut self) {
+        self.0.pop();
     }
 }
 
@@ -377,6 +389,13 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
             self.free_hint = idx;
         }
         taken
+    }
+
+    /// Drops the empty slots at the end, which every scan of the slab would still visit. Their memory stays allocated.
+    pub fn trim_end(&mut self) {
+        while matches!(self.slots.as_slice().last(), Some(None)) {
+            self.slots.pop_slot();
+        }
     }
 
     /// Gives back a slot taken by [`Self::alloc_slot`] and left empty (its insertion failed): it becomes the next slot

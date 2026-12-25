@@ -2816,13 +2816,21 @@ fn map_ctx_buf(
 
 /// A GR or falcon context buffer of `size` bytes, 4 KiB aligned, zeroed by the CE scrubber
 /// (`ga10x_scrub::zero_vram`, which falls back to CPU stores when the scrubber is not up), like client video
-/// memory here and like stock's scrubbing (`ceutilsMemset`, see SD-50). CPU stores through the BAR0 window ran at about
-/// 29 MB/s on a Thunderbolt-attached GA102, holding the RM API lock for each 1.6 MiB buffer. `None`: no room, or the zeroing failed; then the pages stay
-/// allocated, since a CE write may still be in flight to them.
-fn alloc_ctx_zeroed(g: &mut Ga10xGpu, size: u64) -> Option<u64> {
+/// memory here (stock divergence SD-102). CPU stores through the BAR0 window ran at about 29 MB/s on a
+/// Thunderbolt-attached GA102, holding the RM API lock for each 1.6 MiB buffer. Behind queued scrubs the CPU zeroes a
+/// buffer of the kernel-side area that the 1:1 BAR1 window covers. `None`: no room, or the zeroing failed; then the
+/// pages stay allocated, since a CE write may still be in flight to them.
+pub(crate) fn alloc_ctx_zeroed(g: &mut Ga10xGpu, size: u64) -> Option<u64> {
     let pa = g.mem.alloc_ctx(size, 0x1000)?;
     let bytes = size.next_multiple_of(0x1000);
-    if crate::ga10x_scrub::zero_vram(g, pa, bytes).is_err() {
+    // The copy engine zeroes the buffer after every scrub that is queued. After a burst of frees those can be all of
+    // the video memory, 0.4 s under the RM API lock on an RTX 4090. The CPU may write at once: no scrub is ever queued
+    // for the area. Lent chunks are rare, so they keep the copy engine. It also takes the whole buffer when the window
+    // cannot be mapped: BAR0 is slower than the wait.
+    let by_cpu = g.mem.area_in_bar1(pa, bytes)
+        && crate::ga10x_scrub::has_queued(g)
+        && g.mem.zero_through_bar1(pa, bytes).is_ok();
+    if !by_cpu && crate::ga10x_scrub::zero_vram(g, pa, bytes).is_err() {
         ga10x_gsp::error(g.pci, b"context buffer not zeroed, kept out of use (address, bytes)\0", pa, bytes, 0, 0);
         return None;
     }

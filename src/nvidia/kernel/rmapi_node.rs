@@ -203,6 +203,10 @@ pub(crate) mod kernel_alloc {
         fn push_none(&mut self) -> Option<usize> {
             self.0.push(None)
         }
+        #[inline]
+        fn pop_slot(&mut self) {
+            self.0.pop_owned();
+        }
     }
 
     impl<T> VecStorage<T> for RmapiVec<T> {

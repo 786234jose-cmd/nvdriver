@@ -73,6 +73,11 @@ pub(crate) fn abandon_pci(gpu_id: u32) {
     unsafe { nv_rs_sleep_buffer_retain_abandoned(gpu_id) };
 }
 
+/// Copies in flight at most, fewer than the ring holds. The last wait of [`copy`] is for all of them, and they run at the
+/// speed of the PCIe link: these (up to 2 MiB each) end within [`SCRUB_TIMEOUT_US`] from 0.5 GB/s on, a full ring of
+/// them would need more than 4 GB/s.
+const COPIES_IN_FLIGHT: u32 = 480;
+
 /// Copies the whole of `buffer` from (`save`) or to the video memory at `vram`, and waits for the end. On an error
 /// copies may still be under way.
 #[inline(never)]
@@ -91,10 +96,10 @@ pub(crate) fn copy(g: &mut Ga10xGpu, vram: u64, buffer: &SleepBuffer, save: bool
         if chunk == 0 {
             return Err(EINVAL);
         }
-        drain_for(g, 1)?;
+        drain_for(g, 1, COPIES_IN_FLIGHT)?;
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
         // SAFETY: `&mut Ga10xGpu` under the RM API lock serializes `SCRUB_PB_WORDS`.
-        let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };
+        let words = unsafe { slot_scratch() };
         let push = ce::encode_vram_sysmem_copy_push(vram + done, dma, save, chunk, SCRUB_SEM_VA, seq, words);
         let (dwords, covered) = push.ok_or(EINVAL)?;
         if covered != chunk {

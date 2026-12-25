@@ -890,13 +890,28 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_gsp_radix3_page, const void *, size_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_pause_user_mappings, u32, bool)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_sleep_buffer_alloc, void *, u64, void **)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_free, void *)
+/* A sleep buffer is its size only: chunks of 2 MiB at made-up bus addresses. */
+int nv_rs_sleep_buffer_alloc(void *pci, u64 bytes, void **out)
+{
+    u64 *size = malloc(sizeof(*size));
+
+    (void)pci;
+    if (!size)
+        return -ENOMEM;
+    *size = bytes;
+    *out = size;
+    return 0;
+}
+void nv_rs_sleep_buffer_free(void *handle) { free(handle); }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_abandon, void *, u32)
 void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id) { (void)gpu_id; }
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_chunk, const void *, size_t, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_sync, void *, bool)
+u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma)
+{
+    *dma = 0x100000000 + ((u64)index << 21);
+    return index < *(const u64 *)handle >> 21 ? 1u << 21 : 0;
+}
+void nv_rs_sleep_buffer_sync(void *handle, bool for_cpu) { (void)handle; (void)for_cpu; }
 UNEXPECTED_KERNEL_CALL(void *, nv_rs_sleep_buffer_at, const void *, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_fill, void *, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_mismatches, const void *, u64)
@@ -970,7 +985,6 @@ void fixture_bar1_read_fails(int rc)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
@@ -1131,6 +1145,23 @@ int nv_rs_pci_bar1_wc_fill32(void *pci, u64 rel_off, u32 value, u32 count)
     for (u32 i = 0; i < count; i++)
         bar1_put(rel_off + 4ull * i, &value, 4);
     log_access('F', rel_off, count);
+    return 0;
+}
+/* Zeroes by BAR1 offset, not by the offset in the mapped window: logged only ('C', offset, bytes). From the call after
+ * `fixture_bar1_zero_fails_after(n)` on, n calls work and later ones cannot map the window. */
+static u32 bar1_zeroes_left = UINT32_MAX;
+void fixture_bar1_zero_fails_after(u32 calls) { bar1_zeroes_left = calls; }
+int nv_rs_pci_bar1_zero(void *pci, u64 offset, u64 bytes)
+{
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_bar1_zero\n", stderr);
+        abort();
+    }
+    if (bar1_zeroes_left == 0)
+        return -ENOMEM;
+    if (bar1_zeroes_left != UINT32_MAX)
+        bar1_zeroes_left--;
+    log_access('C', offset, (u32)bytes);
     return 0;
 }
 int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u64 step_bytes, u64 flags, u32 count)

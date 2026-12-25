@@ -2632,6 +2632,47 @@ a new entry starts at SD-26.
   `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. Nothing starts a fan session yet.
 
+### SD-161: a GA10x GPU's BAR1 availability leaves out the static BAR1 prefix, and RUSD's memory sections follow the escape
+
+- **Stock:** the CPU-RM writes RUSD's `bar1MemoryInfo` in `kbusUpdateRusdStatistics_IMPL` (`kern_bus.c`, 580.178.04
+  1221-1285, 620.85.02 1223-1296): `bar1Size` is the BAR1 VA space's length and `bar1AvailSize` what its heap has
+  free (`eheapInfoForRange`), both in KiB. It runs at the end of every BAR1 map and unmap, failed ones included
+  (`kern_bus_gm107.c` 580.178.04 3208, 3301), and at the end of `kbusStatePostLoad_GM107` (730).
+  `memmgrGetBAR1InfoForDevice` answers `FB_GET_INFO` `BAR1_SIZE` (`0x05`), `BAR1_AVAIL_SIZE` (`0x1d`) and
+  `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` (`0x1f`) from the same heap. `pmaMemoryInfo` is written by
+  `_memmgrInitRUSDHeapSize` at `memmgrStatePostLoad` (total `pmaGetTotalMemory` less `fbOverrideStartKb`, free the
+  same) and then by `_memmgrPmaStatsUpdateCb` on every PMA allocation and free (free frames << 16), the values of
+  `HEAP_SIZE` and `HEAP_FREE`. Both use the non-polled sequence protocol (`gpushareddataWriteStart/Finish`). GSP-RM
+  writes neither. On an idle 256 MiB BAR1 Turing board stock reports 2688 KiB of BAR1 in use.
+- **nvdriver:** on the GA10x GSP-RM route with a dynamic BAR1 window (`plan_gsp_dynamic_bar1`), BAR1 VA
+  `[0, static_end)` is a permanent 1:1 map of the bottom of VRAM (106 MiB on a GA102 with a 256 MiB BAR1: GSP-RM's
+  reserved heap, the internal pool and an 8 MiB client prefix), which stock does not have. `0x1d`, `0x1f` and RUSD's
+  `bar1AvailSize` are the aperture less stock's idle 2688 KiB less what the dynamic window maps (`0x1f` also less
+  64 KiB and the window's free space outside its largest block); RUSD's `bar1Size` is the aperture
+  (`gpu::bar1_stats`). Before, `0x1d` was the window's free space, so the prefix counted as used. The 2688 KiB is
+  stock's Turing value; GA102's own idle value has not been recorded. The kernel side writes both RUSD sections:
+  `bar1MemoryInfo` at the link and after every dynamic-window map, unmap and retried unmap, as stock does, and
+  `pmaMemoryInfo` (from `HEAP_SIZE` and `HEAP_FREE`) at the link with what is already free (stock writes
+  free = total first), then at the end of each escape, close or GPU release that changed video memory, and of each
+  allocation and free the kernel side makes for itself outside an escape (a modeset scanout buffer, an HMM root),
+  instead of inside each allocation and free. A section already published with the same values is not written again.
+  A GPU without a dynamic window (a ReBAR GPU on 1:1 static BAR1) gets no `bar1MemoryInfo`: stock's static-BAR1
+  formula (VA free plus the static map's size less the PMA memory in use) is not modelled, the section keeps
+  timestamp 0, and 620 userspace tries its read 100,000 times before it falls back to `FB_GET_INFO`.
+- **Why:** 620.85.02's Vulkan budget (`libnvidia-glcore`, the function at `0xac1860`) counts `bar1Size -
+  bar1AvailSize` as the BAR1 heap's usage and gives it a budget of the heap size less that usage less a reserve.
+  With the prefix counted, usage started at 106 MiB, and after a second device's mappings the budget fell to the
+  usage (`dEQP-VK.info.device_memory_budget_multi_instance`). Without the RUSD sections, every budget query cost two
+  `FB_GET_INFO` controls and 100,000 reads of an unwritten timestamp.
+- **Stock's likely reason:** not applicable (stock has no static prefix, and its heap is the CPU-RM's own PMA).
+- **Suspect it when:** a program maps more device-local host-visible memory than the window has room for while
+  `BAR1_AVAIL_SIZE` or the Vulkan budget still shows space (the values can claim up to `static_end` - 2688 KiB more
+  than the window can map; the map then fails with `NV_ERR_NO_MEMORY`, as a full BAR1 does on stock); nvidia-smi's
+  BAR1 use differs from stock on a GA10x GPU; a ReBAR GPU's BAR1 budget queries are slow.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bar1_stats`), `src/nvidia/src/rmapi/rusd.rs` (`write_section`),
+  `src/nvidia/kernel/gsp_route.rs` (`bar1_stats`, `rusd_write_bar1`, `rusd_write_pma`, `rusd_mem_refresh`),
+  comments `stock divergence SD-161`.
+
 ### SD-164: a link of a GV100 whose peer has stopped is reported as down without reading its register
 
 - **Stock:** when a GPU is unloaded, `_nv042086rm` marks the other end of each of its links as disconnected. The next

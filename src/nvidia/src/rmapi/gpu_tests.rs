@@ -8888,6 +8888,33 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     );
 }
 
+/// What the dynamic window maps comes off the stock availability, its fragmentation off the largest block, and
+/// nvdriver's static prefix (not an argument) never does (stock divergence SD-161).
+#[test]
+fn bar1_stats_take_the_mapped_window_off_the_stock_idle_value() {
+    let idle = bar1_stats(256u64 << 20, 0, 0);
+    assert_eq!(
+        idle,
+        Bar1Stats {
+            size_kib: 262_144,
+            avail_kib: 259_456,
+            max_contig_kib: 259_392,
+        }
+    );
+    assert_eq!(idle.bytes(), turing_580_bar1_avail_stats(256u64 << 20));
+    // a 4 MiB buffer mapped, 1 MiB of the window's free space outside its largest block
+    let busy = bar1_stats(256u64 << 20, 4 << 20, 1 << 20);
+    assert_eq!(busy.size_kib, 262_144);
+    assert_eq!(busy.avail_kib, 259_456 - 4096);
+    assert_eq!(busy.max_contig_kib, 259_456 - 4096 - 64 - 1024);
+    // what 620.85.02's Vulkan budget counts as BAR1 heap usage (`bar1Size - bar1AvailSize`): stock's own
+    // mappings and what is mapped, nothing else
+    assert_eq!(busy.size_kib - busy.avail_kib, 2_688 + 4096);
+    // more mapped than the aperture: nothing available, never an underflow
+    let full = bar1_stats(256u64 << 20, 512 << 20, 512 << 20);
+    assert_eq!((full.avail_kib, full.max_contig_kib), (0, 0));
+}
+
 #[test]
 fn gsp_fb_info_v2_bar1_avail_matches_stock_cpu_rm_cap() {
     // Stock 580.178.04 on a Quadro RTX 6000 (10de:1e30, 256 MiB BAR1) answers BAR1_SIZE

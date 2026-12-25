@@ -582,6 +582,134 @@ fn refresh_shadow_does_not_publish_a_torn_copy() {
     assert_eq!(r.pages.shadow(2496), r.pages.load(0x1000 + 2448));
 }
 
+/// `bar1MemoryInfo` and `pmaMemoryInfo` are the kernel side's: a GSP-RM page that holds published values there (it
+/// never does) is not copied over them.
+#[test]
+fn refresh_shadow_leaves_the_cpu_rm_sections_alone() {
+    let mut p = Pages::new();
+    p.gsp(0, SEQ_START + 2);
+    p.gsp(8, 0x1111);
+    p.gsp(16, SEQ_START + 2);
+    p.gsp(24, 0x2222);
+    p.gsp(32, 0x3333);
+    assert_eq!(refresh_shadow(&mut p), 0);
+    assert!((0..40).step_by(8).all(|o| p.shadow(o) == 0));
+    assert!(SHADOW_BLOCKS
+        .iter()
+        .all(|&(s, d, _)| s >= PMA_MEMORY_INFO + 24 && d >= PMA_MEMORY_INFO + 24));
+}
+
+/// Every store a section write makes, with the section's timestamp at the time of each data store.
+struct Recorder {
+    pages: Pages,
+    ts_at: usize,
+    stores: Vec<(usize, u64)>,
+    ts_during_data: Vec<u64>,
+}
+
+impl ShadowIo for Recorder {
+    fn load(&self, offset: usize) -> u64 {
+        self.pages.load(offset)
+    }
+    fn store(&mut self, offset: usize, value: u64) {
+        if offset != self.ts_at {
+            self.ts_during_data.push(self.pages.load(self.ts_at));
+        }
+        self.stores.push((offset, value));
+        self.pages.store(offset, value);
+    }
+}
+
+fn recorder(ts_at: usize) -> Recorder {
+    Recorder {
+        pages: Pages::new(),
+        ts_at,
+        stores: Vec::new(),
+        ts_during_data: Vec::new(),
+    }
+}
+
+/// What 620.85.02's Vulkan budget query (`libnvidia-glcore`) accepts from a section before it falls back to
+/// `FB_GET_INFO`: a sequence number above `0xfeff_ffff_ffff_ffff` that is even and unchanged across the copy.
+fn userspace_accepts(ts: u64) -> bool {
+    ts > 0xfeff_ffff_ffff_ffff && ts & 1 == 0
+}
+
+#[test]
+fn bar1_memory_info_is_written_with_the_stock_sequence_protocol() {
+    let mut r = recorder(BAR1_MEMORY_INFO);
+    let info = Bar1MemoryInfo {
+        size_kib: 262_144,
+        avail_kib: 259_456,
+    };
+    assert!(write_bar1_memory_info(&mut r, info));
+    // first write: RUSD_SEQ_START + 1 while the data goes in, RUSD_SEQ_START + 2 after
+    assert_eq!(
+        r.stores,
+        [
+            (0, SEQ_START + 1),
+            (8, 262_144 | (259_456u64 << 32)),
+            (0, SEQ_START + 2)
+        ]
+    );
+    assert_eq!(r.ts_during_data, [SEQ_START + 1]);
+    assert!(userspace_accepts(r.pages.shadow(0)) && seq_valid(r.pages.shadow(0)));
+    // bar1Size at +8 and bar1AvailSize at +12, little endian u32s; nothing else is touched
+    let word = r.pages.shadow(8).to_le_bytes();
+    assert_eq!(u32::from_le_bytes(word[0..4].try_into().unwrap()), 262_144);
+    assert_eq!(u32::from_le_bytes(word[4..8].try_into().unwrap()), 259_456);
+    assert!((16..0x2000).step_by(8).all(|o| r.pages.shadow(o) == 0));
+    // the same values again: nothing written
+    r.stores.clear();
+    assert!(!write_bar1_memory_info(&mut r, info));
+    assert!(r.stores.is_empty());
+    // a change: the next odd number while writing, the next even one after
+    let less = Bar1MemoryInfo {
+        avail_kib: 255_360,
+        ..info
+    };
+    assert!(write_bar1_memory_info(&mut r, less));
+    assert_eq!(
+        r.stores,
+        [
+            (0, SEQ_START + 3),
+            (8, 262_144 | (255_360u64 << 32)),
+            (0, SEQ_START + 4)
+        ]
+    );
+}
+
+#[test]
+fn pma_memory_info_is_written_with_the_stock_sequence_protocol() {
+    let mut r = recorder(PMA_MEMORY_INFO);
+    let info = PmaMemoryInfo {
+        total: 24_000u64 << 20,
+        free: 23_000u64 << 20,
+    };
+    assert!(write_pma_memory_info(&mut r, info));
+    assert_eq!(
+        r.stores,
+        [
+            (16, SEQ_START + 1),
+            (24, 24_000u64 << 20),
+            (32, 23_000u64 << 20),
+            (16, SEQ_START + 2)
+        ]
+    );
+    assert_eq!(r.ts_during_data, [SEQ_START + 1, SEQ_START + 1]);
+    assert!(userspace_accepts(r.pages.shadow(16)));
+    assert!((0..16).step_by(8).all(|o| r.pages.shadow(o) == 0));
+    assert!((40..0x2000).step_by(8).all(|o| r.pages.shadow(o) == 0));
+    r.stores.clear();
+    assert!(!write_pma_memory_info(&mut r, info));
+    assert!(r.stores.is_empty());
+    // a section left in progress (odd) is never mistaken for published: it is written again
+    r.pages.store(16, SEQ_START + 5);
+    assert!(write_pma_memory_info(&mut r, info));
+    assert_eq!(r.pages.shadow(16), SEQ_START + 8);
+    assert_eq!(r.ts_during_data.last(), Some(&(SEQ_START + 7)));
+}
+
 /// GSP-RM writes the 580 layout where `rusd_link` points it and `refresh_shadow` reads it from there, whatever the
 /// kernel's page size: the buffer is `SHADOW_PAGES` native pages of one DMA range, and the kernel resolves page `i`
 /// to `base + (i << PAGE_SHIFT)` (`nv_rs_rmapi_os_page_dma`).

@@ -14,9 +14,13 @@
 //! The table below is that state; the SET_DATA_POLL RPC itself is the caller's (`send`). Not modelled: the
 //! permanent poll mask of `NV2080_CTRL_CMD_GPU_RUSD_SET_FEATURES` (`0x2080_01eb`, kept in the GPU database and
 //! applied while user channels exist; nvdriver's own kernel-side request, [`Buffer::kernel_mask`], joins the union
-//! where stock joins that mask), the registry overrides (`RmDebugRusdPolling`, `RMRusdPollingInterval`), and
-//! the PMA/BAR1 memory fields the stock CPU-RM writes itself (`pmaMemoryInfo`, `bar1MemoryInfo`): they keep
-//! timestamp 0 (`RUSD_TIMESTAMP_INVALID`), so readers fall back to the controls for them.
+//! where stock joins that mask), and the registry overrides (`RmDebugRusdPolling`, `RMRusdPollingInterval`).
+//!
+//! Two sections are not GSP-RM's: the stock CPU-RM writes `bar1MemoryInfo` (`kbusUpdateRusdStatistics_IMPL`, after
+//! every BAR1 map and unmap and at the end of `kbusStatePostLoad_GM107`) and `pmaMemoryInfo`
+//! (`_memmgrInitRUSDHeapSize` at `memmgrStatePostLoad`, then `_memmgrPmaStatsUpdateCb` on every PMA allocation and
+//! free) itself, with the non-polled sequence protocol of `gpushareddataWriteStart/Finish`. The kernel side writes
+//! them here with [`write_bar1_memory_info`] and [`write_pma_memory_info`].
 //!
 //! 580.178.04 has the same object with a different `NV00DE_SHARED_DATA` layout (2608 bytes) and a simpler poll
 //! protocol (mask only; `pollFrequencyMs` left 0 after init, `gpu_user_shared_data.c` of 580.178.04). nvdriver's 580
@@ -114,10 +118,11 @@ pub fn seq_valid(seq: u64) -> bool {
 /// bytes)`, each starting with its `lastModifiedTimestamp`. Offsets and sizes are `offsetof`/`sizeof` of the two
 /// releases' `cl00de.h` (`[A]`; `RUSD_ECC_INFO`'s `ctrl2080ecc.h` structures are unchanged between them). Not here,
 /// so they keep timestamp 0 and readers use the controls: `clkPublicDomainInfos` (620 adds `actualClkKHz`, which 580
-/// does not provide), and the 620-only `memBankRemap` and `procUtil`.
-pub const SHADOW_BLOCKS: [(usize, usize, usize); 20] = [
-    (0, 0, 16),        // bar1MemoryInfo
-    (16, 16, 24),      // pmaMemoryInfo
+/// does not provide), and the 620-only `memBankRemap` and `procUtil`. Not copied either: `bar1MemoryInfo` and
+/// `pmaMemoryInfo` (same offsets in both), which are the kernel side's ([`write_bar1_memory_info`]) and which
+/// GSP-RM never writes; a copy of GSP-RM's unwritten block would never be published, but it is not the shadow's
+/// source.
+pub const SHADOW_BLOCKS: [(usize, usize, usize); 18] = [
     (40, 40, 16),      // shadowErrCont
     (56, 56, 16),      // grInfo
     (96, 112, 1880),   // clkThrottleInfo (620 adds reason bits 9 and 10 only)
@@ -138,8 +143,9 @@ pub const SHADOW_BLOCKS: [(usize, usize, usize); 20] = [
     (2536, 2584, 72),  // fanCoolerStatus
 ];
 
-/// 8-byte loads and stores into a shadow buffer (`SHADOW_PAGES` pages, the GSP-RM page included). The kernel's
-/// implementation uses volatile accesses: GSP-RM writes the source and userspace reads the shadow concurrently.
+/// 8-byte loads and stores into a RUSD buffer: a shadow buffer (`SHADOW_PAGES` pages, the GSP-RM page included)
+/// for [`refresh_shadow`], or the buffer userspace maps for [`write_bar1_memory_info`]. The kernel's
+/// implementation uses volatile accesses: GSP-RM writes the source and userspace reads the buffer concurrently.
 pub trait ShadowIo {
     fn load(&self, offset: usize) -> u64;
     fn store(&mut self, offset: usize, value: u64);
@@ -181,6 +187,74 @@ pub fn refresh_shadow(io: &mut impl ShadowIo) -> u32 {
         }
     }
     published
+}
+
+/// `offsetof(NV00DE_SHARED_DATA, bar1MemoryInfo)` and `offsetof(NV00DE_SHARED_DATA, pmaMemoryInfo)`: the first two
+/// sections in 580.178.04, 615.71.09 and 620.73.04 alike (`cl00de.h`), so a shadow buffer's 620 copy and a
+/// GSP-RM 615 buffer hold them at the same bytes.
+pub const BAR1_MEMORY_INFO: usize = 0;
+pub const PMA_MEMORY_INFO: usize = 16;
+
+/// `RUSD_BAR1_MEMORY_INFO`'s data (`bar1Size` and `bar1AvailSize`, KiB, at +8 and +12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bar1MemoryInfo {
+    pub size_kib: u32,
+    pub avail_kib: u32,
+}
+
+/// `RUSD_PMA_MEMORY_INFO`'s data (`totalPmaMemory` and `freePmaMemory`, bytes, at +8 and +16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PmaMemoryInfo {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// `kbusUpdateRusdStatistics_IMPL`'s write of `bar1MemoryInfo` ([`write_section`]).
+pub fn write_bar1_memory_info(io: &mut impl ShadowIo, info: Bar1MemoryInfo) -> bool {
+    let words = [u64::from(info.size_kib) | (u64::from(info.avail_kib) << 32)];
+    write_section(io, BAR1_MEMORY_INFO, &words)
+}
+
+/// `_memmgrInitRUSDHeapSize`'s and `_memmgrPmaStatsUpdateCb`'s writes of `pmaMemoryInfo` ([`write_section`]).
+pub fn write_pma_memory_info(io: &mut impl ShadowIo, info: PmaMemoryInfo) -> bool {
+    write_section(io, PMA_MEMORY_INFO, &[info.total, info.free])
+}
+
+/// A non-polled section write as `gpushareddataWriteStart` / `gpushareddataWriteFinish` make it
+/// (`_gpushareddataUpdateSeqOpen` / `_gpushareddataUpdateSeqClose`, `gpu_user_shared_data.c` of 580.178.04 and
+/// 620.85.02): the section's `lastModifiedTimestamp` at `offset` becomes `RUSD_SEQ_START + 1` on the first write
+/// (0 before) or the next, odd, sequence number, then the data words after it are stored, then the next, even,
+/// number publishes them; a store fence follows each sequence step. The caller is the section's only writer (the
+/// RM API node's lock); readers are userspace's `RusdReadData`. Unlike stock, which writes on every event, a
+/// section that is already published with these words is left alone and `false` returned: readers cannot tell the
+/// two apart, and the kernel side calls this after every escape (stock divergence SD-161).
+fn write_section(io: &mut impl ShadowIo, offset: usize, words: &[u64]) -> bool {
+    use core::sync::atomic::{fence, Ordering};
+    let seq = io.load(offset);
+    if seq >= SEQ_START
+        && seq_valid(seq)
+        && words
+            .iter()
+            .enumerate()
+            .all(|(i, &w)| io.load(offset + 8 + 8 * i) == w)
+    {
+        return false;
+    }
+    // an odd number at or above `RUSD_SEQ_START`: a write in progress (stock asserts it)
+    let open = if seq == TIMESTAMP_INVALID || seq < SEQ_START {
+        SEQ_START + 1
+    } else {
+        seq.wrapping_add(1) | 1
+    };
+    io.store(offset, open);
+    fence(Ordering::Release);
+    for (i, &w) in words.iter().enumerate() {
+        io.store(offset + 8 + 8 * i, w);
+    }
+    fence(Ordering::Release);
+    io.store(offset, open.wrapping_add(1));
+    fence(Ordering::Release);
+    true
 }
 
 /// `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT` (Linux), `_TESLA` and `_MIN` (`nvrm_registry.h`; 500, 100, 100 in
@@ -316,6 +390,11 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .find(|b| b.gpu == gpu)
             .copied()
+    }
+
+    /// The GPUs with a live buffer.
+    pub fn buffer_gpus(&self) -> impl Iterator<Item = u32> + '_ {
+        self.buffers.iter().flatten().map(|b| b.gpu)
     }
 
     /// Whether `pages` is `gpu`'s buffer, live or retired (objects that map it never release it).

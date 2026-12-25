@@ -1113,6 +1113,14 @@ pub(crate) struct Ga10xGpu {
     /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
     /// the buffer is linked to a GSP-RM.
     pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
+    /// The kernel address and length of the RUSD buffer bytes userspace maps (the 620 copy of a shadow buffer),
+    /// set while [`Self::rusd_linked`]: where the kernel side writes the stock CPU-RM's `bar1MemoryInfo` and
+    /// `pmaMemoryInfo` (`gsp_route::rusd_write_bar1`, `gsp_route::rusd_mem_refresh`). The buffer is the RM API
+    /// node's and is released only after the teardown that clears this.
+    pub rusd_kaddr: u64,
+    pub rusd_bytes: u64,
+    /// `MemoryTable::video_epoch` when `pmaMemoryInfo` was last written.
+    pub rusd_heap_epoch: u64,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -5994,6 +6002,7 @@ impl Ga10xGpu {
             let _ =
                 self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
             self.rusd_linked = false;
+            self.rusd_kaddr = 0;
             rusd_session_end(self.gpu_id);
         }
         // before anything below takes memory or services from them; the error first, so that it is there when a
@@ -6298,8 +6307,12 @@ pub(crate) fn bar1_map_dynamic(
     let Some(g) = get(gpu_id) else {
         return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
     };
-    g.dyn_bar1
-        .map(&mut g.mem, extents, read_only, allow_discontig, out_extents)
+    let r = g
+        .dyn_bar1
+        .map(&mut g.mem, extents, read_only, allow_discontig, out_extents);
+    // `kbusMapFbAperture_GM107` ends with `kbusUpdateRusdStatistics`, failed or not
+    crate::gsp_route::rusd_write_bar1(g);
+    r
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6307,6 +6320,8 @@ pub(crate) fn bar1_map_dynamic(
 pub(crate) fn bar1_unmap_dynamic(gpu_id: u32, cookie: u64) {
     if let Some(g) = get(gpu_id) {
         g.dyn_bar1.unmap(&g.mem, cookie);
+        // `kbusUnmapFbAperture_GM107` ends with `kbusUpdateRusdStatistics`
+        crate::gsp_route::rusd_write_bar1(g);
     }
 }
 
@@ -6315,6 +6330,8 @@ pub(crate) fn bar1_unmap_dynamic(gpu_id: u32, cookie: u64) {
 pub(crate) fn retry_bar1_pending_unmaps(gpu_id: u32) {
     if let Some(g) = get(gpu_id) {
         g.dyn_bar1.retry_pending_unmaps(&g.mem);
+        // a retried unmap gives its window space back only now
+        crate::gsp_route::rusd_write_bar1(g);
     }
 }
 

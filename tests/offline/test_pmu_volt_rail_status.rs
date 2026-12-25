@@ -448,6 +448,7 @@ struct PmuIo<'a, 'b> {
     set_fault: Option<(u32, SetFault)>,
     next_ack_error: Option<NvStatus>,
     voltage_gets: usize,
+    runtime_get_reply: Option<(usize, Result<u32, NvStatus>)>,
     irregular_voltage_get: bool,
     /// This GET starts a PWM change, or ends the one that is pending.
     pwm_pending_on_get: Option<usize>,
@@ -553,6 +554,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             set_fault: None,
             next_ack_error: None,
             voltage_gets: 0,
+            runtime_get_reply: None,
             irregular_voltage_get: false,
             pwm_pending_on_get: None,
             set_lands: None,
@@ -862,8 +864,13 @@ impl Io for PmuIo<'_, '_> {
         };
         let is_voltage_get = self.is_voltage_get(at);
         let set_target = self.volt_set_target(at);
+        let get_reply = self
+            .runtime_get_reply
+            .filter(|(get, _)| is_voltage_get && *get == self.voltage_gets)
+            .map(|(_, reply)| reply);
         if is_voltage_get {
-            self.surface[at + 16..at + 20].copy_from_slice(&self.live_uv.to_le_bytes());
+            let uv = get_reply.and_then(Result::ok).unwrap_or(self.live_uv);
+            self.surface[at + 16..at + 20].copy_from_slice(&uv.to_le_bytes());
             if self.pwm_pending_on_get == Some(self.voltage_gets) {
                 self.registers
                     .pwm1
@@ -893,7 +900,10 @@ impl Io for PmuIo<'_, '_> {
             self.number += 1;
             self.enqueue_raw(&frame);
         } else {
-            let fault = self.fault_for_set(set_target);
+            let fault = get_reply
+                .and_then(Result::err)
+                .map(SetFault::Ack)
+                .or_else(|| self.fault_for_set(set_target));
             let short = matches!(fault, Some(SetFault::Short));
             let irregular = matches!(fault, Some(SetFault::Irregular))
                 || (is_voltage_get && self.irregular_voltage_get);
@@ -2392,19 +2402,75 @@ fn ensure_runtime_floor(
 }
 
 #[test]
-fn runtime_step_never_moves_the_rail_against_its_direction() {
+fn runtime_drop_steps_from_fresh_rail_and_requires_pwm_corroboration() {
+    for sync_pwm in [false, true] {
+        runtime_case(830_000, |io| {
+            io.sync_pwm = sync_pwm;
+            let (confirmed, _, _) = runtime_pmu_volt_ask(io, 0, Some(825_000), 800_000, false);
+            // 830,000 uV is 831,250 on the PWM, and a step is at most 25 mV from there.
+            assert_eq!(io.set_rpcs, [806_250, 800_000]);
+            assert_eq!(io.voltage_gets, 2);
+            assert_eq!(confirmed, sync_pwm.then_some(800_000));
+        });
+    }
+}
+
+#[test]
+fn runtime_direction_uses_fresh_voltage_instead_of_stale_step_cache() {
+    runtime_case(808_000, |io| {
+        assert_eq!(runtime_pmu_volt_step_dir(io, None, 800_000, true), (Some(808_000), Some(812_500)));
+    });
     runtime_case(900_000, |io| {
-        let mut live = None;
+        let mut live = Some(750_000);
         assert!(ensure_runtime_floor(io, 787_500, &mut None, &mut live));
         assert_eq!(live, Some(900_000));
         assert!(io.set_rpcs.is_empty());
         assert_eq!((io.posts.len(), io.voltage_gets), (2, 1));
     });
     runtime_case(700_000, |io| {
-        assert_eq!(runtime_pmu_volt_step_live(io, None, 750_000), Some(700_000));
+        for cached in [Some(850_000), Some(750_000), None] {
+            assert_eq!(runtime_pmu_volt_step_live(io, cached, 750_000), Some(700_000));
+        }
         assert!(io.set_rpcs.is_empty());
-        assert_eq!((io.posts.len(), io.voltage_gets), (2, 1));
+        assert_eq!((io.posts.len(), io.voltage_gets), (6, 3));
     });
+}
+
+#[test]
+fn runtime_ask_checks_pwm_bracket_and_refuses_straddles() {
+    // GET and PWM straddle 750 mV. Neither direction can safely post.
+    runtime_case(750_000, |io| {
+        io.registers.pwm0.set(320);
+        io.registers.pwm1.set(145); // 753,125 uV
+        io.live_uv = 749_999;
+        for raise_only in [true, false] {
+            assert_eq!(
+                runtime_pmu_volt_ask(io, 0, None, 750_000, raise_only),
+                (None, Some(753_125), true)
+            );
+        }
+        assert_eq!((io.posts.len(), io.voltage_gets), (4, 2));
+        assert!(io.set_rpcs.is_empty());
+    });
+    // One quantum of disagreement, trigger still pending, and a duty
+    // change during GET all invalidate the starting sample.
+    for (uv, pwm1, pending_on_get) in [
+        (756_250, 72, None),
+        (750_000, 72 | (1 << 31), None),
+        (750_000, 72, Some(1)),
+    ] {
+        runtime_case(750_000, |io| {
+            io.live_uv = uv;
+            io.registers.pwm1.set(pwm1);
+            io.pwm_pending_on_get = pending_on_get;
+            assert_eq!(
+                runtime_pmu_volt_ask(io, 0, Some(750_000), 775_000, true),
+                (None, Some(uv), true)
+            );
+            assert!(io.set_rpcs.is_empty());
+            assert_eq!((io.posts.len(), io.voltage_gets), (2, 1));
+        });
+    }
 }
 
 #[test]
@@ -2415,6 +2481,10 @@ fn runtime_steps_report_the_rail_and_the_highest_voltage_sent() {
         (750_000, 825_000, None, u32::MAX, &[775_000, 800_000, 825_000][..], (Some(825_000), Some(825_000))),
         (825_000, 781_250, None, u32::MAX, &[800_000, 781_250], (Some(781_250), Some(800_000))),
         (750_000, 825_000, None, 800_000, &[775_000, 800_000], (Some(800_000), Some(800_000))),
+        // A raise starts from the lower of the two values, here 745,000 and 750,000 uV.
+        (745_000, 800_000, None, u32::MAX, &[770_000, 795_000, 800_000], (Some(800_000), Some(800_000))),
+        // Known limit: between two PWM steps, the rail ends above a lower target, so it is not confirmed.
+        (825_000, 780_000, None, u32::MAX, &[800_000, 780_000], (None, Some(800_000))),
         // Not sent, so it is not part of the record.
         (750_000, 825_000, Some(SetFault::Reject), u32::MAX, &[775_000], (None, Some(775_000))),
         (750_000, 825_000, Some(SetFault::Silent), u32::MAX, &[775_000, 800_000], (None, Some(800_000))),
@@ -2431,15 +2501,24 @@ fn runtime_steps_report_the_rail_and_the_highest_voltage_sent() {
 }
 
 #[test]
-fn a_refused_runtime_set_counts_only_as_far_as_it_is_read_back() {
-    // (voltage after the refusal, voltage read back); above 1,200,000 uV a reading is invalid.
-    for (lands, read) in [(781_250, Some(781_250)), (1_300_000, None)] {
-        runtime_case(750_000, |io| {
-            io.fw_on_func = Some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, 1));
-            io.set_lands = Some((lands, 160));
-            let result = (read, Some(read.unwrap_or(775_000)), read.is_some());
-            assert_eq!(runtime_pmu_volt_ask(io, 0, Some(750_000), 800_000, true), result);
-            assert_eq!(io.set_rpcs, [775_000]);
+fn a_runtime_step_counts_only_as_far_as_it_is_measured() {
+    // (from, to, SET refused, voltage and PWM period after it, result); 1,300,000 uV is no valid reading.
+    for (from, to, refused, lands, result) in [
+        (750_000, 800_000, true, (781_250, 160), (Some(781_250), Some(781_250), true)),
+        (750_000, 800_000, true, (1_300_000, 160), (None, Some(775_000), false)),
+        (750_000, 800_000, true, (775_000, 320), (None, Some(775_000), false)),
+        (750_000, 800_000, true, (787_500, 320), (None, Some(787_500), false)),
+        (800_000, 780_000, true, (779_000, 160), (None, Some(781_250), true)),
+        (750_000, 775_000, false, (775_000, 320), (None, Some(775_000), true)),
+        (750_000, 775_000, false, (787_500, 320), (None, Some(787_500), true)),
+        (750_000, 775_000, false, (781_250, 160), (Some(781_250), Some(781_250), true)),
+        (800_000, 810_000, false, (808_000, 160), (None, Some(812_500), true)),
+    ] {
+        runtime_case(from, |io| {
+            io.fw_on_func = refused.then_some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, 1));
+            io.set_lands = Some(lands);
+            assert_eq!(runtime_pmu_volt_ask(io, 0, Some(from), to, to > from), result, "{lands:?}");
+            assert_eq!((io.set_rpcs.len(), io.voltage_gets), (1, 2));
         });
     }
 }
@@ -2452,6 +2531,8 @@ fn runtime_ensure_keeps_the_highest_voltage_and_no_unconfirmed_one() {
         (750_000, 1_000_000, Some(750_000), 850_000, None, Some(775_000), 850_000),
         (750_000, 1_000_000, Some(750_000), 750_000, Some((775_000, SetFault::Short)), None, 775_000),
         (750_000, 770_000, Some(750_000), 750_000, None, Some(750_000), 750_000),
+        // The first SET is not sent. The start measurement, 760,000 and 762,500 uV, is above the cached voltage.
+        (760_000, 1_000_000, Some(750_000), 750_000, Some((775_000, SetFault::Reject)), None, 762_500),
     ] {
         runtime_case(rail, |io| {
             (io.set_fault, io.max_limit_uv) = (fault, limit);
@@ -2507,6 +2588,51 @@ fn runtime_ensure_distinguishes_provider_failure_from_firmware_completion() {
 }
 
 #[test]
+fn runtime_ensure_accounts_for_partial_and_final_measurement_outcomes() {
+    for (target, fault, observed, upper, expected_sets, gets) in [
+        (
+            825_000,
+            Some(SetFault::Reject),
+            None,
+            775_000,
+            &[775_000][..],
+            1,
+        ),
+        (
+            825_000,
+            Some(SetFault::Short),
+            None,
+            800_000,
+            &[775_000, 800_000][..],
+            1,
+        ),
+        (775_000, None, Some(775_001), 775_001, &[775_000][..], 2),
+        (775_000, None, Some(774_999), 775_000, &[775_000][..], 2),
+        (775_000, None, Some(781_250), 781_250, &[775_000][..], 2),
+    ] {
+        runtime_case(750_000, |io| {
+            io.set_fault = fault.map(|f| (800_000, f));
+            io.runtime_get_reply = observed.map(|uv| (2, Ok(uv)));
+            let confirmed = observed.map(|uv| uv.min(775_000)).filter(|_| upper < 781_250);
+            let mut live = Some(725_000);
+            let mut pending = Some(gpu::PendingPmuVoltRestore {
+                cur_uv: 750_000,
+                target_uv: 725_000,
+            });
+            assert_eq!(
+                ensure_runtime_floor(io, target, &mut pending, &mut live),
+                confirmed == Some(775_000)
+            );
+            assert_eq!(live, confirmed);
+            assert_eq!(pending.unwrap().cur_uv, upper);
+            assert_eq!(io.registers.retained_volt, [pending.unwrap()]);
+            assert_eq!(io.set_rpcs, expected_sets);
+            assert_eq!(io.voltage_gets, gets);
+        });
+    }
+}
+
+#[test]
 fn runtime_ensure_drops_cached_credit_when_prior_set_retires_before_status_timeout() {
     runtime_case(750_000, |io| {
         io.mode = Mode::Silent;
@@ -2542,11 +2668,11 @@ fn runtime_voltage_is_unknown_after_an_unanswered_set_or_a_halt() {
     runtime_case(750_000, |io| {
         io.set_fault = Some((775_000, SetFault::Silent));
         assert_eq!(ask(io), (None, Some(775_000), false));
-        assert_eq!((io.set_rpcs.as_slice(), io.voltage_gets), ([775_000].as_slice(), 0));
+        assert_eq!((io.set_rpcs.as_slice(), io.voltage_gets), ([775_000].as_slice(), 1));
         // Nor does an older value count, before the next request is due or once the late answer is there.
         io.state.volt_pacing.borrow_mut().record(0, false);
         assert_without_bar2_or_posts(io, step, (None, None), 0);
-        io.enqueue_reply(io.posts[1].seq);
+        io.enqueue_reply(io.posts[2].seq);
         io.mode = Mode::Silent;
         assert_eq!(ask(io), (None, None, false));
         assert!(!io.state.transport.borrow().has_unretired_voltage_set());
@@ -2703,6 +2829,25 @@ fn restore_succeeds_only_if_the_rail_is_measured_at_its_target() {
             (io.max_limit_uv, io.live_uv) = (limit, pmu_uv);
             assert_eq!(runtime_pmu_volt_restore_to(io, 850_000, 800_000, true), Err(kept));
             assert!(io.set_rpcs.is_empty());
+        });
+    }
+}
+
+#[test]
+fn runtime_ask_requires_clean_initial_final_and_reconciled_gets() {
+    for (get, firmware_set_error) in [(1, false), (2, false), (2, true)] {
+        runtime_case(750_000, |io| {
+            io.runtime_get_reply = Some((get, Err(NvStatus::OK)));
+            if firmware_set_error {
+                io.fw_on_func = Some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, 1));
+            }
+            assert_eq!(
+                runtime_pmu_volt_ask(io, 0, None, 775_000, true),
+                (None, (get == 2).then_some(775_000), false)
+            );
+            assert_eq!(io.voltage_gets, get);
+            assert_eq!(io.posts.len(), if get == 1 { 2 } else { 4 });
+            assert_eq!(io.set_rpcs.len(), get - 1);
         });
     }
 }

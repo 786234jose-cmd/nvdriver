@@ -380,8 +380,8 @@ pub const fn boot_volt_max_gpc_ndiv_for_pwm(pwm0: u32, pwm1: u32) -> u16 {
 /// `None`: the PMU confirmed the voltage for the clock. `Some(0)`: the PMU transport has
 /// failed (halted Falcon), so the PMU can't move the rail any more. Otherwise the PMU did not
 /// confirm the voltage but may still be running, and a `VOLT_SET_VOLTAGE` whose reply timed out
-/// may yet lower the rail by one step. Not more than one: `runtime_pmu_volt_step_live` sends the
-/// next `VOLT_SET_VOLTAGE` only after the PMU has answered a voltage query behind the last one.
+/// may yet lower the rail by one step. Not more than one: while it has no reply, the driver sends no
+/// other `VOLT_SET_VOLTAGE` (stock divergence SD-47).
 #[inline]
 pub const fn unconfirmed_rail_margin_uv(volt_confirmed: bool, pmu_failed: bool) -> Option<u32> {
     if pmu_failed {

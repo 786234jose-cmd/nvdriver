@@ -52,6 +52,8 @@ FUNCTIONS = [
     "runtime_pmu_volt_sample_verified_status",
     "pmu_volt_interval_strictly_straddles",
     "pmu_volt_record_upper_uv",
+    "pmu_volt_failed_sample_ask",
+    "pmu_volt_report_verified_rail",
     "pmu_volt_cached_uv_eligible",
     "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_dir",

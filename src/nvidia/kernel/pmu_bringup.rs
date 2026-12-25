@@ -7828,6 +7828,23 @@ fn runtime_pmu_volt_sample_verified_status(
     (st, rail)
 }
 
+/// Builds the [`runtime_pmu_volt_ask`] failure return when a bracketed GET+PWM sample fails:
+/// marks the PMU as having answered only if the GET RPC returned `0` and same-session
+/// transport authority remains intact and debt-free (stock divergence SD-47).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_failed_sample_ask(
+    io: &mut PmuIo<'_, '_>,
+    get_st: u32,
+    upper_debt_uv: Option<u32>,
+) -> (Option<u32>, Option<u32>, bool) {
+    (
+        None,
+        upper_debt_uv,
+        get_st == 0 && pmu_volt_transport_clean(io),
+    )
+}
+
 /// Returns `true` iff the corroborated interval `(lower_uv, upper_uv)` strictly straddles
 /// `target_uv` (`lower_uv < target_uv < upper_uv`), meaning a single-direction `SET` to
 /// `target_uv` cannot be proven non-decreasing (upward) or non-increasing (downward)
@@ -7836,6 +7853,27 @@ fn runtime_pmu_volt_sample_verified_status(
 #[inline]
 fn pmu_volt_interval_strictly_straddles(rail: pmu_volt::VerifiedRail, target_uv: u32) -> bool {
     rail.lower_uv() < target_uv && target_uv < rail.upper_uv()
+}
+
+/// Reports the conservative voltage from a corroborated `VerifiedRail` for one directional
+/// step request (stock divergence SD-47): returns `None` on strict interval straddles
+/// (`lower_uv < target_uv < upper_uv`) in either direction and on explicit-drop lower-endpoint
+/// straddles (`!raise_only && lower_uv == target_uv < upper_uv`); otherwise returns
+/// `Some(lower_uv())`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_report_verified_rail(
+    rail: pmu_volt::VerifiedRail,
+    target_uv: u32,
+    raise_only: bool,
+) -> Option<u32> {
+    if pmu_volt_interval_strictly_straddles(rail, target_uv)
+        || (!raise_only && rail.lower_uv() == target_uv && target_uv < rail.upper_uv())
+    {
+        None
+    } else {
+        Some(rail.lower_uv())
+    }
 }
 
 #[inline]
@@ -8003,15 +8041,30 @@ fn runtime_pmu_volt_ask(
                 && status != pmu_fbq::STATE_IN_USE.0,
         );
     };
-    let mut cur_uv = match cached_cur {
-        Some(v) => v,
-        None => match runtime_pmu_volt_get_live_uv_status(io, gpu_id).1 {
-            Some(v) => v,
-            None => return (None, None, false),
-        },
+    // stock divergence SD-47: always corroborate the starting rail with a fresh
+    // post-service bracketed GET + settled BAR0 `VID0_PWM` sample so stale caller
+    // caches cannot cause > 25 mV jumps, opposite-direction SETs, or false zero-write verdicts.
+    let mut start_uv = 0;
+    let (start_get_st, start_res) =
+        runtime_pmu_volt_sample_verified_status(io, gpu_id, None, &mut start_uv);
+    let Ok(start_rail) = start_res else {
+        return pmu_volt_failed_sample_ask(io, start_get_st, (start_uv != 0).then_some(start_uv));
+    };
+    if pmu_volt_interval_strictly_straddles(start_rail, clamped) {
+        // stock divergence SD-47: refuse unsupported opposite-direction SET
+        // before posting when `lower_uv < clamped < upper_uv`; preserve upper bound
+        // debt and answered pacing verdict.
+        return (None, Some(start_rail.upper_uv()), true);
+    }
+    let start_period = start_rail.period();
+    let mut cur_uv = if raise_only {
+        start_rail.lower_uv()
+    } else {
+        start_rail.upper_uv()
     };
     let mut steps = 0u32;
-    let mut upper_debt_uv: Option<u32> = None;
+    // A raise reports its start measurement too, also if its first SET is not sent.
+    let mut upper_debt_uv = raise_only.then_some(start_rail.upper_uv());
     while (if raise_only {
         cur_uv < clamped
     } else {
@@ -8045,17 +8098,22 @@ fn runtime_pmu_volt_ask(
                 if !pmu_volt_transport_clean(io) || !published || !clean_reply {
                     return (None, upper_debt_uv, false);
                 }
-                let reconciled = runtime_pmu_volt_get_live_uv_status(io, gpu_id).1;
+                let highest_uv = upper_debt_uv.get_or_insert(encoded_uv);
+                let (rec_get_st, rec_res) =
+                    runtime_pmu_volt_sample_verified_status(io, gpu_id, Some(start_period), highest_uv);
                 if !pmu_volt_transport_clean(io) {
                     return (None, upper_debt_uv, false);
                 }
-                if let Some(uv) = reconciled {
-                    pmu_volt_record_upper_uv(&mut upper_debt_uv, uv);
+                let reconciled = rec_res.ok();
+                if let Some(r) = reconciled {
+                    pmu_volt_record_upper_uv(&mut upper_debt_uv, r.upper_uv());
                 }
+                let reported =
+                    reconciled.and_then(|r| pmu_volt_report_verified_rail(r, clamped, raise_only));
                 return (
-                    reconciled,
+                    reported,
                     upper_debt_uv,
-                    reconciled.is_some() && fw_st != pmu_fbq::TIMEOUT,
+                    rec_get_st == 0 && reconciled.is_some() && fw_st != pmu_fbq::TIMEOUT,
                 );
             }
         }
@@ -8064,7 +8122,26 @@ fn runtime_pmu_volt_ask(
         unsafe { nv_rs_os_busy_us(2_000) };
         steps += 1;
     }
-    (Some(cur_uv), upper_debt_uv, true)
+    if !pmu_volt_transport_clean(io) {
+        return (None, upper_debt_uv, false);
+    }
+    let final_rail = if steps > 0 {
+        let highest_uv = upper_debt_uv.get_or_insert(cur_uv);
+        let (final_get_st, final_res) =
+            runtime_pmu_volt_sample_verified_status(io, gpu_id, Some(start_period), highest_uv);
+        match final_res {
+            Ok(rail) => rail,
+            Err(_) => return pmu_volt_failed_sample_ask(io, final_get_st, upper_debt_uv),
+        }
+    } else {
+        start_rail
+    };
+    if !pmu_volt_transport_clean(io) {
+        return (None, upper_debt_uv, false);
+    }
+    pmu_volt_record_upper_uv(&mut upper_debt_uv, final_rail.upper_uv());
+    let reported = pmu_volt_report_verified_rail(final_rail, clamped, raise_only);
+    (reported, upper_debt_uv, true)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

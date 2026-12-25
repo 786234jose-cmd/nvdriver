@@ -9826,6 +9826,97 @@ fn add_test_gpu_with_function(
     u32::from(bus) << 8
 }
 
+/// SD-182: while a GPU whose GSP-RM is not confirmed stopped may still reach the memory of a client, a program gets
+/// `NV_ERR_INVALID_STATE` for a free or DMA unmap in it, and nothing goes. A client that did not use the GPU is not
+/// concerned.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_client_frees_nothing_while_a_gpu_may_still_reach_its_memory() {
+    use crate::gsp_bringup::{
+        mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock,
+    };
+    use nv_rs_core::le::idx::{put_u32, u32 as rd};
+    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs, status};
+
+    const SUB: u32 = 0x2080_0073;
+    const PROGRAM: u64 = 0xdead_0073;
+
+    let _engines = lock_test_engine_pool();
+    let _quarantine = test_quarantine_lock();
+    reset_native_quarantine_for_test();
+    let test = test_rmapi_node();
+    let gpus = [0x5b, 0x5c].map(|bus| add_test_gpu(test.node, bus, 0x1db5, 0x1400_00a1));
+    // An escape block: its size and the words that are not 0.
+    let block = |len: usize, words: &[(usize, u32)]| {
+        let mut top = std::vec![0u8; len];
+        for &(at, value) in words {
+            put_u32(&mut top, at, value);
+        }
+        top
+    };
+    let client_on = |gpu: usize| -> u32 {
+        // SAFETY: the test owns the node, and no other reference into it lives here.
+        let node = unsafe { &mut *test.node };
+        node.gpu_open(gpu as u32).unwrap();
+        let caller = Caller { owner: PROGRAM, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
+        let call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
+        let mut alloc = |words: &[(usize, u32)], params: &mut [u8]| {
+            let mut top = block(48, words);
+            put_u32(&mut top, 16, u32::from(!params.is_empty()));
+            let mut writes = UserWrites::default();
+            node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
+            assert_eq!(rd(&top, 40), 0, "{words:x?}");
+            rd(&top, 8)
+        };
+        let client = alloc(&[(12, 0x41)], &mut []);
+        let device = client ^ 0x80_0000;
+        let mut params = block(56, &[(0, gpu as u32), (4, client), (48, 2)]);
+        alloc(&[(0, client), (4, client), (8, device), (12, 0x80)], &mut params);
+        alloc(&[(0, client), (4, device), (8, SUB), (12, 0x2080)], &mut [0; 4]);
+        client
+    };
+    let status_of = |owner: u64, escape: u32, mut top: std::vec::Vec<u8>, status_at: usize| {
+        put_u32(&mut top, status_at, 0xeeee_eeee);
+        // SAFETY: plain old data, for which all-zero is a valid value.
+        let mut writes: [RmapiWrite; 3] = unsafe { mem::zeroed() };
+        let (mut count, mut major) = (0, 0);
+        let (len, none) = (top.len(), ptr::null_mut());
+        // SAFETY: every pointer is null with length 0 or a live local of the stated length; the test owns the node.
+        unsafe {
+            nv_rs_rmapi_execute(
+                test.node, owner, owner, false, true, u32::MAX, escape, top.as_mut_ptr(), len, none, 0, none, 0,
+                writes.as_mut_ptr(), &mut count, ptr::null_mut(), &mut major,
+            );
+        }
+        rd(&top, status_at)
+    };
+    let free = |owner, client, object| status_of(owner, escape::RM_FREE, block(16, &[(0, client), (8, object)]), 12);
+    // SAFETY: as in `client_on`; the reference ends with the call.
+    let exists = |client, handle| unsafe { (*test.node).server.object(client, handle).is_some() };
+
+    let refused = status::INVALID_STATE.0;
+    let (client, other) = (client_on(0), client_on(1));
+    mark_native_quarantine_for_test(gpus[0]);
+    for object in [SUB, client] {
+        assert_eq!(free(PROGRAM, client, object), refused, "{object:x}");
+    }
+    for (function, handle_at) in [(3, 0x2c), (20, 0x28)] {
+        let vid_heap = block(0xb8, &[(0, client), (8, function), (0x30, 1), (handle_at, SUB)]);
+        assert_eq!(status_of(PROGRAM, escape::RM_VID_HEAP_CONTROL, vid_heap, 0x14), refused, "{function}");
+    }
+    assert_eq!(status_of(PROGRAM, 0x58, block(0x30, &[(0, client)]), 0x28), refused);
+    assert!(exists(client, SUB));
+    assert_ne!(free(PROGRAM + 1, client, SUB), refused, "not the caller's client");
+
+    assert_eq!(free(PROGRAM, other, SUB), 0, "a client of the other GPU only");
+    assert!(!exists(other, SUB));
+
+    reset_native_quarantine_for_test();
+    assert_eq!(free(PROGRAM, client, client), 0);
+    assert!(!exists(client, SUB));
+    assert_eq!(free(PROGRAM, other, other), 0);
+}
+
 /// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) and
 /// `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` (`0x20801813`) through the real control path
 /// (`nv_rs_rmapi_execute`): a subdevice of a native pre-GSP GPU with a live engine
@@ -12458,6 +12549,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
+        if refuse_quarantined_free(&*node, owner, escape, top) {
+            return 0;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -13087,6 +13182,36 @@ fn channel_dma_live(client: u32) -> bool {
     live
 }
 
+/// Whether memory of `client` may still be reached by a GPU whose GSP-RM is not confirmed stopped.
+#[cfg(not(nv_rs_edu_guest))]
+fn client_dma_quarantined(node: &Node, client: u32) -> bool {
+    crate::gsp_bringup::any_gsp_dma_quarantine(|gpu| gpu == 0 || node.client_has_gpu_dependency(client, gpu))
+}
+
+/// Answers `NV_ERR_INVALID_STATE` to a free or DMA unmap in a client of the program `owner` whose memory such a GPU may
+/// still reach ([`client_dma_quarantined`]): the native free would hand the pages out again (stock divergence SD-182).
+/// Returns whether it did.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refuse_quarantined_free(node: &Node, owner: u64, escape: u32, top: &mut [u8]) -> bool {
+    use nv_rs_core::{le, rmapi};
+    const RM_UNMAP_MEMORY_DMA: u32 = 0x58;
+    let frees = match escape {
+        rmapi::escape::RM_FREE | RM_UNMAP_MEMORY_DMA => true,
+        rmapi::escape::RM_VID_HEAP_CONTROL => rmapi::node::vid_heap_free_handle(top).is_some(),
+        _ => false,
+    };
+    let Some(status_at) = rmapi::node::status_offset(escape, top.len()).filter(|_| frees) else {
+        return false;
+    };
+    let client = le::idx::u32(top, 0);
+    if node.server.client_owner(client) != Some(owner) || !client_dma_quarantined(node, client) {
+        return false;
+    }
+    le::idx::put_u32(top, status_at, rmapi::status::INVALID_STATE.0);
+    true
+}
+
 // Only the node lock holder may inspect the active slots or retire clients.
 // A different GPU may still reach the same client's USERD or notifier.
 #[cfg(not(nv_rs_edu_guest))]
@@ -13099,10 +13224,7 @@ fn reconcile_gsp_clients(node: &mut Node, owner: u64) {
             if pending.is_some() {
                 return;
             }
-            let busy = channel_dma_live(client)
-                || crate::gsp_bringup::any_gsp_dma_quarantine(|gpu| {
-                    gpu == 0 || node.client_has_gpu_dependency(client, gpu)
-                });
+            let busy = channel_dma_live(client) || client_dma_quarantined(node, client);
             if busy != reclaim {
                 pending = Some(client);
             }

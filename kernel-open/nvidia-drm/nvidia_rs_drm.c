@@ -3891,6 +3891,11 @@ static bool nv_rs_import_scannable(const struct nv_rs_drm_device *nv_dev,
 	return !nv_rs_has_window(nv_dev);
 }
 
+static bool nv_rs_pitch_aligned_64b(u32 pitch)
+{
+	return pitch >= 64U && (pitch & 0x3fU) == 0U;
+}
+
 static struct drm_framebuffer *nv_rs_fb_create(
 	struct drm_device *dev, struct drm_file *file_priv,
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -3908,6 +3913,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	struct nv_rs_drm_fb *nv_fb;
 	unsigned int i, num_planes;
 	bool has_unscannable_import = false;
+	bool explicit_bl;
 	int ret;
 
 	if (!fmt_info || fmt_info->num_planes == 0 ||
@@ -3976,6 +3982,25 @@ static struct drm_framebuffer *nv_rs_fb_create(
 		if (to_nv_gem(objs[i])->kind != NV_RS_GEM_NVKMS &&
 		    !nv_rs_import_scannable(nv_dev, to_nv_gem(objs[i])))
 			has_unscannable_import = true;
+	}
+
+	/*
+	 * Match stock 580.178.04 (nvidia-drm-fb.c + nvkms-kapi.c GetSurfaceParams):
+	 * enforce 64-byte pitch alignment at fb_create time only for scannable
+	 * framebuffers with an explicit NVIDIA block-linear modifier; linear,
+	 * implicit-BL (including small cursor buffers), and unscannable import
+	 * framebuffers are accepted here and validated on primary-plane atomic check.
+	 */
+	explicit_bl = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0 &&
+		      (mode_cmd->modifier[0] >> 56) == 0x03ULL &&
+		      (mode_cmd->modifier[0] & 0x10ULL) != 0ULL;
+	if (!has_unscannable_import && explicit_bl) {
+		for (i = 0; i < num_planes; i++) {
+			if (!nv_rs_pitch_aligned_64b(mode_cmd->pitches[i])) {
+				ret = -EINVAL;
+				goto err_put_objs;
+			}
+		}
 	}
 
 	nv_fb = kzalloc(sizeof(*nv_fb), GFP_KERNEL);
@@ -4416,6 +4441,8 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		if (!nv_rs_pitch_aligned_64b(new_state->fb->pitches[0]))
+			return -EINVAL;
 		if (((new_state->src_x | new_state->src_y |
 		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)
 			return -EINVAL;

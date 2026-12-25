@@ -38,7 +38,7 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { struct drm_gem_object *obj[4]; };
+struct drm_framebuffer { u32 pitches[4]; struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
@@ -78,7 +78,7 @@ static void nv_rs_kms_exit(int idx) { (void)idx; }
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
-#define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((void)0)
+#define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((fb)->pitches[0] = (cmd)->pitches[0])
 #define drm_framebuffer_init(dev, fb, funcs) 0
 #define drm_atomic_get_new_plane_state(s, p) (&(s)->plane)
 #define drm_atomic_get_new_crtc_state(s, c) (&(s)->crtc)
@@ -144,6 +144,49 @@ static void check_window(int kind, unsigned int segments, uint8_t display_presen
     free(fb);
     assert(!buf.base.refs);
 }
+static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
+    struct drm_device dev = {
+        .nv = {
+            .modifiers = { 0, 0x0300000000606014ULL, DRM_FORMAT_MOD_INVALID },
+            .caps = { 1, 0xc97eU },
+        },
+    };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+    struct scatterlist sgl[2] = { { .len = 4096ULL }, { .len = 16384ULL } };
+    struct sg_table sgt = { .nents = 2U, .sgl = sgl };
+    struct nv_rs_gem_object buf = {
+        .base.size = 16384ULL,
+        .kind = NV_RS_GEM_DMABUF,
+        .import_sgt = &sgt,
+    };
+    struct drm_file file = { .objects = { &buf } };
+    struct drm_mode_fb_cmd2 cmd = {
+        .width = width,
+        .height = height,
+        .flags = DRM_MODE_FB_MODIFIERS,
+        .handles = { 1U },
+        .pitches = { pitch },
+        .modifier = { 0x0300000000606014ULL },
+    };
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+    struct drm_plane plane = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
+    nv_rs_drm_atomic_state_t state = {
+        .plane = {
+            .crtc = &state.crtc, .fb = fb,
+            .src_w = width << 16, .src_h = height << 16,
+            .crtc_w = width, .crtc_h = height,
+        },
+    };
+
+    assert((intptr_t)fb > 0);
+    assert(to_nv_fb(fb)->has_unscannable_import);
+    assert(nv_rs_plane_atomic_check(&plane, &state) == -EINVAL);
+    plane.type = DRM_PLANE_TYPE_CURSOR;
+    assert(nv_rs_plane_atomic_check(&plane, &state) == -EINVAL);
+    drm_gem_object_put(fb->obj[0]);
+    free(fb);
+    assert(!buf.base.refs);
+}
 int main(void) {
     /* A window before C97E reads through a context DMA, which an import does not have. */
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x917c, -EINVAL, -EINVAL);
@@ -155,6 +198,10 @@ int main(void) {
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0xc97e, 0, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0xca7e, 0, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 2, 1, 0xc97e, -EINVAL, -EINVAL);
+    /* Explicit BL modifier on unscannable multi-segment dma-buf still registers
+     * cleanly even with non-64B-aligned or <64B pitch, and is rejected on atomic check. */
+    check_unscannable_bl_dmabuf(64U, 32U, 260U);
+    check_unscannable_bl_dmabuf(8U, 8U, 32U);
     check_window(NV_RS_GEM_USERMEMORY, 0, 1, 0xc67e, -EINVAL, -EINVAL);
     check_window(NV_RS_GEM_USERMEMORY, 0, 1, 0xc97e, -EINVAL, -EINVAL);
     check_window(NV_RS_GEM_NVKMS, 0, 1, 0xc67e, 0, 0);
@@ -210,6 +257,7 @@ class ImportedFramebufferTest(unittest.TestCase):
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static bool nv_rs_has_window(", "\n}"),
                      definition(source, "static bool nv_rs_import_scannable(", "\n}"),
+                     definition(source, "static bool nv_rs_pitch_aligned_64b(", "\n}"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:

@@ -2,6 +2,7 @@
 """Offline tests for development scripts and the GV100 firmware extractor."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib.util
 import os
@@ -32,6 +33,119 @@ def sandboxed_bind_script(root: Path) -> str:
 
 
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
+
+
+def build_minimal_ko(
+    *,
+    exports=(),
+    defined_only=(),
+    crcs=None,
+    undef=(),
+    versions=None,
+    compact_versions=None,
+    ext_versions=None,
+    note: str = "",
+    include_symtab: bool = True,
+) -> bytes:
+    """Build a minimal little-endian ELF64 .ko for offline ABI validator tests."""
+    crcs = crcs or {}
+    versions = versions or {}
+    compact_versions = compact_versions or {}
+    ext_versions = ext_versions or {}
+
+    def add_str(buf: bytearray, text: str) -> int:
+        off = len(buf)
+        buf.extend(text.encode("ascii") + b"\x00")
+        return off
+
+    shstr = bytearray(b"\x00")
+    sec_names = [".shstrtab", ".strtab"]
+    if include_symtab:
+        sec_names.append(".symtab")
+    sec_names += ["__kcrctab", "__ksymtab", ".comment"]
+    if versions or compact_versions:
+        sec_names.append("__versions")
+    if ext_versions:
+        sec_names += ["__version_ext_names", "__version_ext_crcs"]
+    sh_names = {n: add_str(shstr, n) for n in sec_names}
+
+    strtab = bytearray(b"\x00")
+    kcrctab = bytearray()
+    ksymtab = bytearray()
+    syms = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]  # STN_UNDEF
+    for name in list(exports) + list(defined_only):
+        no = add_str(strtab, name)
+        syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 1, 0, 0))  # STB_GLOBAL, defined
+    for name in exports:
+        no = add_str(strtab, f"__ksymtab_{name}")
+        off = len(ksymtab)
+        ksymtab.extend(b"\x00" * 12)
+        syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 5, off, 12))  # section 5 = __ksymtab
+    for name, crc in crcs.items():
+        no = add_str(strtab, f"__crc_{name}")
+        val_off = len(kcrctab)
+        kcrctab.extend(struct.pack("<I", crc & 0xFFFFFFFF))
+        syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 4, val_off, 4))  # section 4 = __kcrctab
+    for name in undef:
+        no = add_str(strtab, name)
+        syms.append(struct.pack("<IBBHQQ", no, 0x10, 0, 0, 0, 0))  # SHN_UNDEF
+    symtab = b"".join(syms)
+    comment = (b"\n" + note.encode("ascii") + b"\n") if note else b""
+
+    sections = [
+        (".shstrtab", 3, 0, 0, 0, 1, 0, bytes(shstr)),
+        (".strtab", 3, 0, 0, 0, 1, 0, bytes(strtab)),
+    ]
+    if include_symtab:
+        sections.append((".symtab", 2, 0, 2, 1, 8, 24, symtab))
+    sections += [
+        ("__kcrctab", 1, 2, 0, 0, 4, 0, bytes(kcrctab)),
+        ("__ksymtab", 1, 2, 0, 0, 4, 0, bytes(ksymtab)),
+        (".comment", 1, 0, 0, 0, 1, 0, comment),
+    ]
+    if compact_versions:
+        ver_bytes = bytearray()
+        for name, crc in compact_versions.items():
+            raw = name.encode("ascii") + b"\x00"
+            rec_len = (8 + len(raw) + 3) & ~3
+            ver_bytes.extend(struct.pack("<II", rec_len, crc & 0xFFFFFFFF) + raw.ljust(rec_len - 8, b"\x00"))
+        sections.append(("__versions", 1, 2, 0, 0, 4, 0, bytes(ver_bytes)))
+    elif versions:
+        ver_bytes = bytearray()
+        for name, crc in versions.items():
+            raw = name.encode("ascii")[:55]
+            ver_bytes.extend(struct.pack("<Q", crc & 0xFFFFFFFF) + raw.ljust(56, b"\x00"))
+        sections.append(("__versions", 1, 2, 0, 0, 32, 0, bytes(ver_bytes)))
+    if ext_versions:
+        names_b = bytearray()
+        crcs_b = bytearray()
+        for name, crc in ext_versions.items():
+            names_b.extend(name.encode("ascii") + b"\x00")
+            crcs_b.extend(struct.pack("<I", crc & 0xFFFFFFFF))
+        sections.append(("__version_ext_names", 1, 2, 0, 0, 1, 0, bytes(names_b)))
+        sections.append(("__version_ext_crcs", 1, 2, 0, 0, 4, 0, bytes(crcs_b)))
+
+    body = bytearray(64)
+    shdrs = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+    for name, stype, flags, link, info, align, entsize, blob in sections:
+        while len(body) % max(align, 8):
+            body.append(0)
+        off = len(body)
+        body.extend(blob)
+        shdrs.append(
+            struct.pack("<IIQQQQIIQQ", sh_names[name], stype, flags, 0, off, len(blob), link, info, align, entsize)
+        )
+    while len(body) % 8:
+        body.append(0)
+    shoff = len(body)
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        1, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(shdrs), 1,
+    )
+    body[0:64] = ehdr
+    body.extend(b"".join(shdrs))
+    return bytes(body)
 
 
 class TestDevLoopScripts(unittest.TestCase):
@@ -71,14 +185,25 @@ class TestDevLoopScripts(unittest.TestCase):
                         missing_bridge_ko=False, flat_bridges=False, bridge_holders=None,
                         loaded_srcversion=None, rebuilt_srcversion=None, bridge_insmod_fail="",
                         core_holders=(), core_rmmod_fail=False, live_uvm="Y",
-                        extra_args=("uvm_sysfs_compat=0",)):
+                        extra_args=("uvm_sysfs_compat=0",),
+                        drm_loaded=False, drm_loaded_srcversion=None,
+                        drm_rebuilt_srcversion=None, drm_params=None,
+                        dkms_modules=None, mutate_on_rmmod=None,
+                        mutate_between_stage=False, vermagic_map=None,
+                        elf_modules=None, hide_tools=(),
+                        hold_lock=False, lock_symlink=None,
+                        lock_readonly_dir=False, check_lock_mode=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
             tools.mkdir()
+            (tools / "check_module_pair.py").symlink_to(REPO / "tools/check_module_pair.py")
             bin_dir = root / "bin"
             bin_dir.mkdir()
             (root / "dev").mkdir()
+            (root / "run").mkdir()
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
@@ -86,29 +211,66 @@ class TestDevLoopScripts(unittest.TestCase):
                 params.mkdir(parents=True)
                 (params / "uvm_sysfs_compat").write_text(live_uvm)
                 (params.parent / "initstate").write_text("live\n")
+            vm = vermagic_map or {}
             if display_status is not None:
                 (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
-                (root / "nvidia_rs_modeset.ko").touch()
+                ms_body = "payload=modeset-new\n"
+                if "nvidia_rs_modeset" in vm:
+                    ms_body += f"vermagic={vm['nvidia_rs_modeset']}\n"
+                (root / "nvidia_rs_modeset.ko").write_bytes(build_minimal_ko(note=ms_body))
             if display_failure:
                 module, status = display_failure
-                (root / "sys/module" / module).mkdir()
-                (root / f"{module}.ko").touch()
+                (root / "sys/module" / module).mkdir(parents=True, exist_ok=True)
+                (root / f"{module}.ko").write_bytes(build_minimal_ko(note=f"payload={module}-new\n"))
+            if drm_loaded:
+                drm_sys = root / "sys/module/nvidia_rs_drm"
+                drm_sys.mkdir(parents=True, exist_ok=True)
+                if drm_loaded_srcversion:
+                    (drm_sys / "srcversion").write_text(drm_loaded_srcversion + "\n")
+                if drm_params:
+                    (drm_sys / "parameters").mkdir(exist_ok=True)
+                    for k, v in drm_params.items():
+                        (drm_sys / "parameters" / k).write_text(v + "\n")
+                drm_body = "payload=drm-new\n"
+                if drm_rebuilt_srcversion:
+                    drm_body += f"srcversion={drm_rebuilt_srcversion}\n"
+                if "nvidia_rs_drm" in vm:
+                    drm_body += f"vermagic={vm['nvidia_rs_drm']}\n"
+                (root / "nvidia_rs_drm.ko").write_bytes(build_minimal_ko(note=drm_body))
+            if dkms_modules:
+                dkms_dir = root / "dkms"
+                dkms_dir.mkdir()
+                for mod, info in dkms_modules.items():
+                    suffix, srcver, payload = info
+                    (dkms_dir / f"{mod}{suffix}").write_text(
+                        f"payload={payload}\nsrcversion={srcver}\n"
+                    )
             for bridge in bridges:
                 (root / "sys/module" / bridge).mkdir(parents=True)
                 sub = "uvm_bridge" if bridge == "nvidia_rs_uvm_bridge" else "modeset_bridge"
                 ko_dir = root if flat_bridges else root / sub
+                origin_tag = "flat" if flat_bridges else sub
                 if not missing_bridge_ko:
                     ko_dir.mkdir(exist_ok=True)
-                    (ko_dir / f"{bridge}.ko").touch()
+                    body = f"payload=bridge-new:{origin_tag}/{bridge}.ko\n"
                     if rebuilt_srcversion:
-                        (ko_dir / f"{bridge}.ko.srcversion").write_text(rebuilt_srcversion + "\n")
+                        body += f"srcversion={rebuilt_srcversion}\n"
+                    if bridge in vm:
+                        body += f"vermagic={vm[bridge]}\n"
+                    (ko_dir / f"{bridge}.ko").write_bytes(build_minimal_ko(note=body))
                 if loaded_srcversion:
                     (root / "sys/module" / bridge / "srcversion").write_text(loaded_srcversion + "\n")
                 for holder in (bridge_holders or {}).get(bridge, ()):
                     (root / "sys/module" / bridge / "holders" / holder).mkdir(parents=True)
             for holder in core_holders:
                 (root / "sys/module/nvidia_rs/holders" / holder).mkdir(parents=True)
-            (root / "driver.ko").touch()
+            core_body = "payload=core-new\n"
+            if "nvidia_rs" in vm:
+                core_body += f"vermagic={vm['nvidia_rs']}\n"
+            (root / "driver.ko").write_bytes(build_minimal_ko(note=core_body))
+            if elf_modules:
+                for rel_name, blob in elf_modules.items():
+                    (root / rel_name).write_bytes(blob)
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
                 'if [ "$1" = pre ]; then\n'
@@ -122,28 +284,66 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
-            for name in ("sys", "proc", "dev"):
+            for name in ("sys", "proc", "dev", "run"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
+            if mutate_between_stage:
+                # Simulate a concurrent build overwriting driver.ko right after driver.ko is
+                # copied and before dependent modules are copied.
+                source = source.replace(
+                    'stage_new_ko "$KO" "$KO_SNAP"\n',
+                    'stage_new_ko "$KO" "$KO_SNAP"\n'
+                    'printf "payload=MUTATED-MID-STAGE\\n" > "$KO"\n',
+                    1,
+                )
             if display_failure:
-                # Inject a wait result without unloading modules or delaying the test.
-                # Bridges still unload normally, so a display refusal can follow a bridge removal.
+                # Inject a wait result only for the targeted display module; other modules
+                # (bridges and any display module unloaded earlier) still run fake rmmod so
+                # /sys/module/<mod> transitions are verified.
                 source = source.replace("SAVED_ALIASES=\n",
                     'rmmod_wait() { echo "fixture-rmmod:$1" >&2\n'
-                    '  case "$1" in *_bridge) sudo rmmod "$1"; return 0 ;; esac\n'
-                    '  return "$TEST_DISPLAY_RC"; }\n'
+                    '  if [ "$1" = "$TEST_DISPLAY_FAIL_MOD" ]; then return "$TEST_DISPLAY_RC"; fi\n'
+                    '  sudo rmmod "$1" || return 1\n'
+                    '  [ -e "' + str(root) + '/sys/module/$1" ] && return 1\n'
+                    '  return 0; }\n'
                     'SAVED_ALIASES=\n', 1)
             script = tools / "dev_reload.sh"
             script.write_text(source)
             commands = {
                 "sudo": 'printf "sudo:%s\\n" "$*" >&2\ncase "$1" in\n'
-                'rmmod) [ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
-                'rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
-                'insmod) printf "%s\\n" "$*"; case "$2" in\n'
-                '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
-                'if [ -n "$TEST_BRIDGE_FAIL" ]; then case "$2" in */"$TEST_BRIDGE_FAIL.ko") exit 1 ;; esac; fi\n'
-                'case "$2" in *_bridge.ko) exit 0 ;; esac\n'
-                '[ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS"\n'
-                'mkdir -p "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
+                'sh) shift; exec /bin/sh "$@" ;;\n'
+                'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
+                '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
+                'rm -r "$TEST_ROOT/sys/module/$2"\n'
+                'if [ -n "$TEST_MUTATE_ON_RMMOD" ] && [ "$2" = "$TEST_MUTATE_ON_RMMOD" ]; then\n'
+                '  for mf in "$TEST_ROOT/driver.ko" "$TEST_ROOT/nvidia_rs_modeset.ko" '
+                '"$TEST_ROOT/nvidia_rs_drm.ko" "$TEST_ROOT/uvm_bridge/nvidia_rs_uvm_bridge.ko" '
+                '"$TEST_ROOT/modeset_bridge/nvidia_rs_modeset_bridge.ko" '
+                '"$TEST_ROOT/nvidia_rs_uvm_bridge.ko" "$TEST_ROOT/nvidia_rs_modeset_bridge.ko"; do\n'
+                '    if [ -f "$mf" ]; then printf "payload=MUTATED\\nsrcversion=MUTATED\\n" > "$mf"; fi\n'
+                '  done\n'
+                'fi ;;\n'
+                'insmod) [ -f "$2" ] && [ -r "$2" ] || exit 2\n'
+                'base=$(basename "$2")\n'
+                'case "$base" in\n'
+                '  driver.ko) mod=nvidia_rs ;;\n'
+                '  *.ko.*) mod=${base%%.ko.*} ;;\n'
+                '  *.ko) mod=${base%.ko} ;;\n'
+                '  *) mod=$base ;;\n'
+                'esac\n'
+                '[ ! -e "$TEST_ROOT/sys/module/$mod" ] || exit 17\n'
+                'payload=$(grep -a -m1 "^payload=" "$2" 2>/dev/null || true)\n'
+                'if [ -n "$payload" ]; then printf "insmod-payload:%s:%s\\n" "$mod" "$payload" >&2; fi\n'
+                'printf "%s\\n" "$*"\n'
+                'case "$mod" in\n'
+                '  nvidia_rs_modeset) [ "$TEST_DISPLAY_STATUS" -eq 0 ] || exit "$TEST_DISPLAY_STATUS" ;;\n'
+                '  *_bridge) if [ "$TEST_BRIDGE_FAIL" = "$mod" ]; then exit 1; fi ;;\n'
+                '  nvidia_rs) [ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS" ;;\n'
+                'esac\n'
+                'mkdir -p "$TEST_ROOT/sys/module/$mod"\n'
+                'if [ "$mod" = nvidia_rs ]; then\n'
+                '  printf "live\\n" > "$TEST_ROOT/sys/module/nvidia_rs/initstate"\n'
+                '  touch "$TEST_ROOT/inserted"\n'
+                'fi ;;\n'
                 'bash) case "$3" in\n'
                 '--list-bound) printf "%s\\n" $TEST_ALIASES; exit "$TEST_SNAPSHOT_STATUS" ;;\n'
                 '--unbind) printf "%s\\n" "$*"; exit "$TEST_UNBIND_STATUS" ;;\n'
@@ -169,21 +369,72 @@ class TestDevLoopScripts(unittest.TestCase):
                 'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
                 'exec "$@"\n',
                 "ls": "exit 0\n",
-                # srcversion of a fixture module lives in a sidecar file; -n finds no installed copy.
-                "modinfo": '[ "$1" = -F ] && [ "$2" = srcversion ] || exit 1\n'
-                'cat "$3.srcversion" 2>/dev/null || exit 1\n',
+                # Read srcversion/vermagic embedded in fake .ko files (survives staging copies)
+                # and serve installed/DKMS candidates for modinfo -n.
+                "modinfo": 'if [ "$1" = -n ]; then\n'
+                '  for cand in "$TEST_ROOT/dkms/$2.ko" "$TEST_ROOT/dkms/$2.ko.zst" "$TEST_ROOT/dkms/$2.ko.xz"; do\n'
+                '    [ -f "$cand" ] && { printf "%s\\n" "$cand"; exit 0; }\n'
+                '  done\n'
+                '  exit 1\n'
+                'fi\n'
+                '[ "$1" = -F ] || exit 1\n'
+                'case "$2" in\n'
+                'srcversion|vermagic)\n'
+                '  val=$(grep -a -m1 "^$2=" "$3" 2>/dev/null | sed "s/^$2=//")\n'
+                '  if [ -n "$val" ]; then printf "%s\\n" "$val"; exit 0; fi\n'
+                '  cat "$3.$2" 2>/dev/null || exit 1 ;;\n'
+                '*) exit 1 ;;\n'
+                'esac\n',
             }
             for name, body in commands.items():
                 command = bin_dir / name
                 command.write_text("#!/bin/sh\n" + body)
                 command.chmod(0o755)
-            env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
+            lock_path = root / "run/nv-rs-dev-reload.lock"
+            lock_fd = None
+            if lock_symlink is not None:
+                target = root / "driver.ko" if lock_symlink == "EXISTING_FILE" else Path(lock_symlink)
+                if lock_symlink == "EXISTING_FILE":
+                    self.assertTrue(target.exists(), "existing-file symlink target must exist")
+                lock_path.symlink_to(target)
+            elif lock_readonly_dir:
+                lock_path.touch()
+                lock_path.chmod(0o644)
+                if hold_lock:
+                    lock_fd = os.open(lock_path, os.O_RDONLY)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                (root / "run").chmod(0o555)
+            elif hold_lock:
+                lock_path.touch()
+                lock_fd = os.open(lock_path, os.O_RDONLY)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if hide_tools:
+                sysbin = root / "sysbin"
+                sysbin.mkdir()
+                hidden = set(hide_tools)
+                for util in (
+                    "sh", "basename", "dirname", "date", "flock", "mktemp", "mkfifo",
+                    "cp", "rm", "mkdir", "cmp", "head", "od", "tr", "cat", "grep", "sed",
+                    "sleep", "touch", "tail", "tee", "python3", "readelf",
+                ):
+                    if util in hidden:
+                        continue
+                    found = shutil.which(util, path=os.defpath)
+                    if found:
+                        (sysbin / util).symlink_to(found)
+                test_path = f"{bin_dir}:{sysbin}"
+            else:
+                test_path = f"{bin_dir}:{os.defpath}"
+            env = dict(os.environ, PATH=test_path, TEST_ROOT=td,
+                       TMPDIR=str(tmp_dir),
+                       NV_RS_DEV_RELOAD_LOCK=str(lock_path),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
                        TEST_INSMOD_STATUS=str(insmod_status),
                        TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status),
                        TEST_UNBIND_STATUS=str(unbind_status),
+                       TEST_DISPLAY_FAIL_MOD=display_failure[0] if display_failure else "",
                        TEST_DISPLAY_RC=str(display_failure[1]) if display_failure else "",
                        TEST_DISPLAY_STATUS=str(display_status or 0),
                        TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
@@ -192,11 +443,30 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_STOP_STATUS=str(stop_status),
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status),
                        TEST_BRIDGE_FAIL=bridge_insmod_fail,
-                       TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)))
-            proc = subprocess.run(
-                ["sh", str(script), "driver.ko", *extra_args],
-                env=env, capture_output=True, text=True, timeout=5,
-            )
+                       TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)),
+                       TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "")
+            try:
+                proc = subprocess.run(
+                    ["sh", str(script), "driver.ko", *extra_args],
+                    env=env, capture_output=True, text=True, timeout=5,
+                )
+            finally:
+                if lock_readonly_dir:
+                    (root / "run").chmod(0o755)
+                if lock_fd is not None:
+                    os.close(lock_fd)
+            if check_lock_mode:
+                self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600,
+                                 f"reload lock must be mode 0600, got {oct(lock_path.stat().st_mode)}")
+                # Lock must have been released on exit so a subsequent non-blocking flock succeeds.
+                check_fd = os.open(lock_path, os.O_RDONLY)
+                try:
+                    fcntl.flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(check_fd)
+            # Per-run staging and lock-helper temp directories must always be cleaned up on exit.
+            self.assertEqual(list(tmp_dir.iterdir()), [],
+                             f"temp dir leaked: {list(tmp_dir.iterdir())}")
             log = root / "services.log"
             return proc, log.read_text() if log.exists() else ""
 
@@ -218,9 +488,13 @@ class TestDevLoopScripts(unittest.TestCase):
         rmmod = [line.split()[1] for line in sudo if line.startswith("sudo:rmmod")]
         # Both bridges go before the core they hold a reference on.
         self.assertEqual(rmmod, [*bridges, "nvidia_rs"])
-        insmod = [line.split()[1] for line in sudo if line.startswith("sudo:insmod")]
-        self.assertEqual(insmod, ["driver.ko", "./uvm_bridge/nvidia_rs_uvm_bridge.ko",
-                                  "./modeset_bridge/nvidia_rs_modeset_bridge.ko"])
+        insmod = [Path(line.split()[1]).name for line in sudo if line.startswith("sudo:insmod")]
+        self.assertEqual(insmod, ["driver.ko", "nvidia_rs_uvm_bridge.ko",
+                                  "nvidia_rs_modeset_bridge.ko"])
+        self.assertIn("insmod-payload:nvidia_rs_uvm_bridge:payload=bridge-new:uvm_bridge/nvidia_rs_uvm_bridge.ko",
+                      proc.stderr)
+        self.assertIn("insmod-payload:nvidia_rs_modeset_bridge:payload=bridge-new:modeset_bridge/nvidia_rs_modeset_bridge.ko",
+                      proc.stderr)
         self.assertIn("health:post", calls)
 
     def test_dev_reload_finds_bridges_in_flat_install_directory(self):
@@ -229,8 +503,12 @@ class TestDevLoopScripts(unittest.TestCase):
         proc, calls = self.exercise_reload(bridges=bridges, flat_bridges=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:insmod")]
-        self.assertEqual([line.split()[1] for line in sudo],
-                         ["driver.ko", "./nvidia_rs_uvm_bridge.ko", "./nvidia_rs_modeset_bridge.ko"])
+        self.assertEqual([Path(line.split()[1]).name for line in sudo],
+                         ["driver.ko", "nvidia_rs_uvm_bridge.ko", "nvidia_rs_modeset_bridge.ko"])
+        self.assertIn("insmod-payload:nvidia_rs_uvm_bridge:payload=bridge-new:flat/nvidia_rs_uvm_bridge.ko",
+                      proc.stderr)
+        self.assertIn("insmod-payload:nvidia_rs_modeset_bridge:payload=bridge-new:flat/nvidia_rs_modeset_bridge.ko",
+                      proc.stderr)
         self.assertIn("health:post", calls)
 
     def test_dev_reload_refuses_bridge_with_stacked_module(self):
@@ -250,9 +528,10 @@ class TestDevLoopScripts(unittest.TestCase):
         sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:")]
         self.assertEqual([line.split()[1] for line in sudo if line.startswith("sudo:rmmod")],
                          list(bridges))
-        self.assertEqual([line.split()[1] for line in sudo if line.startswith("sudo:insmod")],
-                         ["./uvm_bridge/nvidia_rs_uvm_bridge.ko",
-                          "./modeset_bridge/nvidia_rs_modeset_bridge.ko"])
+        insmod = [line.split()[1] for line in sudo if line.startswith("sudo:insmod")]
+        self.assertEqual([Path(p).name for p in insmod],
+                         ["nvidia_rs_uvm_bridge.ko", "nvidia_rs_modeset_bridge.ko"])
+        self.assertTrue(all("/old/" in p for p in insmod), insmod)
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
 
     def test_display_refusal_does_not_load_a_rebuilt_bridge_into_the_old_core(self):
@@ -268,9 +547,8 @@ class TestDevLoopScripts(unittest.TestCase):
         proc, calls = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), display_status=0,
                                            bridge_insmod_fail="nvidia_rs_uvm_bridge")
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        insmod = [line.split()[1] for line in proc.stderr.splitlines() if line.startswith("sudo:insmod")]
-        self.assertEqual(insmod, ["driver.ko", "./uvm_bridge/nvidia_rs_uvm_bridge.ko",
-                                  "./nvidia_rs_modeset.ko"])
+        insmod = [Path(line.split()[1]).name for line in proc.stderr.splitlines() if line.startswith("sudo:insmod")]
+        self.assertEqual(insmod, ["driver.ko", "nvidia_rs_uvm_bridge.ko", "nvidia_rs_modeset.ko"])
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertIn("reloaded without: nvidia_rs_uvm_bridge", proc.stderr)
         self.assertNotIn("health:post", calls)
@@ -315,8 +593,301 @@ class TestDevLoopScripts(unittest.TestCase):
                                        display_failure=("nvidia_rs_drm", 1),
                                        loaded_srcversion="OLD", rebuilt_srcversion="OLD")
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("sudo:insmod ./uvm_bridge/nvidia_rs_uvm_bridge.ko", proc.stderr)
+        insmod = [line for line in proc.stderr.splitlines() if line.startswith("sudo:insmod ")]
+        self.assertEqual(len(insmod), 1, proc.stderr)
+        self.assertIn("/old/nvidia_rs_uvm_bridge.ko", insmod[0])
         self.assertNotIn("left unloaded", proc.stderr)
+
+    def test_modeset_refusal_restores_drm_from_dkms_matching_loaded_srcversion(self):
+        # #1743: when the build tree holds a newer nvidia_rs_drm.ko, rollback must find the
+        # loaded generation via modinfo -n (including compressed DKMS builds) and preserve args.
+        for suffix in (".ko", ".ko.zst"):
+            with self.subTest(suffix=suffix):
+                proc, _ = self.exercise_reload(
+                    display_failure=("nvidia_rs_modeset", 1),
+                    drm_loaded=True,
+                    drm_loaded_srcversion="OLD-DRM",
+                    drm_rebuilt_srcversion="NEW-DRM",
+                    drm_params={"modeset": "Y", "fbdev": "N"},
+                    dkms_modules={"nvidia_rs_drm": (suffix, "OLD-DRM", "drm-dkms")},
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:")]
+                self.assertEqual([line.split()[1] for line in sudo if line.startswith("sudo:rmmod")],
+                                 ["nvidia_rs_drm"])
+                insmod = [line for line in sudo if line.startswith("sudo:insmod")]
+                self.assertEqual(len(insmod), 1, proc.stderr)
+                self.assertIn(f"/old/nvidia_rs_drm{suffix}", insmod[0])
+                self.assertIn("modeset=1", insmod[0])
+                self.assertIn("fbdev=0", insmod[0])
+                self.assertIn("insmod-payload:nvidia_rs_drm:payload=drm-dkms", proc.stderr)
+                self.assertNotIn("failed to restore nvidia_rs_drm", proc.stderr)
+
+    def test_modeset_refusal_does_not_load_rebuilt_drm_into_old_modeset(self):
+        # #1743: never insert a rebuilt nvidia_rs_drm.ko next to the old nvidia_rs_modeset.
+        proc, _ = self.exercise_reload(
+            display_failure=("nvidia_rs_modeset", 1),
+            drm_loaded=True,
+            drm_loaded_srcversion="OLD-DRM",
+            drm_rebuilt_srcversion="NEW-DRM",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:")]
+        self.assertEqual([line.split()[1] for line in sudo if line.startswith("sudo:rmmod")],
+                         ["nvidia_rs_drm"])
+        self.assertNotIn("sudo:insmod", proc.stderr)
+        self.assertIn("nvidia_rs_drm was unloaded and no module file matches the loaded build",
+                      proc.stderr)
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+
+    def test_mid_reload_rebuild_cannot_mix_staged_modules(self):
+        # #1743: overwriting build-tree .ko files after teardown begins must not affect insmod
+        # because replacement modules are snapshotted into a per-run staging directory first.
+        proc, calls = self.exercise_reload(
+            display_status=0,
+            drm_loaded=True,
+            drm_loaded_srcversion="OLD-DRM",
+            drm_rebuilt_srcversion="NEW-DRM",
+            bridges=("nvidia_rs_uvm_bridge",),
+            mutate_on_rmmod="nvidia_rs_drm",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("insmod-payload:nvidia_rs:payload=core-new", proc.stderr)
+        self.assertIn("insmod-payload:nvidia_rs_modeset:payload=modeset-new", proc.stderr)
+        self.assertIn("insmod-payload:nvidia_rs_drm:payload=drm-new", proc.stderr)
+        self.assertIn("insmod-payload:nvidia_rs_uvm_bridge:payload=bridge-new:uvm_bridge/nvidia_rs_uvm_bridge.ko",
+                      proc.stderr)
+        self.assertNotIn("MUTATED", proc.stderr)
+        self.assertIn("health:post", calls)
+
+        # Mutating driver.ko between snapshot copies must be caught before stopping persistence
+        # or unloading any module.
+        proc, calls = self.exercise_reload(
+            display_status=0,
+            drm_loaded=True,
+            persisted=True,
+            mutate_between_stage=True,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("changed while staging replacement modules", proc.stderr)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+            self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+    def test_staged_module_set_validates_vermagic_and_elf_abi_before_teardown(self):
+        # Non-ELF staged files, truncated ELF headers/section tables, and stripped modules
+        # lacking a symbol table must be refused before teardown on both single- and multi-module sets.
+        valid_ko = build_minimal_ko(exports=("nv_rs_modeset_op",))
+        stripped_ko = build_minimal_ko(include_symtab=False)
+        for label, opts, expected_err in (
+            ("core-only non-ELF", {"elf_modules": {"driver.ko": b"not-an-elf\n"}}, "ELF object"),
+            ("core-only truncated ELF header", {"elf_modules": {"driver.ko": b"\x7fELFshort"}}, "ELF object"),
+            ("core-only truncated section table", {"elf_modules": {"driver.ko": valid_ko[:160]}}, "section table"),
+            ("core-only stripped symtab", {"elf_modules": {"driver.ko": stripped_ko}}, "missing a symbol table"),
+            (
+                "stripped consumer multi-module",
+                {
+                    "display_status": 0,
+                    "elf_modules": {
+                        "driver.ko": valid_ko,
+                        "nvidia_rs_modeset.ko": stripped_ko,
+                    },
+                },
+                "missing a symbol table",
+            ),
+            (
+                "all-non-ELF multi-module",
+                {
+                    "display_status": 0,
+                    "elf_modules": {
+                        "driver.ko": b"plain-core\n",
+                        "nvidia_rs_modeset.ko": b"plain-modeset\n",
+                    },
+                },
+                "ELF object",
+            ),
+        ):
+            with self.subTest(case=label):
+                proc, calls = self.exercise_reload(persisted=True, **opts)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(expected_err, proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+        # Mismatched vermagic across staged modules (including one-sided missing vermagic)
+        # must refuse before teardown.
+        for vm_map in (
+            {
+                "nvidia_rs": "7.0.0-48-generic SMP preempt mod_unload modversions",
+                "nvidia_rs_modeset": "6.8.0-100-generic SMP preempt mod_unload modversions",
+            },
+            {
+                "nvidia_rs_modeset": "6.8.0-100-generic SMP preempt mod_unload modversions",
+            },
+        ):
+            with self.subTest(vermagic=vm_map):
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    persisted=True,
+                    vermagic_map=vm_map,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("vermagic", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+        # Missing ABI/ELF validator prerequisites must fail closed before teardown (readelf on
+        # both single- and multi-module reloads; python3 on multi-module reloads). A missing flock
+        # must refuse too, because the reload could not be serialized.
+        for missing, opts in (
+            ("flock", {}),
+            ("readelf", {}),
+            ("readelf", {"display_status": 0}),
+            ("python3", {"display_status": 0}),
+        ):
+            with self.subTest(missing_tool=missing, multi=bool(opts)):
+                proc, calls = self.exercise_reload(
+                    persisted=True,
+                    hide_tools=(missing,),
+                    **opts,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(f"{missing} is needed", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+        # Real ELF64 consumer/provider __ksymtab_* export & modversion CRC validation across
+        # fixed, compact, and extended __versions layouts:
+        core_ko = build_minimal_ko(
+            exports=("nv_rs_modeset_op", "nv_rs_trace_fail"),
+            defined_only=("nv_rs_internal_only",),
+            crcs={"nv_rs_modeset_op": 0x11223344, "nv_rs_trace_fail": 0x55667788},
+        )
+        modeset_ok = build_minimal_ko(
+            exports=("nv_rs_kms_get_ops_v2",),
+            crcs={"nv_rs_kms_get_ops_v2": 0xAABBCCDD},
+            undef=("nv_rs_modeset_op",),
+            versions={"nv_rs_modeset_op": 0x11223344},
+        )
+        for layout, drm_ok in (
+            (
+                "fixed",
+                build_minimal_ko(
+                    undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail"),
+                    versions={"nv_rs_kms_get_ops_v2": 0xAABBCCDD, "nv_rs_trace_fail": 0x55667788},
+                ),
+            ),
+            (
+                "compact",
+                build_minimal_ko(
+                    undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail"),
+                    compact_versions={"nv_rs_kms_get_ops_v2": 0xAABBCCDD, "nv_rs_trace_fail": 0x55667788},
+                ),
+            ),
+            (
+                "extended",
+                build_minimal_ko(
+                    undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail"),
+                    ext_versions={"nv_rs_kms_get_ops_v2": 0xAABBCCDD, "nv_rs_trace_fail": 0x55667788},
+                ),
+            ),
+            (
+                "no-modversions",
+                build_minimal_ko(undef=("nv_rs_kms_get_ops_v2", "nv_rs_trace_fail")),
+            ),
+        ):
+            with self.subTest(ok_layout=layout):
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    drm_loaded=True,
+                    elf_modules={
+                        "driver.ko": core_ko,
+                        "nvidia_rs_modeset.ko": modeset_ok,
+                        "nvidia_rs_drm.ko": drm_ok,
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("health:post", calls)
+
+        # Mismatched CRC across fixed, compact, and extended layouts must refuse before teardown.
+        for layout, drm_bad_crc in (
+            ("fixed", build_minimal_ko(undef=("nv_rs_kms_get_ops_v2",), versions={"nv_rs_kms_get_ops_v2": 0xDEADBEEF})),
+            (
+                "compact",
+                build_minimal_ko(undef=("nv_rs_kms_get_ops_v2",), compact_versions={"nv_rs_kms_get_ops_v2": 0xDEADBEEF}),
+            ),
+            (
+                "extended",
+                build_minimal_ko(undef=("nv_rs_kms_get_ops_v2",), ext_versions={"nv_rs_kms_get_ops_v2": 0xDEADBEEF}),
+            ),
+        ):
+            with self.subTest(bad_crc_layout=layout):
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    drm_loaded=True,
+                    persisted=True,
+                    elf_modules={
+                        "driver.ko": core_ko,
+                        "nvidia_rs_modeset.ko": modeset_ok,
+                        "nvidia_rs_drm.ko": drm_bad_crc,
+                    },
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("nv_rs_kms_get_ops_v2: imported with CRC 0xdeadbeef", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+        # A global symbol without __ksymtab_* export, or a completely missing symbol, must refuse
+        # before teardown.
+        for label, bad_undef in (
+            ("defined-not-exported", "nv_rs_internal_only"),
+            ("missing-export", "nv_rs_kms_missing_export"),
+        ):
+            with self.subTest(export_case=label):
+                drm_bad = build_minimal_ko(undef=(bad_undef,))
+                proc, calls = self.exercise_reload(
+                    display_status=0,
+                    drm_loaded=True,
+                    persisted=True,
+                    elf_modules={
+                        "driver.ko": core_ko,
+                        "nvidia_rs_modeset.ko": modeset_ok,
+                        "nvidia_rs_drm.ko": drm_bad,
+                    },
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(f"{bad_undef}: imported, but not exported", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+    def test_dev_reload_refuses_concurrent_run_via_flock_and_symlink_lock(self):
+        # Fresh reload creates a mode-0600 lock file and releases it on exit.
+        proc, _ = self.exercise_reload(check_lock_mode=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Non-writable lock directory (modeling /run for a non-root sudoer) uses the sudo
+        # helper, tightens permissions to 0600, releases on exit, and still refuses contention.
+        proc, _ = self.exercise_reload(lock_readonly_dir=True, check_lock_mode=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc, calls = self.exercise_reload(lock_readonly_dir=True, hold_lock=True, persisted=True)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("another dev_reload.sh is already running", proc.stderr)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+            self.assertNotIn(action, proc.stdout + proc.stderr)
+        self.assertEqual(calls, "")
+
+        proc, calls = self.exercise_reload(hold_lock=True, persisted=True)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("another dev_reload.sh is already running", proc.stderr)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+            self.assertNotIn(action, proc.stdout + proc.stderr)
+        self.assertEqual(calls, "")
+
+        for target in ("nonexistent-target", "EXISTING_FILE"):
+            with self.subTest(symlink_target=target):
+                proc, calls = self.exercise_reload(lock_symlink=target)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("is a symlink", proc.stderr)
+                self.assertEqual(calls, "")
 
     def test_display_load_failure_names_bridge_that_failed_to_load(self):
         proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), display_status=1,

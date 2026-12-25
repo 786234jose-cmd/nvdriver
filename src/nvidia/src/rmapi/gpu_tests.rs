@@ -15573,6 +15573,42 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
     assert_eq!(word(&status, 0x00), 0x3f);
 }
 
+/// `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (620.85.02 `kernel_nvlinkapi.c:475-523`): the GPU's PCI
+/// domain, bus and device, function 0, its PCI device id with the PCI id flag, device type GPU and no fabric
+/// recovery status; padding and the UUID keep the caller's bytes.
+#[test]
+fn nvlink_local_device_info_reports_the_pci_location() {
+    // GV100 and GA102 (a GSP-RM GPU whose GSP-RM refuses the control) at 0000:b3:00.0.
+    for (boot0, device_id) in [(0x1400_00a1u32, 0x1db5u16), (0x1720_00a1, 0x2204)] {
+        let (st, reply) = subdevice_control_on(boot0, device_id, 0x2080_3088, std::vec![0xa5; 56]);
+        assert_eq!(st, 0, "{boot0:#x}");
+        let pci_device_id = (u32::from(device_id) << 16) | 0x10de;
+        assert_eq!(word(&reply, 0), 1, "deviceIdFlags PCI");
+        assert_eq!(word(&reply, 4), 0, "domain");
+        assert_eq!(word(&reply, 8), 0xb3, "bus, device");
+        assert_eq!(&reply[12..14], &[0, 0], "function");
+        assert_eq!(&reply[14..16], &[0xa5; 2], "padding");
+        assert_eq!(word(&reply, 16), pci_device_id);
+        assert_eq!(&reply[20..24], &[0xa5; 4], "padding");
+        assert_eq!(
+            (word(&reply, 24), word(&reply, 28)),
+            (2, 0),
+            "deviceType GPU"
+        );
+        assert_eq!(&reply[32..48], &[0xa5; 16], "deviceUUID");
+        assert_eq!(word(&reply, 48), 0, "fabricRecoveryStatusMask");
+        assert_eq!(&reply[52..56], &[0xa5; 4], "padding");
+    }
+    // Without a device id the flags keep the caller's value.
+    let mut reply = std::vec![0xa5u8; 56];
+    assert_eq!(
+        super::ctrl_ext6::nvlink_local_device_info(&mut reply, (1, 2, 3), 0),
+        status::OK
+    );
+    assert_eq!(word(&reply, 0), 0xa5a5_a5a5);
+    assert_eq!((word(&reply, 4), word(&reply, 8)), (1, 0x0003_0002));
+}
+
 /// Per-link and bandwidth-mode NVLink queries on pre-GSP chips without NVLink. The 580.178.04
 /// handlers (`_nv058284rm`, `_nv058266rm`, `_nv058265rm`, `_nv058281rm`, `_nv058338rm`,
 /// `_nv058275rm`, `_nv058283rm`, `_nv058273rm`, `_nv058277rm`, `_nv058279rm`, `_nv057757rm`,

@@ -11949,6 +11949,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         status::OK
     }
 
+    /// 0x20803088 `NV2080_CTRL_CMD_NVLINK_GET_LOCAL_DEVICE_INFO` of the GPU `gpu_id`, at its PCI location
+    /// ([`ctrl_ext6::nvlink_local_device_info`]). A pre-GSP chip without a KernelNvlink child answers NOT_SUPPORTED
+    /// (`GPU+0x2320` [D]); stock fills the reply first, but a failed control copies nothing out.
+    #[inline(never)]
+    fn nvlink_local_device_info(&mut self, gpu_id: u32, params: &mut [u8]) -> NvStatus {
+        let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
+            // The GPU left the driver while the object was alive.
+            return status::INVALID_STATE;
+        };
+        if gpu.boot0 == 0 || physical_pre_gsp_without_kernel_nvlink(gpu) {
+            return status::NOT_SUPPORTED;
+        }
+        let pci_device_id = gpu.pci_device_id;
+        let location =
+            crate::rmapi::client::SystemView::pci_info(&*self.gpus, gpu_id).unwrap_or((0, 0, 0));
+        ctrl_ext6::nvlink_local_device_info(params, location, pci_device_id)
+    }
+
     /// 0xc3c0 and 0xc3b5 under a channel (`channel::Table::object_alloc`).
     // Out of line: inlining the class lookup here pushes `construct` past 1024 bytes of stack.
     #[inline(never)]
@@ -14093,6 +14111,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         ) {
             return self.surface_phys_pages(object, method.id, params);
         }
+        if method.id == ctrl_ext6::CMD_NVLINK_3088 {
+            return self.nvlink_local_device_info(entry.gpu_id, params);
+        }
         let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
             // The GPU left the driver while the object was alive.
@@ -14803,8 +14824,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
             }
             // These handlers return NV_ERR_NOT_SUPPORTED when the GPU has no Nvlink child
-            // (GPU+0x2328) or, for 0x20803087 and 0x20803088, no KernelNvlink child
-            // (GPU+0x2320) [D]. The original builds both children on the same pre-GSP chips.
+            // (GPU+0x2328) or, for 0x20803087 (and 0x20803088, `nvlink_local_device_info`), no
+            // KernelNvlink child (GPU+0x2320) [D]. The original builds both children on the same
+            // pre-GSP chips.
             CMD_NVLINK_GET_LINK_POWER
             | CMD_NVLINK_GET_BYTE_1660
             | ctrl_ext3::CMD_NVLINK_3010
@@ -14814,7 +14836,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | ctrl_ext3::CMD_NVLINK_303F
             | ctrl_ext6::CMD_NVLINK_3014
             | ctrl_ext6::CMD_NVLINK_3044
-            | ctrl_ext6::CMD_NVLINK_3088
             | ctrl_ext6::CMD_NVLINK_308B
             | ctrl_ext6::CMD_CTRL_2080C6_C601
             | ctrl_ext6::CMD_CTRL_2080C7_C701

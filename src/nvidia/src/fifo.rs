@@ -6,6 +6,7 @@ pub mod ids;
 pub mod init;
 pub mod kepler_channel;
 pub mod kepler_channel_group;
+pub mod kepler_pfifo_2a08;
 pub mod kepler_ramfc;
 pub mod load;
 pub mod lpwr;

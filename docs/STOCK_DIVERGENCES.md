@@ -1677,6 +1677,42 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_kick_window_update`).
 - **Status:** open.
 
+### SD-242: sole-GPU `ALLOC_DEVICE` and clientless permission keys fall back to enumeration index when RM `0x00000205` cannot answer
+- **Stock:** in 580.178.04 `nv-modeset-kernel.o_binary` `_nv003166kms` (`nvkms-rm.c` `nvRmAllocDeviceEvo`,
+  `.text+0x62e47..0x62fd3`, `0x63280..0x636bb`) and 620.85.02 `nvRmAllocDeviceEvo` (`.text+0x89567..0x89874`,
+  `0x89f38..0x89f99`), an explicit `rmDeviceId != 0xffff` queries `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (`0x00000201`)
+  and `NV0000_CTRL_CMD_GPU_GET_ID_INFO` (`0x00000202`) on RM's client, opening only attached GPUs whose
+  `deviceInstance == rmDeviceId` and failing `0x0080` (`NV01_DEVICE_0`) allocation if none matches. Even the
+  `rmDeviceId == 0xffff` sole-GPU path opens the single enumerated GPU and then requires `0x00000202` to succeed
+  (`.text+0x6366f..0x63699`).
+- **nvdriver:** when `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` (`0x00000205`) answers for at least one enumerated GPU, or
+  when more than one GPU is enumerated (or a sole GPU is requested under a nonzero `rm_device_id`),
+  `kms_open_for_rm_device` matches strictly by RM's `deviceInstance` and fails closed (`-ENOENT` when no answering GPU
+  matches `rm_device_id`; `-EPROTO` when RM returns an out-of-range `deviceInstance >= NV_RS_KMS_MAX_GPUS`; `-ENODATA`
+  when no GPU answers on a multi-GPU host or for a nonzero `rm_device_id` on a single-GPU host; `-ENODEV` if the opened
+  device lacks a pinned `rm_open` attachment, has no live RM client, or its pinned instance does not match). Likewise,
+  `kms_resolve_rm_device_instance` requires `0x00000205` to succeed during display-session setup, and on any RM-attached
+  device (`rm_open` or `h_client != 0`) `kms_device_perm_rm_inst` requires a valid `0x00000205` query to establish its
+  latched permission key (reusing that latched key for later permission operations without re-querying RM). Only pure
+  clientless software/offline paths (`!rm_open && h_client == 0` with `-ENODATA` from RM) fall back to the enumeration
+  index: `kms_open_for_rm_device` for `rm_device_id == 0` when a single GPU is enumerated and `0x00000205` answers for
+  none (still requiring pinned `rm_open` + `deviceInstance == 0` if `kms_open_device` attaches to RM), and
+  `kms_device_perm_rm_inst` via `kms_find_device_instance_strict` on a clientless software KMS device that never
+  attached to RM (on either single- or multi-GPU hosts).
+- **Why:** headless, virtual-display, and offline unit-test fixtures exercise `NVKMS_IOCTL_ALLOC_DEVICE` and DRM
+  permission grants without an attached RM session answering `0x00000205`, while `ALLOC_DEVICE` opens on multi-GPU hosts
+  (and nonzero sole-GPU requests), out-of-range RM replies, and all RM-attached KMS devices fail closed rather than
+  risking cross-GPU binding or cross-GPU grant revocation.
+- **Stock's likely reason:** Guess: stock NVKMS has no offline unit-test or clientless placeholder mode
+  (`nv_drm_dev_load` refuses `-ENODEV` when `nvKms->allocateDevice` fails, 580.178.04 `nvidia-drm-drv.c:711`, SD-62).
+- **Suspect it when:** on a single-GPU host where the GPU never attaches to RM (`!rm_open && h_client == 0`),
+  `ALLOC_DEVICE(0)` opens that clientless device by enumeration index `0` instead of refusing it, or on a single- or
+  multi-GPU host a clientless placeholder KMS device (`!rm_open && h_client == 0`) keys DRM permission grants/revokes by
+  its PCI enumeration index via `kms_find_device_instance_strict` rather than an RM `deviceInstance`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_rm_query_device_instance`, `kms_device_perm_rm_inst`,
+  `kms_open_verified_rm_device`, `kms_open_for_rm_device`).
+- **Status:** open.
+
 ### SD-53: a window-off is confirmed from the armed window state, and a stuck window is not forced idle
 - **Stock:** before it frees a surface, `nvEvoClearSurfaceUsage` (620.85.02 `nvkms-flip.c:1187-1215`) syncs the core
   channel and every window channel with `nvRMSyncEvoChannel`, up to 2 s each. To idle layers, `nvIdleLayerChannels`

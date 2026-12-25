@@ -5415,7 +5415,51 @@ int main(void) {{
         self.assertNotIn("mutex_lock", has_retiring)
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
-        open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
+        open_for_rm = (
+            extract_function(src, "static int kms_rm_query_device_instance(")
+            + "\n"
+            + extract_function(src, "static int kms_resolve_rm_device_instance(")
+            + "\n"
+            + extract_function(src, "static int kms_device_perm_rm_inst(")
+            + "\n"
+            + extract_function(src, "static bool kms_live_gpu_id_for_rm_instance(")
+            + "\n"
+            + extract_function(src, "static int kms_open_verified_rm_device(")
+            + "\n"
+            + extract_function(src, "static void kms_free_or_retain_temp_root(")
+            + "\n"
+            + extract_function(src, "static int kms_gpu_id_for_rm_instance(")
+            + "\n"
+            + extract_function(src, "static int kms_open_for_rm_device(")
+        )
+        init_disp_fn = extract_block(
+            src, "static void kms_init_rm_display_session(", "#undef KMS_MARK\n}"
+        )
+        init_disp_macros = "\n".join(
+            line for line in src.splitlines()
+            if line.startswith((
+                "#define NV_KMS_H_",
+                "#define NV0073_CMD_SYSTEM_GET_NUM_HEADS ",
+                "#define NV_UDISP_CHANNEL_STRIDE ",
+                "#define NVDISP_PB_RING_BYTES ",
+                "#define NVDISP_PB_PUT_LIMIT ",
+                "#define NVDISP_NOTIFIER_SIZE ",
+                "#define NVDISP_CORE_WIN_SET_CTRL_BASE ",
+                "#define NVDISP_CORE_WIN_FMT_BOUNDS_OFF ",
+                "#define NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF ",
+                "#define NVDISP_CORE_WIN_USAGE_BOUNDS_OFF ",
+                "#define NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER ",
+                "#define NVDISP_CORE_SET_NOTIFIER_ADDR_HI ",
+                "#define NVDISP_CORE_SET_NOTIFIER_ADDR_LO ",
+                "#define NVDISP_C9_ADDR_APERTURE_SYSMEM_COH ",
+                "#define NVDISP_C9_ADDR_VALID ",
+            ))
+        )
+        init_disp_query = (
+            extract_function(src, "static int kms_rm_query_device_instance(")
+            + "\n"
+            + extract_function(src, "static int kms_resolve_rm_device_instance(")
+        )
         reply_failed = extract_function(src, "static void kms_alloc_reply_failed_locked(")
         broadcast = extract_function(src, "static void nv_rs_modeset_broadcast_hotplug_event(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
@@ -5476,7 +5520,11 @@ struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
 struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
 struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
 struct nv_rs_kms_device {{
-    u32 gpu_id; u32 num_heads; struct nv_rs_kms_gpu_caps caps;
+    struct nv_rs_kms_device *link;
+    u32 refcount; u32 gpu_id; u32 h_client; u32 num_heads;
+    bool removing; bool is_placeholder; bool rm_open;
+    bool perm_rm_inst_latched; u32 perm_rm_inst;
+    struct nv_rs_kms_gpu_caps caps;
 }};
 struct nv_rs_kms_device_slot {{
     bool in_use; bool has_ownership; bool conns_valid;
@@ -5501,7 +5549,20 @@ struct nv_rs_modeset_file {{
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 }};
 static struct nv_rs_modeset_file *nv_rs_modeset_open_files;
+static struct nv_rs_kms_device *nv_rs_kms_devices;
+struct nv_rs_kms_retained_session {{
+    struct nv_rs_kms_retained_session *link, *retiring_link, *retained_mem_list;
+    u64 seq; u32 gpu_id, h_client;
+}};
+static struct nv_rs_kms_retained_session *nv_rs_retained_session_list;
+static u64 nv_rs_retire_seq_gen;
+#define INIT_LIST_HEAD(h) do {{ *(h) = NULL; }} while (0)
+#define list_add_tail(n, h) do {{ *(n) = *(h); *(h) = (struct nv_rs_kms_retained_session *)(n); }} while (0)
+#define atomic64_inc_return(p) (++(*(p)))
+#define usleep_range(a, b) do {{ (void)(a); (void)(b); }} while (0)
+#define pr_warn(...) ((void)0)
 #define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
 #define smp_store_release(p, v) (*(p) = (v))
 #define wake_up_interruptible(q) ((void)(q))
 #define list_for_each_entry(f, head, m) for (f = *(head); f; f = f->m)
@@ -5511,6 +5572,7 @@ static u32 mock_gpu_count = 1U;
 static u32 mock_gpu_ids[4] = {{ 0x10U, 0, 0, 0 }};
 static int mock_open_rc = 0;
 static struct nv_rs_kms_device mock_dev_phys = {{ .gpu_id = 0x10U, .num_heads = 2U, .caps = {{ .display_present = 1 }} }};
+static struct nv_rs_kms_device mock_dev_phys2 = {{ .gpu_id = 0x20U, .num_heads = 2U, .caps = {{ .display_present = 1 }} }};
 static struct nv_rs_kms_device mock_dev_virt = {{ .gpu_id = 0x0U, .num_heads = 1U, .caps = {{ .display_present = 1 }} }};
 
 static u32 kms_enumerate_gpus(u32 *out, u32 max) {{
@@ -5518,16 +5580,102 @@ static u32 kms_enumerate_gpus(u32 *out, u32 max) {{
     memcpy(out, mock_gpu_ids, n * sizeof(u32));
     return n;
 }}
+static void (*on_kms_open_device)(void);
+static int mock_closed_count;
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
+    if (on_kms_open_device)
+        on_kms_open_device();
     if (gpu_id == 0x10U) {{
         if (mock_open_rc != 0) return mock_open_rc;
+        if (mock_dev_phys.refcount == 0U)
+            mock_dev_phys.perm_rm_inst_latched = false;
         *out_dev = &mock_dev_phys;
+        return 0;
+    }}
+    if (gpu_id == 0x20U) {{
+        if (mock_open_rc != 0) return mock_open_rc;
+        if (mock_dev_phys2.refcount == 0U)
+            mock_dev_phys2.perm_rm_inst_latched = false;
+        *out_dev = &mock_dev_phys2;
         return 0;
     }}
     *out_dev = &mock_dev_virt;
     return 0;
 }}
-static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
+static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; mock_closed_count++; }}
+static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst) {{
+    for (u32 i = 0; i < mock_gpu_count; i++) {{
+        if (mock_gpu_ids[i] == gpu_id) {{
+            *out_inst = i;
+            return 0;
+        }}
+    }}
+    return -ENODEV;
+}}
+/* RM's deviceInstance/subDeviceInstance per enumerated GPU; bit `i` in
+ * mock_rm_answer_mask selects whether GPU `i` answers
+ * NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 (0x00000205, 32-byte payload). */
+static u32 mock_rm_answer_mask = 0U;
+static u32 mock_rm_inst[4] = {{ 0, 0, 0, 0 }};
+static u32 mock_rm_sub_inst[4] = {{ 0, 0, 0, 0 }};
+static bool mock_rm_query_device_instance_check_client(u32 h_client) {{
+    return h_client == 0xc1d00001U || h_client == 0xc1d00099U;
+}}
+static void churn_rm_inst_during_open(void) {{
+    mock_rm_inst[0] = 0U;
+    mock_rm_inst[1] = 1U;
+}}
+static void attach_sole_gpu_as_inst1_during_open(void) {{
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_rm_answer_mask = 0x1U;
+    mock_rm_inst[0] = 1U;
+}}
+static u32 mock_alloc_root_rc = 0U;
+static bool mock_alloc_root_zero_handle = false;
+static bool mock_fail_root_free = false;
+static int mock_root_free_attempts;
+static int mock_root_live;
+static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu) {{
+    (void)gpu_id; (void)filter_gpu;
+}}
+static u32 kms_rm_alloc_root(u32 *out) {{
+    if (mock_alloc_root_rc != 0U) {{
+        *out = 0U;
+        return mock_alloc_root_rc;
+    }}
+    if (mock_alloc_root_zero_handle) {{
+        *out = 0U;
+        return 0U;
+    }}
+    mock_root_live++;
+    *out = 0xc1d00001U;
+    return 0U;
+}}
+static bool kms_rm_free_confirmed(u32 r, u32 p, u32 o) {{
+    assert(r == 0xc1d00001U && p == 0U && o == r);
+    mock_root_free_attempts++;
+    if (mock_fail_root_free)
+        return false;
+    mock_root_live--;
+    return true;
+}}
+static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 params_size) {{
+    u32 *words = (u32 *)params;
+    assert(mock_rm_query_device_instance_check_client(h_client));
+    assert(h_object == h_client && cmd == 0x00000205U && params_size == 32U);
+    for (u32 i = 0; i < mock_gpu_count; i++) {{
+        if (mock_gpu_ids[i] == words[0]) {{
+            if (!(mock_rm_answer_mask & (1U << i)))
+                return 0x57U;
+            words[1] = 0x1U;
+            words[2] = mock_rm_inst[i];
+            words[3] = mock_rm_sub_inst[i];
+            return 0U;
+        }}
+    }}
+    return 0x57U;
+}}
 static bool mock_removing = false;
 static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{ (void)d; return mock_removing; }}
 static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, u32 *out_n) {{
@@ -5610,7 +5758,14 @@ int main(void) {{
     assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys);
     assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep->num_disps == 1U);
 
-    /* 3. Out-of-range rm_device_id >= count keeps virtual_display fallback intact! */
+    /* 3. Nonzero rm_device_id on an unanswered sole GPU fails closed (-ENODATA),
+     * while count == 0 (headless/QEMU) keeps virtual_display fallback intact! */
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODATA);
+    assert(!f.devices[1].in_use);
+
+    mock_gpu_count = 0U;
     memset(buf, 0, sizeof(buf));
     req->rm_device_id = 1U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
@@ -5622,6 +5777,7 @@ int main(void) {{
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+    mock_gpu_count = 1U;
 
     /* Failed first 620 allocation unlatches; a later 580 allocation may proceed. */
     memset(&f, 0, sizeof(f));
@@ -5707,6 +5863,284 @@ int main(void) {{
     f.devices[0].dynamic_dpy_interest_mask = 1U;
     nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
     assert(f.ev_head == f.ev_tail);
+
+    /* RM's deviceInstance decides where it answers: instance 3 is the GPU at
+     * enumeration index 0, and index 0 no longer names it by position.
+     * Verified physical opens require a pinned attachment (rm_open == true). */
+    during_copy_to_user = NULL;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    virtual_display = true;
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_dev_phys2.rm_open = true;
+    mock_dev_phys2.h_client = 0xc1d00099U;
+    mock_rm_answer_mask = 0x1U;
+    mock_rm_inst[0] = 3U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 3U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys);
+    assert(f.devices[0].rm_device_id == 3U);
+    assert(mock_root_live == 0);
+
+    /* Unpinned client-bearing device (rm_open == false && h_client != 0) is
+     * rejected (-ENODEV) on both RM-matched opens and sole-GPU -ENODATA opens. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_dev_phys.rm_open = false;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_closed_count = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 3U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    assert(!f.devices[0].in_use && mock_closed_count == 1 && mock_root_live == 0);
+
+    mock_rm_answer_mask = 0U;
+    mock_closed_count = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    assert(!f.devices[0].in_use && mock_closed_count == 1 && mock_root_live == 0);
+
+    /* Invalid RM 0x00000205 response (out-of-range deviceInstance >= 32) on a
+     * sole-GPU ALLOC_DEVICE(0) fails closed with -EPROTO instead of masquerading
+     * as -ENODATA and reaching the clientless SD-242 enumeration fallback. */
+    mock_dev_phys.rm_open = false;
+    mock_dev_phys.h_client = 0U;
+    mock_rm_answer_mask = 0x1U;
+    mock_rm_inst[0] = NV_RS_KMS_MAX_GPUS;
+    mock_closed_count = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EPROTO);
+    assert(!f.devices[0].in_use && mock_closed_count == 0 && mock_root_live == 0);
+
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_rm_inst[0] = 3U;
+
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENOENT);
+    assert(!f.devices[1].in_use && mock_root_live == 0);
+
+    virtual_display = false;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENOENT);
+    assert(!f.devices[1].in_use && mock_root_live == 0);
+
+    /* Sole-GPU -ENODATA fallback that attaches to RM during open and discovers
+     * RM actually assigned deviceInstance = 1 (not 0) fails closed (-ENODEV)
+     * rather than publishing an ownership key 0 that disagrees with the live session. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_gpu_count = 1U;
+    mock_gpu_ids[0] = 0x10U;
+    mock_rm_answer_mask = 0U;
+    mock_dev_phys.rm_open = false;
+    mock_dev_phys.h_client = 0U;
+    mock_closed_count = 0;
+    on_kms_open_device = attach_sole_gpu_as_inst1_during_open;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    on_kms_open_device = NULL;
+    assert(!f.devices[0].in_use && mock_closed_count == 1 && mock_root_live == 0);
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0xc1d00099U;
+
+    /* Root-client allocation failures (both non-zero status and rc == 0 with
+     * zero handle) fail ALLOC_DEVICE with -EIO rather than falling back to
+     * positional enumeration. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_gpu_count = 2U;
+    mock_gpu_ids[0] = 0x10U;
+    mock_gpu_ids[1] = 0x20U;
+    mock_rm_answer_mask = 0x3U;
+    mock_rm_inst[0] = 1U;
+    mock_rm_inst[1] = 0U;
+    mock_alloc_root_rc = 0x1fU;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EIO);
+    assert(!f.devices[0].in_use && mock_root_live == 0);
+    mock_alloc_root_rc = 0U;
+    mock_alloc_root_zero_handle = true;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EIO);
+    assert(!f.devices[0].in_use && mock_root_live == 0);
+    mock_alloc_root_zero_handle = false;
+
+    /* Mixed-answer state: GPU 0 answers (inst = 3) while GPU 1 fails 0x205.
+     * Requesting rm_device_id = 1 must NOT open GPU 1 by position or publish a
+     * nonphysical ownership handle; it fails closed (-ENOENT) and frees the root client. */
+    mock_rm_answer_mask = 0x1U;
+    mock_rm_inst[0] = 3U;
+    virtual_display = false;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENOENT);
+    assert(!f.devices[0].in_use && mock_root_live == 0);
+
+    /* No GPU answers and there are two: every requested id (both < count and
+     * >= count, even with virtual_display enabled) fails closed with -ENODATA. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    virtual_display = true;
+    mock_rm_answer_mask = 0U;
+    for (u32 id = 0U; id < 4U; id++) {{
+        memset(buf, 0, sizeof(buf));
+        req->rm_device_id = id;
+        assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODATA);
+        assert(!f.devices[0].in_use && mock_root_live == 0);
+    }}
+    virtual_display = false;
+
+    /* Intervening RM attachment churn between temporary lookup and pinning open:
+     * lookup sees GPU 0x10 as instance 1, then churn moves GPU 0x10 to instance 0
+     * before kms_open_device pins it -> re-verification closes the device and
+     * fails with -ENODEV rather than publishing a stale ownership key. */
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_dev_phys.perm_rm_inst_latched = false;
+    mock_rm_answer_mask = 0x3U;
+    mock_rm_inst[0] = 1U;
+    mock_rm_inst[1] = 0U;
+    mock_closed_count = 0;
+    on_kms_open_device = churn_rm_inst_during_open;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    on_kms_open_device = NULL;
+    assert(!f.devices[0].in_use && mock_closed_count == 1 && mock_root_live == 0);
+
+    /* Reopen without an RM client on an RM-matched GPU fails closed (-ENODEV)
+     * rather than returning an unverified clientless device. */
+    mock_dev_phys.h_client = 0U;
+    mock_rm_answer_mask = 0x3U;
+    mock_rm_inst[0] = 1U;
+    mock_rm_inst[1] = 0U;
+    mock_closed_count = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    assert(!f.devices[0].in_use && mock_closed_count == 1 && mock_root_live == 0);
+    mock_dev_phys.h_client = 0xc1d00099U;
+
+    /* Real 0x00000205 response decoding + kms_resolve_rm_device_instance:
+     * reversed 2-GPU instances ([1, 0]) and non-zero subDeviceInstance decode
+     * accurately, out-of-range deviceInstance (>= 32) is rejected, and a failed
+     * second query during display-session init fails with -ENODATA rather than
+     * falling back to PCI enumeration order (which would bind GPU 0x20!). */
+    {{
+        u32 resolved_inst = 0xdeadU, resolved_sub = 0xdeadU;
+
+        mock_rm_answer_mask = 0x3U;
+        mock_rm_inst[0] = 1U;
+        mock_rm_sub_inst[0] = 2U;
+        mock_rm_inst[1] = 0U;
+        mock_rm_sub_inst[1] = 0U;
+        assert(kms_resolve_rm_device_instance(0xc1d00099U, 0x10U,
+                                              &resolved_inst, &resolved_sub) == 0);
+        assert(resolved_inst == 1U && resolved_sub == 2U);
+        mock_rm_inst[0] = NV_RS_KMS_MAX_GPUS;
+        assert(kms_resolve_rm_device_instance(0xc1d00099U, 0x10U,
+                                              &resolved_inst, &resolved_sub) == -EPROTO);
+        mock_rm_inst[0] = 1U;
+        mock_rm_sub_inst[0] = 0U;
+        mock_rm_answer_mask = 0x2U; /* GPU 0x10 fails its second 0x205 query */
+        resolved_inst = 99U;
+        assert(kms_resolve_rm_device_instance(0xc1d00099U, 0x10U,
+                                              &resolved_inst, &resolved_sub) == -ENODATA);
+        assert(resolved_inst == 99U);
+    }}
+
+    /* Degraded live KMS device with rm_open == true && h_client == 0U whose
+     * perm_rm_inst was latched from enumeration index 0 on GPU 0x10 (true RM
+     * instance 1) must be ignored by kms_live_gpu_id_for_rm_instance so
+     * ALLOC_DEVICE(0) asks RM and opens GPU 0x20 (true RM instance 0). */
+    mock_dev_phys.refcount = 1U;
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0U;
+    mock_dev_phys.perm_rm_inst_latched = true;
+    mock_dev_phys.perm_rm_inst = 0U;
+    nv_rs_kms_devices = &mock_dev_phys;
+    mock_rm_answer_mask = 0x3U;
+    mock_rm_inst[0] = 1U;
+    mock_rm_inst[1] = 0U;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys2);
+    assert(f.devices[0].gpu_id == 0x20U && mock_root_live == 0);
+    nv_rs_kms_devices = NULL;
+    mock_dev_phys.refcount = 0U;
+    mock_dev_phys.rm_open = true;
+
+    /* Already-live KMS device with pinned rm_open + h_client + latched perm_rm_inst:
+     * opening a handle reuses it without needing a temporary RM root client. */
+    mock_dev_phys.refcount = 1U;
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_dev_phys.perm_rm_inst_latched = true;
+    mock_dev_phys.perm_rm_inst = 3U;
+    nv_rs_kms_devices = &mock_dev_phys;
+    mock_alloc_root_rc = 0x1fU;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 3U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys);
+    mock_alloc_root_rc = 0U;
+    nv_rs_kms_devices = NULL;
+    mock_dev_phys.refcount = 0U;
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_dev_phys2.rm_open = true;
+    mock_dev_phys2.h_client = 0xc1d00099U;
+    mock_dev_phys.perm_rm_inst_latched = false;
+    mock_dev_phys2.perm_rm_inst_latched = false;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+
+    /* Same-file cross-GPU conflict: if a slot for rm_device_id = 1 was bound
+     * to GPU 0x20, a second ALLOC_DEVICE for rm_device_id = 1 on the same file
+     * after RM renumbered (mapping 1 -> 0x10) is rejected with -EINVAL so one
+     * file never aliases two GPUs under one id. */
+    mock_rm_answer_mask = 0x3U;
+    mock_rm_inst[0] = 0U;
+    mock_rm_inst[1] = 1U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && f.devices[0].gpu_id == 0x20U);
+    mock_rm_inst[0] = 1U;
+    mock_rm_inst[1] = 0U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
+    assert(!f.devices[1].in_use && mock_root_live == 0);
+
+    /* Unconfirmed temporary root-client FREE retries 8 times and retains the
+     * handle on nv_rs_retained_session_list rather than leaking it untracked. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_fail_root_free = true;
+    mock_root_free_attempts = 0;
+    nv_rs_retained_session_list = NULL;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(mock_root_free_attempts == 8);
+    assert(nv_rs_retained_session_list != NULL && nv_rs_retained_session_list->h_client == 0xc1d00001U);
+    free(nv_rs_retained_session_list);
+    nv_rs_retained_session_list = NULL;
+    mock_fail_root_free = false;
+    mock_root_live = 0;
     return 0;
 }}
 """
@@ -5719,6 +6153,438 @@ int main(void) {{
                 check=True,
             )
             self._run_probe(probe, "alloc_device_propagates_open_error", cwd=tmp)
+
+        init_disp_harness = f"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef long long ktime_t;
+#define __iomem
+#define PAGE_SIZE 4096U
+#define NV_RS_KMS_MAX_GPUS 32U
+#define NV_RS_KMS_MAX_HEADS 4U
+{init_disp_macros}
+
+static inline ktime_t ktime_get(void) {{ return 0; }}
+static inline ktime_t ktime_sub(ktime_t a, ktime_t b) {{ return a - b; }}
+static inline long long ktime_to_ms(ktime_t t) {{ return t; }}
+static inline void mock_noop_log(const char *fmt, ...) {{ (void)fmt; }}
+#define pr_info(...) mock_noop_log(__VA_ARGS__)
+#define pr_warn(...) mock_noop_log(__VA_ARGS__)
+#define kms_fail(st, ...) do {{ (void)(st); mock_noop_log(__VA_ARGS__); }} while (0)
+static u32 readl(const void *p) {{ (void)p; return 0U; }}
+
+struct nv_rs_modeset_dma_buf {{ u64 dma_addr, size; void *cpu_va; }};
+struct nv0073_get_num_heads_params {{ u32 sub_device_instance, num_heads; }};
+struct nvdisp_dma_ch_alloc_params {{ u32 channel_instance, h_object_buffer; u64 p_control; }};
+struct nvdisp_pio_ch_alloc_params {{ u32 channel_instance; }};
+struct nv_rs_kms_head_state {{
+    struct nv_rs_modeset_dma_buf crc_notifier_buf;
+    u32 crc_notifier_ctxdma;
+    bool crc_notifier_ready;
+}};
+struct nv_rs_kms_gpu_caps {{
+    u32 core_channel_class, window_channel_class, cursor_channel_class;
+    u32 disp_class, sf_user_class, max_heads;
+    u8 display_present;
+}};
+struct nv_rs_kms_device {{
+    u32 gpu_id, h_client, num_heads, boot_display_mask;
+    void *disp_bar0;
+    bool notify_ready, core_ch_ready, hw_channels_ready, rm_disp_ready;
+    bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
+    u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_dma_buf notify_pb, core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_gpu_caps caps;
+}};
+
+static bool mock_205_answers = false;
+static u32 mock_205_inst = 3U;
+static u32 mock_205_sub_inst = 1U;
+static bool mock_free_confirmed = true;
+static int free_root_calls = 0;
+static int alloc_0080_calls = 0;
+static u32 last_0080_inst = 0xffffffffU;
+static int alloc_2080_calls = 0;
+static u32 last_2080_sub_inst = 0xffffffffU;
+
+static u32 kms_find_device_instance(u32 gpu_id) {{ (void)gpu_id; return 0U; }}
+static void kms_restore_disp_instmem(struct nv_rs_kms_device *dev) {{ (void)dev; }}
+static u32 kms_rm_alloc_root(u32 *out) {{ *out = 0xc1d00077U; return 0U; }}
+static u32 kms_rm_control(u32 h_client, u32 h_obj, u32 cmd, void *params, u32 size) {{
+    if (cmd == 0x00000205U && h_obj == h_client && size == 32U) {{
+        u32 *words = (u32 *)params;
+        if (!mock_205_answers)
+            return 0x1fU;
+        words[2] = mock_205_inst;
+        words[3] = mock_205_sub_inst;
+        return 0U;
+    }}
+    if (cmd == NV0073_CMD_SYSTEM_GET_NUM_HEADS) {{
+        struct nv0073_get_num_heads_params *hp = params;
+        hp->num_heads = 1U;
+        return 0U;
+    }}
+    return 0U;
+}}
+static bool kms_rm_free_confirmed(u32 h_client, u32 h_parent, u32 h_obj) {{
+    assert(h_client == 0xc1d00077U && h_parent == 0U && h_obj == 0xc1d00077U);
+    free_root_calls++;
+    return mock_free_confirmed;
+}}
+static u32 kms_rm_alloc(u32 h_client, u32 h_parent, u32 h_new, u32 h_class, void *params) {{
+    (void)h_client; (void)h_parent; (void)h_new;
+    if (h_class == 0x0080U) {{
+        alloc_0080_calls++;
+        memcpy(&last_0080_inst, params, sizeof(last_0080_inst));
+    }} else if (h_class == 0x2080U) {{
+        alloc_2080_calls++;
+        memcpy(&last_2080_sub_inst, params, sizeof(last_2080_sub_inst));
+    }}
+    return 0U;
+}}
+static u32 kms_rm_alloc_sized(u32 c, u32 p, u32 n, u32 cl, void *pr, u32 sz) {{
+    (void)c; (void)p; (void)n; (void)cl; (void)pr; (void)sz;
+    return 0U;
+}}
+static void kms_register_hotplug_event(u32 c) {{ (void)c; }}
+static u32 kms_get_boot_displays(u32 c) {{ (void)c; return 0U; }}
+static void ca_capture_boot_route(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
+static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
+static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *b, u32 *p, u32 n) {{
+    (void)c; (void)b; (void)p; (void)n;
+    return false;
+}}
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *b, u32 *p, u32 m, u32 d) {{
+    (void)b; (void)p; (void)m; (void)d;
+}}
+static void nvdisp_pb_kickoff(void *c, u32 p) {{ (void)c; (void)p; }}
+static bool nvdisp_pb_wait_idle(void *c, u32 t) {{ (void)c; (void)t; return true; }}
+static int nv_rs_modeset_dma_alloc(u32 g, u64 s, struct nv_rs_modeset_dma_buf *b) {{
+    (void)g; (void)s; (void)b;
+    return -ENOMEM;
+}}
+static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ (void)b; }}
+static int nv_rs_modeset_gsp_register_mem(u32 g, u32 c, u32 d, u32 m, u32 cl, u64 a, u64 s, u32 k, u32 f) {{
+    (void)g; (void)c; (void)d; (void)m; (void)cl; (void)a; (void)s; (void)k; (void)f;
+    return 0;
+}}
+static int nv_rs_modeset_gsp_alloc_ctxdma(u32 g, u32 c, u32 d, u32 sd, u32 ct, u32 m, u32 f, u64 o, u64 l) {{
+    (void)g; (void)c; (void)d; (void)sd; (void)ct; (void)m; (void)f; (void)o; (void)l;
+    return 0;
+}}
+static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 g, u32 c, u32 ch, u32 ct) {{
+    (void)g; (void)c; (void)ch; (void)ct;
+    return 0U;
+}}
+
+{init_disp_query}
+{init_disp_fn}
+
+int main(void) {{
+    struct nv_rs_kms_device dev;
+
+    /* 1. Failed 0x00000205 query with confirmed root FREE aborts before 0x0080
+     *    allocation (never substituting enum_inst 0) and clears dev.h_client. */
+    memset(&dev, 0, sizeof(dev));
+    dev.gpu_id = 0x10U;
+    mock_205_answers = false;
+    mock_free_confirmed = true;
+    kms_init_rm_display_session(&dev);
+    assert(alloc_0080_calls == 0 && alloc_2080_calls == 0);
+    assert(!dev.rm_disp_ready && free_root_calls == 1 && dev.h_client == 0U);
+
+    /* 2. Out-of-range 0x00000205 deviceInstance (>= 32) with unconfirmed root
+     *    FREE aborts before 0x0080 and keeps dev.h_client non-zero so device
+     *    teardown retries/retains the root client instead of leaking it. */
+    memset(&dev, 0, sizeof(dev));
+    dev.gpu_id = 0x10U;
+    mock_205_answers = true;
+    mock_205_inst = NV_RS_KMS_MAX_GPUS;
+    mock_free_confirmed = false;
+    free_root_calls = 0;
+    kms_init_rm_display_session(&dev);
+    assert(alloc_0080_calls == 0 && alloc_2080_calls == 0);
+    assert(!dev.rm_disp_ready && free_root_calls == 1 && dev.h_client == 0xc1d00077U);
+
+    /* 3. Valid 0x00000205 answer binds 0x0080/0x2080 to RM's authoritative
+     *    deviceInstance = 3 / subDeviceInstance = 1 rather than enum_inst = 0. */
+    memset(&dev, 0, sizeof(dev));
+    dev.gpu_id = 0x10U;
+    mock_205_inst = 3U;
+    mock_205_sub_inst = 1U;
+    free_root_calls = 0;
+    kms_init_rm_display_session(&dev);
+    assert(alloc_0080_calls == 1 && last_0080_inst == 3U);
+    assert(alloc_2080_calls == 1 && last_2080_sub_inst == 1U);
+    assert(dev.rm_disp_ready && dev.h_client == 0xc1d00077U && free_root_calls == 0);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            init_probe = Path(tmp) / "init_disp_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", init_probe],
+                input=init_disp_harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([init_probe], cwd=tmp, check=True, timeout=15)
+
+    def test_permission_grant_latches_rm_instance_and_checks_gpu_id(self) -> None:
+        src = MODESET_SOURCE.read_text(encoding="utf-8")
+        perm_rm_inst_fn = extract_function(src, "static int kms_device_perm_rm_inst(")
+        grant_fn = extract_function(src, "static int kms_grant_permissions(")
+        revoke_fn = extract_function(src, "static int kms_revoke_permissions(")
+        publish_fn = (
+            extract_function(src, "static void kms_settle_grant_fd(")
+            + "\n"
+            + extract_function(src, "static int kms_publish_perm_grant_fd(")
+        )
+        acquire_fn = extract_function(src, "static long nv_rs_modeset_acquire_permissions(")
+
+        harness = f"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+
+#define __user
+#define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
+#define NV_RS_FD_ROLE_FRESH      0
+#define NV_RS_FD_ROLE_GRANT_PERM 3
+#define NV_RS_FD_ROLE_RESERVING  6
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) (*(p) = (v))
+
+typedef struct {{ int v; }} atomic_t;
+static int atomic_read(const atomic_t *a) {{ return a->v; }}
+static void atomic_set(atomic_t *a, int v) {{ a->v = v; }}
+static int atomic_cmpxchg(atomic_t *a, int oldv, int newv) {{
+    int cur = a->v;
+    if (cur == oldv)
+        a->v = newv;
+    return cur;
+}}
+
+static int nv_rs_modeset_owner_lock;
+static void mutex_lock(int *m) {{ assert(*m == 0); *m = 1; }}
+static void mutex_unlock(int *m) {{ assert(*m == 1); *m = 0; }}
+static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+static int copy_to_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+
+struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
+struct nv_rs_kms_device {{
+    u32 gpu_id;
+    u32 h_client;
+    bool rm_open;
+    bool perm_rm_inst_latched;
+    u32 perm_rm_inst;
+}};
+struct nv_rs_kms_device_slot {{
+    bool in_use;
+    u32 handle;
+    u32 rm_device_id;
+    u32 gpu_id;
+}};
+struct nv_rs_modeset_file {{
+    int lock;
+    atomic_t fd_role;
+    u32 grant_gpu_id;
+    struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
+}};
+
+struct file_operations {{ int unused; }};
+static const struct file_operations nv_rs_modeset_fops;
+struct file {{
+    const struct file_operations *f_op;
+    void *private_data;
+}};
+
+static struct file mock_files[4];
+static struct file *fget(s32 fd) {{
+    if (fd < 0 || fd >= 4 || !mock_files[fd].f_op)
+        return NULL;
+    return &mock_files[fd];
+}}
+static void fput(struct file *filp) {{ (void)filp; }}
+
+static bool mock_rm_answers = true;
+static u32 mock_rm_resolved = 3U;
+static u32 mock_enum_fallback = 0U;
+static int kms_rm_query_device_instance(u32 h_client, u32 gpu_id, u32 *out_inst, u32 *out_sub) {{
+    (void)gpu_id; (void)out_sub;
+    if (!out_inst)
+        return -EINVAL;
+    if (h_client == 0U || !mock_rm_answers)
+        return -ENODATA;
+    if (mock_rm_resolved >= 32U)
+        return -EPROTO;
+    *out_inst = mock_rm_resolved;
+    return 0;
+}}
+static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst) {{
+    (void)gpu_id;
+    *out_inst = mock_enum_fallback;
+    return 0;
+}}
+
+static u32 last_grant_rm_dev = 0xffffffffU;
+static u64 last_grant_file_id = 0U;
+static u32 last_revoke_rm_dev = 0xffffffffU;
+static u32 last_acquire_handle = 0U;
+
+static int nv_rs_nvkms_perm_grant(u64 owner_id, u32 owner_dev_handle, u32 rm_dev_id,
+                                  u64 grant_file_id, u32 perm_type, const u8 *payload,
+                                  u8 from_sub_owner) {{
+    (void)owner_id; (void)owner_dev_handle; (void)perm_type; (void)payload; (void)from_sub_owner;
+    assert(nv_rs_modeset_owner_lock == 1);
+    last_grant_rm_dev = rm_dev_id;
+    last_grant_file_id = grant_file_id;
+    return 0;
+}}
+static int nv_rs_nvkms_perm_revoke(u64 owner_id, u32 rm_dev_id, u32 type_mask, u32 dpy_mask) {{
+    (void)owner_id; (void)type_mask; (void)dpy_mask;
+    assert(nv_rs_modeset_owner_lock == 1);
+    last_revoke_rm_dev = rm_dev_id;
+    return 0;
+}}
+static int nv_rs_nvkms_perm_grant_rm_dev(u64 grant_file_id, u32 *out_rm_dev) {{
+    assert(grant_file_id == last_grant_file_id);
+    *out_rm_dev = last_grant_rm_dev;
+    return 0;
+}}
+static int nv_rs_nvkms_validate_acquire_permissions(u64 addr, u32 sz, u32 dev_h, s32 gfd) {{
+    (void)addr; (void)sz; (void)dev_h; (void)gfd;
+    return 0;
+}}
+static int nv_rs_nvkms_perm_acquire(u64 acq_id, u32 dev_h, u32 rm_dev_id, u64 grant_id,
+                                    u32 *out_type, u8 *out_payload, u64 *out_tok) {{
+    (void)acq_id; (void)rm_dev_id; (void)grant_id;
+    last_acquire_handle = dev_h;
+    *out_type = 2U;
+    memset(out_payload, 0, 128);
+    *out_tok = 77U;
+    return 0;
+}}
+static void nv_rs_nvkms_perm_rollback(u64 acq_id, u32 dev_h, u64 grant_id, u64 tok) {{
+    (void)acq_id; (void)dev_h; (void)grant_id; (void)tok;
+}}
+static int nv_rs_nvkms_perm_commit(u64 grant_id, u64 tok) {{
+    (void)grant_id;
+    assert(tok == 77U);
+    return 0;
+}}
+
+{perm_rm_inst_fn}
+{publish_fn}
+{grant_fn}
+{revoke_fn}
+{acquire_fn}
+
+int main(void) {{
+    struct nv_rs_kms_device dev_a = {{ .gpu_id = 0x10U, .h_client = 0xc1d00001U }};
+    struct nv_rs_modeset_file grant_file = {{ 0 }};
+    struct nv_rs_modeset_file wrong_gpu_acquirer = {{ 0 }};
+    struct nv_rs_modeset_file right_gpu_acquirer = {{ 0 }};
+    u8 acq_buf[140];
+    struct nv_rs_kms_ioctl_params acq_p = {{ .address = (u64)(uintptr_t)acq_buf, .size = sizeof(acq_buf) }};
+    s32 gfd = 1;
+
+    mock_files[1].f_op = &nv_rs_modeset_fops;
+    mock_files[1].private_data = &grant_file;
+
+    /* 0. A query that fails on a client (or on a device that attached to RM and
+     * lost its client: rm_open && h_client == 0) refuses the operation and latches
+     * nothing; only a pure clientless software device (!rm_open) keeps the enumeration index. */
+    mock_rm_answers = false;
+    assert(kms_grant_permissions(&dev_a, 0x99ULL, gfd, 1U, 2U) == -ENODATA);
+    assert(!dev_a.perm_rm_inst_latched && last_grant_rm_dev == 0xffffffffU);
+    assert(atomic_read(&grant_file.fd_role) == NV_RS_FD_ROLE_FRESH);
+    mock_rm_answers = true;
+    mock_rm_resolved = 32U;
+    assert(kms_grant_permissions(&dev_a, 0x99ULL, gfd, 1U, 2U) == -EPROTO);
+    assert(!dev_a.perm_rm_inst_latched && last_grant_rm_dev == 0xffffffffU);
+    mock_rm_answers = false;
+    mock_rm_resolved = 3U;
+    {{
+        struct nv_rs_kms_device lost_client = {{ .gpu_id = 0x20U, .rm_open = true }};
+        struct nv_rs_kms_device no_client = {{ .gpu_id = 0x20U, .rm_open = false }};
+
+        mock_enum_fallback = 1U;
+        assert(kms_revoke_permissions(&lost_client, 0x99ULL, 1U, 2U) == -ENODATA);
+        assert(!lost_client.perm_rm_inst_latched && last_revoke_rm_dev == 0xffffffffU);
+        assert(kms_revoke_permissions(&no_client, 0x99ULL, 1U, 2U) == 0);
+        assert(no_client.perm_rm_inst_latched && last_revoke_rm_dev == 1U);
+    }}
+
+    /* 1. Grant on GPU 0x10 while RM reports deviceInstance = 3 latches key 3
+     * and binds grant_file->grant_gpu_id = 0x10. */
+    mock_rm_answers = true;
+    mock_rm_resolved = 3U;
+    mock_enum_fallback = 0U;
+    assert(kms_grant_permissions(&dev_a, 0x99ULL, gfd, 1U, 2U) == 0);
+    assert(dev_a.perm_rm_inst_latched && dev_a.perm_rm_inst == 3U);
+    assert(last_grant_rm_dev == 3U);
+    assert(grant_file.grant_gpu_id == 0x10U);
+    assert(atomic_read(&grant_file.fd_role) == NV_RS_FD_ROLE_GRANT_PERM);
+
+    /* 2. Even if RM 0x00000205 later stops answering (where a fresh lookup would
+     * fall back to enumeration index 0), revoke still addresses latched key 3! */
+    mock_rm_answers = false;
+    assert(kms_revoke_permissions(&dev_a, 0x99ULL, 1U, 2U) == 0);
+    assert(last_revoke_rm_dev == 3U);
+
+    /* 3. An acquirer whose slot has rm_device_id = 3 but was bound to GPU 0x20
+     * via positional fallback cannot acquire GPU 0x10's grant (-EINVAL). */
+    wrong_gpu_acquirer.devices[0].in_use = true;
+    wrong_gpu_acquirer.devices[0].handle = 5U;
+    wrong_gpu_acquirer.devices[0].rm_device_id = 3U;
+    wrong_gpu_acquirer.devices[0].gpu_id = 0x20U;
+    memset(acq_buf, 0, sizeof(acq_buf));
+    memcpy(acq_buf, &gfd, sizeof(gfd));
+    assert(nv_rs_modeset_acquire_permissions(&wrong_gpu_acquirer, &acq_p) == -EINVAL);
+    assert(last_acquire_handle == 0U);
+
+    /* 4. An acquirer whose slot matches both rm_device_id = 3 and gpu_id = 0x10
+     * succeeds and binds the permission to handle 9. */
+    right_gpu_acquirer.devices[0].in_use = true;
+    right_gpu_acquirer.devices[0].handle = 9U;
+    right_gpu_acquirer.devices[0].rm_device_id = 3U;
+    right_gpu_acquirer.devices[0].gpu_id = 0x10U;
+    memset(acq_buf, 0, sizeof(acq_buf));
+    memcpy(acq_buf, &gfd, sizeof(gfd));
+    assert(nv_rs_modeset_acquire_permissions(&right_gpu_acquirer, &acq_p) == 0);
+    assert(last_acquire_handle == 9U);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "perm_latch_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
 
     def test_cursor_off_invalidates_hw_cursor_cache_and_enforces_ownership(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")

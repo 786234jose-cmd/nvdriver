@@ -2542,3 +2542,17 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `pmu_fan_group_set`, `teardown_gv100_pmu_fan`,
   `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. Nothing starts a fan session yet.
+
+### SD-164: a link of a GV100 whose peer has stopped is reported as down without reading its register
+
+- **Stock:** when a GPU is unloaded, `_nv042086rm` marks the other end of each of its links as disconnected. The next
+  `0x20803002` on the other GPU then says that the link is not connected. The link state in the same answer still comes
+  from the hardware through `0x20800a93` (`_nv057433rm`).
+- **nvdriver:** the link state comes from the facts that were stored when the links were trained. The end of a runtime
+  removes the links of that GPU at both ends, so `0x20803002` says not connected, link state INIT and sublinks off.
+- **Why:** the answer has no register read of its own, and a link without a peer cannot carry traffic.
+- **Stock's likely reason:** guess: the control shows the link hardware as it is, for diagnosis.
+- **Suspect it when:** a tool shows a link as inactive here and in another state on stock after one GPU of a pair was
+  unbound.
+- **Code:** `src/nvidia/src/rmapi/system.rs` (`GpuTable::drop_nvlinks_of`, comment `stock divergence SD-164`).
+- **Status:** open.

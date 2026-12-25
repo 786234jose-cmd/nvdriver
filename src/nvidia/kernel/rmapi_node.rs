@@ -6515,6 +6515,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 }
                 nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id);
             }
+            // The engine pool dropped these links above. A removed GPU has no facts any more, but
+            // the GPUs that were linked to it still have theirs.
+            if let Some(node) = node_ptr.as_mut() {
+                node.gpus.drop_nvlinks_of(gpu_id);
+            }
             let mut facts = node_ptr
                 .as_mut()
                 .and_then(|node| node.gpus.facts_mut(gpu_id));
@@ -8674,6 +8679,55 @@ fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
     assert_eq!(unsafe { RMAPI_NODE_PTR }, node.node);
     assert!(unsafe { (&*engines).has_retained_recovery(GPU_ID) });
     unsafe { (&mut *engines).clear_test_engine() };
+}
+
+/// The end of a runtime takes the GPU's NVLinks out of the facts, also when the GPU was removed
+/// before it, and leaves a link between two other GPUs alone.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
+    use nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo;
+    let _lock = lock_test_engine_pool();
+    let _quarantine = crate::gsp_bringup::test_quarantine_lock();
+    crate::gsp_bringup::reset_native_quarantine_for_test();
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    let [a, b, c] = [4, 5, 6].map(|bus| add_test_gpu(node, bus, 0x1db5, 0x1400_00a1));
+    let down = NvlinkLiveLinkInfo::default();
+    let to = |remote_gpu_id| NvlinkLiveLinkInfo {
+        active: true,
+        remote_gpu_id,
+        remote_link: 1,
+    };
+    // SAFETY: the test owns the node, and no reference into it is held across a call.
+    let links = |gpu_id| unsafe { (*node).gpus.facts(gpu_id).unwrap().nvlink_links };
+    for (gpu_id, first, second) in [(a, b, c), (b, a, c), (c, a, b)] {
+        // SAFETY: as above.
+        let facts = unsafe { (*node).gpus.facts_mut(gpu_id).unwrap() };
+        facts.nvlink_links = [to(first), to(second), down, down, down, down];
+        facts.active_nvlink_mask = 3;
+    }
+    let stop = |gpu_id| {
+        nv_rs_test_pci_gpu_id_set(gpu_id);
+        // SAFETY: the lock and PCI stubs do not read the handle; no engine is active.
+        let result = unsafe { deactivate_runtime(ptr::dangling_mut()) };
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+        assert_eq!(result, Ok(()));
+    };
+
+    stop(a);
+    assert_eq!(links(a), [down; 6]);
+    // SAFETY: as above.
+    let mask = |gpu_id| unsafe { (*node).gpus.facts(gpu_id).unwrap().active_nvlink_mask };
+    assert_eq!((mask(a), mask(b), mask(c)), (0, 3, 3));
+    assert_eq!(links(b), [down, to(c), down, down, down, down]);
+    assert_eq!(links(c), [down, to(b), down, down, down, down]);
+
+    // The removal takes the facts of B away before its runtime stops.
+    // SAFETY: as above.
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(node, 0, 5, 0) }, 0);
+    stop(b);
+    assert_eq!(links(c), [down; 6]);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]

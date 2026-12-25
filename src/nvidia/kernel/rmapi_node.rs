@@ -349,16 +349,13 @@ fn read_ga10x_vbios_facts_from(
                     acpi_ecc
                 };
                 out.ecc_capable = acpi_ecc.or_else(|| nc::read_prom_vbios_ecc_capable(&rd));
-                let acpi_boost = nc::read_prom_vbios_vpstate_v10_boost_khz(|addr| {
-                    acpi_cache.read32(addr, acpi_fetch)
-                });
-                let acpi_boost = if acpi_cache.take_read_failure() {
-                    None
-                } else {
-                    acpi_boost
-                };
-                let boost = acpi_boost.or_else(|| nc::read_prom_vbios_vpstate_v10_boost_khz(&rd));
-                out.clocks = nc::with_vpstate_v10_boost(out.clocks, boost);
+                out.clocks = nc::with_vpstate_v10_from_acpi_or_bar0(
+                    out.clocks,
+                    nc::VpstateV10Clock::Boost,
+                    &mut acpi_cache,
+                    acpi_fetch,
+                    rd,
+                );
                 let acpi_pwr =
                     nc::read_prom_vbios_pwr_limits(|addr| acpi_cache.read32(addr, acpi_fetch));
                 let acpi_pwr = if acpi_cache.take_read_failure() {
@@ -376,6 +373,16 @@ fn read_ga10x_vbios_facts_from(
                 };
                 let factory_oc = acpi_oc.or_else(|| nc::read_prom_vbios_factory_oc(&rd));
                 out.clocks = nc::with_factory_oc(out.clocks, factory_oc);
+                // Last on this page cache, so that a failed fetch here costs no other value; and
+                // a page that failed for another reader is fetched again.
+                acpi_cache.clear_failed_page();
+                out.clocks = nc::with_vpstate_v10_from_acpi_or_bar0(
+                    out.clocks,
+                    nc::VpstateV10Clock::Rated,
+                    &mut acpi_cache,
+                    acpi_fetch,
+                    rd,
+                );
             }
         }
         if bios.is_none() {
@@ -5447,6 +5454,8 @@ unsafe fn read_vbios_facts(
     Option<(u32, u8)>,
     Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits>,
 ) {
+    // SAFETY: the caller gives the `nv_rs_pci` token of the GPU that it activates, or null, which
+    // `read_acpi_rom_chunk` refuses. That call is the only unsafe one in this block.
     unsafe {
         // A record from an earlier activation must not survive a failed read below.
         facts.perf_test_spec = None;
@@ -5548,22 +5557,14 @@ unsafe fn read_vbios_facts(
                         .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd));
                     // Last, and on its own: it may replace the cached page, and a failed fetch
                     // here must not cost the clocks or the ECC gate read above.
-                    let acpi_boost =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(
-                            |addr| acpi_cache.read32(addr, acpi_fetch),
+                    facts.vbios_clocks =
+                        nv_rs_core::rmapi::nvml_ctrl::with_vpstate_v10_from_acpi_or_bar0(
+                            facts.vbios_clocks,
+                            nv_rs_core::rmapi::nvml_ctrl::VpstateV10Clock::Boost,
+                            &mut acpi_cache,
+                            acpi_fetch,
+                            rd,
                         );
-                    let acpi_boost = if acpi_cache.take_read_failure() {
-                        None
-                    } else {
-                        acpi_boost
-                    };
-                    let boost = acpi_boost.or_else(|| {
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(&rd)
-                    });
-                    facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_vpstate_v10_boost(
-                        facts.vbios_clocks,
-                        boost,
-                    );
                     let acpi_volt =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(|addr| {
                             acpi_cache.read32(addr, acpi_fetch)
@@ -5657,9 +5658,9 @@ unsafe fn read_vbios_facts(
                             );
                     }
                     if thermal_policy.is_some() {
-                        // Last on `acpi_cache`: clear any earlier page failure before decoding,
-                        // and clear any policy-page failure afterward so subsequent cache
-                        // users stay isolated.
+                        // Last on `acpi_cache` but for the rated clock: clear any earlier page failure
+                        // before decoding, and clear any policy-page failure afterward so subsequent
+                        // cache users stay isolated.
                         acpi_cache.clear_failed_page();
                         if let Some(slot) = thermal_policy.as_deref_mut() {
                             *slot = decode_vbios_thermal_policy(|addr| {
@@ -5669,6 +5670,17 @@ unsafe fn read_vbios_facts(
                         }
                         acpi_cache.clear_failed_page();
                     }
+                    // The last read of all on this page cache, so that a failed fetch here costs no
+                    // other value; and a page that failed for another reader is fetched again.
+                    acpi_cache.clear_failed_page();
+                    facts.vbios_clocks =
+                        nv_rs_core::rmapi::nvml_ctrl::with_vpstate_v10_from_acpi_or_bar0(
+                            facts.vbios_clocks,
+                            nv_rs_core::rmapi::nvml_ctrl::VpstateV10Clock::Rated,
+                            &mut acpi_cache,
+                            acpi_fetch,
+                            rd,
+                        );
                 }
             }
             if bios.is_none() {
@@ -16174,6 +16186,118 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
     assert_eq!(read(0x1170_00a2, 0x1000), (None, Some(2_700_000)));
     assert_eq!(read(0x1620_00a1, 0), (None, Some(2_700_000)));
     assert_eq!(read(0x1620_00a1, 0x1000), (None, None), "the clock read is the first to fetch it");
+}
+
+/// The rated and the boost clock of a Maxwell board whose version comes from the ACPI `_ROM` image,
+/// in both activation paths. Each clock falls back to the PROM window on its own, and a fetch that
+/// only the rated clock needs costs no other value.
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
+        fn nv_rs_test_rom_acpi_fail_call(call: u32);
+        fn nv_rs_test_rom_acpi_stats(calls: *mut u32, offset: *mut u32, bytes: *mut u32, pci: *mut *mut core::ffi::c_void);
+        fn nv_rs_test_rom_acpi_reset();
+    }
+    // `vpstate` is where the Virtual P-state Table 1.0 starts. Of its seven rows, `rated` has the clock
+    // 1000 MHz and `boost` 1100 MHz (the table holds twice the clock); 0xff is no row. An image without
+    // a version, the PROM window here, has 10 MHz more in both.
+    let image = |version: u32, vpstate: usize, policy: usize, rated: u8, boost: u8| {
+        let mut rom = std::vec![0u8; 0x2000];
+        rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+        prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+        prom_token(&mut rom, 0x112, b'P', 2, 0x3c, 0x300);
+        rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+        put_u32(&mut rom, 0x200, version);
+        for (slot, table) in [(0, 0x400), (0x2c, policy), (0x38, vpstate)] {
+            put_u32(&mut rom, 0x300 + slot, table as u32);
+        }
+        // P-state table 4.0 with one entry: P0, memory clock (domain 3) 2700 MHz.
+        rom[0x400..0x407].copy_from_slice(&[0x40, 6, 1, 2, 4, 1, 0x0f]);
+        rom[0x40d..0x40f].copy_from_slice(&2700u16.to_le_bytes());
+        rom[policy..policy + 4].copy_from_slice(&[0x30, 0x0b, 14, 1]);
+        for (at, mw) in [(2, 30_000), (6, 38_500), (10, 38_500)] {
+            put_u32(&mut rom, policy + 0x0b + at, mw);
+        }
+        rom[vpstate..vpstate + 6].copy_from_slice(&[0x10, 0x17, 5, 2, 1, 7]);
+        (rom[vpstate + 15], rom[vpstate + 16]) = (rated, boost);
+        let more = if version == 0 { 20 } else { 0 };
+        for (row, mhz) in [(rated, 2000u16 + more), (boost, 2200 + more)] {
+            if row != 0xff {
+                let at = vpstate + 0x17 + 7 * usize::from(row);
+                rom[at] = 0x0f;
+                rom[at + 5..at + 7].copy_from_slice(&mhz.to_le_bytes());
+            }
+        }
+        rom
+    };
+    // (rated MHz, boost MHz, memory MHz, power policy) and the number of `_ROM` reads.
+    let read = |gsp: bool, acpi: &[u8], fail_call: u32, prom: &[u8]| {
+        let rd = |addr: u64| {
+            let at = (addr - 0x30_0000) as usize;
+            prom.get(at..at + 4).map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        let mut calls = 0;
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        let (clocks, policy) = unsafe {
+            nv_rs_test_rom_acpi_set_image(acpi.as_ptr(), acpi.len());
+            nv_rs_test_rom_acpi_fail_call(fail_call);
+            let read = if gsp {
+                let facts = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
+                (facts.clocks, facts.pwr_limits)
+            } else {
+                let mut facts = GpuFacts::new(0x1170_00a2, 0x1380_10de, 0, 0xa1);
+                let (_, limits) = read_vbios_facts(ptr::null_mut(), &mut facts, rd, |at| Some(rd(at)), false, None, None);
+                (facts.vbios_clocks, limits)
+            };
+            nv_rs_test_rom_acpi_stats(&mut calls, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            nv_rs_test_rom_acpi_reset();
+            read
+        };
+        let mhz = clocks.map(|c| [c.base_gpc_khz, c.boost_gpc_khz, c.p0_mclk_khz].map(|khz| khz / 1000));
+        ((mhz, policy.map(|limits| limits.max_mw)), calls)
+    };
+    const VERSION: u32 = 0x8200_0000;
+    // Row 6 of a table at 0xfc0 is at 0x1001. A `_ROM` of one page cannot give that page.
+    const EDGE: usize = 0xfc0;
+    let none = [0u8; 0];
+    let prom = image(0, 0x500, 0x700, 3, 4);
+    for gsp in [false, true] {
+        for (what, vpstate, rated, boost, prom, want) in [
+            ("no failure", 0x500, 6, 0, &none[..], [1000, 1100]),
+            ("rated row", EDGE, 6, 0, &none, [0, 1100]),
+            ("boost row", EDGE, 0, 6, &none, [1000, 0]),
+            ("header", 0x1000, 0, 1, &none, [0, 0]),
+            ("rated row, with a PROM", EDGE, 6, 0, &prom, [1010, 1100]),
+            ("boost row, with a PROM", EDGE, 0, 6, &prom, [1000, 1110]),
+            ("header, with a PROM", 0x1000, 0, 1, &prom, [1010, 1110]),
+            ("no boost row in `_ROM`", 0x500, 2, 0xff, &prom, [1000, 1110]),
+            ("no rated row in `_ROM`", 0x500, 0xff, 2, &prom, [1010, 1100]),
+        ] {
+            let acpi = image(VERSION, vpstate, 0x700, rated, boost);
+            let (got, _) = read(gsp, &acpi[..0x1000], 0, prom);
+            assert_eq!(got, (Some([want[0], want[1], 2700]), Some(38_500)), "{what}, gsp {gsp}");
+        }
+
+        // The power policy is on the page of the clock table. Whichever read of `_ROM` fails, the
+        // rated clock is lost only with one of the last reads, and then nothing else is.
+        let acpi = image(VERSION, 0x1000, 0x1f00, 0, 1);
+        let (all, calls) = read(gsp, &acpi, 0, &none);
+        assert_eq!(all, (Some([1000, 1100, 2700]), Some(38_500)));
+        let lost: std::vec::Vec<u32> = (1..=calls)
+            .filter(|&call| {
+                let (got, _) = read(gsp, &acpi, call, &none);
+                let lost = got.0.is_some_and(|mhz| mhz[0] == 0);
+                assert!(!lost || got == (Some([0, 1100, 2700]), Some(38_500)), "read {call}: {got:?}");
+                lost
+            })
+            .collect();
+        let last: std::vec::Vec<u32> = (1..=calls).skip(calls as usize - lost.len()).collect();
+        assert!(!lost.is_empty() && lost == last, "{lost:?} of {calls}");
+    }
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]

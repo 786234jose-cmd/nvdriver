@@ -30520,6 +30520,22 @@ fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
     }
 }
 
+/// On a GTX 750 Ti stock answers virtual P-states `0x200` and `0x800` with the VBIOS rated clock
+/// and `0x400` with the boost clock (2039000 and 2169000 kHz, twice the GPC clock, [E]).
+#[test]
+fn maxwell_rated_clock_is_the_0x200_answer() {
+    let clocks = super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_019_500,
+        boost_gpc_khz: 1_084_500,
+        cuda_max_gpc_khz: 0,
+        p0_gpc_max_khz: 0,
+        p0_mclk_khz: 2_700_000,
+    };
+    let got = maxwell_vp_clocks(0x1170_00a2, 0x1380, clocks, &[0x200, 0x800, 0x400]);
+    let want = [2_039_000 / 2, 2_039_000 / 2, 2_169_000 / 2];
+    assert_eq!(got, want.map(|khz| (khz, 2_700_000)));
+}
+
 /// GM20x uses the same VBIOS P-state Table 4.0 clock domain 3 MCLK path (`_nv058431rm` ->
 /// `_nv050458rm` -> `_nv050425rm`) and reports its P0 memory clock (e.g., 3,505,000 kHz on
 /// MSI GeForce GTX 980 Ti, GM200, VBIOS 84.00.36.00.07).

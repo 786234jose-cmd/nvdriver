@@ -388,6 +388,7 @@ static _Thread_local struct {
     u32 last_bytes;
     void *last_pci;
     u32 fail_once; /* the next read at this offset fails; 0: none */
+    u32 fail_call; /* the read with this number fails, the first is 1; 0: none */
 } test_rom_acpi = {
     .status = 0x56, /* NV_ERR_NOT_SUPPORTED */
 };
@@ -404,11 +405,17 @@ void nv_rs_test_rom_acpi_set(int rc, u32 status, uint8_t fill)
     test_rom_acpi.last_bytes = 0;
     test_rom_acpi.last_pci = NULL;
     test_rom_acpi.fail_once = 0;
+    test_rom_acpi.fail_call = 0;
 }
 
 void nv_rs_test_rom_acpi_fail_once(u32 offset)
 {
     test_rom_acpi.fail_once = offset;
+}
+
+void nv_rs_test_rom_acpi_fail_call(u32 call)
+{
+    test_rom_acpi.fail_call = call;
 }
 
 void nv_rs_test_rom_acpi_set_image(const uint8_t *image, size_t image_len)
@@ -457,6 +464,10 @@ int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32
         return test_rom_acpi.rc;
     if (offset && offset == test_rom_acpi.fail_once) {
         test_rom_acpi.fail_once = 0;
+        *nv_status = 0xffff; /* NV_ERR_GENERIC */
+        return 0;
+    }
+    if (test_rom_acpi.calls == test_rom_acpi.fail_call) {
         *nv_status = 0xffff; /* NV_ERR_GENERIC */
         return 0;
     }

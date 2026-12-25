@@ -179,21 +179,25 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
 - **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
 
-### SD-110 — A Maxwell group preempt waits 4 s once, then 50 ms
+### SD-110 — A Maxwell or Pascal group preempt waits 4 s once, then 50 ms
 
 - **Stock.** Waits up to 4 s (`OBJGPU+0x1e0c`) and services the pending interrupts meanwhile
   (see SD-96). On a Tesla M10 stock 580.196.07 ended a killed process with a grid of about 60 s
   after 4.6 s, and the die was usable again.
 - **Ours.** Waits 4 s (`MAXWELL_PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads
   `0x2634`. Once a group has used that up, each further default wait for it ends after 50 ms
-  (`MAXWELL_PREEMPT_RETRY_US`), until it is seen gone.
-- **Why.** GM107 stops compute only when the running grid has ended. The teardown releases the
-  group's memory after the wait, so a wait that ends early leaves the grid on freed memory. One
-  teardown waits about a dozen times under the RM node lock, so a hung group may use the limit once.
+  (`MAXWELL_PREEMPT_RETRY_US`), until it is seen gone. On Pascal the recovery after a GPU fault
+  waits 50 ms from the start (`preempt_faulted_group`): it clears the fault only after this wait,
+  and #2037 reports a GP107 on which a channel behind a fault was never preempted.
+- **Why.** GM107 stops compute only when the running grid has ended. Pascal
+  without CILP (nvdriver does not turn it on) stops a kernel between thread blocks only, so a long
+  one also holds its group (#996: a GP100 and two GP102 boards). The teardown releases the group's
+  memory after the wait, so a wait that ends early leaves the grid on freed memory. One teardown
+  waits about a dozen times under the RM node lock, so a hung group may use the limit once.
 - **Stock's likely reason.** Guess: 4 s is the general GPU timeout.
 - **Suspect it when.** RM calls of other GPUs stall for up to about 6 s after a process was killed,
-  or `cuCtxCreate` fails after a grid of more than 4 s was killed. Maxwell has no engine reset for
-  that case yet.
+  or `cuCtxCreate` fails after a grid of more than 4 s was killed. Maxwell and Pascal have no engine
+  reset for that case yet.
 - **Status.** Open.
 
 ### SD-107 — GV100 VF status copy requires clean command retirement

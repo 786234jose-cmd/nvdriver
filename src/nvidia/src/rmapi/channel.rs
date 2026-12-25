@@ -601,6 +601,12 @@ pub trait Engine {
         timeout_us: Option<u32>,
     ) -> NvStatus;
 
+    /// The waited [`Self::preempt_group`] of the recovery after a GPU fault of `group`. The recovery
+    /// clears the fault only after this wait, so an engine may give it a shorter limit.
+    fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        self.preempt_group(gpu, group, true, None)
+    }
+
     /// Whether a waited [`Self::preempt_group`] on this runlist shows that the group left the GPU.
     /// `false` where the hardware preempt is not used: its OK is then no confirmation.
     fn confirms_preempt(&mut self, _gpu: u32, _runlist: u32) -> bool {
@@ -5547,7 +5553,7 @@ impl<A: RmAlloc> Table<A> {
         }
 
         // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
-        let mut preempt_confirmed = engine.preempt_group(gpu, group_id, true, None) == status::OK;
+        let mut preempt_confirmed = engine.preempt_faulted_group(gpu, group_id) == status::OK;
         if !preempt_confirmed {
             let recovered = engine.rc_recover_preempt_timeout_for_context(
                 gpu,
@@ -5556,7 +5562,7 @@ impl<A: RmAlloc> Table<A> {
                 &|inst| self.group_owns_instance(gpu, client, group_handle, instance_address, inst),
             );
             preempt_confirmed =
-                recovered && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                recovered && engine.preempt_faulted_group(gpu, group_id) == status::OK;
         }
         engine.bus_flush(gpu);
 

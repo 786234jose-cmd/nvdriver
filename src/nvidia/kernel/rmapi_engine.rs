@@ -1087,8 +1087,9 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// a hung group must reach the caller's recovery soon. A teardown waits once or more per channel;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
-/// Default Maxwell group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10 stops
-/// compute only when the running grid has ended, and a teardown releases the group's memory next.
+/// Default Maxwell and Pascal group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10
+/// stops compute only when the running grid has ended, Pascal without CILP when its thread blocks
+/// have. A teardown releases the group's memory next.
 const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
 /// Limit for a group that has already used up [`MAXWELL_PREEMPT_LIMIT_US`]: a teardown waits about
 /// a dozen times for the same group, under the RM node lock.
@@ -6282,7 +6283,7 @@ impl LiveEngine {
             let st = self.gv100_wait_group_off(group & 0xfff, None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
-        if self.arch_mode.is_maxwell() {
+        if self.arch_mode.is_legacy_8b_runlist() {
             let st = self.maxwell_wait_preempt(group, None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
@@ -11060,7 +11061,7 @@ impl Engine for LiveEngine {
                 self.flush_bus();
                 return st;
             }
-            if self.arch_mode.is_maxwell() {
+            if self.arch_mode.is_legacy_8b_runlist() {
                 let st = self.maxwell_wait_preempt(group, timeout_us);
                 self.flush_bus();
                 return st;
@@ -11074,6 +11075,16 @@ impl Engine for LiveEngine {
             return st;
         }
         status::OK
+    }
+
+    /// On Pascal a faulted group counts as one that used up its long wait: the RM node lock is held,
+    /// and the fault that may keep the group on the GPU is cleared only after this.
+    fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        if self.arch_mode.is_pascal() {
+            let (byte, bit) = Self::preempt_bit(group);
+            self.preempt_overdue[byte] |= bit;
+        }
+        self.preempt_group(gpu, group, true, None)
     }
 
     /// The runlist decides, not the group: a group that is no longer tracked has no runlist.
@@ -13661,6 +13672,13 @@ impl Engine for LiveEnginePool {
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.preempt_group(gpu, group, wait, timeout_us),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.preempt_faulted_group(gpu, group),
             None => status::INVALID_STATE,
         }
     }
@@ -16641,8 +16659,8 @@ mod tests {
         pool.clear_and_free();
     }
 
-    /// Maxwell stops compute only when the running grid has ended, so the first wait lasts up to
-    /// 4 s. A group that is still there then costs each further wait of its teardown 50 ms.
+    /// A running grid holds its group on Maxwell and Pascal, so the first wait lasts up to 4 s. A
+    /// group that is still there then costs each further wait of its teardown 50 ms.
     #[test]
     fn maxwell_preempt_waits_for_a_long_grid_but_only_once_for_a_hung_one() {
         let _host_time = HostTimeStopped::new();
@@ -16650,13 +16668,15 @@ mod tests {
         let mut pool = LiveEnginePool::new();
         let table = RmTable::new_in();
         activate_gv100(&mut pool, &mock, &table);
-        pool.engines[0].arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
         let pending = 0x0100_0000 | TSG_PREEMPT_PENDING;
         let ends_in = |ms: u64| {
             let end = crate::clock::LinuxClock.monotonic_ns() + ms * 1_000_000;
             mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (end, pending)));
         };
-        for checked in [false, true] {
+        let maxwell = EngineArchMode::Maxwell(ChipId::Gm107);
+        let pascal = EngineArchMode::Pascal(ChipId::Gp102);
+        for (mode, checked) in [(maxwell, false), (maxwell, true), (pascal, false), (pascal, true)] {
+            pool.engines[0].arch_mode = mode;
             let mut wait = |group: u32| {
                 waited_us(|| match checked {
                     false => pool.preempt_group(TSG_GPU, group, true, None),
@@ -16703,6 +16723,62 @@ mod tests {
         assert_eq!(st, status::TIMEOUT);
         assert!(us < 50_000, "{us}");
         assert!(pool.engines[0].preempt_overdue.iter().all(|&b| b == 0));
+        pool.clear_and_free();
+    }
+
+    /// The recovery after a GPU fault holds the RM node lock and clears the fault only later, so on
+    /// Pascal it does not wait 4 s. The teardown of a group that stays then has the short limit too.
+    #[test]
+    fn pascal_recovery_waits_50_ms_for_a_faulted_group() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let pending = 0x0100_0000 | TSG_PREEMPT_PENDING;
+        let maxwell = EngineArchMode::Maxwell(ChipId::Gm107);
+        let pascal = EngineArchMode::Pascal(ChipId::Gp107);
+        for (mode, limit_us) in [(pascal, 50_000), (maxwell, 4_000_000)] {
+            pool.engines[0].arch_mode = mode;
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (u64::MAX, pending)));
+            let (st, us) = waited_us(|| pool.preempt_faulted_group(TSG_GPU, 6));
+            assert_eq!(st, status::TIMEOUT);
+            assert!((limit_us..limit_us + 100_000).contains(&us), "{us}");
+            let us = waited_us(|| pool.preempt_group(TSG_GPU, 6, true, None)).1;
+            assert!((50_000..60_000).contains(&us), "{us}");
+            // The group left: the next wait for its id has the full limit.
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (0, pending)));
+            assert_eq!(pool.preempt_faulted_group(TSG_GPU, 6), status::OK);
+            assert_eq!(pool.engines[0].preempt_overdue[0], 0);
+        }
+        pool.clear_and_free();
+    }
+
+    /// A preempt request that did not reach a Pascal board is not reported as a stopped group, and
+    /// does not give a hung group its long wait back.
+    #[test]
+    fn pascal_preempt_reports_a_request_that_was_not_sent() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        for chip in [ChipId::Gp100, ChipId::Gp102, ChipId::Gp107] {
+            pool.engines[0].arch_mode = EngineArchMode::Pascal(chip);
+            pool.engines[0].preempt_overdue[0] = 1 << 6;
+            mock.with(|m| m.fail_reg_writes.push(TSG_PREEMPT_REG));
+            for wait in [true, false] {
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, wait, None), status::INVALID_STATE);
+            }
+            assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, 6), status::INVALID_STATE);
+            assert_eq!(pool.engines[0].preempt_overdue[0], 1 << 6);
+
+            mock.with(|m| m.fail_reg_writes.clear());
+            for wait in [false, true] {
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, wait, None), status::OK);
+            }
+            assert_eq!(pool.engines[0].preempt_overdue[0], 0);
+        }
         pool.clear_and_free();
     }
 

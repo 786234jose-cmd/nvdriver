@@ -461,6 +461,12 @@ impl Engine for RecordingEngine {
         ));
         self.result("preempt")
     }
+    fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        match self.result("preempt-faulted") {
+            status::OK => self.preempt_group(gpu, group, true, None),
+            failed => failed,
+        }
+    }
     fn promote_ctx(
         &mut self,
         _: u32,
@@ -3826,6 +3832,9 @@ fn rc_recovery_keeps_a_channel_whose_disable_failed() {
         (world.engine.take().contains(&unbind), in_use)
     };
     world.engine.fail = Some(("disable", NvStatus(0x65)));
+    assert_eq!(recover(&mut world), (false, true));
+    // The recovery stops the group with the preempt for a faulted one.
+    world.engine.fail = Some(("preempt-faulted", NvStatus(0x65)));
     assert_eq!(recover(&mut world), (false, true));
     world.engine.fail = None;
     assert_eq!(recover(&mut world), (true, false));

@@ -5,6 +5,7 @@
  * Build:
  *   nvcc -O3 -arch=sm_70 -lcublas -lcurand \
  *     -o target/hardware-hello/cuda-llm-engine-parity tools/cuda_llm_engine_parity.cu
+ * Use the architecture of your GPU, for example -arch=sm_60 for a Tesla P100.
  */
 
 #include <cuda_runtime.h>

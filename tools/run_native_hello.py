@@ -39,6 +39,8 @@ def main(argv=None):
     parser.add_argument("--pci", required=True, help="domain:bus:device.function")
     parser.add_argument("--expect-pci-driver", required=True)
     parser.add_argument("--label", required=True)
+    parser.add_argument("--cubin", type=Path, default=ROOT / "target/hardware-hello/native_hello.sm70.cubin",
+                        help="kernel built for this GPU (default: %(default)s, for Volta and Turing)")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.label):
         parser.error("label must contain only letters, digits, underscores or hyphens")
@@ -49,7 +51,7 @@ def main(argv=None):
     if before != args.expect_pci_driver:
         raise SystemExit(f"refusing mismatched PCI driver: {before}")
     binary = ROOT / "target/hardware-hello/native-hello"
-    cubin = ROOT / "target/hardware-hello/native_hello.sm70.cubin"
+    cubin = args.cubin.resolve()
     for required in (binary, cubin):
         if not required.is_file():
             raise SystemExit(f"missing required artifact: {required}")
@@ -69,7 +71,7 @@ def main(argv=None):
                         ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")},
         "nvidia_version": Path("/proc/driver/nvidia/version").read_text()
             if Path("/proc/driver/nvidia/version").exists() else None,
-        "scope": "Native sm70 cubin execution via CUDA Driver API on the recorded driver. An original-driver pass is only a baseline.",
+        "scope": f"Native cubin execution ({cubin.name}) via CUDA Driver API on the recorded driver. An original-driver pass is only a baseline.",
         "full_driver_parity_proven": False, "runs": [], "passed": False,
     }
     for seed in (0x12F04321, 0xD86B9170):

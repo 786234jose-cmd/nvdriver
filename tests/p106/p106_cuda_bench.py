@@ -4,7 +4,8 @@
 Runs the same three measurements as the P106-090 parity report (VRAM D2D copy,
 VRAM memset, FP32 FMA) against the active libcuda.so.1 through ctypes — no
 torch, no CUDA runtime, no nvcc. PTX is sm_61 so it works on P106-090/P106-100
-(compute capability 6.1) as well as newer GPUs through JIT.
+(compute capability 6.1) as well as newer GPUs through JIT. On an older GPU, such
+as the Tesla P100 (6.0), the target is lowered to that GPU's own.
 
 Prints progress lines, then one final JSON line with `passed` and the medians.
 Use it on the stock arm for a baseline and inside tools/rmapi_namespace_launcher.py
@@ -61,6 +62,13 @@ LOOP:
 
 STAGE = "start"
 T0 = 0.0
+
+
+def ptx_for(cc: tuple[int, int]) -> bytes:
+    """The FMA kernel for this compute capability: CUDA refuses PTX with a newer target than the GPU."""
+    if cc >= (6, 1):
+        return PTX_FMA_SM61
+    return PTX_FMA_SM61.replace(b".target sm_61\n", b".target sm_%d%d\n" % cc)
 
 
 def advisory(message: str, stream=None) -> None:
@@ -364,7 +372,8 @@ def main(argv: list[str] | None = None) -> int:
         stage("fma", out)
         mod = C.c_void_p()
         fn = C.c_void_p()
-        ck(mod_load(C.byref(mod), PTX_FMA_SM61), "cuModuleLoadData fma_bench")
+        ptx = ptx_for((result.get("cc_major", 6), result.get("cc_minor", 1)))
+        ck(mod_load(C.byref(mod), ptx), "cuModuleLoadData fma_bench")
         ck(get_fn(C.byref(fn), mod, b"fma_bench"), "cuModuleGetFunction fma_bench")
         aref = C.c_uint64(a.value)
         iref = C.c_uint32(args.iters)

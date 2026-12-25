@@ -117,7 +117,8 @@ sudo python3 tools/vm/run_vfio_guest.py \
   --cmd 'timeout 15 nvidia-smi -q > /tmp/smi.txt; s=$?; head -n 60 /tmp/smi.txt; [ "$s" -eq 0 ]'
 
 # Example: Turing card in an isolated single-device IOMMU group (sm_70 cubin is valid on Volta/Turing;
-# for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
+# for Pascal/Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_60/sm_86/sm_89:
+# `make native-hello NATIVE_HELLO_ARCH=sm_86` writes native_hello.sm86.cubin)
 sudo python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
   --modparams 'ga10x_gsp=1 driver_version=580.178.04 uvm_sysfs_compat=1' \

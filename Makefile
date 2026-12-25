@@ -63,17 +63,20 @@ test:
 test-620:
 	cd $(ROOT) && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" $(CARGO) test --workspace
 	cd $(ROOT) && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" $(CARGO) clippy --workspace --all-targets -- -D warnings
+# An sm_70 cubin runs on Volta and Turing only: name another GPU's architecture here, sm_60 for a Tesla P100.
+NATIVE_HELLO_ARCH ?= sm_70
+NATIVE_HELLO_CUBIN := $(ROOT)/target/hardware-hello/native_hello.$(subst _,,$(NATIVE_HELLO_ARCH)).cubin
 .PHONY: native-hello test-native-hello
-native-hello: $(ROOT)/target/hardware-hello/native-hello $(ROOT)/target/hardware-hello/native_hello.sm70.cubin
+native-hello: $(ROOT)/target/hardware-hello/native-hello $(NATIVE_HELLO_CUBIN)
 $(ROOT)/target/hardware-hello/native-hello: $(ROOT)/tests/hardware/native_hello.rs
 	@mkdir -p $(dir $@)
 	cd $(ROOT) && $(RUSTC) --edition 2024 -D warnings $< -o $@
-$(ROOT)/target/hardware-hello/native_hello.sm70.cubin: $(ROOT)/tests/hardware/native_hello.cu
+$(NATIVE_HELLO_CUBIN): $(ROOT)/tests/hardware/native_hello.cu
 	@mkdir -p $(dir $@)
-	nvcc --cubin -arch=sm_70 $< -o $@
+	nvcc --cubin -arch=$(NATIVE_HELLO_ARCH) $< -o $@
 test-native-hello: native-hello
 	@test -n "$(PCI_BDF)" -a -n "$(EXPECT_PCI_DRIVER)" -a -n "$(EVIDENCE_LABEL)" || { echo "Set PCI_BDF, EXPECT_PCI_DRIVER and EVIDENCE_LABEL"; exit 2; }
-	cd $(ROOT) && python3 tools/run_native_hello.py --pci "$(PCI_BDF)" --expect-pci-driver "$(EXPECT_PCI_DRIVER)" --label "$(EVIDENCE_LABEL)"
+	cd $(ROOT) && python3 tools/run_native_hello.py --pci "$(PCI_BDF)" --expect-pci-driver "$(EXPECT_PCI_DRIVER)" --label "$(EVIDENCE_LABEL)" --cubin "$(NATIVE_HELLO_CUBIN)"
 # Portable verification gate: works on any contributor host without proprietary analysis artifacts (#161).
 # Runs maintainer binary/header oracles automatically when NV_RS_ANALYSIS_ROOT/extracted/kernel is present.
 check:

@@ -4,11 +4,17 @@ make native-hello
 CUDA_VISIBLE_DEVICES=<GPU-UUID> make test-native-hello \
   PCI_BDF=0000:1a:00.0 EXPECT_PCI_DRIVER=nvidia EVIDENCE_LABEL=original-580
 
-The standalone Rust host uses the installed CUDA Driver API to load an sm_70
+Both commands build an sm_70 cubin, which runs on Volta and Turing only. For
+another GPU add its architecture to both, for example NATIVE_HELLO_ARCH=sm_60
+for a Tesla P100. The file is then called native_hello.sm60.cubin and can also
+be given to cuda-parity-suite.
+
+The standalone Rust host uses the installed CUDA Driver API to load the
 native cubin. It allocates256 bytes, poisons them, launches64 threads, waits,
 copies the output back and verifies every word against two distinct inputs.
 It then frees the memory, unloads the module and destroys the context. It uses
-neither the CUDA runtime nor PTX JIT. Compilation needs nvcc supporting sm_70.
+neither the CUDA runtime nor PTX JIT. Compilation needs an nvcc that
+supports the architecture (CUDA 13 dropped sm_70 and older).
 
 The runner records PCI binding before/after, kernel, exact libcuda and workload
 hashes, per-run results and strace logs under reports/native-hello-<label>.

@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 CAPTURE_ENV_KEYS = {
@@ -90,6 +91,52 @@ class TestRunNativeHello(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             mod.main(["--pci", "ffff:ff:ff.0", "--expect-pci-driver", "nvidia_rs", "--label", "test"])
         self.assertIn("refusing mismatched PCI driver: None", str(ctx.exception))
+
+    def test_make_builds_and_runs_the_kernel_for_the_named_architecture(self) -> None:
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "NATIVE_HELLO_ARCH")}
+        for options, arch, name in (([], "sm_70", "native_hello.sm70.cubin"),
+                                    (["NATIVE_HELLO_ARCH=sm_60"], "sm_60", "native_hello.sm60.cubin")):
+            plan = subprocess.run(
+                ["make", "-n", "-B", "-C", str(ROOT), "test-native-hello", "PCI_BDF=0000:01:00.0",
+                 "EXPECT_PCI_DRIVER=nvidia", "EVIDENCE_LABEL=test", *options],
+                env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+            cubin = str(ROOT / "target/hardware-hello" / name)
+            nvcc = [line.split() for line in plan if line.startswith("nvcc ")]
+            self.assertEqual([(line[2], line[-1]) for line in nvcc], [(f"-arch={arch}", cubin)])
+            runs = [line for line in plan if "run_native_hello.py" in line]
+            self.assertEqual(len(runs), 1)
+            self.assertIn(f'--cubin "{cubin}"', runs[0])
+
+    def test_main_runs_and_records_the_given_kernel(self) -> None:
+        mod = load_module("run_native_hello", "tools/run_native_hello.py")
+        commands = []
+
+        def strace(command, **_kwargs):
+            commands.append(command)
+            seed = int(command[-1])
+            return subprocess.CompletedProcess(command, 0, json.dumps(
+                {"passed": True, "seed": seed, "verified_words": 64, "context_destroyed": True}), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for name in ("target/hardware-hello/native-hello", "tests/hardware/native_hello.rs",
+                         "tests/hardware/native_hello.cu", "libcuda.so.1", "p100.cubin"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(name)
+            with mock.patch.object(mod, "ROOT", root), \
+                    mock.patch.object(mod, "binding", return_value="nvidia"), \
+                    mock.patch.object(mod.subprocess, "check_output",
+                                      return_value=f"\tlibcuda.so.1 => {root}/libcuda.so.1 (0x0)\n"), \
+                    mock.patch.object(mod.subprocess, "run", side_effect=strace), \
+                    mock.patch("builtins.print"):
+                rc = mod.main(["--pci", "0000:01:00.0", "--expect-pci-driver", "nvidia", "--label", "test",
+                               "--cubin", str(root / "p100.cubin")])
+            report = json.loads((root / "reports/native-hello-test/validation.json").read_text())
+        self.assertEqual(rc, 0)
+        self.assertEqual([command[-3] for command in commands], [str(root / "p100.cubin")] * 2)
+        self.assertIn(str(root / "p100.cubin"), report["artifacts"])
+        self.assertIn("p100.cubin", report["scope"])
 
 
 class TestCaptureAndReplayScripts(unittest.TestCase):

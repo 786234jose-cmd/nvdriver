@@ -101,6 +101,16 @@ const SYS2CLK: TwoXDomainRegs = TwoXDomainRegs {
 
 const NVDCLK_SRC: u32 = 0x13_7180;
 const NVDCLK_LDIV: u32 = 0x13_7270;
+const VIDEO_CLOCK_SOURCE: u64 = 0x13_7198;
+
+/// Whether this is a GM107 whose public video clock is SYS2CLK: bit 27 of `0x137198`. Stock
+/// reads it once, when its ClockManager loads (`_nv020572rm`, `_nv021154rm`), and then names
+/// SYS2CLK at 50 % in `0x20809064` (`_nv020516rm`). nvdriver keeps the video domain of its
+/// clock tables (stock divergence SD-140). `false` when the word cannot be read.
+pub fn gm107_video_is_sys2clk(arch: [u32; 3], read: impl FnOnce(u64) -> Option<u32>) -> bool {
+    matches!(arch, [0x110, 7, _])
+        && read(VIDEO_CLOCK_SOURCE).is_some_and(|v| !is_bus_error(v) && v & (1 << 27) != 0)
+}
 
 /// Live 1x core clock frequencies in kHz sampled from Maxwell PTRIM registers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

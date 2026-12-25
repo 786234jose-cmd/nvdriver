@@ -34231,6 +34231,61 @@ fn pascal_video_clock_is_the_live_sys_clock() {
     }
 }
 
+/// A GTX 750 Ti (GM107, bit 27 of 0x137198 set) shows the SYS clock as the video clock, 405 MHz
+/// at P8 where NVDCLK is 648 MHz, and keeps its maximum of 1164 MHz. Both are stock's values [O].
+#[test]
+fn gm107_video_clock_is_the_sys_clock_when_the_board_names_it() {
+    use crate::gpu::maxwell_clock::{gm107_video_is_sys2clk, live_core_clocks_khz};
+    use crate::rmapi::nvml_ctrl::MaxClocks;
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1380_10de);
+    // Words of that card at P8: the crystal, both SPPLL, the SYS2CLK and the NVDCLK registers.
+    let p8 = [
+        (0x10_1000, 0x8040_009a),
+        (0xe800, 0x0103_0005),
+        (0xe804, 0x0506_3c01),
+        (0xe820, 0x0103_0005),
+        (0xe824, 0x0506_3c01),
+        (0x13_7100, 0),
+        (0x13_717c, 0x2000_0003),
+        (0x13_726c, 0x8120_0202),
+        (0x13_7180, 3),
+        (0x13_7270, 0x8120_0303),
+    ];
+    let clocks = live_core_clocks_khz(|at| p8.iter().find(|w| w.0 == at).map(|w| w.1));
+    // "Clocks / Video" and "Max Clocks / Video" in MHz, joined from the replies as NVML does.
+    let shown = |(boot0, pci), word: Option<u32>| {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let facts = sub.facts();
+        facts.gm107_video_is_sys2clk = gm107_video_is_sys2clk(facts.arch(), |at| {
+            assert_eq!(at, 0x13_7198);
+            word
+        });
+        facts.live_sys_khz = clocks.sys_khz.unwrap();
+        facts.live_nvd_khz = clocks.nvd_khz.unwrap();
+        // Half of the 2328300 kHz SYS2CLK maximum of that card.
+        facts.vbios_max_clocks = Some(MaxClocks {
+            gpc_khz: 1_293_500,
+            video_khz: 1_164_150,
+        });
+        (
+            shown_video_mhz(&mut sub).unwrap(),
+            nvidia_smi_clock_lines(&mut sub)[4],
+        )
+    };
+    assert_eq!(shown(GM107, Some(0x0800_0000)), (405, 1164));
+    // Bit clear, a PRI error, all ones, no read, or another chip: NVDCLK as before.
+    for (chip, word) in [
+        (GM107, Some(0)),
+        (GM107, Some(0xbadf_5040)),
+        (GM107, Some(u32::MAX)),
+        (GM107, None),
+        ((0x1180_00a2, 0x1340_10de), Some(0x0800_0000)),
+        ((0x1240_00a1, 0x13c2_10de), Some(0x0800_0000)),
+    ] {
+        assert_eq!(shown(chip, word), (648, 1164), "{chip:x?} {word:x?}");
+    }
+}
+
 #[test]
 fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
     use crate::gpu::telemetry_validity::State;

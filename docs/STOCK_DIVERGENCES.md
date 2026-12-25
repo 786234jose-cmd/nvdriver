@@ -2570,7 +2570,7 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
 
-### SD-140: GP102 to GP108 answer the video clock as NVDCLK, from the requested SYS clock
+### SD-140: GP102 to GP108 and GM107 answer the video clock as NVDCLK, from the SYS clock
 - **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
   `0x20809004` gives the actual SYS2CLK.
 - **nvdriver:** on GP102 to GP108 except a Tesla P40 or P4 whose clock tables were read, `0x20809064` still names
@@ -2578,13 +2578,17 @@ a new entry starts at SD-26.
   comes from the frequency request in `0x136e58`, which can be one step (12.7 MHz) above the actual clock in P0. Until
   the first read of that register a query for SYSCLK or NVDCLK alone (on a Tesla P4 also SYS2CLK) gets
   `NOT_SUPPORTED`, and a list gets 0 for them.
-- **Why:** NVML joins several clock tables by domain. nvdriver has them in stock's doubled domains only for GP100 and
+  A GM107 with bit 27 of `0x137198` set (stock reads it when its ClockManager loads) names NVDCLK too and answers it from
+  the live SYS2CLK. Before the first read it gives the default SYS clock (1200 MHz), not `NOT_SUPPORTED`.
+- **Why:** NVML joins several clock tables by domain: a video domain that `0x20809019` does not list loses Max Clocks
+  Video. nvdriver has them in stock's doubled domains only for GP100 and
   the Tesla P40 and P4. The status before the first read is our choice: it shows N/A in place of the clock of another
   chip.
 - **Stock's likely reason:** guess: SYS2CLK drives the video engines on these chips.
 - **Suspect it when:** a program asks `0x20809004` for NVDCLK itself, or the video clock in P0 is 12 or 13 MHz higher
   than under stock.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`video_clock_is_sys`, `CMD_CLK_GET_INFO_V2`).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`video_clock_is_sys`, `CMD_CLK_GET_INFO_V2`),
+  `src/nvidia/src/gpu/maxwell_clock.rs` (`gm107_video_is_sys2clk`).
 - **Status:** open.
 
 ### SD-106 — Thermal ROM selection requires disjoint, complete table rows

@@ -7537,6 +7537,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.arch()[0],
                     try_rd,
                 );
+            facts.gm107_video_is_sys2clk =
+                nv_rs_core::gpu::maxwell_clock::gm107_video_is_sys2clk(facts.arch(), try_rd);
             refresh_live_pcie_link_caps(facts, pci);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;

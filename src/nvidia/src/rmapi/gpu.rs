@@ -2877,6 +2877,10 @@ pub struct GpuFacts {
     /// GM107: the event mask of `0x20808542` (`nvml_ctrl::gm107_thermal_events`), with the same
     /// fallback.
     pub thermal_events: Option<u32>,
+    /// GM107: stock's public video clock is SYS2CLK (`maxwell_clock::gm107_video_is_sys2clk`),
+    /// read when the GPU is activated. `0x20809004` then answers NVDCLK with the SYS clock
+    /// (stock divergence SD-140).
+    pub gm107_video_is_sys2clk: bool,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -3273,6 +3277,7 @@ impl GpuFacts {
             vbios_no_customer_boost: false,
             vbios_perf_points: None,
             thermal_events: None,
+            gm107_video_is_sys2clk: false,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: if Self::video_clock_is_sys(boot0, device_id) {
@@ -15415,7 +15420,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0x0000_0020 => (0x0, 0x0008_b678, 0x15),      // HOSTCLK 571 MHz
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11),      // UTILSCLK 108 MHz
                         0x0008_0000 => (0x8, 0x0008_3d60, 0x07),      // PWRCLK 540 MHz
-                        0x0010_0000 if video_is_sys => (0x0, gpu.live_sys_khz, 0x00), // SD-140
+                        // SD-140, also on a GM107 whose board names SYS2CLK.
+                        0x0010_0000 if video_is_sys || gpu.gm107_video_is_sys2clk => {
+                            (0x0, gpu.live_sys_khz, 0x00)
+                        }
                         0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00), // NVDCLK
                         0x0020_0000 => {
                             let pcie_gen = gpu

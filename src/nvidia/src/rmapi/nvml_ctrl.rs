@@ -2267,8 +2267,8 @@ const fn bounded_to_level_fxp16(val: u32, min: u32, max: u32, round_half_up: boo
 ///   preserves the exact pre-existing reply layout (`+0x10` / `+0x18` on R580, `+0x18` /
 ///   `+0x20` on R620).
 /// - On active coolers (`eff_identity.is_some()`), accepts an empty `objMask == 0` request
-///   with `OK` and a zeroed mask (`_nv017921rm` `0x940cf5..0x940d00`), while rejecting any bit
-///   outside the supported slot mask.
+///   with `OK` (`_nv017921rm` `0x940cf5..0x940d00`), while rejecting any bit outside the supported
+///   slot mask with `INVALID_DATA`.
 /// - When `pmu_status` is `Some(s)` (GV100 PMU `FAN_COOLER` `GET_STATUS`), populates
 ///   `type`, `rpmCurr`, `levelMin`/`levelMax`/`levelCurrent`/`levelTarget` (supporting both
 ///   ordinary max-ratio and `OBJPMU+0x91a` bounded `[0x4ccd, 0x10000]` scaling for RPM and PWM
@@ -2300,7 +2300,11 @@ pub fn fan_cooler_get_status_with_pmu(
     }
     let valid_mask = 1u32 << slot;
     let mask = get(params, 4);
-    if (mask & !valid_mask) != 0 || (!active_cooler && mask == 0) {
+    if active_cooler && (mask & !valid_mask) != 0 {
+        // Any bit outside the group, before the PMU is asked (`_nv018067rm` `0x93d7c9`).
+        return status::INVALID_DATA;
+    }
+    if !active_cooler && mask != valid_mask {
         return status::INVALID_ARGUMENT;
     }
     let fxp16 = if mask == 0 {
@@ -2319,14 +2323,20 @@ pub fn fan_cooler_get_status_with_pmu(
         }
         fxp16
     };
-    zero_slice(params);
+    // Stock writes nothing for a zero `objMask` (`_nv017921rm` `0x940cf5..0x940d00`), and else byte 0
+    // (the group type, `_nv017917rm` `0x94093d`) and the cooler's fields. Other bytes stay the client's.
+    let only_fields = mask == 0 || eff_cooler.is_some_and(|eff| eff.pmu_status.is_some());
+    if is_r620 || !only_fields {
+        zero_slice(params);
+    }
     if is_r620 {
         put(params, 0x00, 1);
     }
-    // Stock `_nv017921rm` (`0x940cf5..0x940d00`): a zero `objMask` request on an active cooler
-    // group returns `OK` with a zeroed mask without querying PMU status.
     if mask == 0 {
         return status::OK;
+    }
+    if active_cooler && !is_r620 {
+        params[0x00] = 0xff;
     }
     let (entry_base, body_off, legacy_curr_off, legacy_target_off) = if is_r620 {
         let base = 0x0c + slot * 52;
@@ -2344,7 +2354,6 @@ pub fn fan_cooler_get_status_with_pmu(
             // `0x62a3 -> 0x17b40`) verbatim to entry byte `+1` when PMU status is present
             // (leaving byte `+1` zero on identity-only fallback).
             let fw_ty = eff.pmu_status.map_or(0, |s| s.fw_cooler_type);
-            let type_word = u32::from(eff.host_type) | (u32::from(fw_ty) << 8);
             // Stock `_nv027021rm` (`0x464d99..0x464da8`) leaves all four normalized level
             // fields zero; `_nv027022rm` (`0x465b07..0x465b28`) writes PWM levels only for
             // `control_unit == 1`, and type-2 `_nv013269rm` (`0x4661b6..0x4661d8`) writes
@@ -2398,13 +2407,13 @@ pub fn fan_cooler_get_status_with_pmu(
                 None if control_unit == 1 => Some((0, 0x1_0000, fxp16, fxp16)),
                 _ => None,
             };
-            put(params, entry_base, type_word);
-            if let Some((level_min, level_max, level_curr, level_target)) = levels {
-                put(params, body_off + 0x04, level_min); // +0x08 levelMin
-                put(params, body_off + 0x08, level_max); // +0x0c levelMax
-                put(params, body_off + 0x0c, level_curr); // +0x10 levelCurrent
-                put(params, body_off + 0x10, level_target); // +0x14 levelTarget
-            }
+            params[entry_base] = eff.host_type;
+            params[entry_base + 1] = fw_ty;
+            let (level_min, level_max, level_curr, level_target) = levels.unwrap_or((0, 0, 0, 0));
+            put(params, body_off + 0x04, level_min); // +0x08 levelMin
+            put(params, body_off + 0x08, level_max); // +0x0c levelMax
+            put(params, body_off + 0x0c, level_curr); // +0x10 levelCurrent
+            put(params, body_off + 0x10, level_target); // +0x14 levelTarget
             put(params, body_off + 0x14, fxp16); // +0x18 pwmCurrent
             if let Some(s) = eff.pmu_status {
                 put(params, body_off, s.rpm_curr); // +0x04 rpmCurr
@@ -10207,6 +10216,90 @@ mod tests {
         }
     }
 
+    /// The good reply is one that stock 580.178.04 gave on a Quadro GV100. Every byte that stock
+    /// does not write keeps the client's 0xa5.
+    #[test]
+    fn fan_status_writes_only_what_stock_writes() {
+        use crate::gpu::fan_cooler::{LiveFanCoolerIdentity, LiveFanCoolerInfo, LivePmuFanStatus};
+        let request = |mask| {
+            let mut params = [0xa5u8; 776];
+            put(&mut params, 4, mask);
+            params
+        };
+        let ask = |ty, control_unit, slot: u8, answered: bool, mask| {
+            let identity = LiveFanCoolerIdentity {
+                cooler_slot: slot,
+                cooler_type: ty,
+                info: LiveFanCoolerInfo {
+                    control_unit,
+                    ..LiveFanCoolerInfo::DEFAULT
+                },
+            };
+            let pmu = LivePmuFanStatus {
+                cooler_slot: slot,
+                cooler_type: ty,
+                fw_cooler_type: ty,
+                control_unit,
+                rpm_curr: 0x4a3,
+                pwm_requested_fxp16: 0x4fa7,
+                max_fan_active: false,
+                pwm_actual_fxp16: 0x4a3,
+                rpm_target: 0x4b7,
+                rpm_last: 0,
+                rpm_min: 1100,
+                rpm_max: 3770,
+                pwm_min_fxp16: 0,
+                pwm_max_fxp16: 0,
+                bounded_level_scale: false,
+            };
+            let mut params = request(mask);
+            let (pwm, pmu) = (answered.then_some(0x4f9e), answered.then_some(pmu));
+            let done = fan_cooler_get_status_with_pmu(pwm, Some(identity), pmu, &mut params);
+            (done, params)
+        };
+        // Speed; minimum, maximum, current and target level; duty and wanted duty; max-fan flag.
+        let level = [0x4ab2, 0x1_0000, 0x509a, 0x51f6];
+        for (ty, unit, level, words) in [(2, 2, level, 11), (2, 0, [0; 4], 11), (1, 0, [0; 4], 8)] {
+            for slot in [0u8, 3, 15] {
+                let mask = 1 << slot;
+                let mut expected = request(mask);
+                expected[0] = 0xff;
+                let row = &mut expected[8 + 48 * usize::from(slot)..][..48];
+                row[..2].copy_from_slice(&[ty; 2]);
+                let [min, max, current, target] = level;
+                let fields = [
+                    0x4a3, min, max, current, target, 0x4f9e, 0x4fa7, 0, 0x4a3, 0x4b7, 0,
+                ];
+                for (at, word) in (4..).step_by(4).zip(fields).take(words) {
+                    let len = if at == 0x20 { 1 } else { 4 };
+                    row[at..at + len].copy_from_slice(&u32::to_le_bytes(word)[..len]);
+                }
+                let reply = ask(ty, unit, slot, true, mask);
+                assert_eq!(reply, (status::OK, expected), "{ty} {unit} {slot}");
+            }
+        }
+        // The mask is checked before the PMU is asked, so its answer does not matter.
+        for answered in [true, false] {
+            assert_eq!(ask(2, 2, 3, answered, 0), (status::OK, request(0)));
+            for wrong in [1, 9, 1 << 4, 1 << 16, 1 << 31, u32::MAX] {
+                let reply = ask(2, 2, 3, answered, wrong);
+                assert_eq!(reply, (status::INVALID_DATA, request(wrong)), "{wrong:#x}");
+            }
+        }
+        // A fan known by its PWM output only (Maxwell, Pascal) answers as before.
+        for (mask, done) in [(0, 0x1f), (2, 0x1f), (3, 0x1f), (1, 0)] {
+            let (mut params, mut expected) = (request(mask), request(mask));
+            if done == 0 {
+                expected = [0u8; 776];
+                for (at, word) in [(4, 1), (8, 3), (0x10, 0x8000), (0x18, 0x8000)] {
+                    put(&mut expected, at, word);
+                }
+            }
+            let reply = fan_cooler_get_status(Some(0x8000), &mut params);
+            assert_eq!((reply.0, params), (done, expected), "{mask}");
+        }
+    }
+
     #[test]
     fn fan_cooler_info_and_status_match_580_and_headless_contract() {
         // Headless board (None): info returns zero-filled OK, status returns NOT_SUPPORTED.
@@ -10587,6 +10680,7 @@ mod tests {
             ..pwm_bounded_st
         };
         for (pwm_val, exp_lvl) in [(0, 0), (0x8000, 0x4ccd), (0x9000, 0x1_0000)] {
+            b_st580 = [0u8; 776];
             put(&mut b_st580, 4, 1);
             assert_eq!(
                 fan_cooler_get_status_with_pmu(Some(pwm_val), None, Some(eq_pwm), &mut b_st580),
@@ -10654,7 +10748,7 @@ mod tests {
         put(&mut s_st580, 4, 1);
         assert_eq!(
             fan_cooler_get_status_with_pmu(Some(0x4ccd), Some(id1), Some(sparse_st), &mut s_st580),
-            status::INVALID_ARGUMENT
+            status::INVALID_DATA
         );
         put(&mut s_st580, 4, 0b10);
         assert_eq!(
@@ -10684,7 +10778,7 @@ mod tests {
         // Transient PMU GET_STATUS fallback on a type-2 tach-corrected cooler (`pmu_status == None`,
         // `cooler_identity == Some(id1)`): GET_INFO preserves slot 1 (`mask = 0b10`, type `2`,
         // and all static cooler metadata) even when BAR0 SCI_FAN PWM is also unreadable (`None`),
-        // while GET_STATUS rejects wrong masks with `INVALID_ARGUMENT` and treats missing RPM
+        // while GET_STATUS rejects wrong masks with `INVALID_DATA` and treats missing RPM
         // telemetry as `NOT_SUPPORTED` in both ABIs rather than fabricating zeroed RPM fields.
         for pwm_opt in [Some(0x4ccd), None] {
             let mut fb_info580 = [0u8; 528];
@@ -10717,7 +10811,7 @@ mod tests {
         put(&mut fb_st580, 4, 1);
         assert_eq!(
             fan_cooler_get_status_with_pmu(Some(0x4ccd), Some(id1), None, &mut fb_st580),
-            status::INVALID_ARGUMENT
+            status::INVALID_DATA
         );
         put(&mut fb_st580, 4, 0b10);
         assert_eq!(
@@ -10880,8 +10974,8 @@ mod tests {
         .unwrap();
         assert_eq!(translated, pmu_only_st620);
 
-        // Slot mismatch on type-2 identity: wrong mask 0b01 -> INVALID_ARGUMENT (untouched),
-        // matching mask 0b10 -> NOT_SUPPORTED (untouched), empty mask 0 -> OK with zero mask.
+        // Slot mismatch on type-2 identity: wrong mask 0b01 -> INVALID_DATA (untouched),
+        // matching mask 0b10 -> NOT_SUPPORTED (untouched), empty mask 0 -> OK (untouched).
         let mut sentinel580 = [0xa5u8; 776];
         put(&mut sentinel580, 4, 0b01);
         let snap = sentinel580;
@@ -10892,7 +10986,7 @@ mod tests {
                 Some(stale_slot0_pmu),
                 &mut sentinel580
             ),
-            status::INVALID_ARGUMENT
+            status::INVALID_DATA
         );
         assert_eq!(sentinel580, snap);
 
@@ -10910,6 +11004,7 @@ mod tests {
         assert_eq!(sentinel580, snap);
 
         put(&mut sentinel580, 4, 0);
+        let snap = sentinel580;
         assert_eq!(
             fan_cooler_get_status_with_pmu(
                 Some(0x4ccd),
@@ -10919,7 +11014,7 @@ mod tests {
             ),
             status::OK
         );
-        assert!(sentinel580.iter().all(|&b| b == 0));
+        assert_eq!(sentinel580, snap);
 
         // Type mismatch on same slot (slot 1 type-2 identity + slot 1 type-3 PMU sample):
         // dropped -> NOT_SUPPORTED, sentinel buffer preserved.

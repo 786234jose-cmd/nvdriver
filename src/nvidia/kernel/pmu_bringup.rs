@@ -4439,10 +4439,15 @@ fn run_runtime_engines(
                                                 eff_max = eff_max.min(tick_aux.applied_gpc_ndiv);
                                             }
                                             st.max_gpc_ndiv = eff_max;
-                                            let _ =
-                                                nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
+                                            // The rail goes up before the clock: the power cap or the next
+                                            // retune raises both.
+                                            p0_state.boost_dirty |=
+                                                nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0_on_rail(
                                                     regs,
                                                     st,
+                                                    volt_raised,
+                                                    tick_aux.live_volt_uv,
+                                                    // SAFETY: a busy wait has no memory-safety precondition.
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 );
                                             st.max_gpc_ndiv = saved_max;

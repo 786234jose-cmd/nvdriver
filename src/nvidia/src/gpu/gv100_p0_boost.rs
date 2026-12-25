@@ -1341,6 +1341,32 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
+/// One thermal step. [`thermal_tick_gv100_p0`] checks the rail only in the VID registers, and only as far as
+/// 1290 MHz needs it. With PMU voltage control in use (`volt_raised`) this step therefore does not raise the
+/// clock when `rail_uv`, the rail that the PMU reported, is too low for a ceiling (`state.max_gpc_ndiv`) above
+/// that. Returns true when the clock stays below what the thermal tier allows: the caller then has to retune,
+/// which raises the rail first.
+pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    state: &mut SavedP0State,
+    volt_raised: bool,
+    rail_uv: Option<u32>,
+    delay_us: D,
+) -> bool {
+    let max_ndiv = state.max_gpc_ndiv;
+    let need_uv = super::pmu_volt::target_volt_uv_for_ndiv(max_ndiv);
+    if volt_raised
+        && max_ndiv > AUTO_OPEN_LOOP_MAX_GPC_NDIV
+        && !rail_uv.is_some_and(|uv| uv >= need_uv)
+    {
+        state.max_gpc_ndiv = max_ndiv.min(state.cur_gpc_ndiv);
+    }
+    let _ = thermal_tick_gv100_p0(regs, state, delay_us);
+    let held = state.max_gpc_ndiv < max_ndiv.min(state.tier.max_gpc_ndiv());
+    state.max_gpc_ndiv = max_ndiv;
+    held
+}
+
 /// 1 Hz dynamic thermal guard: reads on-die temperature from GV100 TSENSE
 /// (`0x20460`, matching stock `_nv059303rm`/`_nv059099rm`) with `0x20400` fallback
 /// via `NvTemp::from_control_sensors`, and smoothly adjusts GPC NAFLL & VID0
@@ -1352,7 +1378,7 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
 ///
 /// Returns `Some((temp_c, new_gpc_khz))` only when a tier transition occurs.
 #[inline(never)]
-pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     state: &mut SavedP0State,
     mut delay_us: D,
@@ -1794,24 +1820,31 @@ mod tests {
         }
     }
 
+    /// A GV100 on which only the PMU moves the rail: `VID0_PWM_0/1` are PRIV-locked.
+    struct Locked(MockGv100);
+    impl RegisterIo for Locked {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.0.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
+                return Ok(());
+            }
+            self.0.write32(offset, value)
+        }
+    }
+    impl Locked {
+        fn set_rail(&mut self, rail_uv: u32) {
+            let (pwm0, pwm1) = pwm_for(rail_uv);
+            self.0.regs.insert(VID0_PWM_0, pwm0);
+            self.0.regs.insert(VID0_PWM_1, pwm1);
+        }
+    }
+
     /// XBAR, NVD, SYS, and GPC after a boost to 555 MHz from `start` on a PRIV-locked rail.
     fn fabric_after_boost(rail_uv: u32, start: u16, gpc_cap: u16) -> [u16; 4] {
-        struct Locked(MockGv100);
-        impl RegisterIo for Locked {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                self.0.read32(offset)
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                if matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
-                    return Ok(());
-                }
-                self.0.write32(offset, value)
-            }
-        }
         let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
-        let (pwm0, pwm1) = pwm_for(rail_uv);
-        gpu.0.regs.insert(VID0_PWM_0, pwm0);
-        gpu.0.regs.insert(VID0_PWM_1, pwm1);
+        gpu.set_rail(rail_uv);
         for base in NAFLLS {
             let req = 0x3020_000c | (u32::from(start) << 4);
             gpu.0.regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, req);
@@ -4372,6 +4405,49 @@ mod tests {
         assert_eq!(ThermalTier::Full.max_gpc_ndiv(), u16::MAX);
         assert_eq!(ThermalTier::Warm.max_gpc_ndiv(), WARM_GPC_NDIV);
         assert_eq!(ThermalTier::Hot.max_gpc_ndiv(), HOT_GPC_NDIV);
+    }
+
+    /// The rail went down while the card was hot. When it is cool again, a clock above 1290 MHz waits for the rail.
+    #[test]
+    fn a_cooler_card_gets_no_clock_above_1290_mhz_before_the_rail() {
+        for (rail_uv, reported, ceiling, held, clock) in [
+            (750_000, Some(750_000), 204, true, HOT_GPC_NDIV),
+            (750_000, None, 204, true, HOT_GPC_NDIV),
+            (900_000, Some(900_000), 204, false, 204),
+            (750_000, Some(750_000), 172, false, 172),
+        ] {
+            let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
+            gpu.set_rail(900_000);
+            let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 204, |_| {})
+            else {
+                panic!("expected boost");
+            };
+            gpu.0.regs.insert(THERM_TEMP_C, 82);
+            let hot = Some(900_000);
+            assert!(!thermal_tick_gv100_p0_on_rail(
+                &mut gpu,
+                &mut saved,
+                true,
+                hot,
+                |_| {}
+            ));
+            assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+            gpu.set_rail(rail_uv);
+            gpu.0.regs.insert(THERM_TEMP_C, 65);
+            saved.max_gpc_ndiv = ceiling;
+            let low = thermal_tick_gv100_p0_on_rail(&mut gpu, &mut saved, true, reported, |_| {});
+            let running = (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff;
+            assert_eq!(
+                (running, low),
+                (u32::from(clock), held),
+                "{rail_uv} {ceiling}"
+            );
+            // The tier is free, so the next retune may raise the rail and then the clock.
+            assert_eq!(
+                (saved.tier, saved.max_gpc_ndiv),
+                (ThermalTier::Full, ceiling)
+            );
+        }
     }
 
     #[test]

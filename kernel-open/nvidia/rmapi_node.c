@@ -729,7 +729,7 @@ void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
 
     if (!nv_rs_rmapi_state || atomic_read(&nv_rs_gpu_nice_stopping))
         return;
-    mutex_lock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_lock_acquire();
     if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
         nv_rs_gpu_nice_apply_params_locked(false);
         (void)nv_rs_gpu_nice_drm_master(nv_rs_rmapi_state, gpu_id, pid, start_time);

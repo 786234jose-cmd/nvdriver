@@ -397,11 +397,15 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Uncontended busy-spin ceiling for GSP-RM RPC polling (200 us).
-const RPC_SPIN_NS: u64 = 200_000;
+/// Uncontended busy-spin ceiling for GSP-RM RPC polling (1 ms). Many controls answer 200 us to 1 ms after the
+/// request, and a `sleep_us(20)` takes about 30 us: sleeping earlier rounds them up to such steps. The lock is held
+/// until the reply either way, GSP-RM writes the reply to memory without this CPU, and interrupts and preemption stay
+/// on. Stock spins on and only yields the CPU now and then (stock divergence SD-202).
+const RPC_SPIN_NS: u64 = 1_000_000;
 /// Contended busy-spin ceiling when another thread is waiting on `nv_rs_rmapi_lock` (50 us).
 /// Yielding to `sleep_us(20)` past 50 us under contention stops Linux `mutex_spin_on_owner`
-/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU.
+/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU. Threads that wait
+/// for another lock which the owner holds as well are not counted.
 const RPC_CONTENDED_SPIN_NS: u64 = 50_000;
 
 #[inline]
@@ -427,7 +431,7 @@ fn keep_rpc_spinning(now: u64, start: u64) -> bool {
     rpc_spin_should_continue(elapsed, unsafe { nv_rs_rmapi_lock_is_contended() })
 }
 
-/// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
+/// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 1 ms
 /// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
 /// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
 pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
@@ -4093,7 +4097,7 @@ impl Ga10xGsp {
         end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
-        // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 200 us
+        // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 1 ms
         // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
         // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
         let start = now_ns();
@@ -8325,7 +8329,7 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
 
 #[cfg(test)]
 mod tests {
-    use super::{gsprm_image_note, rpc_spin_should_continue};
+    use super::{gsprm_image_note, keep_rpc_spinning, rpc_spin_should_continue};
     use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 
     #[test]
@@ -8357,15 +8361,20 @@ mod tests {
     }
 
     #[test]
-    fn rpc_spin_policy_respects_50us_contended_and_200us_uncontended_ceilings() {
+    fn rpc_spin_policy_respects_50us_contended_and_1ms_uncontended_ceilings() {
         assert!(rpc_spin_should_continue(0, false));
         assert!(rpc_spin_should_continue(0, true));
         assert!(rpc_spin_should_continue(49_999, true));
         assert!(!rpc_spin_should_continue(50_000, true));
         assert!(rpc_spin_should_continue(50_000, false));
-        assert!(rpc_spin_should_continue(199_999, false));
-        assert!(!rpc_spin_should_continue(199_999, true));
-        assert!(!rpc_spin_should_continue(200_000, false));
-        assert!(!rpc_spin_should_continue(200_000, true));
+        assert!(rpc_spin_should_continue(999_999, false));
+        assert!(!rpc_spin_should_continue(999_999, true));
+        assert!(!rpc_spin_should_continue(1_000_000, false));
+        assert!(!rpc_spin_should_continue(1_000_000, true));
+        // the wait loops' own check, with no thread waiting for the lock (tests/kernel-unit/ffi.c): a reply after
+        // 300 us is met spinning
+        let start = 5_000_000;
+        assert!(keep_rpc_spinning(start + 300_000, start));
+        assert!(!keep_rpc_spinning(start + 1_000_000, start));
     }
 }

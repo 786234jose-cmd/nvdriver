@@ -1010,6 +1010,13 @@ class TestNodeLockOrder(unittest.TestCase):
             ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
         )
 
+    def test_every_wait_for_the_node_mutex_is_counted(self):
+        # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us; it sees only the waits of
+        # nv_rs_rmapi_lock_acquire() and nv_rs_rmapi_lock_acquire_interruptible()
+        code = without_comments(RMAPI_C.read_text(encoding="utf-8"), nested_block_comments=False)
+        waits = re.findall(r"\b(mutex_lock\w*)\s*\(\s*&nv_rs_rmapi_lock\s*[,)]", code)
+        self.assertEqual(waits, ["mutex_lock", "mutex_lock_interruptible"])
+
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)
         required = set(SETUP) | {

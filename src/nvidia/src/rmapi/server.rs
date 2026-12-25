@@ -3168,6 +3168,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             {
                 return status::INSUFFICIENT_PERMISSIONS;
             }
+            if let Err(status) = method.test_only_check(system.test_only_code()) {
+                return status;
+            }
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);

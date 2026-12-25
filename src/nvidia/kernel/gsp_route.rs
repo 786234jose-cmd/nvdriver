@@ -3158,8 +3158,11 @@ fn validate(
     {
         return Err(ST_INVALID_ARGUMENT);
     }
+    // The prologue's last check, for every caller once the others pass. nvdriver has no `RmEnableRmTestOnlyCode`, so
+    // `PDB_PROP_SYS_ENABLE_RM_TEST_ONLY_CODE` stays clear (`SystemView::test_only_code` of the GPU table is false).
+    let test_only = m.test_only_check(false).map_err(|st| st.0);
     if kernel_caller {
-        return Ok(());
+        return test_only;
     }
     if m.flags & RMCTRL_INTERNAL != 0 {
         return Err(ST_NOT_SUPPORTED);
@@ -3186,7 +3189,7 @@ fn validate(
     if m.flags & (RMCTRL_NON_PRIVILEGED | RMCTRL_PRIVILEGED | RMCTRL_INTERNAL) == 0 {
         return Err(ST_INSUFFICIENT_PERMISSIONS); // kernel-only
     }
-    Ok(())
+    test_only
 }
 
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
@@ -22950,6 +22953,16 @@ mod tests {
         crate::ga10x_events::SEMSURF_KCB.dispatch();
         assert_eq!(FIRED_COUNT.load(Ordering::Acquire) as usize, admitted);
         assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), 1024);
+    }
+
+    /// `serverControl_Prologue` (620.85.02 `control.c:858-865`): a test-only command never reaches GSP-RM while
+    /// test-only code is off, for a kernel caller too. `0x2080_01a9` is ROUTE_TO_PHYSICAL and test-only (0x100048).
+    #[test]
+    fn validate_refuses_test_only_commands() {
+        assert_eq!(validate(0x2080_01a9, 0, false, false), Err(0x7e));
+        assert_eq!(validate(0x2080_01a9, 0, true, false), Err(0x7e));
+        // the earlier checks keep their order: a wrong size is still INVALID_ARGUMENT
+        assert_eq!(validate(0x2080_01a9, 4, true, false), Err(ST_INVALID_ARGUMENT));
     }
 
     #[test]

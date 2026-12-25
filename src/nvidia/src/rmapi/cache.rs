@@ -43,6 +43,8 @@ pub const FLAG_NON_PRIVILEGED: u32 = 0x8;
 pub const FLAG_INTERNAL: u32 = 0x80;
 pub const FLAG_CACHEABLE: u32 = 0x400;
 pub const FLAG_CACHEABLE_BY_INPUT: u32 = 0x2_0000;
+/// `RMCTRL_FLAGS_RM_TEST_ONLY_CODE` (620.85.02 `control.h:320`).
+pub const FLAG_RM_TEST_ONLY_CODE: u32 = 0x10_0000;
 pub const ENTRY_BYTES: usize = 256;
 pub const ENTRIES: usize = 48;
 /// The by-input command with a handler here (closed-only, 332 bytes).

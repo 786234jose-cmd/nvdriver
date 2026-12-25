@@ -19,7 +19,9 @@
 //!
 //! The access-right check of the prologue (`rsAccessCheckRights`, RS_ACCESS_NICE on five
 //! NON_PRIVILEGED commands) is not part of this module.
-use crate::rmapi::cache::{FLAG_INTERNAL, FLAG_NON_PRIVILEGED, FLAG_PRIVILEGED};
+use crate::rmapi::cache::{
+    FLAG_INTERNAL, FLAG_NON_PRIVILEGED, FLAG_PRIVILEGED, FLAG_RM_TEST_ONLY_CODE,
+};
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -72,6 +74,17 @@ impl ControlMethod {
         }
         if !self.privilege_allows(level) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
+        Ok(())
+    }
+
+    /// The last flag check of the prologue, for every caller, kernel included: a command exported with
+    /// `RMCTRL_FLAGS_RM_TEST_ONLY_CODE` (0x100000) is TEST_ONLY_CODE_NOT_ENABLED (0x7e) unless the system property
+    /// `PDB_PROP_SYS_ENABLE_RM_TEST_ONLY_CODE` (`RmEnableRmTestOnlyCode`) is set (`serverControl_Prologue`,
+    /// 620.85.02 `control.c:858-865`; 580.178.04 `control.c:855-862`).
+    pub const fn test_only_check(&self, enabled: bool) -> Result<(), NvStatus> {
+        if self.flags & FLAG_RM_TEST_ONLY_CODE != 0 && !enabled {
+            return Err(status::TEST_ONLY_CODE_NOT_ENABLED);
         }
         Ok(())
     }

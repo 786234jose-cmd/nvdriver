@@ -4198,6 +4198,42 @@ fn fb_1357_reply(boot0: u32, device_id: u16) -> (u32, Vec<u8>) {
     (word(&top, 28), params)
 }
 
+/// NV0080_CTRL_CMD_DMA_GET_PTE_INFO (`0x0080_1801`) is exported with RMCTRL_FLAGS_RM_TEST_ONLY_CODE (0x100008):
+/// `serverControl_Prologue` (620.85.02 `control.c:858-865`) refuses it before the handler while test-only code is
+/// off, for an administrator as for a user.
+#[test]
+fn test_only_device_control_is_refused_before_the_handler() {
+    for admin in [false, true] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, admin, 1);
+        let client = root(&mut node, &who);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(st, 0);
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12].copy_from_slice(&0x0080_1801u32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&184u32.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 184];
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(
+            word(&top, 28),
+            status::TEST_ONLY_CODE_NOT_ENABLED.0,
+            "admin {admin}"
+        );
+        assert!(params.iter().all(|byte| *byte == 0xa5));
+    }
+}
+
 /// `0x20801357` on the captured GA104/TU104GL boards answers OK + four zero bytes
 /// (stock 595.104.02, captured 2026-12-11); every other board keeps the extended
 /// batch's NOT_SUPPORTED (GV100 REA; stock-580 recorded 0x56 on GP102, #371).

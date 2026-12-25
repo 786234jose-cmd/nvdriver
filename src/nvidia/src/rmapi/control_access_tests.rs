@@ -88,3 +88,25 @@ fn user_levels() {
     assert_eq!(PrivLevel::of_user(false), PrivLevel::User);
     assert_eq!(PrivLevel::of_user(true), PrivLevel::UserRoot);
 }
+
+/// `serverControl_Prologue` (620.85.02 `control.c:858-865`): RMCTRL_FLAGS_RM_TEST_ONLY_CODE refuses every caller
+/// while test-only code is off. The 580.178.04 table exports ten such methods, among them
+/// NV0080_CTRL_CMD_DMA_GET_PTE_INFO (`0x0080_1801`, flags 0x100008).
+#[test]
+fn test_only_methods_need_the_test_only_property() {
+    let test_only: std::vec::Vec<u32> = METHODS
+        .iter()
+        .filter(|m| m.test_only_check(false).is_err())
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(test_only.len(), 10);
+    assert!(test_only.contains(&0x0080_1801));
+    for flags in [0x10_0008, 0x10_0048, 0x10_0108, 0x10_0044] {
+        assert_eq!(
+            method(flags).test_only_check(false),
+            Err(status::TEST_ONLY_CODE_NOT_ENABLED)
+        );
+        assert_eq!(method(flags).test_only_check(true), Ok(()));
+    }
+    assert_eq!(method(0x8).test_only_check(false), Ok(()));
+}

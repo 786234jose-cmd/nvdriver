@@ -36,6 +36,8 @@ pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const TIMEOUT_RETRY: NvStatus = NvStatus(0x66);
 /// A control on a resource that was invalidated because a resource it depends on went away.
 pub const RESOURCE_LOST: NvStatus = NvStatus(0x6e);
+/// A control exported with `RMCTRL_FLAGS_RM_TEST_ONLY_CODE` while RM's test-only code is off.
+pub const TEST_ONLY_CODE_NOT_ENABLED: NvStatus = NvStatus(0x7e);
 /// What the FINN deserializer returns for a serialized request on these interfaces.
 pub const LIB_RM_VERSION_MISMATCH: NvStatus = NvStatus(0x6a);
 /// Return value of `_nv000800rm` for an escape number it does not know.

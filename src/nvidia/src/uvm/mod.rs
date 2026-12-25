@@ -21,6 +21,7 @@ pub mod channel_stop;
 pub mod device;
 pub mod external_ptes;
 pub mod fault_packet;
+pub mod gp100_fault_ring;
 pub mod gpu_ops;
 pub mod gpu_slots;
 pub mod hmm;
@@ -51,6 +52,8 @@ mod table;
 pub mod tools;
 pub mod va_space;
 
+#[cfg(test)]
+mod gp100_fault_ring_tests;
 #[cfg(test)]
 mod gpu_ops2_tests;
 #[cfg(test)]

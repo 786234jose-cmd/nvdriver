@@ -82,12 +82,17 @@ unsafe extern "C" {
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_uvm_alloc_fault_ring(
         gpu_id: u32,
+        entries: u32,
         dma_out: *mut u64,
         cpu_out: *mut *mut c_void,
         dev_out: *mut *mut c_void,
-        entries_out: *mut u32,
     ) -> i32;
-    fn nv_rs_uvm_free_fault_ring(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
+    fn nv_rs_uvm_free_fault_ring(
+        dev_ptr: *mut c_void,
+        cpu_ptr: *mut c_void,
+        dma_addr: u64,
+        entries: u32,
+    );
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
@@ -389,6 +394,8 @@ pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::
     ))
 }
 
+/// 16 KiB of 32-byte entries.
+const GV100_FAULT_RING_ENTRIES: u32 = 512;
 static mut FAULT_BATCH_SCRATCH: [CoalescedFault; 32] = [CoalescedFault::empty(); 32];
 static mut SCRUB_PB_SCRATCH: [u32; nv_rs_core::gpu::gv100_ce_scrub::MAX_PUSH_DWORDS] =
     [0; nv_rs_core::gpu::gv100_ce_scrub::MAX_PUSH_DWORDS];
@@ -1025,6 +1032,9 @@ const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
 const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
+/// The hardware did not confirm that the replayable fault ring is off, so the memory of the ring stays.
+/// Logged once; `value` is 1 after a failed start and 0 at a teardown.
+const NOTE_FAULT_RING_KEPT: u32 = 0x4c47_0071;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -2173,32 +2183,41 @@ impl LiveEngine {
     /// buffer queue 1 (`0x100e38..0x100e48`).
     #[inline(never)]
     pub fn enable_replayable_fault_buffer(&mut self) {
-        if !self.active || self.pci.is_null() || self.fault_ring.enabled {
+        if !self.active
+            || self.pci.is_null()
+            || self.fault_ring.enabled
+            || self.fault_ring.off_unconfirmed()
+        {
             return;
         }
         let mut phys = 0u64;
         let mut cpu: *mut c_void = core::ptr::null_mut();
         let mut dev: *mut c_void = core::ptr::null_mut();
-        let mut entries = 0u32;
+        let entries = GV100_FAULT_RING_ENTRIES;
         if unsafe {
-            nv_rs_uvm_alloc_fault_ring(self.gpu_id, &mut phys, &mut cpu, &mut dev, &mut entries)
+            nv_rs_uvm_alloc_fault_ring(self.gpu_id, entries, &mut phys, &mut cpu, &mut dev)
         } != 0
         {
             return;
         }
+        self.fault_ring_phys = phys;
+        self.fault_ring_cpu = cpu;
+        self.fault_ring_dev = dev;
+        self.fault_ring_entries = entries;
         let mut io = IrqCheckedIo(self.pci, None);
         if self.fault_ring.enable(&mut io, phys, entries, false).is_ok() {
-            self.fault_ring_phys = phys;
-            self.fault_ring_cpu = cpu;
-            self.fault_ring_dev = dev;
-            self.fault_ring_entries = entries;
             unsafe { nv_rs_uvm_fault_poll_start() };
+        } else if self.fault_ring.off_unconfirmed() {
+            // SAFETY: `self.pci` is the live token of this engine.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_FAULT_RING_KEPT, 1) };
         } else {
-            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+            self.free_fault_ring();
         }
     }
 
-    /// Disables replayable MMU fault buffer queue 1 and frees the ring backing memory.
+    /// Disables the replayable MMU fault ring and frees its memory. While the hardware has not
+    /// confirmed that the ring is off, it may still write there: the engine then keeps the memory
+    /// (`has_retirement_work`), and the next teardown or start of the GPU asks again.
     #[inline(never)]
     pub fn disable_replayable_fault_buffer(&mut self) {
         unsafe { nv_rs_uvm_fault_poll_stop() };
@@ -2208,24 +2227,35 @@ impl LiveEngine {
             {
                 self.exec_legacy_mmio(op);
             }
-            self.fault_ring.enabled = false;
-            self.fault_ring.clear_pending_cancel();
-        } else if self.fault_ring.enabled && !self.pci.is_null() {
+        }
+        let noted = self.fault_ring.off_unconfirmed();
+        if self.fault_ring.enabled || noted {
             let mut io = IrqCheckedIo(self.pci, None);
-            let _ = self.fault_ring.disable(&mut io);
+            if self.fault_ring.disable(&mut io).is_err() {
+                if !noted {
+                    // SAFETY: the callee accepts null; otherwise `self.pci` is this engine's live token.
+                    unsafe { nv_rs_bringup_note(self.pci, NOTE_FAULT_RING_KEPT, 0) };
+                }
+                return;
+            }
         } else {
-            self.fault_ring.enabled = false;
             self.fault_ring.clear_pending_cancel();
         }
+        self.free_fault_ring();
+    }
+
+    /// Frees the memory of the fault ring, which the hardware must not write to any more.
+    fn free_fault_ring(&mut self) {
         if !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null() {
             let dev = self.fault_ring_dev;
             let cpu = self.fault_ring_cpu;
             let phys = self.fault_ring_phys;
+            let entries = self.fault_ring_entries;
             self.fault_ring_dev = core::ptr::null_mut();
             self.fault_ring_cpu = core::ptr::null_mut();
             self.fault_ring_phys = 0;
             self.fault_ring_entries = 0;
-            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys, entries) };
         }
     }
 
@@ -7805,6 +7835,7 @@ impl LiveEngine {
         self.pt_quiescence_unconfirmed()
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
+            || self.fault_ring.off_unconfirmed()
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -7812,6 +7843,7 @@ impl LiveEngine {
         if !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
+            && !self.fault_ring.off_unconfirmed()
         {
             return true;
         }
@@ -8211,7 +8243,8 @@ impl LiveEngine {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
-        let retired = pt_clean && hw_clean && bar1_clean;
+        let retired =
+            pt_clean && hw_clean && bar1_clean && !self.fault_ring.off_unconfirmed();
         if retired {
             self.uvm_lifetime = 0;
         }
@@ -11680,7 +11713,9 @@ impl LiveEnginePool {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
-        if self.pt_quiescence_unconfirmed(gpu_id) {
+        let ring_unconfirmed =
+            |e: &LiveEngine| e.gpu_id == gpu_id && e.fault_ring.off_unconfirmed();
+        if self.pt_quiescence_unconfirmed(gpu_id) || self.engines.iter().any(ring_unconfirmed) {
             return Err(-16);
         }
         // A failed retirement retains the binding and GPU identity, but no
@@ -11945,6 +11980,8 @@ impl LiveEnginePool {
             engine.bar1_ext_dir_end = 0;
             engine.bar1_ext_bytes = 0;
             engine.pascal_userd_bar1 = None;
+            engine.fault_ring.device_removed();
+            engine.free_fault_ring();
             engine.pt_quiescence_unconfirmed = false;
             engine.uvm_lifetime = 0;
             engine.removing_pci = core::ptr::null_mut();
@@ -14562,6 +14599,9 @@ mod tests {
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// The notes that the engine logged, as `(code, value)`.
         static NOTES: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        /// What the allocation of a fault ring returns.
+        static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
+        static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
     }
 
     #[unsafe(no_mangle)]
@@ -14575,12 +14615,39 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_alloc_fault_ring(
         _gpu_id: u32,
-        _phys: *mut u64,
-        _cpu: *mut *mut c_void,
-        _dev: *mut *mut c_void,
-        _entries: *mut u32,
+        entries: u32,
+        phys: *mut u64,
+        cpu: *mut *mut c_void,
+        dev: *mut *mut c_void,
     ) -> i32 {
-        -19
+        let error = RING_ALLOC_ERROR.get();
+        if error == 0 {
+            RINGS_HELD.set(RINGS_HELD.get() + 1);
+            let ring = std::vec![[0u32; 8]; entries as usize].leak();
+            // SAFETY: the caller passes three places of its own.
+            unsafe {
+                *phys = RING_BUS;
+                *cpu = ring.as_mut_ptr().cast();
+                *dev = 0x77 as *mut c_void;
+            }
+        }
+        error
+    }
+
+    /// Bus address of the memory that the tests give to a fault ring.
+    const RING_BUS: u64 = 0x12_3456_7000;
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_free_fault_ring(
+        dev: *mut c_void,
+        cpu: *mut c_void,
+        phys: u64,
+        entries: u32,
+    ) {
+        assert_eq!((dev, phys), (0x77 as *mut c_void, RING_BUS));
+        RINGS_HELD.set(RINGS_HELD.get().checked_sub(1).expect("a ring that is not allocated"));
+        // SAFETY: what `nv_rs_uvm_alloc_fault_ring` leaked, once.
+        drop(unsafe { Vec::from_raw_parts(cpu.cast::<[u32; 8]>(), entries as usize, entries as usize) });
     }
 
     #[unsafe(no_mangle)]
@@ -15174,6 +15241,8 @@ mod tests {
             mock.forward_pci_command = token != (0x1000 as *mut c_void);
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = Some(mock));
             ACTIVE_MOCK_PCI.with(|c| c.set(token));
+            RING_ALLOC_ERROR.set(-19);
+            RINGS_HELD.set(0);
             Self(token)
         }
 
@@ -15651,6 +15720,129 @@ mod tests {
         assert!(pool.engines[0].deferred_bar1.is_none());
         assert!(!pool.has_retained_recovery(gpu));
         assert!(mock.with(|m| m.vram.is_empty() && m.tlb_commands.is_empty() && m.bus_flushes == 0));
+    }
+
+    const GV100_RING_SIZE: u64 = 0x10_0e48;
+    const GP100_RING_LO: u64 = 0x2a70;
+
+    /// A GV100 or a GP100 with a running fault ring, and the register that holds the enable bit of the
+    /// ring.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn pool_with_fault_ring(mock: &MockPraminGuard, gp100: bool) -> (Box<LiveEnginePool>, u64) {
+        let switch = if gp100 { GP100_RING_LO } else { GV100_RING_SIZE };
+        mock.with(|m| {
+            m.plain_regs.extend([(switch, 0), (0x2a78, 0x1200)]);
+            m.latching_regs.push(switch);
+        });
+        RING_ALLOC_ERROR.set(0);
+        let mut pool = Box::new(LiveEnginePool::new());
+        if gp100 {
+            let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+            assert_eq!(active, Ok(()));
+            // Nothing starts this ring yet, so the test does.
+            let engine = &mut pool.engines[0];
+            let (phys, cpu) = (&mut engine.fault_ring_phys, &mut engine.fault_ring_cpu);
+            assert_eq!(nv_rs_uvm_alloc_fault_ring(TSG_GPU, 0x1200, phys, cpu, &mut engine.fault_ring_dev), 0);
+            engine.fault_ring_entries = 0x1200;
+            let mut io = IrqCheckedIo(mock.pci(), None);
+            assert_eq!(engine.fault_ring.enable_gp100(&mut io, 0x200_0000, 0x1200, false), Ok(()));
+        } else {
+            activate_gv100(&mut pool, mock, &RmTable::new_in());
+        }
+        pool.engines[0].pci_generation = 1;
+        assert!(pool.engines[0].fault_ring.enabled);
+        assert_eq!(RINGS_HELD.get(), 1);
+        NOTES.take();
+        (pool, switch)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn start_again(pool: &mut LiveEnginePool, mock: &MockPraminGuard, gp100: bool) -> Result<(), i32> {
+        if gp100 {
+            let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+        }
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let (plan, table) = (test_gv100_bar2_plan(), RmTable::new_in());
+        pool.activate(TSG_GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], &table)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_memory_of_a_fault_ring_stays_until_the_ring_is_off() {
+        for gp100 in [false, true] {
+            let mock = MockPraminGuard::install();
+            let (mut pool, switch) = pool_with_fault_ring(&mock, gp100);
+            assert!(pool.deactivate_gpu(TSG_GPU), "gp100 {gp100}");
+            assert_eq!(RINGS_HELD.get(), 0);
+            if gp100 {
+                // The interrupt is masked before the ring goes off.
+                let at = |reg| mock.with(|m| m.reg_writes.iter().rposition(|w| w.0 == reg)).unwrap();
+                assert!(at(0x180) < at(switch));
+            }
+
+            // The enable bit stays set.
+            let mock = MockPraminGuard::install();
+            let (mut pool, switch) = pool_with_fault_ring(&mock, gp100);
+            mock.with(|m| m.latching_regs.clear());
+            assert!(!pool.deactivate_gpu(TSG_GPU));
+            assert_eq!(start_again(&mut pool, &mock, gp100), Err(-16));
+            assert!(!pool.retry_retained_recovery(TSG_GPU, mock.pci(), 1));
+            assert_eq!(start_again(&mut pool, &mock, gp100), Err(-16));
+            assert_eq!(RINGS_HELD.get(), 1);
+            let mut notes = NOTES.take();
+            notes.retain(|note| note.0 == NOTE_FAULT_RING_KEPT);
+            assert_eq!(notes, [(NOTE_FAULT_RING_KEPT, 0)]);
+
+            mock.with(|m| m.latching_regs.push(switch));
+            assert!(pool.retry_retained_recovery(TSG_GPU, mock.pci(), 1));
+            assert_eq!(RINGS_HELD.get(), 0);
+            assert!(!pool.has_retained_recovery(TSG_GPU));
+            assert_eq!(start_again(&mut pool, &mock, gp100), Ok(()));
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_removed_gpu_gives_the_memory_of_its_fault_ring_back_after_the_dma_drain() {
+        for gp100 in [false, true] {
+            let mock = MockPraminGuard::install();
+            let (mut pool, switch) = pool_with_fault_ring(&mock, gp100);
+            mock.with(|m| {
+                m.latching_regs.clear();
+                m.plain_regs.insert(switch, u32::MAX);
+            });
+            assert!(!pool.deactivate_gpu(TSG_GPU));
+            assert!(pool.defer_pci_removal(TSG_GPU, 1, mock.pci()));
+            assert!(!pool.retire_removed_pci(TSG_GPU, |_| false));
+            assert_eq!(RINGS_HELD.get(), 1);
+            assert!(pool.retire_removed_pci(TSG_GPU, |_| true));
+            assert_eq!(RINGS_HELD.get(), 0);
+            assert!(!pool.has_retained_recovery(TSG_GPU));
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_failed_start_of_the_fault_ring_frees_its_memory_only_when_the_ring_is_off() {
+        const RING_LO: u64 = 0x10_0e38;
+        let kept = (NOTE_FAULT_RING_KEPT, 1);
+        for (failing, held) in [(RING_LO, 0), (GV100_RING_SIZE, 1)] {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fail_reg_writes.push(failing));
+            RING_ALLOC_ERROR.set(0);
+            NOTES.take();
+            let mut pool = Box::new(LiveEnginePool::new());
+            activate_gv100(&mut pool, &mock, &RmTable::new_in());
+            assert!(!pool.engines[0].fault_ring.enabled);
+            assert_eq!(RINGS_HELD.get(), held);
+            assert_eq!(NOTES.take().contains(&kept), held == 1);
+
+            mock.with(|m| m.fail_reg_writes.clear());
+            assert!(pool.deactivate_gpu(TSG_GPU));
+            assert_eq!(RINGS_HELD.get(), 0);
+        }
     }
 
     #[unsafe(export_name = "nv_rs_rmapi_os_page_dma")]

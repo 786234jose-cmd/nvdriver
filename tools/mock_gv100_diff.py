@@ -5039,19 +5039,19 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
     emu.wq(shadow_desc + 0x60, shadow_get)
 
     outs = [emu.allocate(8) for _ in range(8)]
-    p_get, p_put, p_get_hi, p_st, p_set, p_clr, p_mask, p_fstat = outs
+    p_get, p_put, p_info, p_st, p_set, p_clr, p_mask, p_fstat = outs
 
     def call_map(sym: str, idx: int) -> tuple[int, dict[str, int]]:
         for p in outs:
             emu.wq(p, 0)
         rc = emu.call(
-            sym, gpu, fb, idx, p_get, p_put, p_get_hi,
+            sym, gpu, fb, idx, p_get, p_put, p_info,
             stack=(p_st, p_set, p_clr, p_mask, p_fstat),
         ) & 0xffffffff
         return rc, {
             "get": emu.q(p_get),
             "put": emu.q(p_put),
-            "get_hi": emu.q(p_get_hi),
+            "info": emu.q(p_info),
             "intr_st": emu.q(p_st),
             "intr_set": emu.q(p_set),
             "intr_clr": emu.q(p_clr),
@@ -5067,7 +5067,7 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
     exp = {
         "get": bar0_base + 0x2a7c,
         "put": bar0_base + 0x2a80,
-        "get_hi": bar0_base + 0x2a84,
+        "info": bar0_base + 0x2a84,
         "intr_st": bar0_base + 0x100,
         "intr_set": bar0_base + 0x160,
         "intr_clr": bar0_base + 0x180,
@@ -5084,7 +5084,7 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
         exp = {
             "get": bar0_base + 0x100e2c + idx * 0x14,
             "put": bar0_base + 0x100e30 + idx * 0x14,
-            "get_hi": 0,
+            "info": 0,
             "intr_st": bar0_base + 0x100a20,
             "intr_set": bar0_base + 0x100a2c,
             "intr_clr": bar0_base + 0x100a34,
@@ -5107,7 +5107,7 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
         exp = {
             "get": bar0_base + vf_base + 0x3008 + idx * 0x20,
             "put": bar0_base + vf_base + 0x300c + idx * 0x20,
-            "get_hi": 0,
+            "info": 0,
             "intr_st": bar0_base + vf_base + 0x1000 + word_off,
             "intr_set": bar0_base + vf_base + 0x1200 + word_off,
             "intr_clr": bar0_base + vf_base + 0x1400 + word_off,
@@ -5138,7 +5138,7 @@ def check_mmu_fault_buffer_reg_mappings_unicorn_oracle() -> dict:
     exp_cc1 = {
         "get": shadow_get,
         "put": bar0_base + vf_base + 0x310c,
-        "get_hi": 0,
+        "info": 0,
         "intr_st": bar0_base + vf_base + 0x1000 + w_cc,
         "intr_set": bar0_base + vf_base + 0x1200 + w_cc,
         "intr_clr": bar0_base + vf_base + 0x1400 + w_cc,

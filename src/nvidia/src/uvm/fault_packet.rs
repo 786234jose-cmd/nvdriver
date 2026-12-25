@@ -128,6 +128,22 @@ impl FaultPacket {
         }
     }
 
+    /// Decodes a Pascal `NVB069_FAULT_BUF_ENTRY` (`clb069.h`). It has the layout of
+    /// `NVC369_BUF_ENTRY` with fewer fields: dword 6 reserved, three access bits, and no replayable,
+    /// protected-mode or replayable-enable bit. What it does not define reads as 0. All 64 bits of
+    /// dwords 2 and 3 are the address: the aperture is not there, and `fault_addr` is not rounded down
+    /// to a page.
+    pub const fn decode_b069(words: &[u32; 8]) -> Self {
+        let mut defined = *words;
+        defined[2] = 0;
+        defined[6] = 0;
+        // VALID 31, GPC_ID 28:24, MMU_CLIENT_TYPE 20, ACCESS_TYPE 18:16, CLIENT 14:8, FAULT_TYPE 4:0
+        defined[7] &= 0x9f17_7f1f;
+        let mut packet = Self::decode(&defined);
+        packet.fault_addr |= words[2] as u64;
+        packet
+    }
+
     /// Computes the graphics subcontext `ve_id` for `family` from a raw `mmu_engine_id`
     /// (`uvm_hal_*_fault_buffer_get_ve_id`).
     ///

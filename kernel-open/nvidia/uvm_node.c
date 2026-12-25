@@ -299,7 +299,7 @@ static const struct file_operations nv_rs_uvm_fops;
 
 /* Zeroed 4 KiB sysmem page helpers for the 5-level GPU page-table tree
  * (streaming-mapped under the widened DMA mask) and UVM semaphore pools,
- * plus 16 KiB coherent contiguous ring for GV100 replayable faults. */
+ * plus a coherent contiguous ring for replayable faults. */
 void *nv_rs_uvm_dev_get(u32 gpu_id);
 void nv_rs_uvm_dev_put(void *dev_ptr);
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
@@ -308,9 +308,10 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
-int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
-                               void **dev_out, u32 *entries_out);
-void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr);
+int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out,
+                               void **cpu_out, void **dev_out);
+void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               u32 entries);
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
@@ -632,43 +633,50 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
     }
 }
 
-int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
-                               void **dev_out, u32 *entries_out)
+/* Entries are 32 bytes. The caller names their number: the driver chooses it
+ * for the GV100, the hardware fixes it on Pascal. */
+static size_t nv_rs_uvm_fault_ring_bytes(u32 entries)
 {
+    return PAGE_ALIGN((size_t)entries * 32);
+}
+
+int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out,
+                               void **cpu_out, void **dev_out)
+{
+    size_t bytes = nv_rs_uvm_fault_ring_bytes(entries);
     struct device *dev;
     dma_addr_t dma = 0;
     void *cpu;
     struct page *p;
 
-    if (!dma_out || !cpu_out || !dev_out || !entries_out)
+    if (!entries || !dma_out || !cpu_out || !dev_out)
         return -EINVAL;
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (dev) {
-        cpu = dma_alloc_coherent(dev, 4 * PAGE_SIZE, &dma, GFP_KERNEL);
+        cpu = dma_alloc_coherent(dev, bytes, &dma, GFP_KERNEL);
         if (!cpu) {
             put_device(dev);
             return -ENOMEM;
         }
-        memset(cpu, 0, 4 * PAGE_SIZE);
+        memset(cpu, 0, bytes);
         *dma_out = (u64)dma;
         *cpu_out = cpu;
         *dev_out = dev;
-        *entries_out = (4 * PAGE_SIZE) / 32;
         return 0;
     }
-    /* Order 2 = 4 pages = 16 KiB = 512 x 32-byte NVC369_BUF_ENTRY slots. */
-    p = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, 2);
+    p = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, get_order(bytes));
     if (!p)
         return -ENOMEM;
     *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
     *cpu_out = page_address(p);
     *dev_out = NULL;
-    *entries_out = (4 * PAGE_SIZE) / 32;
     return 0;
 }
 
-void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
+void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               u32 entries)
 {
+    size_t bytes = nv_rs_uvm_fault_ring_bytes(entries);
     struct device *dev = dev_ptr;
     if (!cpu_ptr) {
         if (dev)
@@ -676,10 +684,10 @@ void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
         return;
     }
     if (dev) {
-        dma_free_coherent(dev, 4 * PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
+        dma_free_coherent(dev, bytes, cpu_ptr, (dma_addr_t)dma_addr);
         put_device(dev);
     } else {
-        __free_pages(virt_to_page(cpu_ptr), 2);
+        __free_pages(virt_to_page(cpu_ptr), get_order(bytes));
     }
 }
 

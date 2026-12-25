@@ -2775,7 +2775,13 @@ impl Ga10xGsp {
             // `_kgspRpcRecvPoll` looks whether GSP-RM can still answer before it looks at the timeout: such a wait ends
             // with ENODEV and counts no timeout, once the queue is read to its end without sleeping
             let refused = self.rpc_refused();
-            let left = end.saturating_sub(now_ns()) / 1000;
+            // rounded up: zero only once the deadline has passed
+            let left = end.saturating_sub(now_ns()).div_ceil(1000);
+            if left == 0 && refused && !self.gpu_gone() {
+                // marked fatal, but still there: it may go on sending, so its queue is not read past the deadline
+                self.mark_stale(function, seq);
+                return Err(ENODEV);
+            }
             if left == 0 && !refused {
                 // which side stalled: GSP-RM not consuming commands, or replies not arriving
                 let q = self.queues;
@@ -6218,8 +6224,8 @@ impl Ga10xGsp {
     /// passed (`Ok(false)`), or the awaited one is in the element scratch (`Ok(true)`). `expected` is an RM RPC
     /// function or a GMCAPI command ID (`u32::MAX`: none). `out` counts the status records taken from the queue and
     /// says whether the drain ended on an empty queue (not on a record still being published, nor on `end`).
-    /// Stock's drain has no deadline (580.178.04 `kernel_gsp.c:1846`). Nor has this one when GSP-RM cannot answer any
-    /// more: the wait ends after it, and the reply may be behind the records read so far.
+    /// Stock's drain has no deadline (580.178.04 `kernel_gsp.c:1846`). Nor has this one once the GPU is gone: nothing
+    /// is added to the queue then, and the reply may be behind the records read so far.
     #[inline(never)]
     fn drain_gmc(
         &mut self,
@@ -6230,7 +6236,7 @@ impl Ga10xGsp {
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
-            if out.records > 0 && now_ns() > end && !self.rpc_refused() {
+            if out.records > 0 && now_ns() > end && !self.gpu_gone() {
                 return Ok(false);
             }
             // an awaited record can sit behind posts read while the ring is full, as in `wait`
@@ -7650,6 +7656,9 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
             assert_eq!(gsp.take_posted_event().map(|ev| ev.event), Some(0x100));
             gsp.pci = ptr::null_mut();
             gsp.fatal = true;
+            // a GSP-RM that is still there may go on sending: not read past the deadline, and no timeout is counted
+            assert_eq!(gsp.wait(function::FREE, 2, &mut [], 0), Err(ENODEV));
+            assert!(gsp.has_pending_msgq() && gsp.take_stale(function::FREE, 2) && gsp.rpc_timeouts == 0);
             assert_eq!(gsp.wait(function::FREE, 2, &mut [], 1000), Ok((0, 16)));
             assert_eq!(gsp.wait(function::FREE, 3, &mut [], 1000), Err(ENODEV));
         });
@@ -7691,6 +7700,12 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
     with_test_gmc_pci(&gmc, |gsp| {
         let _lost = TestDmaRevoked::now();
         assert_eq!(wait_until(gsp, 1, 0), Ok(16));
+    });
+    // but not from a GSP-RM marked fatal, which may go on sending
+    with_test_gmc_pci(&gmc, |gsp| {
+        gsp.fatal = true;
+        assert_eq!(wait_until(gsp, 1, 0), Err(ENODEV));
+        assert_eq!(gsp.rpc_timeouts, 0);
     });
     // removed before the head that covers the replies is read, then after it
     with_test_gmc_pci(&gmc, |gsp| {

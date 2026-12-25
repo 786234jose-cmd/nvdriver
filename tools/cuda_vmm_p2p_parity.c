@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -250,12 +251,19 @@ int main(int argc, char **argv) {
             p_cuDeviceGetAttribute(&attr_pool0, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, dev0);
             p_cuDeviceGetAttribute(&attr_pool1, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, dev1);
 
+            /* One copy per GPU: their architectures can differ. */
+            char ptx0[sizeof(PTX_MODULE)], ptx1[sizeof(PTX_MODULE)];
+            memcpy(ptx0, PTX_MODULE, sizeof(ptx0));
+            memcpy(ptx1, PTX_MODULE, sizeof(ptx1));
+            ptx_retarget_for_device(ptx0, dev0);
+            ptx_retarget_for_device(ptx1, dev1);
+
             if (p_cuCtxCreate_v2(&ctx0, 0, dev0) == 0 &&
-                p_cuModuleLoadData(&mod0, PTX_MODULE) == 0 &&
+                p_cuModuleLoadData(&mod0, ptx0) == 0 &&
                 p_cuModuleGetFunction(&fn_w0, mod0, "vmm_write_pattern") == 0 &&
                 p_cuModuleGetFunction(&fn_t0, mod0, "vmm_transform_inplace") == 0 &&
                 p_cuCtxCreate_v2(&ctx1, 0, dev1) == 0 &&
-                p_cuModuleLoadData(&mod1, PTX_MODULE) == 0 &&
+                p_cuModuleLoadData(&mod1, ptx1) == 0 &&
                 p_cuModuleGetFunction(&fn_w1, mod1, "vmm_write_pattern") == 0 &&
                 p_cuModuleGetFunction(&fn_t1, mod1, "vmm_transform_inplace") == 0) {
                 setup_ok = 1;

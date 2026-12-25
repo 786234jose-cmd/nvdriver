@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 #define MAX_GPUS 16
 #define WORDS (131072u) /* 512 KiB = 131072 x u32 */
@@ -136,7 +137,11 @@ int main(void) {
     for (int g = 0; g < ngpus && rc == 0; g++) {
         rc = p_cuDeviceGet(&devs[g], g);
         if (rc == 0) rc = p_cuCtxCreate_v2(&ctxs[g], 0, devs[g]);
-        if (rc == 0) rc = p_cuModuleLoadData(&mods[g], PTX_MODULE);
+        /* One copy per GPU: their architectures can differ. */
+        char ptx[sizeof(PTX_MODULE)];
+        memcpy(ptx, PTX_MODULE, sizeof(ptx));
+        if (rc == 0) ptx_retarget_for_device(ptx, devs[g]);
+        if (rc == 0) rc = p_cuModuleLoadData(&mods[g], ptx);
         if (rc == 0) rc = p_cuModuleGetFunction(&fns[g], mods[g], "p2p_cyclic_read");
         if (rc == 0) rc = p_cuMemAlloc_v2(&d_src[g], BYTES);
         if (rc == 0) rc = p_cuMemAlloc_v2(&d_dst[g], BYTES);

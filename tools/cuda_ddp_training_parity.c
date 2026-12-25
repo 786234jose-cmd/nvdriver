@@ -737,6 +737,7 @@ int main(void) {
     CUresult (*cuInit)(unsigned int) = must_sym(cuda_lib, "cuInit");
     CUresult (*cuDeviceGetCount)(int *) = must_sym(cuda_lib, "cuDeviceGetCount");
     CUresult (*cuDeviceGet)(CUdevice *, int) = must_sym(cuda_lib, "cuDeviceGet");
+    CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice) = must_sym(cuda_lib, "cuDeviceGetAttribute");
     CUresult (*cuCtxCreate)(CUcontext *, unsigned int, CUdevice) = must_sym(cuda_lib, "cuCtxCreate_v2");
     CUresult (*cuCtxDestroy)(CUcontext) = must_sym(cuda_lib, "cuCtxDestroy_v2");
     CUresult (*cuCtxSetCurrent)(CUcontext) = must_sym(cuda_lib, "cuCtxSetCurrent");
@@ -801,7 +802,21 @@ int main(void) {
     /* Compile DDP training + P2P Ring AllReduce kernels at runtime via NVRTC */
     nvrtcProgram prog = NULL;
     /* CUDA 13 NVRTC dropped the Volta target. */
-    const char *nvrtc_opts[] = {nvrtc_major >= 13 ? "--gpu-architecture=compute_75" : "--gpu-architecture=compute_70"};
+    int arch = nvrtc_major >= 13 ? 75 : 70;
+    /* GPUs before Volta reject PTX for an architecture above their own, and all GPUs load the
+     * same PTX: compile for the oldest one. */
+    for (int g = 0; g < num_gpus; g++) {
+        CUdevice dev = 0;
+        int cc_major = 0, cc_minor = 0;
+        CHECK_CU(cuDeviceGet(&dev, g));
+        CHECK_CU(cuDeviceGetAttribute(&cc_major, 75 /* COMPUTE_CAPABILITY_MAJOR */, dev));
+        CHECK_CU(cuDeviceGetAttribute(&cc_minor, 76 /* COMPUTE_CAPABILITY_MINOR */, dev));
+        if (cc_major < 7 && cc_major * 10 + cc_minor < arch)
+            arch = cc_major * 10 + cc_minor;
+    }
+    char arch_opt[48];
+    snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d", arch);
+    const char *nvrtc_opts[] = {arch_opt};
     CHECK_LIB(nvrtcCreateProgram(&prog, DDP_TRAINING_KERNELS_CU, "ddp_training_kernels.cu", 0, NULL, NULL));
     int compile_rc = nvrtcCompileProgram(prog, 1, nvrtc_opts);
     if (compile_rc != 0) {

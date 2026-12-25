@@ -2472,9 +2472,20 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn drop_sm_errors(&mut self, group: (u32, u32)) {
+    /// `_nv056711rm`: forgets the MMU fault of the group `session`, and the errors of the SMs below
+    /// `sms` in the group `target`. Both are (client, handle).
+    pub fn clear_errors(&mut self, session: (u32, u32), target: (u32, u32), sms: u32) {
+        let mut groups = self.groups.iter_mut().flatten();
+        if let Some(group) = groups.find(|group| (group.client, group.handle) == session) {
+            group.mmu_fault = None;
+        }
+        self.drop_sm_errors(target, sms);
+    }
+
+    fn drop_sm_errors(&mut self, group: (u32, u32), sms: u32) {
         for i in 0..self.sm_errors.len() {
-            if self.sm_errors[i].is_some_and(|error| error.group == group) {
+            let gone = |kept: SmErrorState| kept.group == group && kept.error.sm < sms;
+            if self.sm_errors[i].is_some_and(gone) {
                 self.sm_errors.clear_slot(i);
             }
         }
@@ -2653,7 +2664,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
         self.channel_ref(client, handle).copied()
     }
-    fn channel_ref(&self, client: u32, handle: u32) -> Option<&Channel> {
+    pub(crate) fn channel_ref(&self, client: u32, handle: u32) -> Option<&Channel> {
         self.channels.iter().flatten().find(|channel| {
             !channel.retire_pending && channel.client == client && channel.handle == handle
         })
@@ -2882,7 +2893,7 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
-        self.drop_sm_errors((client, handle));
+        self.drop_sm_errors((client, handle), u32::MAX);
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
         // alias recycled BAR2 slots while a bound channel is still draining.

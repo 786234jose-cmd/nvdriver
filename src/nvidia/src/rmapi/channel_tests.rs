@@ -10441,3 +10441,172 @@ fn a_recovery_keeps_the_first_sm_error_of_two_channels_and_reports_a_lost_one() 
     assert_eq!(world.engine.lost_sm_errors, [7]);
     assert_eq!(warps(&world), [(6, 0xd), (8, 0x11)]);
 }
+
+/// READ_ALL_SM_ERROR_STATES (0x83de030c) gives the stored words of the debugged context at their SM
+/// numbers, and CLEAR_ALL_SM_ERROR_STATES (0x83de0310) forgets them. The refusals are stock's
+/// (`_nv056718rm`, `_nv016059rm`, `_nv016058rm`).
+#[test]
+fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
+    fn read(world: &mut World, target: u32, count: u32, first: u32) -> (u32, Vec<(u32, u32)>) {
+        let mut params = [0u8; 0x12d8];
+        for (at, value) in [(0, target), (4, count), (8, 0xa5a5_a5a5), (0x12d4, first)] {
+            put(&mut params, at, value);
+        }
+        let (status, reply) = world.control(SESSION, 0x83de_030c, &params);
+        let words = (8..0x12c8)
+            .step_by(4)
+            .map(|at| (at as u32, word(&reply, at)));
+        (
+            status,
+            words
+                .filter(|&(_, word)| status == 0 && word != 0)
+                .collect(),
+        )
+    }
+    fn clear(world: &mut World, target: u32, count: u32) -> u32 {
+        let params = [target, count].map(u32::to_le_bytes).concat();
+        world.control(SESSION, 0x83de_0310, &params).0
+    }
+    for (boot0, tpcs, sms) in [(0x1400_00a1u32, 0x7f, 84), (0x1320_00a1, 0x1f, 30)] {
+        let mut world = World::new();
+        debugged_context(&mut world, SESSION, 0);
+        let first = (world.client, world.who.owner);
+        let mine_at = record(&world, CH0).instance.address;
+        let second = second_client(&mut world);
+        (world.client, world.who.owner) = second;
+        debugged_context(&mut world, SESSION, 0);
+        let other = record(&world, CH0).instance.address;
+        // 0xe: out of range address (CUDA 700). 0xf: misaligned address (CUDA 716).
+        let error = |code: u32| [4, code, 0x1000, 0, 0, 0, 0, 0, 0x1000, 0, 0, 0];
+        let last = sms - 1;
+        world.engine.sm_errors = [
+            (mine_at, SmError::new(1, 1, error(0xe))),
+            (other, SmError::new(1, 2, error(0xf))),
+            (other, SmError::new(1, last, error(0x10))),
+        ]
+        .into();
+        recover(&mut world);
+        (world.client, world.who.owner) = first;
+        recover(&mut world);
+        let facts = world.node.gpus.facts_mut(GPU).unwrap();
+        facts.boot0 = boot0;
+        let tpc_masks = core::array::from_fn(|gpc| if gpc < 6 { tpcs } else { 0 });
+        facts.gr_fs = Some(gpu::GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks,
+        });
+
+        let mine = Vec::from([
+            (8 + 0x30, 4),
+            (12 + 0x30, 0xe),
+            (16 + 0x30, 0x1000),
+            (40 + 0x30, 0x1000),
+        ]);
+        assert_eq!(read(&mut world, 0, sms, 0), (0, mine.clone()));
+        assert_eq!(read(&mut world, CH0, sms, 0), (0, mine.clone()));
+        (world.client, world.who.owner) = second;
+        let at_first = |code: u32| Vec::from([(8, 4), (12, code), (16, 0x1000), (40, 0x1000)]);
+        assert_eq!(read(&mut world, 0, 1, 2), (0, at_first(0xf)));
+        assert_eq!(read(&mut world, 0, 1, last), (0, at_first(0x10)));
+        assert_eq!(read(&mut world, 0, 1, 0), (0, Vec::new()));
+        // A range that wraps to the first SMs: OK without an error, as stock.
+        assert_eq!(read(&mut world, 0, 2, u32::MAX), (0, Vec::new()));
+        assert_eq!(read(&mut world, 0, 60, u32::MAX - 50), (0, Vec::new()));
+
+        // One SM too many, a first SM past the end, more than 100, no channel, no object.
+        for (target, count, first, status) in [
+            (0, sms + 1, 0, 0x1f),
+            (0, 1, sms, 0x1f),
+            (0, 1, u32::MAX, 0x1f),
+            (0, 101, 0, 0x1f),
+            (COMPUTE, 1, 0, 0x21),
+            (TSG, 1, 0, 0x21),
+            (0x5c00_0099, 1, 0, 0x57),
+        ] {
+            assert_eq!(read(&mut world, target, count, first).0, status);
+        }
+        assert_eq!(clear(&mut world, 0, sms + 1), 0x1f);
+        assert_eq!(clear(&mut world, COMPUTE, 1), 0x21);
+        assert_eq!(clear(&mut world, 0x5c00_0099, 1), 0x57);
+        assert_eq!(clear(&mut world, 0, 0), 0);
+        assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+
+        // A target on a GPU with fewer SMs: its own number of SMs counts too. A clear that is refused
+        // for that has already cleared the MMU fault.
+        let mut other_gpu = v100();
+        other_gpu.card.gpu_id = GPU + 0x100;
+        other_gpu.card.minor_number = 1;
+        other_gpu.card.pci_info.bus += 1;
+        let other_facts = other_gpu.facts.as_mut().unwrap();
+        other_facts.boot0 = boot0;
+        other_facts.gr_fs = Some(gpu::GrFloorsweeping {
+            gpc_mask: 1,
+            tpc_masks,
+        });
+        world.node.gpus.add(other_gpu).unwrap();
+        let few = sms / 6;
+        let move_group = |world: &mut World, gpu: u32| {
+            let groups = world.node.classes.channels.groups.iter_mut().flatten();
+            let mut groups = groups.filter(|group| group.client == second.0);
+            groups.next().unwrap().gpu = gpu;
+            assert!(groups.next().is_none());
+        };
+        let at_sm_2 = Vec::from([
+            (8 + 0x60, 4),
+            (12 + 0x60, 0xf),
+            (16 + 0x60, 0x1000),
+            (40 + 0x60, 0x1000),
+        ]);
+        move_group(&mut world, GPU + 0x100);
+        assert_eq!(read(&mut world, 0, few + 1, 0).0, 0x57);
+        assert_eq!(read(&mut world, 0, few, 0), (0, at_sm_2.clone()));
+        assert_eq!(read(&mut world, 0, sms + 1, 0).0, 0x1f);
+        assert_eq!(clear(&mut world, 0, few + 1), 0x57);
+        assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+        assert_eq!(read(&mut world, 0, few, 0), (0, at_sm_2.clone()));
+        move_group(&mut world, GPU);
+
+        // SMs 0 to last - 1, and the MMU fault; the other context keeps its own.
+        assert_eq!(clear(&mut world, 0, last), 0);
+        assert_eq!(read(&mut world, 0, 1, 2), (0, Vec::new()));
+        assert_eq!(read(&mut world, 0, 1, last), (0, at_first(0x10)));
+        assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+        (world.client, world.who.owner) = first;
+        assert_eq!(read(&mut world, 0, sms, 0), (0, mine));
+        assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+
+        // A recovery that finds another error between two reads changes the kept one as stock
+        // does (the first warp error stays, the global ESR collects), and can add an SM.
+        let later = [1, 0x10, 0x2000, 0, 0, 0, 0, 0, 0x2000, 0, 0, 0];
+        world.engine.sm_errors = [
+            (mine_at, SmError::new(2, 1, later)),
+            (mine_at, SmError::new(2, 3, later)),
+        ]
+        .into();
+        let table = &mut world.node.classes.channels;
+        table.keep_sm_errors(&mut world.engine, GPU, mine_at);
+        let merged = [(8 + 0x30, 5), (12 + 0x30, 0xe)];
+        let (status, reply) = read(&mut world, 0, sms, 0);
+        assert_eq!(status, 0);
+        assert_eq!(reply[..2], merged);
+        assert!(reply.contains(&(8 + 3 * 0x30, 1)) && reply.contains(&(12 + 3 * 0x30, 0x10)));
+        // The clear leaves SM 3, and a new error of a cleared SM is a new one.
+        assert_eq!(clear(&mut world, 0, 2), 0);
+        assert_eq!(read(&mut world, 0, 2, 0), (0, Vec::new()));
+        assert_ne!(read(&mut world, 0, 1, 3), (0, Vec::new()));
+        world.engine.sm_errors = [(mine_at, SmError::new(3, 1, later))].into();
+        let table = &mut world.node.classes.channels;
+        table.keep_sm_errors(&mut world.engine, GPU, mine_at);
+        let fresh = [(8, 1), (12, 0x10), (16, 0x2000), (40, 0x2000)];
+        assert_eq!(read(&mut world, 0, 1, 1), (0, Vec::from(fresh)));
+
+        // The session ends with its compute object, also when another one gets the same handle.
+        assert_eq!(world.free(COMPUTE), 0);
+        // The class of this object is that of a GV100.
+        world.node.gpus.facts_mut(GPU).unwrap().boot0 = 0x1400_00a1;
+        let compute = channel::CLASS_COMPUTE;
+        assert_eq!(world.alloc(CH0, COMPUTE, compute, &[0; 16]).0, 0);
+        assert_eq!(read(&mut world, 0, sms, 0), (0, Vec::new()));
+        assert_eq!(clear(&mut world, 0, sms), 0);
+    }
+}

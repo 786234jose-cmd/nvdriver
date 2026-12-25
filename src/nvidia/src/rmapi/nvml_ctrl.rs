@@ -926,12 +926,19 @@ fn vpstate_v20_has_distinct_cuda_max(
 /// `_ROM` cache never let an unreadable optional Factory OC pointer/page discard valid
 /// baseline P0 clocks, Maxwell VPSTATE 1.0 ratings, or ECC capability reads.
 #[inline(never)]
-pub fn read_prom_vbios_factory_oc(
-    mut rd32: impl FnMut(u64) -> u32,
-) -> Option<VbiosFactoryOcOverlay> {
+pub fn read_prom_vbios_factory_oc(rd32: impl FnMut(u64) -> u32) -> Option<VbiosFactoryOcOverlay> {
+    prom_factory_oc(rd32).flatten()
+}
+
+/// [`read_prom_vbios_factory_oc`] that tells its two `None` apart. `Some(None)`: the ROM has no
+/// table, or every entry of its table is unused (flag 0 or 1, value 0; the Tesla P4, P40 and
+/// P100 images are like this). `None`: the answer is not known, for example because a table is
+/// there and this decoder cannot use it.
+#[inline(never)]
+fn prom_factory_oc(mut rd32: impl FnMut(u64) -> u32) -> Option<Option<VbiosFactoryOcOverlay>> {
     let tables = prom_perf_tables(&mut rd32, 0x9c)?;
     if tables.perf_token_size < 0x9c {
-        return None;
+        return Some(None);
     }
     // Only P-state 5.0 boards use BIT 'P'+0x98 Factory OC v1.0; reject Maxwell P-state 4.0
     // before touching +0x98 so an ACPI-only Maxwell ROM never fetches an unused page.
@@ -942,9 +949,12 @@ pub fn read_prom_vbios_factory_oc(
     )
     .is_some_and(|pptr| prom_u8(&mut rd32, pptr) == 0x50);
     if !pstate50 {
-        return None;
+        return Some(None);
     }
     let factory_oc_raw = prom_u32(&mut rd32, tables.perf_token_ptr + 0x98);
+    if factory_oc_raw == 0 {
+        return Some(None);
+    }
     let optr = adjust_prom_ptr(factory_oc_raw, tables.image0_end, tables.expansion_delta)?;
     // Validate the version byte before reading the rest of the 6-byte header so an
     // unsupported table straddling a page boundary cannot trigger an unnecessary page fetch.
@@ -970,6 +980,17 @@ pub fn read_prom_vbios_factory_oc(
     let s2_bytes = s2_cnt.checked_mul(s2_esz)?;
     if s2_start.checked_add(s2_bytes)? > PROM_BYTES {
         return None;
+    }
+    let unused = [(s1_start, s1_cnt, s1_esz), (s2_start, s2_cnt, s2_esz)]
+        .into_iter()
+        .all(|(start, count, size)| {
+            (0..count).all(|i| {
+                let at = start + i * size;
+                prom_u8(&mut rd32, at) <= 1 && prom_u32(&mut rd32, at + 1) == 0
+            })
+        });
+    if unused {
+        return Some(None);
     }
 
     let (cptr, gpc_idx, gpc_div2, mclk_idx) = prom_clocks_domain_map(
@@ -1048,7 +1069,7 @@ pub fn read_prom_vbios_factory_oc(
             gpc_div2,
         );
     }
-    Some(out)
+    Some(Some(out))
 }
 
 /// Applies validated `BIT 'P'` `+0x98` Factory OC overrides onto decoded P0/VPSTATE clocks;
@@ -4755,13 +4776,13 @@ pub fn perf_pstates20_boost(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20809001` on a Tesla P40 (ALL, PROGRAMMABLE_ONLY), which `0x20809019` and `0x2080a060`
-/// repeat [O].
+/// `0x20809001` on a Tesla P40 (ALL, PROGRAMMABLE_ONLY) [O]. `0x20809019` and `0x2080a060`
+/// repeat them, also on a Tesla P4 [O].
 pub const TESLA_CLK_DOMAINS_ALL: u32 = 0x2d_d030;
 /// See [`TESLA_CLK_DOMAINS_ALL`].
 pub const TESLA_CLK_DOMAINS_PROGRAMMABLE: u32 = 0x29_d010;
 
-/// `0x2080a060` on a Tesla P40: stock's words [O], with the programmable domain mask of
+/// `0x2080a060` on a Tesla P40 and P4: stock's words [O], with the programmable domain mask of
 /// `0x20809019` at 0x10.
 #[inline(never)]
 pub fn perf_pstates20_boost_tesla(params: &mut [u8]) -> NvStatus {
@@ -4802,24 +4823,28 @@ const TESLA_CLK_DOMAINS_WORDS: [(usize, u32); 55] = [
     (0xae4, 0x200),
 ];
 
-/// `0x20809019` on a Tesla P40. The tables also describe a Tesla P4, but two words below have no
-/// rule.
+/// `0x20809019` on a Tesla P40 and P4. The word at 0x38 is the mask of active GPCs
+/// (`_nv020497rm` -> `_nv018499rm`), the row word at +0x18 the mask of voltage rails
+/// (`_nv012596rm`).
 #[inline(never)]
-pub fn clk_domains_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+pub fn clk_domains_info_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 10800 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     apply_words(params, &TESLA_CLK_DOMAINS_WORDS);
-    // No rule is known for 0x38 and the row word at +0x18: the P40 capture's values [O].
-    put(params, 0x38, 0x3f);
+    put(params, 0x38, gpc_mask);
     for (row, &programming) in clocks.programming.iter().enumerate() {
         let entry = 0x30 + 0x150 * row;
         // Rows 5 and 6 are the fixed NVDCLK and PWRCLK.
         if row == 5 || row == 6 {
             continue;
         }
-        put(params, entry + 0x18, 1);
+        put(params, entry + 0x18, clocks.rail_mask);
         put(params, entry + 0x1c, u32::from(programming));
     }
     for (row, &mhz) in [5usize, 6].iter().zip(&clocks.fixed_mhz) {
@@ -4876,7 +4901,7 @@ fn put_vpstate<const N: usize>(
     }
 }
 
-/// `0x2080a0a7` on a Tesla P40 (14988 bytes): P8 in slot 0 and P0 in slot 3 (stride
+/// `0x2080a0a7` on a Tesla P40 and P4 (14988 bytes): P8 in slot 0 and P0 in slot 3 (stride
 /// 0x1d4 from 0x0c), per domain from +0x14 (stride 0x1c) flags and min, max, nominal, each
 /// twice.
 #[inline(never)]
@@ -4905,7 +4930,7 @@ pub fn perf_pstates_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> 
     status::OK
 }
 
-/// `0x2080a0a8` on a Tesla P40 (19724 bytes): the same clocks (stride 0x268 from 0x0c,
+/// `0x2080a0a8` on a Tesla P40 and P4 (19724 bytes): the same clocks (stride 0x268 from 0x0c,
 /// rows from +8), the second of each pair 0 for a fixed clock.
 #[inline(never)]
 pub fn perf_pstates_status_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
@@ -4936,7 +4961,7 @@ pub fn perf_pstates_status_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -
     status::OK
 }
 
-/// `0x2080a0a4` on a Tesla P40 (67396 bytes): the VBIOS's four virtual P-states from 0x4c
+/// `0x2080a0a4` on a Tesla P40 and P4 (67396 bytes): the VBIOS's four virtual P-states from 0x4c
 /// (stride 0x108), per domain four u16 MHz from byte 6. The words at 0x38 and 0x3c are the
 /// table's header bytes 9, 10 and 8, 6, 7, 11. The P40 capture stops at byte 65536; the rest is
 /// zero, as `perf_vpstates_info` answers.
@@ -4964,7 +4989,7 @@ pub fn perf_vpstates_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) ->
     status::OK
 }
 
-/// `0x2080a0a6` on a Tesla P40 (34720 bytes): as `perf_vpstates_info_tesla` from 0x28
+/// `0x2080a0a6` on a Tesla P40 and P4 (34720 bytes): as `perf_vpstates_info_tesla` from 0x28
 /// (stride 0x88) with two values per domain; word 0 is 0xff with the input's default flag at
 /// 0x24 set, the flag kept.
 #[inline(never)]
@@ -5441,6 +5466,8 @@ pub struct VbiosTeslaClocks {
     pub vpstates: [[u16; 9]; 4],
     /// Virtual P-state Table 2.0 header bytes 6..=11 (entry indices).
     pub vpstate_selectors: [u8; 6],
+    /// The voltage rails stock builds from the rail table, one bit per rail.
+    pub rail_mask: u32,
 }
 
 impl VbiosTeslaClocks {
@@ -5452,6 +5479,7 @@ impl VbiosTeslaClocks {
         fixed_mhz: [0; 2],
         vpstates: [[0; 9]; 4],
         vpstate_selectors: [0; 6],
+        rail_mask: 0,
     };
 
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
@@ -5479,14 +5507,16 @@ impl VbiosTeslaClocks {
         for value in &mut self.vpstate_selectors {
             *value = core::hint::black_box(0);
         }
+        self.rail_mask = 0;
     }
 }
 
 /// Reads [`VbiosTeslaClocks`] into `out`, in place: the kernel build cannot link the `memcpy`
 /// that returning a record of this size takes. `out.read` stays clear for any table layout other
 /// than the one the two captured boards have, for an unusable value, for a failed read (`None` or
-/// a priv error word), and for a board with a factory OC override (the stock captures have none,
-/// so how it enters these replies is unknown).
+/// a priv error word), and for a board with a factory OC override or a factory OC table that this
+/// driver cannot decode (the stock captures have no override, so how one enters these replies is
+/// unknown).
 #[inline(never)]
 pub fn read_prom_vbios_tesla_clocks(
     mut try_rd32: impl FnMut(u64) -> Option<u32>,
@@ -5504,7 +5534,7 @@ pub fn read_prom_vbios_tesla_clocks(
     };
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
-        if read_prom_vbios_factory_oc(&mut rd32).is_some() {
+        if prom_factory_oc(&mut rd32) != Some(None) {
             return None;
         }
         let tables = prom_perf_tables(&mut rd32, 4)?;
@@ -5609,6 +5639,17 @@ pub fn read_prom_vbios_tesla_clocks(
                 return None;
             }
         }
+
+        // Voltage rail table: BIT 'P' v2 dword 26.
+        if tables.perf_token_size < 0x6c {
+            return None;
+        }
+        let token = (
+            tables.perf_token_ptr,
+            tables.image0_end,
+            tables.expansion_delta,
+        );
+        out.rail_mask = PerfGroupTable::at_slot(&mut rd32, token, 0x68)??.rail_mask()?;
         Some(())
     };
     let filled = fill().is_some();
@@ -6091,6 +6132,21 @@ impl PerfGroupTable {
             .checked_add(self.header_size)?
             .checked_add(self.entry_size)?;
         (end <= PROM_BYTES).then_some(true)
+    }
+
+    /// One bit per rail that stock builds: `_nv060958rm` admits entry 0 for HAL 0, and entries 0
+    /// and 1 for HAL 1. `None` also when no rail is built or one of them lies outside the PROM
+    /// window.
+    fn rail_mask(&self) -> Option<u32> {
+        if !self.rails_built()? {
+            return None;
+        }
+        let rails = self.count.min(u32::from(self.byte4) + 1);
+        let end = self
+            .ptr
+            .checked_add(self.header_size)?
+            .checked_add(rails.checked_mul(self.entry_size)?)?;
+        (end <= PROM_BYTES).then_some((1 << rails) - 1)
     }
 
     /// `_nv000275rm`: version `0x1x` only, header of 4 bytes or more, entry size `0x18` or more

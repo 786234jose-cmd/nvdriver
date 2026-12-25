@@ -2052,12 +2052,14 @@ a new entry starts at SD-26.
 ### SD-140: GP102 to GP108 answer the video clock as NVDCLK, from the requested SYS clock
 - **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
   `0x20809004` gives the actual SYS2CLK.
-- **nvdriver:** on GP102 to GP108 except the Tesla P40, `0x20809064` still names NVDCLK at 100 %, and `0x20809004`
-  answers NVDCLK with the SYS clock. The shown value is the same half of SYS2CLK. It comes from the frequency request
-  in `0x136e58`, which can be one step (12.7 MHz) above the actual clock in P0. Until the first read of that register
-  a query for SYSCLK or NVDCLK alone gets `NOT_SUPPORTED`, and a list gets 0 for them.
+- **nvdriver:** on GP102 to GP108 except a Tesla P40 or P4 whose clock tables were read, `0x20809064` still names
+  NVDCLK at 100 %, and `0x20809004` answers NVDCLK with the SYS clock. The shown value is the same half of SYS2CLK. It
+  comes from the frequency request in `0x136e58`, which can be one step (12.7 MHz) above the actual clock in P0. Until
+  the first read of that register a query for SYSCLK or NVDCLK alone (on a Tesla P4 also SYS2CLK) gets
+  `NOT_SUPPORTED`, and a list gets 0 for them.
 - **Why:** NVML joins several clock tables by domain. nvdriver has them in stock's doubled domains only for GP100 and
-  the Tesla P40. The status before the first read is our choice: it shows N/A in place of the clock of another chip.
+  the Tesla P40 and P4. The status before the first read is our choice: it shows N/A in place of the clock of another
+  chip.
 - **Stock's likely reason:** guess: SYS2CLK drives the video engines on these chips.
 - **Suspect it when:** a program asks `0x20809004` for NVDCLK itself, or the video clock in P0 is 12 or 13 MHz higher
   than under stock.

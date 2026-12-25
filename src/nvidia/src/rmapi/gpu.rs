@@ -2725,6 +2725,8 @@ pub struct GpuFacts {
     pub fb_topology: Option<FbTopology>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
+    /// Both registers of `gr_fs.gpc_mask` (`0x22430`, `0x21c1c`) gave a value and not a fault word.
+    pub gpc_mask_read: bool,
     /// Pascal: the PES masks the graphics bring-up read and numbered the SMs from
     /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` until a Pascal
     /// runtime publishes them, and on every other chip.
@@ -2772,7 +2774,7 @@ pub struct GpuFacts {
     pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
-    /// Tesla P40 only ([`GpuFacts::refresh_tesla_clocks`]).
+    /// Tesla P40 and P4 only ([`GpuFacts::refresh_tesla_clocks`]).
     pub vbios_tesla_clocks: Option<&'static crate::rmapi::nvml_ctrl::VbiosTeslaClocks>,
     /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
     /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
@@ -3153,6 +3155,7 @@ impl GpuFacts {
             bars: None,
             fb_topology: None,
             gr_fs: None,
+            gpc_mask_read: false,
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
@@ -3524,12 +3527,15 @@ impl GpuFacts {
         p0.max(self.live_mclk_khz)
     }
 
-    /// The clock-reporting scope beyond GP100: the Tesla P40 (`10de:1b38`), the only other board
-    /// with stock captures of the whole reply set. A Tesla P4 has no capture of `0x20809001` or
-    /// `0x2080a026`, and a GTX 1060 capture has an unexplained +152 MHz in `0x2080a0a8`.
-    pub fn is_tesla_p40(&self) -> bool {
+    /// The clock-reporting scope beyond GP100: the Tesla P40 (`10de:1b38`) and the Tesla P4
+    /// (`10de:1bb3`), whose whole reply set is known (`docs/gp102-p40-clock-controls.md`). A
+    /// GTX 1060 capture has an unexplained +152 MHz in `0x2080a0a8`.
+    pub fn has_tesla_clocks(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
-        (architecture, implementation, self.pci_device_id >> 16) == (0x130, 2, 0x1b38)
+        matches!(
+            (architecture, implementation, self.pci_device_id >> 16),
+            (0x130, 2, 0x1b38) | (0x130, 4, 0x1bb3)
+        )
     }
 
     /// GP102 to GP108, where `0x20809004` answers the domain of the public video clock (NVDCLK in
@@ -3548,7 +3554,7 @@ impl GpuFacts {
         slot: &'static mut crate::rmapi::nvml_ctrl::VbiosTeslaClocks,
     ) {
         self.vbios_tesla_clocks = None;
-        if self.is_tesla_p40() {
+        if self.has_tesla_clocks() {
             crate::rmapi::nvml_ctrl::read_prom_vbios_tesla_clocks(try_rd32, slot);
             self.vbios_tesla_clocks = Some(slot);
         }
@@ -3558,11 +3564,12 @@ impl GpuFacts {
     /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
     /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
     /// answers from `vbios_clocks`, so that record must agree with the virtual P-states of the
-    /// others.
+    /// others. `0x20809019` holds the GPC mask, so that must have been read. `0x2080a097` follows
+    /// too: it answers for the graphics domain that `0x20809064` names.
     #[inline(never)]
     pub fn tesla_clocks(&self) -> Option<&crate::rmapi::nvml_ctrl::VbiosTeslaClocks> {
         let tables = self.vbios_tesla_clocks?;
-        if !self.is_tesla_p40() || !tables.read {
+        if !self.has_tesla_clocks() || !tables.read || self.tesla_gpc_mask() == 0 {
             return None;
         }
         let clocks = self.vbios_clocks?;
@@ -3584,6 +3591,13 @@ impl GpuFacts {
                 mclk == 0 || mclk == clocks.p0_mclk_khz
             }))
         .then_some(tables)
+    }
+
+    /// The active GPCs, 0 when they are not known.
+    fn tesla_gpc_mask(&self) -> u32 {
+        self.gr_fs
+            .filter(|_| self.gpc_mask_read)
+            .map_or(0, |fs| fs.gpc_mask)
     }
 
     /// Whether an activation reads the list of retired pages from the flash file system: Pascal and
@@ -4011,13 +4025,13 @@ const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
 const GP100_GPC2CLK: u32 = 0x1000;
 const GP100_SYS2CLK: u32 = 0x8000;
 
-/// GP100, and the Tesla P40 when [`GpuFacts::tesla_clocks`] holds: the same public map and
-/// doubled rates.
+/// GP100, and the Tesla P40 and P4 when [`GpuFacts::tesla_clocks`] holds: the same public map
+/// and doubled rates.
 fn uses_2x_clock_domains(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() || gpu.tesla_clocks().is_some()
 }
 
-/// `0x20809001` on a Tesla P40, as stock answers [O].
+/// `0x20809001` on a Tesla P40 as stock answers [O], and on a Tesla P4 (stock run offline).
 const fn tesla_clock_domains(dom_type: u32) -> u32 {
     match dom_type {
         0 => crate::rmapi::nvml_ctrl::TESLA_CLK_DOMAINS_ALL,
@@ -4032,7 +4046,9 @@ fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvSt
     use crate::rmapi::nvml_ctrl as nvml;
     let clocks = gpu.tesla_clocks()?;
     Some(match cmd {
-        CMD_CLK_DOMAINS_GET_INFO => nvml::clk_domains_info_tesla(clocks, params),
+        CMD_CLK_DOMAINS_GET_INFO => {
+            nvml::clk_domains_info_tesla(clocks, gpu.tesla_gpc_mask(), params)
+        }
         CMD_PERF_VPSTATES_GET_INFO => nvml::perf_vpstates_info_tesla(clocks, params),
         CMD_PERF_VPSTATES_GET_CONTROL => nvml::perf_vpstates_control_tesla(clocks, params),
         CMD_PERF_PSTATES_GET_INFO => nvml::perf_pstates_info_tesla(clocks, params),
@@ -14242,7 +14258,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
             }
-            // Tesla P40: the same set from the board's VBIOS.
+            // Tesla P40 and P4: the same set from the board's VBIOS.
             CMD_CLK_DOMAINS_GET_INFO
             | CMD_PERF_VPSTATES_GET_INFO
             | CMD_PERF_VPSTATES_GET_CONTROL
@@ -14673,7 +14689,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 1
                     && video_is_sys
                     && gpu.live_sys_khz == 0
-                    && matches!(get(params, 12), 0x0000_0004 | 0x0010_0000)
+                    && match get(params, 12) {
+                        0x0000_0004 | 0x0010_0000 => true,
+                        GP100_SYS2CLK => gpu.tesla_clocks().is_some(),
+                        _ => false,
+                    }
                 {
                     return status::NOT_SUPPORTED;
                 }

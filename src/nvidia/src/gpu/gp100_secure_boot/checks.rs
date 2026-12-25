@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! What a start looks at before it changes anything: no region may be protected, and nobody may
-//! use PFIFO.
+//! What a start looks at before it changes the card: no region may be protected, and nobody may use
+//! PFIFO. The bounds of the regions are behind a selector, which is written for that and put back.
 use super::{note, read, Error, Host, RegisterIo};
 use crate::{
     fifo::load::BAR1_USERD_BASE,
@@ -31,9 +31,11 @@ pub fn regions<R: RegisterIo>(io: &mut R) -> Result<[Bounds; 2], Error> {
         io.write32(WPR_INFO, select)?;
         Ok(u64::from(read(io, WPR_INFO)? & 0xffff_ff00) << 8)
     };
-    let bounds = (|| Ok([(bound(2)?, bound(3)?), (bound(4)?, bound(5)?)]))();
-    io.write32(WPR_INFO, index)?;
-    bounds
+    let bounds: Result<_, Error> = (|| Ok([(bound(2)?, bound(3)?), (bound(4)?, bound(5)?)]))();
+    let restored = io.write32(WPR_INFO, index);
+    let bounds = bounds?;
+    restored?;
+    Ok(bounds)
 }
 
 pub fn protects((start, limit): Bounds) -> bool {

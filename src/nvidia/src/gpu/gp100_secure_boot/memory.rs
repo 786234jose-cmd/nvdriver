@@ -171,9 +171,8 @@ pub struct Images<'a> {
     pub unload: AcrImage<'a>,
 }
 
-/// Lends the PRAMIN window out and puts it back, also when a write of it fails. The kernel refuses
-/// a register write only once the card is gone, and every later one too, so nobody uses a window
-/// that could not be put back.
+/// Lends the PRAMIN window out and puts it back, also when a write of it fails. What it was is not
+/// kept when that fails: the card is gone then, see [`Host`](super::Host).
 fn windowed<R: RegisterIo>(
     io: &mut R,
     run: impl FnOnce(&mut R, &mut Window) -> Result<(), Error>,

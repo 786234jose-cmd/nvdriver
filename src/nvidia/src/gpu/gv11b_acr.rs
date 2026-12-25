@@ -855,7 +855,7 @@ fn write_words<R: RegisterIo>(io: &mut R, reg: u32, bytes: &[u8]) -> Result<(), 
 }
 
 /// PIO IMEM load: one tag per 256-B block, last block zero-padded.
-fn load_imem<R: RegisterIo>(
+pub(super) fn load_imem<R: RegisterIo>(
     io: &mut R,
     dst: u32,
     tag: u32,

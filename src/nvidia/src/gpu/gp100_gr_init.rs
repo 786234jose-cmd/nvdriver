@@ -14,7 +14,7 @@ use super::pascal_sm_order::{PesMasks, MAX_GPCS, MAX_TPCS_PER_GPC};
 use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
-const GR_CONFIG: u32 = 0x40_9604;
+pub(super) const GR_CONFIG: u32 = 0x40_9604;
 /// `gm200_gr_rops`: an HBM2 GP100 counts 16 here.
 const ROP_COUNT: u32 = 0x12_006c;
 const MAX_ROPS: u32 = 16;

@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
 use crate::rmapi::memory::{self, Backing, OsMemory, OsToken};
@@ -633,6 +634,23 @@ pub trait Engine {
         _allow_shared_gr_reset: bool,
     ) -> bool {
         false
+    }
+
+    /// A new channel has this instance block. Returns the `since` for its `take_sm_errors`.
+    fn start_sm_errors(&mut self, _gpu: u32, _instance: u64) -> u64 {
+        0
+    }
+
+    /// Hands out the errors that the interrupt found on the shader processors (SM) for the channel
+    /// that has this instance block since `start_sm_errors` returned `since`, and forgets them.
+    /// `each` returns false when it cannot keep the error; the engine logs the first such loss.
+    fn take_sm_errors(
+        &mut self,
+        _gpu: u32,
+        _instance: u64,
+        _since: u64,
+        _each: &mut dyn FnMut(SmError) -> bool,
+    ) {
     }
 
     /// Context-aware variant of [`Self::rc_recover_preempt_timeout`]: supplies a predicate
@@ -2082,6 +2100,8 @@ pub struct Channel {
     /// Backing OS page token for `Aperture::SystemCoherent` USERD (0 otherwise).
     pub userd_pages: OsToken,
     pub instance: Instance,
+    /// What [`Engine::start_sm_errors`] returned for `instance`.
+    pub sm_errors_since: u64,
     pub gpfifo: u64,
     pub entries: u32,
     /// Handle of the physical channel (class 0xc572), which holds the hardware state; 0
@@ -2285,6 +2305,16 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     uvm_pins: Slab<UvmPin, 0, A>,
     /// Retired channel instance blocks waiting for their last UVM retain to drop.
     deferred_instances: Slab<DeferredInstance, 0, A>,
+    /// The SM errors that stopped a group. They end with the group.
+    sm_errors: Slab<SmErrorState, 0, A>,
+}
+
+/// The error of one shader processor (SM) in the graphics context of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SmErrorState {
+    /// Client and handle of the group: exact, because the error ends with the group.
+    group: (u32, u32),
+    error: SmError,
 }
 
 /// One UVM retain of a channel: stock pins the instance memdesc for the whole retain
@@ -2425,6 +2455,28 @@ impl<A: RmAlloc> Table<A> {
             roots: Slab::new(),
             uvm_pins: Slab::new(),
             deferred_instances: Slab::new(),
+            sm_errors: Slab::new(),
+        }
+    }
+
+    /// False without memory for it. The error is lost, and the reader sees none on that SM.
+    fn keep_sm_error(&mut self, group: (u32, u32), error: SmError) -> bool {
+        let mut kept = self.sm_errors.iter_mut().flatten();
+        if let Some(old) = kept.find(|old| (old.group, old.error.sm) == (group, error.sm)) {
+            sm_errors::merge(&mut old.error, &error);
+            true
+        } else {
+            self.sm_errors
+                .insert(SmErrorState { group, error })
+                .is_some()
+        }
+    }
+
+    fn drop_sm_errors(&mut self, group: (u32, u32)) {
+        for i in 0..self.sm_errors.len() {
+            if self.sm_errors[i].is_some_and(|error| error.group == group) {
+                self.sm_errors.clear_slot(i);
+            }
         }
     }
 
@@ -2626,6 +2678,13 @@ impl<A: RmAlloc> Table<A> {
         let mut groups = self.groups.iter().flatten();
         groups.find(|group| group.client == object.client && group.handle == handle)
     }
+    /// The SM errors that stopped the group (client, handle), as (SM number, words).
+    pub fn sm_errors(&self, group: (u32, u32)) -> impl Iterator<Item = (u32, &SmErrorWords)> {
+        let errors = self.sm_errors.iter().flatten();
+        errors
+            .filter(move |error| error.group == group)
+            .map(|SmErrorState { error, .. }| (error.sm, &error.words))
+    }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {
         self.channels.iter().flatten().filter(move |channel| {
@@ -2823,6 +2882,7 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
+        self.drop_sm_errors((client, handle));
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
         // alias recycled BAR2 slots while a bound channel is still draining.
@@ -3405,6 +3465,7 @@ impl<A: RmAlloc> Table<A> {
                 return status;
             }
         };
+        let sm_errors_since = engine.start_sm_errors(request.gpu, instance.address);
         let gpfifo = quad(request.params, 8);
         let entries = word(request.params, 0x10);
         // The physical channel (class 0xc572, `_nv019338rm` -> `_nv019368rm`): an internal
@@ -3490,6 +3551,7 @@ impl<A: RmAlloc> Table<A> {
             userd_aperture,
             userd_pages,
             instance,
+            sm_errors_since,
             gpfifo,
             entries,
             physical,
@@ -5393,6 +5455,29 @@ impl<A: RmAlloc> Table<A> {
         !self.has_other_active_group_on_runlist(gpu, 0, None)
     }
 
+    /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
+    /// live channel with this instance block. The recovery does this again after it has cleared the
+    /// engine, because that can find more errors.
+    pub fn keep_sm_errors(&mut self, engine: &mut dyn Engine, gpu: u32, instance_address: u64) {
+        let mut live = self.channels.iter().flatten();
+        let Some(group) = live
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .map(|ch| (ch.client, ch.group))
+        else {
+            return;
+        };
+        for idx in 0..self.channels.len() {
+            let member = |ch: &&Channel| !ch.retire_pending && (ch.client, ch.group) == group;
+            let Some(ch) = self.channels[idx].as_ref().filter(member) else {
+                continue;
+            };
+            let (instance, since) = (ch.instance.address, ch.sm_errors_since);
+            engine.take_sm_errors(gpu, instance, since, &mut |error| {
+                self.keep_sm_error(group, error)
+            });
+        }
+    }
+
     /// Returns `Some((fault_chid, group_id, runlist, notified_channels))`.
     pub fn rc_recover_by_instance(
         &mut self,
@@ -5555,6 +5640,7 @@ impl<A: RmAlloc> Table<A> {
                 group.mmu_fault = Some(0x8012_0080);
             }
         }
+        self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let xid = XidNotification {
             time: engine.timestamp(gpu),
@@ -7065,6 +7151,7 @@ mod unit_tests {
                 runlist_removal_state: 0,
                 stop_began: false,
                 recovery_unconfirmed: false,
+                sm_errors_since: 0,
                 enable_staged: false,
                 enable_owed: false,
                 context_bound: false,
@@ -7401,6 +7488,7 @@ mod unit_tests {
             runlist_removal_state: 0,
             stop_began: false,
             recovery_unconfirmed: false,
+            sm_errors_since: 0,
             enable_staged: false,
             enable_owed: false,
             context_bound: false,
@@ -7650,6 +7738,7 @@ mod unit_tests {
             runlist_removal_state: 0,
             stop_began: false,
             recovery_unconfirmed: false,
+            sm_errors_since: 0,
             enable_staged: false,
             enable_owed: false,
             context_bound: false,
@@ -7888,6 +7977,7 @@ mod unit_tests {
                 runlist_removal_state: 0,
                 stop_began: false,
                 recovery_unconfirmed: false,
+                sm_errors_since: 0,
                 enable_staged: true,
                 enable_owed: false,
                 context_bound: false,
@@ -8138,6 +8228,7 @@ mod unit_tests {
             runlist_removal_state: 0,
             stop_began: false,
             recovery_unconfirmed: false,
+            sm_errors_since: 0,
             enable_staged: true,
             enable_owed: false,
             context_bound: false,
@@ -8220,6 +8311,7 @@ mod unit_tests {
             runlist_removal_state: 0,
             stop_began: false,
             recovery_unconfirmed: false,
+            sm_errors_since: 0,
             enable_staged: true,
             enable_owed: false,
             context_bound: false,
@@ -8572,6 +8664,7 @@ mod unit_tests {
             runlist_removal_state: 0,
             stop_began: false,
             recovery_unconfirmed: false,
+            sm_errors_since: 0,
             enable_staged: true,
             enable_owed: false,
             context_bound: false,
@@ -8619,6 +8712,7 @@ mod unit_tests {
             runlist_removal_state: 0,
             stop_began: false,
             recovery_unconfirmed: false,
+            sm_errors_since: 0,
             enable_staged: true,
             enable_owed: false,
             context_bound: false,
@@ -8745,6 +8839,7 @@ mod unit_tests {
                     runlist_removal_state: 0,
                     stop_began: false,
                     recovery_unconfirmed: false,
+                    sm_errors_since: 0,
                     enable_staged: true,
                     enable_owed: false,
                     context_bound: true,

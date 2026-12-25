@@ -25,6 +25,13 @@ pub trait RegisterIo {
     fn refresh_msgq(&mut self, _ring: &mut [u8]) -> Result<(), NvStatus> {
         Ok(())
     }
+    /// [`super::sm_errors::SmErrors::stamp`] for the SM errors of the context that is read next.
+    fn sm_error_stamp(&mut self) -> u64 {
+        0
+    }
+    /// Keeps the error of a shader processor (SM) for the context with this instance block. Called
+    /// before the registers are cleared; must not wait.
+    fn sm_error(&mut self, _instance: u64, _error: &super::sm_errors::SmError) {}
 }
 /// Selects only the verified BAR0 PCI-config-window HAL variant.
 pub struct ConfigWindow<B: RegisterIo> {

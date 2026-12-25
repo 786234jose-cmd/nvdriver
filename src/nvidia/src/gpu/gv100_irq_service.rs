@@ -406,6 +406,15 @@ const fn is_pri_error(value: u32) -> bool {
     value >> 16 == 0xbadf
 }
 
+/// `owner`: the instance block of the context, and the stamp from before it was read.
+fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, sm: Option<u32>) {
+    if let Some((instance, stamp)) = owner
+        && let Some((sm, words)) = super::sm_errors::read(io, tpc, sm)
+    {
+        io.sm_error(instance, &super::sm_errors::SmError::new(stamp, sm, words));
+    }
+}
+
 fn clear_pgraph_exceptions_impl(
     io: &mut impl RegisterIo,
     force_all: bool,
@@ -432,12 +441,28 @@ fn clear_pgraph_exceptions_impl(
         };
     }
     out.exception = if ex == u32::MAX { 0 } else { ex };
+    // Before the context is read: see `SmErrors::stamp`.
+    let stamp = io.sm_error_stamp();
     if ex != 0 && ex != u32::MAX {
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { ex };
-    let gp10x = (eff & PGRAPH_EX_GPC) != 0
-        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
+    let boot0 = if (eff & PGRAPH_EX_GPC) != 0 {
+        io.read32(PMC_BOOT_0).unwrap_or(0)
+    } else {
+        0
+    };
+    let boot = crate::gpu::chip_arch::BootId::decode(boot0, 0);
+    let gp10x = boot.is_gp10x();
+    // The context whose SM errors are kept for its debugger. On Maxwell and GP100 the loop below
+    // reads the offsets of a GV100, which are wrong there.
+    let sm_owner = if gp10x || boot.boot0_arch == 0x140 {
+        out.faulting_inst_ptr()
+            .filter(|_| !crate::gpu::bar0_poll::is_pri_fault_word(out.current_ctx))
+            .map(|instance| (instance, stamp))
+    } else {
+        None
+    };
 
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
@@ -467,6 +492,9 @@ fn clear_pgraph_exceptions_impl(
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
                         let fatal_here = (warp & 0xffff) != 0
                             || (global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
+                        if fatal_here {
+                            keep_sm_error(io, sm_owner, base, None);
+                        }
                         merge_gpc_detail_fields(
                             &mut out.gpc_detail,
                             &mut out.gpc_detail_valid,
@@ -552,6 +580,11 @@ fn clear_pgraph_exceptions_impl(
                         let sm1_global = read_optional_snapshot_reg(io, base + 0x7b4);
                         out.sm_global_esr |= sm0_global | sm1_global | g_esr;
                         let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                        for (sm, warp, global) in [(0, w0, sm0_global), (1, w1, sm1_global)] {
+                            if warp != 0 || global & SM_HWW_GLOBAL_ESR_FATAL_MASK != 0 {
+                                keep_sm_error(io, sm_owner, base, Some(sm));
+                            }
+                        }
                         if g_fatal != 0 {
                             merge_gpc_detail_fields(
                                 &mut out.gpc_detail,

@@ -781,6 +781,26 @@ a new entry starts at SD-26.
   comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
+### SD-176: an empty UVM page table stays attached until a 2 MiB mapping needs its place
+
+- **Stock**: 580.178.04 `uvm_page_tree_put_ptes_async` (`uvm_mmu.c:1231-1360`; 620.73.04 `:1246-1375`) [A]. When the
+  last entry of a page table is released, it clears the PDE, invalidates the TLB and frees the table.
+- **nvdriver**: an unmap clears the entries and leaves the empty 4 KiB or 64 KiB table attached. An external mapping
+  that can use a 2 MiB PTE for a window first detaches the tables left there (`detach_tables_under_2m`), with one TLB
+  invalidate for the whole mapping, and the tree uses them again for its next page tables. Their memory goes when the
+  GPU VA space does. Not detached: tables under managed memory, under system memory that is not one DMA segment, and
+  under peer memory mapped through BAR1. Those windows keep 4 KiB or 64 KiB PTEs. The first external mapping over a
+  table that pageable memory (HMM) used does not detach it either: the HMM callback clears entries without the tree's
+  lock, so the tree still counts them as set (`PtPage::small_nonzero`) until that external mapping has been unmapped.
+- **Why**: a replacement counts on the table of a window it unmaps (`prepare_replace_small_tables`), so that it cannot
+  run out of memory after the old mapping is gone. An address that is mapped again with the same page size needs no
+  new table and no PDE write.
+- **Stock's likely reason**: guess: it frees the table's memory at once, and the next mapping may use any page size.
+- **Suspect it when**: a mapping at an address that was used before is slow to make or to access, or the page tables
+  of a long-running process take more memory than on stock.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`detach_tables_under_2m`, comment `stock divergence SD-176`).
+- **Status**: Open.
+
 ### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
 - **Stock:** at a VA space's end and at GPU removal, `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`,
   open-gpu-kernel-modules 615.71.09) migrates every device page of the GPU back to system memory and retries until

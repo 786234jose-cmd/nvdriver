@@ -106,7 +106,11 @@ const BCAST_GPC_ECC_BIT30_REGS: [u32; 2] = [0x0041_9044, 0x0041_8310];
 const BCAST_GPCCS_ECC_STATUS: u32 = 0x0041_a678;
 /// GP10x per-TPC SM error registers (`base + off`; one SM per TPC). Volta moved them to
 /// `+0x730`/`+0x734` and put SM ECC status registers in this range: on GP10x `+0x64c` is
-/// the warp ESR report mask (`0x17f`), not an ICACHE ECC status.
+/// the global ESR report mask (`0x17f` with NVIDIA's driver), not an ICACHE ECC status.
+///
+/// GP100 has the pair at the same offsets, as in Nouveau (`gf100_gr_trap_mp`), and one pair per
+/// TPC: when every SM of a Tesla P100 fails, NVIDIA's driver 580.178.04 logs each of the 28 TPCs
+/// with this pair. It also counts one SM per TPC on that card (`super::pascal_sm_order`).
 const GP10X_SM_HWW_WARP_ESR: u32 = 0x648;
 const GP10X_SM_HWW_GLOBAL_ESR: u32 = 0x650;
 /// Fatal GP10x global ESR bits: Volta's, and bit 5 (`BPT_PAUSE`). A shader `trap` raises only
@@ -453,10 +457,11 @@ fn clear_pgraph_exceptions_impl(
         0
     };
     let boot = crate::gpu::chip_arch::BootId::decode(boot0, 0);
-    let gp10x = boot.is_gp10x();
-    // The context whose SM errors are kept for its debugger. On Maxwell and GP100 the loop below
-    // reads the offsets of a GV100, which are wrong there.
-    let sm_owner = if gp10x || boot.boot0_arch == 0x140 {
+    // The SM error registers of a GP10x, which a GP100 has too.
+    let gp10x = boot.boot0_arch == 0x130;
+    // The context whose SM errors are kept for its debugger. On Maxwell the loop below reads the
+    // offsets of a GV100, which are wrong there. On GP100 no control for a debugger reads them yet.
+    let sm_owner = if boot.is_gp10x() || boot.boot0_arch == 0x140 {
         out.faulting_inst_ptr()
             .filter(|_| !crate::gpu::bar0_poll::is_pri_fault_word(out.current_ctx))
             .map(|instance| (instance, stamp))
@@ -1951,6 +1956,82 @@ mod tests {
         gpu.set(0x0050_4d08, 2);
         let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
         assert_eq!(summary.gpc_detail, 0);
+    }
+
+    /// SM errors of a Tesla P100 with the words that NVIDIA's driver 580.178.04 logs for them: Xid
+    /// 13, not an uncorrectable ECC error read out of the global ESR report mask, which the clear
+    /// leaves alone. When every SM fails, the 28 TPCs report again after the clear, with a warp ESR
+    /// of 0: the same Xid for the same channel.
+    #[test]
+    fn gp100_reads_and_clears_the_sm_registers_of_gp10x() {
+        const ALL: &[u32] = &[5, 4, 4, 5, 5, 5];
+        for (tpcs_of_gpc, warp, global) in [
+            // One thread: a misaligned store, a shared and a local address out of range.
+            (&[1][..], 0xf, 0),
+            (&[1], 0xe, 1 << 5),
+            (&[1], 0x0100_000e, 0),
+            // A misaligned store on every SM, and the second report.
+            (ALL, 0x012a_000f, 0x24),
+            (ALL, 0, 0x24),
+        ] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PMC_BOOT_0, 0x1300_00a1);
+            gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            gpu.set(PGRAPH_EXCEPTION1, (1 << tpcs_of_gpc.len()) - 1);
+            gpu.set(FECS_CURRENT_CTX, 0x8000_1234);
+            for (gpc, &tpcs) in (0..).zip(tpcs_of_gpc) {
+                for tpc in 0..tpcs {
+                    let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
+                    gpu.set(base + 0x508, 2);
+                    gpu.set(base + 0x644, 0x00d3_eff2);
+                    gpu.set(base + 0x648, warp);
+                    gpu.set(base + 0x64c, 0x17f);
+                    gpu.set(base + 0x650, global);
+                }
+            }
+            gpu.set(0x0041_9e44, 0x00d3_eff2);
+            gpu.set(0x0041_9e48, warp);
+            gpu.set(0x0041_9e4c, 0x17f);
+            let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            assert_eq!(
+                summary.fatal_xid_code(),
+                Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+            );
+            assert_eq!(summary.faulting_inst_ptr(), Some(0x0123_4000));
+            assert_eq!(
+                (summary.warp_esr, summary.sm_global_esr, summary.gpc_detail),
+                (warp, global, 0)
+            );
+            // Both registers are cleared, both report masks stay.
+            assert_eq!((gpu.get(0x0041_9e48), gpu.get(0x0041_9e50)), (0, u32::MAX));
+            assert_eq!(
+                (gpu.get(0x0041_9e44), gpu.get(0x0041_9e4c)),
+                (0x00d3_eff2, 0x17f)
+            );
+            // Nothing is written where Volta has its SM ECC and SM error registers.
+            for off in [
+                0x358, 0x36c, 0x624, 0x638, 0x614, 0x730, 0x734, 0x7b0, 0x7b4,
+            ] {
+                assert!(!gpu.regs.contains_key(&(0x0041_9800 + off)), "{off:#x}");
+            }
+        }
+
+        // The last TPC alone, and an SM that does not answer after an MMU fault.
+        for (warp, global, xid) in [(0, 0x24, Some(13)), (0xbadf_1300, 0xbadf_1300, None)] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PMC_BOOT_0, 0x1300_00a1);
+            gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            gpu.set(PGRAPH_EXCEPTION1, 1 << 5);
+            gpu.set(0x0052_e508, 2);
+            gpu.set(0x0052_e648, warp);
+            gpu.set(0x0052_e64c, 0x17f);
+            gpu.set(0x0052_e650, global);
+            let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            assert_eq!(
+                (summary.fatal_xid_code(), summary.gpc_detail),
+                (xid, 0x5400_0000)
+            );
+        }
     }
 
     #[test]

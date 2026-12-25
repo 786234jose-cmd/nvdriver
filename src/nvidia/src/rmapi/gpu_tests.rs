@@ -31095,6 +31095,63 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
     }
 }
 
+/// Stock's PreInit deletes class 0xa083 unless the board has virtual heads. The GTX 750 Ti and Tesla P40 (greg-a-atkinson,
+/// #2573) rows are from recordings of stock 580.178.04 on the cards, the V100 and TITAN V rows from stock run offline.
+#[test]
+fn class_a083_is_listed_only_for_a_board_with_virtual_heads() {
+    const ABSENT: DisplayFuse = DisplayFuse { jtag: 0, fuse: 1 };
+    const PRESENT: DisplayFuse = DisplayFuse { jtag: 0, fuse: 0 };
+    for (boot0, id, subsystem, fuse, listed) in [
+        (0x1170_00a2, 0x1380, 0, PRESENT, false),     // GTX 750 Ti
+        (0x1320_00a1, 0x1b38, 0x11d9, ABSENT, false), // Tesla P40
+        (0x1400_00a1, 0x1db5, 0x1249, ABSENT, true),  // Tesla V100
+        (0x1400_00a1, 0x1d81, 0, PRESENT, false),     // TITAN V
+        (0x1170_00a2, 0x13bd, 0x1160, PRESENT, true), // Tesla M10: not settled, unchanged
+        (0x1660_00a1, 0x2182, 0, PRESENT, true),      // GTX 1660 Ti: GSP-RM, unchanged
+    ] {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
+        let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+        facts.pci_subsystem_id = subsystem << 16 | 0x10de;
+        facts.swept = true;
+        facts.display_fuse = Some(fuse);
+        let (arch, stage) = (facts.arch(), facts.class_stage().unwrap());
+        let mut table = [0; 800];
+        let count = class_db::class_list_for_arch(arch, stage, 200, &mut table).unwrap();
+        let words = |bytes: &[u8], count: u32| -> Vec<u32> {
+            let words = bytes.as_chunks().0.iter().take(count as usize);
+            words.map(|&word| u32::from_le_bytes(word)).collect()
+        };
+        let u32 = |bytes: &[u8]| words(bytes, 1)[0];
+        let mut expected = words(&table, count);
+        assert!(expected.contains(&0xa083));
+        expected.retain(|&class| listed || class != 0xa083);
+
+        let mut ask = |cmd, params: &mut [u8], nested: &mut [u8]| {
+            let engine = &mut super::channel::NoEngine;
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                [owner, device],
+                cmd,
+                params,
+                nested,
+            )
+        };
+        let mut v2 = [0; 804];
+        assert_eq!(ask(0x80_0292, &mut v2, &mut []), 0);
+        assert_eq!(words(&v2[4..], u32(&v2)), expected, "{id:#x}");
+        // the older control: first the count without a list, then the list
+        let mut v1 = [0; 16];
+        assert_eq!(ask(0x80_0201, &mut v1, &mut []), 0);
+        assert_eq!(u32(&v1) as usize, expected.len(), "{id:#x}");
+        v1[8] = 1;
+        let mut list = [0; 800];
+        assert_eq!(ask(0x80_0201, &mut v1, &mut list), 0);
+        assert_eq!(words(&list, u32(&v1)), expected, "{id:#x}");
+    }
+}
+
 /// A device and subdevice on a pre-GSP GPU with `boot0` and a GR floorsweeping record.
 fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32) {
     let mut node = Box::new(Node::new());

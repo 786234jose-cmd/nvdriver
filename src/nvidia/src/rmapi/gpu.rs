@@ -3760,6 +3760,27 @@ impl GpuFacts {
             && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
                 || (device, subsystem) == (0x1df6, 0x13d6))
     }
+    /// Whether the class list has `NVA083_GRID_DISPLAYLESS`. Stock's PreInit deletes the class unless the board has
+    /// virtual heads (`_nv030928rm`). Not settled, so still listed: the Tesla M10 (`10de:13bd`, subsystem `1160`), which is on
+    /// stock's board list but may have a display engine, and the chips that this rule was not read for.
+    fn lists_displayless_class(&self) -> bool {
+        !self.swept
+            || !matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
+            || self.has_virtual_heads()
+            || (self.pci_device_id >> 16, self.pci_subsystem_id >> 16) == (0x13bd, 0x1160)
+    }
+    /// `gpuGetClassList` of this board: [`class_db::write_class_list`] without the classes that stock deletes for it.
+    fn write_classes(
+        &self,
+        stage: Stage,
+        capacity: u32,
+        list: Option<&mut [u8]>,
+    ) -> Result<u32, NvStatus> {
+        let displayless = self.lists_displayless_class();
+        let records = class_db::records_for_arch(self.arch(), stage)
+            .filter(|&(class, _)| displayless || class != CLASS_GRID_DISPLAYLESS);
+        class_db::write_class_list(records, capacity, list)
+    }
     /// Architecture `DisplayProfile` for this GPU, when `boot0` resolves to a known family.
     pub fn display_profile(&self) -> Option<crate::gpu::display::DisplayProfile> {
         let [architecture, implementation, _] = self.arch();
@@ -6170,14 +6191,10 @@ pub fn release_reservation(gpu: &mut GpuProps, client: u32) -> NvStatus {
 /// 0x800292 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 bytes): the handler stores the
 /// capacity 200 in the count word, then `gpuGetClassList` writes the classes and the count.
 /// With more classes than the capacity the status is 0x3a and the count word keeps 200.
-pub fn class_list(stage: Stage, params: &mut [u8]) -> NvStatus {
-    class_list_for_arch([0x140, 0, 0], stage, params)
-}
-
-pub fn class_list_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
+pub fn class_list(gpu: &GpuFacts, stage: Stage, params: &mut [u8]) -> NvStatus {
     put(params, 0, class_db::CLASS_LIST_CAPACITY);
     let (head, list) = params.split_at_mut(4);
-    match class_db::class_list_for_arch(arch, stage, class_db::CLASS_LIST_CAPACITY, list) {
+    match gpu.write_classes(stage, class_db::CLASS_LIST_CAPACITY, Some(list)) {
         Ok(count) => {
             head.copy_from_slice(&count.to_le_bytes());
             status::OK
@@ -15348,34 +15365,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CLASS_LIST => match gpu.class_stage() {
-                Some(stage) => class_list_for_arch(gpu.arch(), stage, params),
+                Some(stage) => class_list(gpu, stage, params),
                 // The sweep ran but the display fuse was never read from the GPU.
                 None => status::NOT_SUPPORTED,
             },
             0x80_0201 => match gpu.class_stage() {
                 Some(stage) => {
-                    let arch = gpu.arch();
-                    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-                    if list_ptr == 0 {
-                        let mut count = 0u32;
-                        let mut prev = 0u32;
-                        for (cls, _) in class_db::records_for_arch(arch, stage) {
-                            if cls != prev {
-                                count += 1;
-                                prev = cls;
-                            }
+                    // Without a list the reply is only the count.
+                    let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
+                    match gpu.write_classes(stage, get(params, 0), list) {
+                        Ok(count) => {
+                            put(params, 0, count);
+                            status::OK
                         }
-                        put(params, 0, count);
-                        status::OK
-                    } else {
-                        let cap = get(params, 0);
-                        match class_db::class_list_for_arch(arch, stage, cap, self.nested) {
-                            Ok(count) => {
-                                put(params, 0, count);
-                                status::OK
-                            }
-                            Err(st) => st,
-                        }
+                        Err(st) => st,
                     }
                 }
                 None => status::NOT_SUPPORTED,

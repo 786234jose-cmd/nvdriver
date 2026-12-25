@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -20,7 +21,7 @@ typedef uint64_t CUdeviceptr;
 /* 64 blocks x 256 threads touching 64 distinct 4 KiB pages (256 KiB total):
  * Each thread reads CPU-initialized word, transforms it, writes it back, and
  * thread 0 of each block atomically adds block_id+1 into out[0]. */
-static const char PTX_MULTIPAGE_FAULT[] =
+static char PTX_MULTIPAGE_FAULT[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -52,7 +53,7 @@ static const char PTX_MULTIPAGE_FAULT[] =
     "}\n";
 
 /* Exact shmem_atomic_sum kernel from cuda_parity_suite.c */
-static const char PTX_SHMEM_ATOMIC[] =
+static char PTX_SHMEM_ATOMIC[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -149,6 +150,8 @@ int main(int argc, char **argv) {
     } else {
         CHECK(cuDeviceGet(&dev, 0));
     }
+    ptx_retarget_for_device(PTX_MULTIPAGE_FAULT, dev);
+    ptx_retarget_for_device(PTX_SHMEM_ATOMIC, dev);
 
     CUcontext ctx = NULL;
     CHECK(cuCtxCreate(&ctx, 0, dev));

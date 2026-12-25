@@ -906,6 +906,25 @@ a new entry starts at SD-26.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
 
+### SD-180: a GPU whose DMA was revoked counts as gone for GSP-RM's RPCs
+
+- **Stock:** `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c:281`) refuses an RPC, and ends the wait for a reply after
+  the status queue was drained (`:2458`), when the GPU is not attached or marked lost. It does not look at the GPU's
+  DMA: `gpuCheckSysmemAccess` always returns true (`gpu.c:6034`). The wait for the suspend at the unload
+  (`kgspWaitForProcessorSuspend_TU102`) ends early only when the GPU is in reset or not attached (`timeoutCheck`,
+  `gpu_timeout.c:451`, and `_threadNodeCheckTimeout`, `thread_state.c:408`).
+- **nvdriver:** both also end while the driver has the GPU's DMA revoked (`nv_rs_pci_revoke_bus_master_for_suspend`),
+  although its registers may still read. Nothing is sent to it either. Bus Master is off then because a suspend found
+  the GPU lost, or because a PCIe error came while its diagnostic node was being opened or the GPU was being suspended.
+  It stays off until a resume or a slot reset succeeds.
+- **Why:** GSP-RM reads its requests and writes its replies by DMA, so no reply can come. Each wait would only hold the
+  RM API lock for up to 10 s.
+- **Stock's likely reason:** guess: it has no such state. It marks the GPU itself lost (`gpu.c:5120`).
+- **Suspect it when:** an RM call that was waiting for GSP-RM when the GPU was lost ends at once with an error, while
+  the GPU's registers still read. Later calls do not get that far: the GPU's slot is quarantined by then.
+- **Code:** `Ga10xGsp::gpu_gone` in `src/nvidia/kernel/ga10x_gsp.rs`.
+- **Status:** open.
+
 ### SD-59: GSP-RM's `NOT_SUPPORTED` for the ECC status is remembered
 
 - **Stock:** 580.178.04 asks GSP-RM on every call. `0x2080_012f` (`QUERY_ECC_STATUS`) has flags `0x50158`

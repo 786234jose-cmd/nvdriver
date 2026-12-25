@@ -567,6 +567,8 @@ pub struct PowerCapGovernor {
     limiting: bool,
     /// The power of this tick is too close to the limit (or above it) to raise a lowered cap.
     holding: bool,
+    /// The next tick may raise the cap to its target in one step ([`Self::follow_late_raise`]).
+    late_raise: bool,
 }
 
 /// Bit of the active clock event reasons (`0x2080a081` `+0x4c`) that NVML shows as SW Power Cap.
@@ -585,6 +587,7 @@ impl PowerCapGovernor {
             closed_loop_cap: initial_ndiv,
             limiting: false,
             holding: false,
+            late_raise: false,
         }
     }
 
@@ -637,6 +640,7 @@ impl PowerCapGovernor {
     }
 
     fn next_cap(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
+        let late_raise = core::mem::take(&mut self.late_raise);
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
             self.closed_loop_cap = target_ndiv;
             return target_ndiv;
@@ -654,7 +658,11 @@ impl PowerCapGovernor {
                     .max(self.floor_ndiv);
             } else if mw.saturating_add(Self::HOLD_BAND_MW) < limit_mw {
                 let headroom_mw = limit_mw - mw;
-                let step = (headroom_mw / 15_000).clamp(2, 6) as u16;
+                let step = if late_raise {
+                    target_ndiv
+                } else {
+                    (headroom_mw / 15_000).clamp(2, 6) as u16
+                };
                 self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
             }
             return self.closed_loop_cap;
@@ -679,6 +687,13 @@ impl PowerCapGovernor {
     #[inline]
     pub const fn closed_loop_cap(&self) -> u16 {
         self.closed_loop_cap
+    }
+
+    /// The start had set the cap to `boot_ndiv`, the clock of the boot rail, and the voltage for more came later. If
+    /// nothing has lowered the cap since then, the next [`Self::tick`] raises it to its target in one step, as a
+    /// start with that voltage does. The power must be below the limit as for each raise.
+    pub fn follow_late_raise(&mut self, boot_ndiv: u16) {
+        self.late_raise = self.closed_loop_cap >= boot_ndiv;
     }
 
     /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
@@ -1338,6 +1353,29 @@ mod tests {
             PowerCapGovernor::limit_with_input(250_000, 1, 1, u32::MAX),
             1
         );
+    }
+
+    #[test]
+    fn power_cap_follows_a_voltage_raise_after_the_start_within_the_limit() {
+        // Boot rail clock 124, then the rail allows 172.
+        let raised = |lowered: Option<u32>, limit_mw, mw| {
+            let mut gov = PowerCapGovernor::new(300_000, 74, 124);
+            if let Some(mw) = lowered {
+                gov.tick(250_000, 124, Some(mw));
+            }
+            gov.follow_late_raise(124);
+            (gov.tick(limit_mw, 172, Some(mw)), gov)
+        };
+        let (cap, gov) = raised(None, 250_000, 120_000);
+        assert_eq!((cap, gov.closed_loop_cap()), (172, 172));
+        // Near the limit the cap stays, and above it the cap falls.
+        assert_eq!(raised(None, 125_000, 120_000).0, 124);
+        assert_eq!(raised(None, 110_000, 120_000).0, 122);
+        // A cap that the power limit has lowered goes on in steps.
+        assert_eq!(raised(Some(258_000), 250_000, 120_000).0, 122 + 6);
+        // Only the next tick can do it.
+        let (_, mut gov) = raised(None, 125_000, 120_000);
+        assert_eq!(gov.tick(250_000, 172, Some(120_000)), 124 + 6);
     }
 
     #[test]

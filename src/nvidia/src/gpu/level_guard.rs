@@ -93,8 +93,12 @@ impl Budget {
         } else {
             default_us
         };
+        Self::lasting(now_ns, interval as u64 * Self::INTERVALS as u64)
+    }
+    /// A budget of `us` microseconds.
+    pub const fn lasting(now_ns: u64, us: u64) -> Self {
         Self {
-            deadline_ns: now_ns.saturating_add(interval as u64 * 1000 * Self::INTERVALS as u64),
+            deadline_ns: now_ns.saturating_add(us.saturating_mul(1000)),
         }
     }
     pub const fn deadline_ns(self) -> u64 {

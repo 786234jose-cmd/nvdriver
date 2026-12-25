@@ -4091,6 +4091,11 @@ impl GpuFacts {
     pub fn is_pascal(&self) -> bool {
         self.arch()[0] == 0x130
     }
+    /// ECC is on, and only the DRAM error counters are read: on Pascal nothing reads the counters of the graphics
+    /// memories and of L2, so their counts are not known (stock divergence SD-148).
+    fn counts_dram_ecc_only(&self) -> bool {
+        self.is_pascal() && self.ecc_enabled
+    }
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -15875,13 +15880,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram(
+                let st = crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram(
                     gpu.ecc_enabled,
                     gpu.live_ecc.valid,
                     gpu.live_ecc.dram_sbe,
                     gpu.live_ecc.dram_dbe,
                     params,
-                )
+                );
+                if st == status::OK && gpu.counts_dram_ecc_only() {
+                    crate::rmapi::nvml_ctrl::ecc_aggregate_keep_dram_only(params);
+                }
+                st
+            }
+            CMD_ECC_GET_DETAILED_ERROR_COUNTS
+                if gpu.counts_dram_ecc_only()
+                    && get(params, 0) != crate::rmapi::nvml_ctrl::ECC_UNIT_DRAM =>
+            {
+                status::NOT_SUPPORTED
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
                 // On a physical GV100 the places are stock's (`gv100_ecc_place`), and L2 and DRAM follow units 1 and 0 of
@@ -16121,6 +16136,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params,
             ),
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
+            CMD_GR_ECC_GET_ERRORS if gpu.counts_dram_ecc_only() => status::NOT_SUPPORTED,
             CMD_GR_ECC_GET_ERRORS => {
                 clear(params);
                 status::OK

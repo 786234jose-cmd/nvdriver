@@ -39169,6 +39169,104 @@ fn c0e1_geometry_and_active_mask_agree_when_fb_geo_lacks_subp_mask() {
     }
 }
 
+/// Pascal GPUs other than GP104 list `0xc3e0` and `0xc3e1` (SD-117), and nvidia-smi then asks `0xc3e00101`,
+/// `0xc3e10101`, `0x2080b400` and `0x2080b402` (seen on a Tesla P40). Only the FBPA counters are read there, so no reply
+/// may call the count of another unit valid. A GV100 answers as before, also with zeros that nobody read (SD-148).
+#[test]
+fn pascal_ecc_replies_have_no_count_that_nobody_read() {
+    use crate::rmapi::nvml_ctrl::ECC_UNIT_DRAM as DRAM;
+    let quad = |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    for (boot0, pci_id, pascal) in [
+        (0x1300_00a1, 0x15f8_10de, true), // Tesla P100
+        (0x1320_00a1, 0x1b38_10de, true), // Tesla P40
+        (0x1400_00a1, 0x1db1_10de, false),
+    ] {
+        let (mut node, call, client, device, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        // The class list of the state after attach, before the engine sweep.
+        facts.swept = false;
+        facts.ecc_enabled = true;
+        facts.live_ecc.valid = true;
+        facts.live_ecc.dram_sbe = 5;
+        facts.live_ecc.dram_dbe = 1;
+        facts.live_ecc.per_fbpa_sbe[0] = 5;
+        facts.live_ecc.per_fbpa_dbe[0] = 1;
+        let gr = alloc(&mut node, &call.caller, subdevice, 0xc3e0, &[]);
+        let fb = alloc(&mut node, &call.caller, subdevice, 0xc3e1, &[]);
+        assert_eq!((gr.0, fb.0), (0, 0), "{boot0:#x}");
+        let mut ask = |object: u32, cmd: u32, params: &mut [u8]| {
+            let (engine, at) = (&mut super::channel::NoEngine, [client, object]);
+            capability_control(&mut node, engine, &call, at, cmd, params, &mut [])
+        };
+
+        let mut list = [0u8; 804];
+        assert_eq!(ask(device, CMD_CLASS_LIST, &mut list), 0);
+        let mut ecc: Vec<u32> = (1..=word(&list, 0) as usize)
+            .map(|index| word(&list, 4 * index))
+            .filter(|class| matches!(class, 0xa0e0 | 0xa0e1 | 0xc0e0 | 0xc0e1 | 0xc3e0 | 0xc3e1))
+            .collect();
+        ecc.sort_unstable();
+        assert_eq!(ecc, [0xc3e0, 0xc3e1], "{boot0:#x}");
+
+        let mut totals = [0xa5u8; 1440];
+        assert_eq!(
+            ask(subdevice, CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut totals),
+            0
+        );
+        let valid: Vec<usize> = (0..36)
+            .filter(|unit| word(&totals, unit * 40) != 0)
+            .collect();
+        let want: &[usize] = if pascal { &[9] } else { &[0, 1, 3, 4, 8, 9] };
+        assert_eq!(valid, want, "{boot0:#x}");
+        assert_eq!(word(&totals, 9 * 40), 1);
+        assert_eq!((quad(&totals, 0x170), quad(&totals, 0x180)), (5, 1));
+
+        // For the other units of a GV100 see `gv100_ecc_detailed_counts_exist_where_stock_has_them`.
+        for unit in (0..36).filter(|&unit| pascal || unit == DRAM) {
+            let mut place = [0u8; 56];
+            place[..4].copy_from_slice(&unit.to_le_bytes());
+            let st = ask(subdevice, CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut place);
+            if unit == DRAM {
+                assert_eq!((st, word(&place, 0x10)), (0, 1), "{boot0:#x}");
+                assert_eq!((quad(&place, 0x18), quad(&place, 0x28)), (5, 1));
+            } else {
+                assert_eq!(st, status::NOT_SUPPORTED.0, "{boot0:#x} unit {unit}");
+            }
+        }
+
+        let graphics = ask(gr.1, CMD_GR_ECC_GET_ERRORS, &mut [0u8; 4720]);
+        let want = if pascal {
+            status::NOT_SUPPORTED
+        } else {
+            status::OK
+        };
+        assert_eq!(graphics, want.0, "{boot0:#x}");
+        let mut memory = [0u8; 1552];
+        assert_eq!(ask(fb.1, CMD_FB_ECC_GET_ERRORS, &mut memory), 0);
+        assert_eq!((quad(&memory, 5 * 16), quad(&memory, 5 * 16 + 8)), (1, 5));
+    }
+}
+
+/// With ECC off the same calls answer on Pascal as before: OK, and no count is valid.
+#[test]
+fn pascal_ecc_replies_with_ecc_off_are_empty() {
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1300_00a1, 0x15f8_10de);
+    let (rc, gr) = alloc(&mut node, &call.caller, subdevice, 0xc3e0, &[]);
+    assert_eq!(rc, 0);
+    for (object, cmd, len) in [
+        (subdevice, CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, 1440),
+        (subdevice, CMD_ECC_GET_DETAILED_ERROR_COUNTS, 56),
+        (gr, CMD_GR_ECC_GET_ERRORS, 4720),
+    ] {
+        let mut params = std::vec![0u8; len];
+        let (engine, at) = (&mut super::channel::NoEngine, [client, object]);
+        let st = capability_control(&mut node, engine, &call, at, cmd, &mut params, &mut []);
+        assert_eq!(st, 0, "{cmd:#x}");
+        assert!(params.iter().all(|&byte| byte == 0), "{cmd:#x}");
+    }
+}
+
 #[test]
 fn pascal_detailed_ecc_counts_uses_fb_geo_partition_mask_when_live_ecc_invalid() {
     let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);

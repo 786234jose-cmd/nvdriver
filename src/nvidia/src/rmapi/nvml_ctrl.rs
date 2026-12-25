@@ -1888,6 +1888,17 @@ pub fn ecc_aggregate_error_counts_with_dram(
     status::OK
 }
 
+/// `NV2080_ECC_UNITS_DRAM`, the unit of the FBPA counters in `0x2080b400` and `0x2080b402`.
+pub const ECC_UNIT_DRAM: u32 = 9;
+
+/// Takes the valid flags of every unit but DRAM out of a `0x2080b400` reply, for a GPU whose other counters are not
+/// read (stock divergence SD-148).
+pub fn ecc_aggregate_keep_dram_only(params: &mut [u8]) {
+    for unit in (0..36).filter(|&unit| unit != ECC_UNIT_DRAM as usize) {
+        put(params, unit * 40, 0);
+    }
+}
+
 /// 0x2080b402 (`NV2080_CTRL_CMD_ECC_GET_DETAILED_ERROR_COUNTS`, 56 bytes).
 #[inline(never)]
 pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
@@ -1926,7 +1937,8 @@ pub fn ecc_detailed_error_counts_with_dram(
     let partition = crate::gpu::gr_init::nth_set_bit(partitions, loc)
         .map(|bit| bit as usize)
         .filter(|&bit| bit < per_fbpa_sbe.len());
-    if ecc_enabled && unit == 9 && subloc == 0 && partition.is_some() && !live_ecc_valid {
+    if ecc_enabled && unit == ECC_UNIT_DRAM && subloc == 0 && partition.is_some() && !live_ecc_valid
+    {
         return status::NOT_SUPPORTED;
     }
     zero_slice(params);
@@ -1934,9 +1946,13 @@ pub fn ecc_detailed_error_counts_with_dram(
     put(params, 4, loc);
     put(params, 8, subloc);
     if ecc_enabled {
-        let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
+        let flags = if unit == 8 || unit == ECC_UNIT_DRAM {
+            0x1
+        } else {
+            0x3
+        };
         put(params, 0x10, flags);
-        if let (9, 0, Some(partition)) = (unit, subloc, partition) {
+        if let (ECC_UNIT_DRAM, 0, Some(partition)) = (unit, subloc, partition) {
             crate::le::idx::put_u64(params, 0x18, per_fbpa_sbe[partition]);
             crate::le::idx::put_u64(params, 0x28, per_fbpa_dbe[partition]);
         }

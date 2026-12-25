@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/check_module_pair.py"
@@ -117,6 +118,48 @@ class ModulePairTests(unittest.TestCase):
         first = self.check(drm, other, core, modeset)
         self.assertEqual(first.returncode, 1)
         self.assertIn("nv_rs_modeset_op: imported with CRC 0x1234abcd, exported with 0x0badf00d", first.stderr)
+
+    def test_uses_bridge_modversions_directly_without_modeset_conformance(self):
+        with (
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]),
+        ):
+            sys.modules.pop("check_module_pair", None)
+            sys.modules.pop("check_modeset_symbol_conformance", None)
+            import bridge_modversions
+            import check_module_pair
+
+            self.assertNotIn("check_modeset_symbol_conformance", sys.modules)
+            self.assertIs(check_module_pair.parse_elf_symbols, bridge_modversions.parse_elf_symbols)
+            self.assertIs(check_module_pair.read_elf_modversions, bridge_modversions.read_elf_modversions)
+            self.assertIs(check_module_pair.run, bridge_modversions.run)
+
+    def test_extended_and_compact_consumer_versions_pair(self):
+        long_sym = "nv_rs_" + "x" * 60
+        ext_consumer = (
+            f".text\n.globl entry\nentry:\nret\n.data\n.quad {long_sym}\n"
+            '.section __version_ext_crcs,"a"\n.long 0xabcdef01\n'
+            f'.section __version_ext_names,"a"\n.asciz "{long_sym}"\n'
+        )
+        ok_ext = self.check(ext_consumer, provider((long_sym, 0xabcdef01)))
+        self.assertEqual(ok_ext.returncode, 0, ok_ext.stderr)
+        mismatch = self.check(ext_consumer, provider((long_sym, 0x12345678)))
+        self.assertEqual(mismatch.returncode, 1)
+        self.assertIn(f"{long_sym}: imported with CRC 0xabcdef01, exported with 0x12345678", mismatch.stderr)
+
+        name = b"nv_rs_modeset_op\0"
+        compact_rec = len(name) + 8
+        compact_consumer = (
+            ".text\n.globl entry\nentry:\nret\n.data\n.quad nv_rs_modeset_op\n"
+            '.section __versions,"a"\n'
+            f".long {compact_rec}\n.long 0x1234abcd\n"
+            '.asciz "nv_rs_modeset_op"\n'
+        )
+        ok_compact = self.check(compact_consumer, provider(("nv_rs_modeset_op", 0x1234abcd)))
+        self.assertEqual(ok_compact.returncode, 0, ok_compact.stderr)
+        bad_compact = self.check(compact_consumer, provider(("nv_rs_modeset_op", 0x0badf00d)))
+        self.assertEqual(bad_compact.returncode, 1)
+        self.assertIn("nv_rs_modeset_op: imported with CRC 0x1234abcd, exported with 0x0badf00d", bad_compact.stderr)
 
     def test_a_module_that_cannot_be_read_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

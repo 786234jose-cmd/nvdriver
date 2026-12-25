@@ -25,8 +25,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
-from check_modeset_symbol_conformance import parse_elf_symbols, parse_versions_section, run  # noqa: E402
+from bridge_modversions import parse_elf_symbols, read_elf_modversions, run  # noqa: E402
 
 # Wide readelf rows: index, name, type, address, offset, size.
 _SECTION_ROW = re.compile(r"^\s*\[\s*(\d+)\]\s+(\S+)\s+\S+\s+\S+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)")
@@ -69,11 +68,7 @@ def provider_exports(path: Path) -> dict[str, int | None]:
 def consumer_versions(path: Path) -> dict[str, str]:
     """The CRCs CONSUMER recorded for its imports (none without CONFIG_MODVERSIONS), read from the ELF sections
     themselves: `modprobe --dump-modversions` rejects the compact records newer kernels write."""
-    extended = read_extended_modversions(path)
-    if extended is not None:
-        return extended
-    section = read_section_bytes(path, "__versions")
-    return parse_versions_section(section) if section else {}
+    return read_elf_modversions(path)
 
 
 def pair_problems(consumer: Path, provider: Path | list[Path], prefix: str = "nv_rs_") -> list[str]:

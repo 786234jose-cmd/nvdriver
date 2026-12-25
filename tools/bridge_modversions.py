@@ -150,6 +150,15 @@ def parse_symvers(path: Path) -> dict[str, str]:
     return out
 
 
+def read_elf_modversions(ko_path: Path) -> dict[str, str]:
+    """Read imported symbol CRCs directly from ELF sections (extended table, else __versions)."""
+    extended = read_extended_modversions(ko_path)
+    if extended is not None:
+        return extended
+    section = read_section_bytes(ko_path, "__versions")
+    return parse_versions_section(section) if section else {}
+
+
 def parse_modversions(
     path: Path,
     *,

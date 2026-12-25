@@ -5678,7 +5678,9 @@ struct HeapInfo {
 }
 
 /// [`HeapInfo`] from the kernel-side client heap `[client_base, client_last]` and `Node`'s live video-memory
-/// accounting; `with_free` adds what is free.
+/// accounting; `with_free` subtracts live allocations from the client heap size. The kernel pool reduces the
+/// space available to clients. The free-memory gap to stock also depends on heap sizes and live usage on both
+/// drivers (stock divergence SD-177).
 fn heap_info(
     g: &Ga10xGpu,
     node: &mut Node,

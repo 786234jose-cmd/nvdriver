@@ -2490,12 +2490,16 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         int p0_rc = nv_rs_gpu_retry_gv100_p0_restore(owner->gpu);
+        int gm200_rc = nv_rs_gpu_cleanup_gm200_devinit(owner->gpu);
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
         if (p0_rc)
             pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; pinning module and retaining recovery baseline until the same die rebinds and restores, completes a verified cold reset, or host reboot\n",
                    p0_rc);
+        if (gm200_rc)
+            pr_err("nvidia_rs: GM200 devinit teardown cleanup incomplete (%d) during removal\n",
+                   gm200_rc);
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);

@@ -395,6 +395,9 @@ fn find_bit(data: &[u8]) -> u32 {
 pub struct Plan {
     pub devinit: PmuApp,
     pub preos: Option<PmuApp>,
+    /// Error encountered while parsing the optional PRE_OS descriptor, if any; mode 2 ignores
+    /// it so an invalid PRE_OS entry cannot block DEVINIT.
+    pub preos_err: Option<Error>,
     /// BIT `'I'` +0x14/+0x16: tables used by script opcodes.
     pub tables: (u32, u32),
     /// BIT `'I'` +0x18/+0x1a: boot scripts.
@@ -409,7 +412,10 @@ pub fn plan(rom: &Rom<'_>) -> Result<Plan, Error> {
     let devinit = rom
         .pmu_app(PMU_APP_DEVINIT)?
         .ok_or(Error::NoPmuApp(PMU_APP_DEVINIT))?;
-    let preos = rom.pmu_app(PMU_APP_PRE_OS)?;
+    let (preos, preos_err) = match rom.pmu_app(PMU_APP_PRE_OS) {
+        Ok(app) => (app, None),
+        Err(e) => (None, Some(e)),
+    };
     let tables = (
         u32::from(rom.rd16(i.offset + 0x14)?),
         u32::from(rom.rd16(i.offset + 0x16)?),
@@ -426,6 +432,7 @@ pub fn plan(rom: &Rom<'_>) -> Result<Plan, Error> {
     Ok(Plan {
         devinit,
         preos,
+        preos_err,
         tables,
         scripts,
     })

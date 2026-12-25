@@ -741,7 +741,7 @@ fn maxwell_devinit_kernel_keeps_restore_retry_and_preos_handoff() {
     let src = include_str!("../../kernel/maxwell_devinit.rs");
     // ROM shadow: every restore is verified; no raw write-back of the saved value remains.
     assert!(!src.contains("guard.write(dv::PCI_ROM_SHADOW_REG, shadow)"));
-    assert_eq!(src.matches("dv::restore_rom_shadow(").count(), 2);
+    assert_eq!(src.matches("dv::restore_rom_shadow(").count(), 3);
     assert!(src.contains("SHADOW_PENDING.set(dev_key, shadow)"));
     let attempt_body = &src[src.find("fn attempt(").unwrap()..];
     let retry_at = attempt_body
@@ -897,4 +897,39 @@ fn gm20x_acr_descriptor_patch_if_available() {
             assert!((d..d + 0x78).contains(&i), "byte {i:#x} changed");
         }
     }
+}
+
+#[test]
+fn plan_isolates_invalid_optional_preos_descriptor() {
+    let mut bytes = synthetic_rom();
+    // Corrupt only the optional PRE_OS app pointer (`pt = 0x2100`, entry 0 at `pt + 4`).
+    put32(&mut bytes, 0x2100 + 4 + 2, 0xffff_fff0);
+    let rom = Rom::new(&bytes).unwrap();
+    let p = plan(&rom).expect("DEVINIT plan must succeed even when optional PRE_OS is malformed");
+    assert!(p.preos.is_none());
+    assert!(matches!(p.preos_err, Some(Error::OutOfBounds(_))));
+}
+
+#[test]
+fn teardown_cleans_gm200_devinit_state_before_removal() {
+    let owner_c = include_str!("../../../../kernel-open/nvidia/gpu_owner.c");
+    let cleanup_call = owner_c
+        .find("nv_rs_gpu_cleanup_gm200_devinit(owner->gpu)")
+        .expect("gpu_owner.c calls nv_rs_gpu_cleanup_gm200_devinit");
+    let mark_removed = owner_c
+        .find("nv_rs_pci_mark_removed(owner->pci)")
+        .expect("gpu_owner.c marks PCI removed");
+    assert!(
+        cleanup_call < mark_removed,
+        "GM200 devinit teardown must run while BAR0 is still mapped"
+    );
+    let devinit_rs = include_str!("../../kernel/maxwell_devinit.rs");
+    let td = &devinit_rs[devinit_rs
+        .find("pub(crate) fn teardown_device")
+        .expect("teardown_device present")..];
+    assert!(td.contains("restore_rom_shadow("));
+    assert!(td.contains("pmu_falcon_reset("));
+    assert!(td.contains("SHADOW_PENDING.clear(dev_key)"));
+    assert!(td.contains("PMU_HELD_BY_PREOS.clear(dev_key)"));
+    assert!(td.contains("DEVINIT_UNACKED.clear(dev_key)"));
 }

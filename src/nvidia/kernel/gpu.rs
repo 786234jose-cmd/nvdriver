@@ -1969,6 +1969,10 @@ impl KernelGpu {
         result
     }
     fn close_resources(&mut self) -> Result<(), i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(id) = self.pci_identity {
+            crate::maxwell_devinit::clear_device_notes(crate::maxwell_devinit::device_key(id));
+        }
         let pending_hbm = self.gp100_hbm_baseline.load(Ordering::Acquire);
         if pending_hbm != 0 {
             let dsn = if self.pci_dsn != 0 {
@@ -3741,6 +3745,37 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
                 );
             }
             -5
+        }
+    }
+}
+
+/// Final GM200 `maxwell_devinit` cleanup during device teardown while the PCI operation mutex
+/// is held and BAR0 is still mapped: attempts any pending ROM-shadow restore and resets the PMU
+/// falcon if PRE_OS or an unacknowledged DEVINIT may still own it, then clears the per-device
+/// recovery notes so a replacement GPU at the same PCI address cannot inherit stale state.
+/// Returns `0` when nothing was pending or hardware cleanup succeeded, or `-5` (`-EIO`) if a
+/// pending hardware restore/reset failed during removal.
+/// # Safety
+/// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
+/// before `nv_rs_pci_mark_removed` tears down register access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_cleanup_gm200_devinit(storage: *mut KernelGpu) -> i32 {
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let Some(id) = (*storage).pci_identity else {
+                return 0;
+            };
+            let dev_key = crate::maxwell_devinit::device_key(id);
+            let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+            crate::maxwell_devinit::teardown_device(&mut io, (*storage).pci.as_ptr(), dev_key)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            0
         }
     }
 }

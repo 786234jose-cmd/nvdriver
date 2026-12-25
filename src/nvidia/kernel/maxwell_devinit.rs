@@ -158,6 +158,42 @@ pub(crate) fn reset_pmu_before_acr(
     Ok(())
 }
 
+/// Attempts any pending ROM-shadow restore and resets the PMU falcon if PRE_OS or an
+/// unacknowledged DEVINIT may still own it, then clears all per-device recovery notes for
+/// `dev_key`. Called during device removal while BAR0 is still mapped so neither PMU ownership
+/// nor stale notes survive unbind/reload or hotplug reassignment at the same PCI BDF.
+#[inline(never)]
+pub(crate) fn teardown_device<I: RegisterIo>(io: &mut I, pci: *mut c_void, dev_key: usize) -> i32 {
+    let mut rc = 0;
+    if let Some(orig) = SHADOW_PENDING.get(dev_key) {
+        if let Err(e) = dv::restore_rom_shadow(io, orig) {
+            fail(pci, 7, e);
+            mark(pci, ST_SHADOW_PENDING, orig);
+            rc = -5;
+        }
+        SHADOW_PENDING.clear(dev_key);
+    }
+    if PMU_HELD_BY_PREOS.get(dev_key).is_some() {
+        match dv::pmu_falcon_reset(io, &mut |us| unsafe { nv_rs_os_busy_us(us) }) {
+            Ok(()) => mark(pci, ST_PMU_RESET_FOR_ACR, 2),
+            Err(e) => {
+                fail(pci, 9, e);
+                rc = -5;
+            }
+        }
+        PMU_HELD_BY_PREOS.clear(dev_key);
+    }
+    DEVINIT_UNACKED.clear(dev_key);
+    rc
+}
+
+/// Drops any remaining per-device recovery notes for `dev_key` without touching hardware.
+pub(crate) fn clear_device_notes(dev_key: usize) {
+    SHADOW_PENDING.clear(dev_key);
+    PMU_HELD_BY_PREOS.clear(dev_key);
+    DEVINIT_UNACKED.clear(dev_key);
+}
+
 #[inline(never)]
 fn attempt(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> Result<(), i32> {
     let pci = guard.pci_token();
@@ -285,6 +321,11 @@ fn attempt(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> Result<
     match preos {
         dv::PreOs::NotRun => {
             PMU_HELD_BY_PREOS.clear(dev_key);
+            if mode >= 3
+                && let Some(e) = plan.preos_err
+            {
+                mark(pci, ST_PREOS_FAILED, e.code());
+            }
         }
         dv::PreOs::Started => mark(pci, ST_PREOS_STARTED, plan.preos.map_or(0, |p| p.init_addr_pmu)),
         dv::PreOs::Failed(e) => mark(pci, ST_PREOS_FAILED, e.code()),

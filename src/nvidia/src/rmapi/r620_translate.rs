@@ -910,8 +910,10 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 && r620_out.len() == SIZE_620_NVLINK_PLATFORM_INFO =>
         {
             copy(&mut r620_out[..SIZE_580_NVLINK_PLATFORM_INFO], v580_in);
-            // Trailing `flags` byte (+39) was added in R620; clear it.
-            zero(&mut r620_out[SIZE_580_NVLINK_PLATFORM_INFO..SIZE_620_NVLINK_PLATFORM_INFO]);
+            // The R620 `flags` byte (+39) keeps the caller's: stock 620 routes the control to GSP-RM
+            // (ROUTE_TO_PHYSICAL, `g_subdevice_nvoc.c:12876-12881`) and copies its whole reply back
+            // (`rpc.c:11597`, `:11663`), and GSP-RM's handler leaves `flags` alone on a GPU without an
+            // NVLink platform (an RTX 3090 writes only `peerType`). 580 GSP-RM has no `flags` to answer.
             Ok(())
         }
         CMD_GPU_GET_NAME_STRING
@@ -2857,7 +2859,7 @@ mod tests {
 
     #[test]
     fn nvlink_platform_info_and_remapped_banks_r620_compat() {
-        // 0x2080_3083: 40 B (620) <-> 39 B (580), identical prefix + trailing zeroed `flags`.
+        // 0x2080_3083: 40 B (620) <-> 39 B (580), identical prefix; the trailing `flags` keeps the caller's.
         assert_eq!(
             target_580_size(CMD_NVLINK_GET_PLATFORM_INFO, SIZE_620_NVLINK_PLATFORM_INFO),
             Some(SIZE_580_NVLINK_PLATFORM_INFO)
@@ -2876,7 +2878,19 @@ mod tests {
         let mut r620_out = vec![0xffu8; SIZE_620_NVLINK_PLATFORM_INFO];
         decode_single_reply(CMD_NVLINK_GET_PLATFORM_INFO, &v580, &mut r620_out).unwrap();
         assert_eq!(&r620_out[..39], &v580[..39]);
-        assert_eq!(r620_out[39], 0);
+        assert_eq!(r620_out[39], 0xff);
+
+        // A 0xa5-filled request on a GPU without an NVLink platform: 580 GSP-RM writes `peerType` (+36) and leaves the
+        // rest, so the caller gets its own bytes back everywhere else, `flags` included (stock 620 on an RTX 3090).
+        let caller = vec![0xa5u8; SIZE_620_NVLINK_PLATFORM_INFO];
+        let mut v580 = vec![0u8; SIZE_580_NVLINK_PLATFORM_INFO];
+        encode_single_req(CMD_NVLINK_GET_PLATFORM_INFO, &caller, &mut v580).unwrap();
+        v580[36] = 0;
+        let mut r620_out = caller.clone();
+        decode_single_reply(CMD_NVLINK_GET_PLATFORM_INFO, &v580, &mut r620_out).unwrap();
+        let mut expected = caller;
+        expected[36] = 0;
+        assert_eq!(r620_out, expected);
 
         // 0x2080_1361 (8,208 B) is reported unsupported (0x56) rather than invalid argument on 580.
         assert!(is_unsupported_r620_control_on_580(

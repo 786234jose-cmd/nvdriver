@@ -327,6 +327,13 @@ extern int nv_rs_nvkms_decode_crc32_notifier(const u32 *words, u32 *comp_out,
 					     u32 *rg_out, u32 *out_out);
 extern void nv_rs_nvkms_state_rel_dev(u64 file_id, u32 device_handle);
 extern void nv_rs_nvkms_state_rel_file(u64 file_id);
+#ifdef __KERNEL__
+extern unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+							  struct device **devs,
+							  unsigned int max_devs);
+extern void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+						  unsigned int count);
+#endif
 
 /* Matches Rust #[repr(C)] nv_rs_core::nvkms::modes::NvkmsModeTiming. */
 struct nv_rs_nvkms_mode_timing {
@@ -5597,6 +5604,10 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 {
 	u8 params[120];
 	struct pci_dev *hda_pdev;
+#ifdef __KERNEL__
+	struct device *hda_codecs[8] = { NULL };
+	unsigned int n_codecs = 0U;
+#endif
 	u32 clamped_len = min_t(u32, eld_len, NV_RS_KMS_ELD_MAX_BYTES);
 	u32 st;
 
@@ -5621,6 +5632,11 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 			pci_dev_put(hda_pdev);
 			return 0x00000059U; /* NV_ERR_OPERATING_SYSTEM */
 		}
+#ifdef __KERNEL__
+		n_codecs = nv_rs_modeset_audio_dynamic_power_get(
+			hda_pdev, hda_codecs,
+			(unsigned int)(sizeof(hda_codecs) / sizeof(hda_codecs[0])));
+#endif
 	}
 
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
@@ -5628,6 +5644,10 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 			    params, sizeof(params));
 
 	if (hda_pdev) {
+#ifdef __KERNEL__
+		if (n_codecs > 0U)
+			nv_rs_modeset_audio_dynamic_power_put(hda_codecs, n_codecs);
+#endif
 		pm_runtime_put_autosuspend(&hda_pdev->dev);
 		pci_dev_put(hda_pdev);
 	}

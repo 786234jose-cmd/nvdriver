@@ -14,6 +14,7 @@ from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 DRM_C = ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+MODESET_IFACE_C = ROOT / "kernel-open/nvidia/modeset_iface_exports.c"
 
 
 def extract_function(source: str, signature_prefix: str) -> str:
@@ -413,6 +414,523 @@ int main(void)
                 check=True,
             )
             run_probe(exe, "modeset_audio_eld", cwd=tmp)
+
+    def test_eld_kernel_audio_dynamic_power_ordering(self) -> None:
+        modeset_src = MODESET_C.read_text(encoding="utf-8")
+        eld_fn = extract_function(modeset_src, "static u32 kms_set_eld_audio_caps_gsp(")
+
+        harness = (
+            r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+
+#define NV_RS_KMS_ELD_MAX_BYTES 96U
+#define NV_KMS_H_DISP_COMMON 0x00080003U
+#define NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS 0x00731144U
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+
+struct device { int dummy; };
+struct pci_dev { struct device dev; };
+struct nv_rs_kms_device {
+    u32 h_client;
+    u32 gpu_id;
+};
+
+static struct pci_dev fake_hda;
+static struct pci_dev *ret_hda_pdev;
+static struct device fake_codecs[2];
+static int pm_refcount;
+static int pm_get_rc;
+static int hda_puts;
+static int seq_no;
+static int pm_get_seq;
+static int pm_put_seq;
+static int hda_put_seq;
+static int dyn_get_calls;
+static unsigned int dyn_get_ret;
+static struct pci_dev *dyn_get_pdev;
+static struct device **dyn_get_devs;
+static unsigned int dyn_get_max_devs;
+static int dyn_get_pm_ref_at_call;
+static int dyn_get_seq;
+static int dyn_put_calls;
+static struct device **dyn_put_devs;
+static unsigned int dyn_put_count;
+static int dyn_put_pm_ref_at_call;
+static int dyn_put_seq;
+static int rm_calls;
+static int rm_seq;
+
+static struct pci_dev *kms_hda_sibling_get(struct nv_rs_kms_device *dev)
+{
+    (void)dev;
+    return ret_hda_pdev;
+}
+
+static int pm_runtime_resume_and_get(struct device *dev)
+{
+    assert(dev == &fake_hda.dev);
+    if (pm_get_rc < 0)
+        return pm_get_rc;
+    pm_refcount++;
+    pm_get_seq = ++seq_no;
+    return pm_get_rc;
+}
+
+static void pm_runtime_put_autosuspend(struct device *dev)
+{
+    assert(dev == &fake_hda.dev);
+    assert(pm_refcount > 0);
+    pm_refcount--;
+    pm_put_seq = ++seq_no;
+}
+
+static void pci_dev_put(struct pci_dev *pdev)
+{
+    assert(pdev == &fake_hda);
+    hda_puts++;
+    hda_put_seq = ++seq_no;
+}
+
+unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+                                                   struct device **devs,
+                                                   unsigned int max_devs)
+{
+    unsigned int i;
+
+    dyn_get_calls++;
+    dyn_get_pdev = hda_pdev;
+    dyn_get_devs = devs;
+    dyn_get_max_devs = max_devs;
+    dyn_get_pm_ref_at_call = pm_refcount;
+    dyn_get_seq = ++seq_no;
+    for (i = 0U; i < dyn_get_ret && i < max_devs && i < 2U; i++)
+        devs[i] = &fake_codecs[i];
+    return dyn_get_ret;
+}
+
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+                                           unsigned int count)
+{
+    dyn_put_calls++;
+    dyn_put_devs = devs;
+    dyn_put_count = count;
+    dyn_put_pm_ref_at_call = pm_refcount;
+    dyn_put_seq = ++seq_no;
+}
+
+static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size)
+{
+    (void)params;
+    assert(h_client == 0xc1d00001U);
+    assert(h_object == NV_KMS_H_DISP_COMMON);
+    assert(cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(size == 120U);
+    rm_calls++;
+    rm_seq = ++seq_no;
+    return 0U;
+}
+
+"""
+            + eld_fn
+            + r"""
+
+static void reset_counters(struct pci_dev *sibling, int get_rc, unsigned int codec_cnt)
+{
+    ret_hda_pdev = sibling;
+    pm_refcount = 0;
+    pm_get_rc = get_rc;
+    hda_puts = 0;
+    seq_no = 0;
+    pm_get_seq = 0;
+    pm_put_seq = 0;
+    hda_put_seq = 0;
+    dyn_get_calls = 0;
+    dyn_get_ret = codec_cnt;
+    dyn_get_pdev = NULL;
+    dyn_get_devs = NULL;
+    dyn_get_max_devs = 0U;
+    dyn_get_pm_ref_at_call = 0;
+    dyn_get_seq = 0;
+    dyn_put_calls = 0;
+    dyn_put_devs = NULL;
+    dyn_put_count = 0U;
+    dyn_put_pm_ref_at_call = 0;
+    dyn_put_seq = 0;
+    rm_calls = 0;
+    rm_seq = 0;
+}
+
+int main(void)
+{
+    struct nv_rs_kms_device dev = { .h_client = 0xc1d00001U, .gpu_id = 0x00002d00U };
+    u8 eld[32];
+    u32 st;
+
+    memset(eld, 0x5a, sizeof(eld));
+
+    /* 1. Success path with woken codecs:
+     *    pm_runtime_resume_and_get(hda_pdev) -> _get(hda_pdev, ...) ->
+     *    SET_ELD_AUDIO_CAPS -> _put(hda_codecs, n_codecs) ->
+     *    pm_runtime_put_autosuspend(hda_pdev) -> pci_dev_put(hda_pdev). */
+    reset_counters(&fake_hda, 0, 2U);
+    st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
+    assert(st == 0U);
+    assert(dyn_get_calls == 1 && dyn_get_pdev == &fake_hda);
+    assert(dyn_get_max_devs == 8U && dyn_get_pm_ref_at_call == 1);
+    assert(rm_calls == 1);
+    assert(dyn_put_calls == 1 && dyn_put_devs == dyn_get_devs && dyn_put_count == 2U);
+    assert(dyn_put_pm_ref_at_call == 1);
+    assert(pm_get_seq > 0 && dyn_get_seq > pm_get_seq);
+    assert(rm_seq > dyn_get_seq && dyn_put_seq > rm_seq);
+    assert(pm_put_seq > dyn_put_seq && hda_put_seq > pm_put_seq);
+    assert(pm_refcount == 0 && hda_puts == 1);
+
+    /* 2. _get returns 0 codecs -> _put is skipped, ELD and parent PM still balanced. */
+    reset_counters(&fake_hda, 0, 0U);
+    st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
+    assert(st == 0U);
+    assert(dyn_get_calls == 1 && rm_calls == 1 && dyn_put_calls == 0);
+    assert(pm_refcount == 0 && hda_puts == 1);
+
+    /* 3. No-sibling path (kms_hda_sibling_get returns NULL): neither _get nor _put
+     *    is called, while SET_ELD_AUDIO_CAPS still runs. */
+    reset_counters(NULL, 0, 0U);
+    st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
+    assert(st == 0U);
+    assert(dyn_get_calls == 0 && dyn_put_calls == 0);
+    assert(pm_get_seq == 0 && pm_put_seq == 0 && hda_puts == 0);
+    assert(rm_calls == 1);
+
+    /* 4. Failed pm_runtime_resume_and_get skips _get, _put, and ELD RM control. */
+    reset_counters(&fake_hda, -19, 2U);
+    st = kms_set_eld_audio_caps_gsp(&dev, 0x100U, eld, sizeof(eld), 7U, 3U, 0U);
+    assert(st == 0x00000059U);
+    assert(dyn_get_calls == 0 && dyn_put_calls == 0 && rm_calls == 0);
+    assert(pm_refcount == 0 && hda_puts == 1);
+
+    return 0;
+}
+"""
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_audio_eld_kernel"
+            subprocess.run(
+                [*cc_cmd(), "-D__KERNEL__", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            run_probe(exe, "eld_kernel_audio_dynamic_power_ordering", cwd=tmp)
+
+    def test_audio_dynamic_power_codec_wake(self) -> None:
+        iface_src = MODESET_IFACE_C.read_text(encoding="utf-8")
+        iface_fns = "\n\n".join(
+            extract_function(iface_src, sig)
+            for sig in (
+                "static int nv_rs_wake_hda_child(",
+                "unsigned int nv_rs_modeset_audio_dynamic_power_get(",
+                "void nv_rs_modeset_audio_dynamic_power_put(",
+            )
+        )
+
+        harness = (
+            r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+
+#define CONFIG_PM_SLEEP 1
+#define PCI_CLASS_MULTIMEDIA_HD_AUDIO 0x0403U
+
+struct bus_type {
+    const char *name;
+};
+
+struct device_driver {
+    const char *name;
+};
+
+struct dev_pm_info {
+    bool is_suspended;
+};
+
+struct device {
+    const struct device_driver *driver;
+    struct dev_pm_info power;
+    const struct bus_type *bus;
+    int kobj_refs;
+    int pm_refs;
+    int pm_get_rc;
+};
+
+struct pci_dev {
+    unsigned int class;
+    struct device dev;
+};
+
+struct nv_rs_hda_wake_ctx {
+    struct device **devs;
+    unsigned int max_devs;
+    unsigned int count;
+};
+
+static struct pci_dev fake_hda_pdev;
+static struct device *mock_children[8];
+static unsigned int mock_num_children;
+static int for_each_calls;
+static int for_each_visited;
+static int hda_lock_depth;
+static int hda_lock_count;
+static int hda_unlock_count;
+
+static void device_lock(struct device *dev)
+{
+    assert(dev == &fake_hda_pdev.dev);
+    assert(hda_lock_depth == 0);
+    hda_lock_depth++;
+    hda_lock_count++;
+}
+
+static void device_unlock(struct device *dev)
+{
+    assert(dev == &fake_hda_pdev.dev);
+    assert(hda_lock_depth == 1);
+    hda_lock_depth--;
+    hda_unlock_count++;
+}
+
+static struct device *get_device(struct device *dev)
+{
+    assert(dev != NULL);
+    dev->kobj_refs++;
+    return dev;
+}
+
+static void put_device(struct device *dev)
+{
+    assert(dev != NULL);
+    assert(dev->kobj_refs > 0);
+    dev->kobj_refs--;
+}
+
+static int pm_runtime_resume_and_get(struct device *dev)
+{
+    assert(dev != NULL);
+    assert(hda_lock_depth == 0);
+    assert(dev->kobj_refs > 0);
+    if (dev->pm_get_rc < 0)
+        return dev->pm_get_rc;
+    dev->pm_refs++;
+    return 0;
+}
+
+static void pm_runtime_put_autosuspend(struct device *dev)
+{
+    assert(dev != NULL);
+    assert(dev->pm_refs > 0);
+    dev->pm_refs--;
+}
+
+static int device_for_each_child(struct device *parent, void *data,
+                                 int (*fn)(struct device *dev, void *data))
+{
+    unsigned int i;
+
+    assert(parent == &fake_hda_pdev.dev);
+    assert(hda_lock_depth == 0);
+    for_each_calls++;
+    for (i = 0U; i < mock_num_children; i++) {
+        int rc;
+
+        for_each_visited++;
+        rc = fn(mock_children[i], data);
+        if (rc != 0)
+            return rc;
+    }
+    return 0;
+}
+
+"""
+            + iface_fns
+            + r"""
+
+static void reset_hda(const struct device_driver *drv)
+{
+    memset(&fake_hda_pdev, 0, sizeof(fake_hda_pdev));
+    fake_hda_pdev.class = PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8;
+    fake_hda_pdev.dev.driver = drv;
+    fake_hda_pdev.dev.power.is_suspended = false;
+    mock_num_children = 0U;
+    memset(mock_children, 0, sizeof(mock_children));
+    for_each_calls = 0;
+    for_each_visited = 0;
+    hda_lock_depth = 0;
+    hda_lock_count = 0;
+    hda_unlock_count = 0;
+}
+
+int main(void)
+{
+    const struct device_driver hda_drv = { .name = "snd_hda_intel" };
+    const struct device_driver other_drv = { .name = "vfio-pci" };
+    const struct bus_type hdaudio_bus = { .name = "hdaudio" };
+    const struct bus_type other_bus = { .name = "pci" };
+    struct device codec0, codec1, codec2, non_hda_child, no_bus_child, sentinel;
+    struct device *devs[4];
+    unsigned int n;
+
+    /* 1. "hdaudio" child woken with get_device + pm_runtime_resume_and_get while
+     *    device_lock(&hda_pdev->dev) is unlocked; non-"hdaudio" & NULL-bus skipped;
+     *    _put() balances PM and device refs and clears devs[]. */
+    memset(&codec0, 0, sizeof(codec0));
+    memset(&non_hda_child, 0, sizeof(non_hda_child));
+    memset(&no_bus_child, 0, sizeof(no_bus_child));
+    codec0.bus = &hdaudio_bus;
+    non_hda_child.bus = &other_bus;
+    no_bus_child.bus = NULL;
+    memset(devs, 0, sizeof(devs));
+
+    reset_hda(&hda_drv);
+    mock_children[0] = &non_hda_child;
+    mock_children[1] = &no_bus_child;
+    mock_children[2] = &codec0;
+    mock_num_children = 3U;
+
+    n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
+    assert(n == 1U && devs[0] == &codec0);
+    assert(for_each_calls == 1 && for_each_visited == 3);
+    assert(hda_lock_count == 1 && hda_unlock_count == 1 && hda_lock_depth == 0);
+    assert(codec0.kobj_refs == 1 && codec0.pm_refs == 1);
+    assert(non_hda_child.kobj_refs == 0 && non_hda_child.pm_refs == 0);
+    assert(no_bus_child.kobj_refs == 0 && no_bus_child.pm_refs == 0);
+
+    nv_rs_modeset_audio_dynamic_power_put(devs, n);
+    assert(devs[0] == NULL);
+    assert(codec0.kobj_refs == 0 && codec0.pm_refs == 0);
+
+    /* 2. Failed pm_runtime_resume_and_get (-EACCES mid-probe / -ENODEV removing)
+     *    drops get_device ref cleanly without entering devs[], while healthy
+     *    sibling codec still gets collected. */
+    memset(&codec0, 0, sizeof(codec0));
+    memset(&codec1, 0, sizeof(codec1));
+    memset(&codec2, 0, sizeof(codec2));
+    codec0.bus = &hdaudio_bus;
+    codec0.pm_get_rc = -EACCES;
+    codec1.bus = &hdaudio_bus;
+    codec1.pm_get_rc = -ENODEV;
+    codec2.bus = &hdaudio_bus;
+    codec2.pm_get_rc = 0;
+    memset(devs, 0, sizeof(devs));
+
+    reset_hda(&hda_drv);
+    mock_children[0] = &codec0;
+    mock_children[1] = &codec1;
+    mock_children[2] = &codec2;
+    mock_num_children = 3U;
+
+    n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
+    assert(n == 1U && devs[0] == &codec2);
+    assert(codec0.kobj_refs == 0 && codec0.pm_refs == 0);
+    assert(codec1.kobj_refs == 0 && codec1.pm_refs == 0);
+    assert(codec2.kobj_refs == 1 && codec2.pm_refs == 1);
+    nv_rs_modeset_audio_dynamic_power_put(devs, n);
+    assert(codec2.kobj_refs == 0 && codec2.pm_refs == 0);
+
+    /* 3. max_devs capacity limit triggers early exit (return 1) without OOB write. */
+    memset(&codec0, 0, sizeof(codec0));
+    memset(&codec1, 0, sizeof(codec1));
+    memset(&codec2, 0, sizeof(codec2));
+    memset(&sentinel, 0, sizeof(sentinel));
+    codec0.bus = &hdaudio_bus;
+    codec1.bus = &hdaudio_bus;
+    codec2.bus = &hdaudio_bus;
+    devs[0] = NULL;
+    devs[1] = NULL;
+    devs[2] = &sentinel;
+    devs[3] = &sentinel;
+
+    reset_hda(&hda_drv);
+    mock_children[0] = &codec0;
+    mock_children[1] = &codec1;
+    mock_children[2] = &codec2;
+    mock_num_children = 3U;
+
+    n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 2U);
+    assert(n == 2U && devs[0] == &codec0 && devs[1] == &codec1);
+    assert(devs[2] == &sentinel && devs[3] == &sentinel);
+    assert(for_each_visited == 3); /* stopped on 3rd child before touching codec2 */
+    assert(codec0.kobj_refs == 1 && codec0.pm_refs == 1);
+    assert(codec1.kobj_refs == 1 && codec1.pm_refs == 1);
+    assert(codec2.kobj_refs == 0 && codec2.pm_refs == 0);
+    nv_rs_modeset_audio_dynamic_power_put(devs, n);
+    assert(devs[0] == NULL && devs[1] == NULL && devs[2] == &sentinel);
+    assert(codec0.kobj_refs == 0 && codec0.pm_refs == 0);
+    assert(codec1.kobj_refs == 0 && codec1.pm_refs == 0);
+
+    /* 4. Suspended HDA controller -> skipped with balanced lock & zero children visited. */
+    reset_hda(&hda_drv);
+    fake_hda_pdev.dev.power.is_suspended = true;
+    mock_children[0] = &codec0;
+    mock_num_children = 1U;
+    n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
+    assert(n == 0U && for_each_calls == 0);
+    assert(hda_lock_count == 1 && hda_unlock_count == 1 && hda_lock_depth == 0);
+
+    /* 5. Non-snd_hda_intel driver (and NULL driver) -> skipped with balanced lock. */
+    reset_hda(&other_drv);
+    mock_children[0] = &codec0;
+    mock_num_children = 1U;
+    n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
+    assert(n == 0U && for_each_calls == 0);
+    assert(hda_lock_count == 1 && hda_unlock_count == 1 && hda_lock_depth == 0);
+
+    reset_hda(NULL);
+    n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
+    assert(n == 0U && for_each_calls == 0);
+    assert(hda_lock_count == 1 && hda_unlock_count == 1 && hda_lock_depth == 0);
+
+    /* 6. Non-HDA-class function-1 -> skipped without locking. */
+    reset_hda(&hda_drv);
+    fake_hda_pdev.class = 0x0c0330U; /* USB xHCI instead of HD Audio */
+    n = nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 4U);
+    assert(n == 0U && for_each_calls == 0);
+    assert(hda_lock_count == 0 && hda_unlock_count == 0 && hda_lock_depth == 0);
+
+    /* 7. NULL hda_pdev / NULL devs / max_devs == 0 -> safe no-op. */
+    reset_hda(&hda_drv);
+    assert(nv_rs_modeset_audio_dynamic_power_get(NULL, devs, 4U) == 0U);
+    assert(nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, NULL, 4U) == 0U);
+    assert(nv_rs_modeset_audio_dynamic_power_get(&fake_hda_pdev, devs, 0U) == 0U);
+    assert(hda_lock_count == 0 && hda_unlock_count == 0 && for_each_calls == 0);
+    nv_rs_modeset_audio_dynamic_power_put(NULL, 1U);
+
+    return 0;
+}
+"""
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_audio_dynamic_power"
+            subprocess.run(
+                [*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            run_probe(exe, "audio_dynamic_power_codec_wake", cwd=tmp)
 
     def test_hdmi_packet_bytes_and_core_idle_poll(self) -> None:
         src = MODESET_C.read_text(encoding="utf-8")

@@ -4153,6 +4153,14 @@ pub(crate) fn pre_for_file(
             wr(top, 28, sm_issue_throttle_ctrl(g, params));
             return Some(0);
         }
+        // NV2080_CTRL_CMD_FIFO_GET_USERD_LOCATION (8 B): NOT_SUPPORTED past Turing for a caller served R620 or later
+        nv_rs_core::rmapi::ctrl_ext7::CMD_SUBDEV_110D if m.class == 0x2080 && !g.gmc() => {
+            let arch = g.boot_id().arch_family();
+            if let Some(st) = userd_location_r620_on_580(|| node.negotiated_major(file_owner), arch) {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
         // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE: the sum of the channel's context buffers
         0x2080_1218 if params.len() >= 16 => {
             let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
@@ -5347,6 +5355,25 @@ fn forward_r620_resized_gsp(
     }
     wr(top, 28, st);
     Some(0)
+}
+
+/// The status `NV2080_CTRL_CMD_FIFO_GET_USERD_LOCATION` (`0x2080_110d`) is answered with on the 580 firmware instead of
+/// 580 GSP-RM's answer, for a caller whose release (`userspace_major`: the issuing file's negotiated version, else the
+/// driver's, as `0x101` reports) is R620 or later. 620.85.02 halifies `subdeviceCtrlCmdFifoGetUserdLocation`
+/// (`g_subdevice_nvoc.c:14725-14734`): `_IMPL` (`kernel_fifo_ctrl.c:402`) on TU102, TU104, TU106, TU116 and TU117, the
+/// NOT_SUPPORTED stub `_395e98` (`g_subdevice_nvoc.h:8583`) on every other chip, so NOT_SUPPORTED past Turing, the block
+/// untouched (flags 0x8: CPU-RM, no COPYOUT_ON_ERROR). 580.178.04 exports `_IMPL` on every chip (`g_subdevice_nvoc.c:4949`,
+/// flags 0x8). `None` on Turing and for every other caller: 580's answer. The release is asked only past Turing.
+fn userd_location_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    arch: Option<nv_rs_core::gpu::chip_arch::ArchFamily>,
+) -> Option<u32> {
+    if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing) {
+        return None;
+    }
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(ST_NOT_SUPPORTED)
 }
 
 /// Translates `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B: `ceEngineType` at `+0`,
@@ -22974,6 +23001,68 @@ mod tests {
             patch_fb_info_v2_heap(g, node, gpu, &mut r580).unwrap();
             assert_eq!(rd(&r580, 8), 0xdead_beef);
         });
+    }
+
+    /// `FIFO_GET_USERD_LOCATION` on the 580 firmware: past Turing a caller served R620 or later gets 620's NOT_SUPPORTED
+    /// (620.85.02 `g_subdevice_nvoc.c:14725-14734`) without a GSP-RM control and with its block untouched; on Turing,
+    /// and for a 580 caller, the request goes to 580 GSP-RM as before.
+    #[test]
+    fn userd_location_is_not_supported_past_turing_for_r620_callers_on_580_gsp_rm() {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        for arch in [ArchFamily::Ampere, ArchFamily::Ada, ArchFamily::Hopper, ArchFamily::Blackwell2] {
+            assert_eq!(userd_location_r620_on_580(|| Some(620), Some(arch)), Some(0x56));
+            assert_eq!(userd_location_r620_on_580(|| Some(630), Some(arch)), Some(0x56));
+            for major in [Some(580), None, Some(595), Some(615)] {
+                assert_eq!(userd_location_r620_on_580(|| major, Some(arch)), None);
+            }
+        }
+        assert_eq!(userd_location_r620_on_580(|| panic!("release asked"), Some(ArchFamily::Turing)), None);
+
+        // through `pre`: a GA102's request of the 620 file is answered without GSP-RM; the 580 file's, and a Turing
+        // GPU's of the 620 file, reach the RPC (which fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_110du32, 0xc1e0_110du32, 0x2080_110du32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        let mut node = Node::new();
+        let (r620, r580) = (0x7110_0620u64, 0x7110_0580u64);
+        negotiate(&mut node, r620, b"620.85.02");
+        negotiate(&mut node, r580, b"580.178.04");
+        for (boot42, owner, expected) in [
+            (0x1720_00a1, r620, (Some(0), 0x56)),
+            (0x1720_00a1, r580, (None, 0)),
+            (0x1620_00a1, r620, (None, 0)),
+        ] {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, boot42);
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let mut p = [0xa5u8; 8];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::ctrl_ext7::CMD_SUBDEV_110D,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "boot42 {boot42:#x}, file {owner:#x}");
+                    assert_eq!(p, [0xa5u8; 8], "the block is not copied back");
+                    drop_client(gpu, client);
+                })
+            });
+        }
     }
 
     /// 580 GSP-RM's `0x9096_0106` answer is rewritten to 620 GSP-RM's only for an R620 caller on the 580 firmware, only

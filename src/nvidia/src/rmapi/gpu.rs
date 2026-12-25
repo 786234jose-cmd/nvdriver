@@ -2820,6 +2820,11 @@ pub struct GpuFacts {
     pub vbios_thermal_device: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalDevice>,
     pub vbios_thermal_policy:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosThermalPolicy>>,
+    /// Decoded VBIOS Thermal Channel Table (`BIT 'P'` v2 slot `0x48`), `None` when not read or
+    /// unsupported so GV100 keeps its prior reply.
+    pub vbios_thermal_channel: Option<
+        crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosThermalChannel>,
+    >,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3218,6 +3223,7 @@ impl GpuFacts {
             vbios_ecc_capable: None,
             vbios_thermal_device: None,
             vbios_thermal_policy: None,
+            vbios_thermal_channel: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -14671,9 +14677,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.vbios_thermal_device,
                 params,
             ),
-            CMD_THERMAL_CHANNEL_GET_INFO => crate::rmapi::nvml_ctrl::thermal_channel_info(params),
+            CMD_THERMAL_CHANNEL_GET_INFO => {
+                crate::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(gpu, params)
+            }
+            CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
+            }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
             }
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
             CMD_THERMAL_EVENT_TEMP => {

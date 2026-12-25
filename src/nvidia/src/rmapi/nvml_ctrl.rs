@@ -2442,8 +2442,10 @@ pub fn fan_cooler_get_status_with_pmu(
 pub struct ThermalEventRegs {
     /// `NV_THERM_I2CS_SENSOR_01` (`0x20054`) — dedicated thermal shutdown (`hw_evt = 0x11`).
     pub shutdown_20054: u32,
-    /// `NV_THERM_SENSOR_9` (`0x204a0`) — TSENSE hotspot offset (`therm->0x7044`).
+    /// `NV_THERM_SENSOR_9` (`0x204a0`) — TSENSE hotspot SW offset (`provIdx == 1`, `_nv058977rm`).
     pub offset_204a0: u32,
+    /// `NV_THERM_SENSOR_9` (`0x206f8`) — provider-9 SW offset (`provIdx == 9`, `_nv058977rm`).
+    pub offset_206f8: u32,
     /// `NV_THERM_EVT_EXT_OVERT` (`0x2070c`, `hw_evt = 0x03`, API event `0x0a`).
     pub evt_ext_overt_2070c: u32,
     /// `NV_THERM_EVT_THERMAL_0` (`0x20714`, `hw_evt = 0x05`, API event `0x0c`).
@@ -2453,7 +2455,7 @@ pub struct ThermalEventRegs {
 }
 
 impl ThermalEventRegs {
-    /// Reads the five `NV_THERM` threshold registers from BAR0.
+    /// Reads the `NV_THERM` threshold and offset registers from BAR0.
     ///
     /// A failed read is stored as `u32::MAX` so individual unreadable slots fall back rather
     /// than misdecoding stale words.
@@ -2463,6 +2465,7 @@ impl ThermalEventRegs {
         let regs = Self {
             shutdown_20054: rd_or_invalid(&mut try_rd, 0x2_0054),
             offset_204a0: rd_or_invalid(&mut try_rd, 0x2_04a0),
+            offset_206f8: rd_or_invalid(&mut try_rd, 0x2_06f8),
             evt_ext_overt_2070c: rd_or_invalid(&mut try_rd, 0x2_070c),
             evt_thermal0_20714: rd_or_invalid(&mut try_rd, 0x2_0714),
             evt_thermal1_20718: rd_or_invalid(&mut try_rd, 0x2_0718),
@@ -2474,8 +2477,26 @@ impl ThermalEventRegs {
             regs.evt_thermal1_20718,
         ]
         .into_iter()
-        .any(Self::is_programmed_word);
+        .any(Self::is_programmed_word)
+            || Self::decode_valid_temp_fxp(regs.offset_204a0).is_some()
+            || Self::decode_valid_temp_fxp(regs.offset_206f8).is_some();
         any_valid.then_some(regs)
+    }
+
+    #[inline]
+    fn decode_valid_temp_fxp(reg: u32) -> Option<i32> {
+        (reg != u32::MAX && !crate::gpu::bar0_poll::is_pri_fault_word(reg))
+            .then(|| Self::decode_nv_therm_temp_fxp(reg))
+    }
+
+    /// Returns the live `SFXP24.8` SW thermal offset (`_nv058977rm`) for `therm_dev_prov_idx`
+    /// when its backing BAR0 register was read cleanly.
+    pub fn channel_offset_sw_fxp(&self, therm_dev_prov_idx: u8) -> Option<i32> {
+        match therm_dev_prov_idx {
+            1 => Self::decode_valid_temp_fxp(self.offset_204a0),
+            9 => Self::decode_valid_temp_fxp(self.offset_206f8),
+            _ => Some(0),
+        }
     }
 
     fn is_programmed_word(word: u32) -> bool {
@@ -2534,9 +2555,7 @@ impl ThermalEventRegs {
             let factor_a = (0x200 + (div >> 1)) / div;
             (factor_a, 1u32 << 8, raw_flags)
         };
-        let offset_fxp = (self.offset_204a0 != u32::MAX
-            && !crate::gpu::bar0_poll::is_pri_fault_word(self.offset_204a0))
-        .then(|| Self::decode_nv_therm_temp_fxp(self.offset_204a0));
+        let offset_fxp = Self::decode_valid_temp_fxp(self.offset_204a0);
         if !apply_offset {
             if flags == 1 {
                 temp_fxp = temp_fxp.saturating_sub(offset_fxp?);
@@ -3503,6 +3522,329 @@ pub fn read_prom_vbios_thermal_device_into(
     true
 }
 
+/// Maximum number of thermal channel entries in `NV2080_CTRL_BOARDOBJGRP_E32`.
+pub const MAX_VBIOS_THERMAL_CHANNELS: usize = 32;
+
+/// One decoded VBIOS Thermal Channel Table entry (`BIT 'P'` slots `0x48` and `0x4c`) used by
+/// `0x2080853a` and `0x2080853b`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosThermalChannelEntry {
+    pub ch_type: u8,
+    pub rel_loc: u8,
+    pub tgt_gpu: u8,
+    pub flags: u8,
+    pub therm_dev_idx: u8,
+    pub therm_dev_prov_idx: u8,
+    /// `0x24(%ch)` -> `info + 0x10` (`1` when present in `BIT 'P'` slot `0x4c`, `_nv000261rm`).
+    pub scaling_supported: u8,
+    /// Signed FXP8.8 channel scaling (`0x26(%ch)` -> `info + 0x14`, `0x100` default).
+    pub scaling: i16,
+    pub min_temp_fxp: i32,
+    pub max_temp_fxp: i32,
+    pub offset_hw_fxp: i32,
+    pub offset_sw_fxp: i32,
+}
+
+impl VbiosThermalChannelEntry {
+    pub const ZERO: Self = Self {
+        ch_type: 0,
+        rel_loc: 0,
+        tgt_gpu: 0,
+        flags: 0,
+        therm_dev_idx: 0,
+        therm_dev_prov_idx: 0,
+        scaling_supported: 0,
+        scaling: 0,
+        min_temp_fxp: 0,
+        max_temp_fxp: 0,
+        offset_hw_fxp: 0,
+        offset_sw_fxp: 0,
+    };
+}
+
+/// Decoded VBIOS Thermal Channel Table (`BIT 'P'` v2 slot `0x48` -> `_nv060093rm` / `_nv000263rm`
+/// and slot `0x4c` -> `_nv060092rm` / `_nv000261rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosThermalChannel {
+    pub channel_mask: u32,
+    pub pri_ch_idx: [u8; 5],
+    pub entries: [VbiosThermalChannelEntry; MAX_VBIOS_THERMAL_CHANNELS],
+}
+
+impl VbiosThermalChannel {
+    pub const EMPTY: Self = Self {
+        channel_mask: 0,
+        pri_ch_idx: [0xff; 5],
+        entries: [VbiosThermalChannelEntry::ZERO; MAX_VBIOS_THERMAL_CHANNELS],
+    };
+}
+
+/// Resets a `VbiosThermalChannel` record to empty field-by-field without emitting `memcpy`/`memset`.
+#[inline(never)]
+pub fn reset_vbios_thermal_channel(out: &mut VbiosThermalChannel) {
+    out.channel_mask = 0;
+    crate::le::idx::copy(&mut out.pri_ch_idx, &[0xff; 5]);
+    for e in &mut out.entries {
+        e.ch_type = 0;
+        e.rel_loc = 0;
+        e.tgt_gpu = 0;
+        e.flags = 0;
+        e.therm_dev_idx = 0;
+        e.therm_dev_prov_idx = 0;
+        e.scaling_supported = 0;
+        e.scaling = 0;
+        e.min_temp_fxp = 0;
+        e.max_temp_fxp = 0;
+        e.offset_hw_fxp = 0;
+        e.offset_sw_fxp = 0;
+    }
+}
+
+/// Copies a `VbiosThermalChannel` record field-by-field without emitting `memcpy`/`memset`.
+#[inline(never)]
+pub fn copy_vbios_thermal_channel(dst: &mut VbiosThermalChannel, src: &VbiosThermalChannel) {
+    dst.channel_mask = src.channel_mask;
+    crate::le::idx::copy(&mut dst.pri_ch_idx, &src.pri_ch_idx);
+    for (d, s) in dst.entries.iter_mut().zip(src.entries.iter()) {
+        d.ch_type = s.ch_type;
+        d.rel_loc = s.rel_loc;
+        d.tgt_gpu = s.tgt_gpu;
+        d.flags = s.flags;
+        d.therm_dev_idx = s.therm_dev_idx;
+        d.therm_dev_prov_idx = s.therm_dev_prov_idx;
+        d.scaling_supported = s.scaling_supported;
+        d.scaling = s.scaling;
+        d.min_temp_fxp = s.min_temp_fxp;
+        d.max_temp_fxp = s.max_temp_fxp;
+        d.offset_hw_fxp = s.offset_hw_fxp;
+        d.offset_sw_fxp = s.offset_sw_fxp;
+    }
+}
+
+/// Applies `_nv016161rm` (`0xa779c2..0xa77a25`) channel FXP8.8 scaling (`i32::wrapping_mul`
+/// matching 32-bit `imul`) and HW offset to raw provider min/max bounds (`SFXP24.8`).
+#[inline]
+fn apply_channel_hw_scaling(raw: i32, scaling: i16, offset_hw: i16) -> i32 {
+    let prod = raw.wrapping_mul(i32::from(scaling));
+    let mut scaled = prod >> 8;
+    if (prod & 0x80) != 0 {
+        scaled += if prod < 0 { -1 } else { 1 };
+    }
+    scaled.saturating_add(i32::from(offset_hw))
+}
+
+/// Returns `true` when `entry` targets the local GPU (`tgt_gpu == 0`) and resolves to an active
+/// GPU die thermal device (`dev_type` in `0x01 | 0x03 | 0x10 | 0x12`). Shared between `0x2080853a`
+/// (`GET_INFO` SW-offset resolution) and `0x2080853b` (`GET_STATUS` channel eligibility).
+#[inline]
+fn is_local_gpu_die_channel(
+    entry: &VbiosThermalChannelEntry,
+    vbios_device: Option<&VbiosThermalDevice>,
+) -> bool {
+    if entry.tgt_gpu != 0 {
+        return false;
+    }
+    let Some(vd) = vbios_device else {
+        return false;
+    };
+    let dev_idx = usize::from(entry.therm_dev_idx);
+    dev_idx < MAX_VBIOS_THERMAL_DEVICES
+        && (vd.device_mask & (1u32 << dev_idx)) != 0
+        && matches!(vd.entries[dev_idx].dev_type, 0x01 | 0x03 | 0x10 | 0x12)
+}
+
+#[inline]
+fn resolve_channel_offset_sw_fxp(
+    entry: &VbiosThermalChannelEntry,
+    vbios_device: Option<&VbiosThermalDevice>,
+    thermal_event_regs: Option<&ThermalEventRegs>,
+) -> Option<i32> {
+    if !is_local_gpu_die_channel(entry, vbios_device) {
+        return None;
+    }
+    match entry.therm_dev_prov_idx {
+        0 => Some(entry.offset_sw_fxp),
+        1 | 9 => {
+            thermal_event_regs.and_then(|regs| regs.channel_offset_sw_fxp(entry.therm_dev_prov_idx))
+        }
+        _ => None,
+    }
+}
+
+/// Decodes the VBIOS Thermal Channel Table 1.0 (`BIT 'P'` v2 slot `0x48` -> `_nv060093rm` /
+/// `_nv000263rm`) and optional Thermal Channel Adjustment Table 1.0 (`BIT 'P'` v2 slot `0x4c` ->
+/// `_nv060092rm` / `_nv000261rm`) from PROM into `out`.
+///
+/// Matches stock `_nv059427rm`: returns `true` when `BIT 'P'` v2 exists and either
+/// `slot 0x48 == 0` (empty channel table) or a valid v1.0 table (with optional slot `0x4c`
+/// adjustments; absent/`0` slot `0x4c` is non-fatal `NV_ERR_NOT_SUPPORTED`) is decoded; returns
+/// `false` on unreadable/unsupported PROM layouts so callers keep fallback behavior.
+#[inline(never)]
+pub fn read_prom_vbios_thermal_channel_into(
+    mut rd32: impl FnMut(u64) -> u32,
+    out: &mut VbiosThermalChannel,
+) -> bool {
+    const THERMAL_CHANNEL_TOKEN_SLOT: u32 = 0x48;
+    const THERMAL_CHANNEL_ADJ_TOKEN_SLOT: u32 = 0x4c;
+
+    let Some((perf_token_ptr, image0_end, expansion_delta)) =
+        prom_bit_perf_v2_token(&mut rd32, THERMAL_CHANNEL_TOKEN_SLOT + 4)
+    else {
+        return false;
+    };
+
+    let raw = prom_u32(&mut rd32, perf_token_ptr + THERMAL_CHANNEL_TOKEN_SLOT);
+    if raw == 0 {
+        reset_vbios_thermal_channel(out);
+        return true;
+    }
+    let Some(ptr) = adjust_prom_ptr(raw, image0_end, expansion_delta) else {
+        return false;
+    };
+    if PROM_BYTES - ptr < 9 {
+        return false;
+    }
+
+    let ver = prom_u8(&mut rd32, ptr);
+    let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
+    let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
+    let raw_cnt = usize::from(prom_u8(&mut rd32, ptr + 3));
+    if (ver & 0xf0) != 0x10
+        || hdr_sz < 9
+        || ent_sz < 5
+        || raw_cnt > MAX_VBIOS_THERMAL_CHANNELS
+        || hdr_sz > PROM_BYTES - ptr
+    {
+        return false;
+    }
+    let Some(entries_bytes) = (raw_cnt as u32).checked_mul(ent_sz) else {
+        return false;
+    };
+    if entries_bytes > PROM_BYTES - ptr - hdr_sz {
+        return false;
+    }
+
+    reset_vbios_thermal_channel(out);
+    for (k, dst) in out.pri_ch_idx.iter_mut().enumerate() {
+        *dst = prom_u8(&mut rd32, ptr + 4 + k as u32);
+    }
+
+    for idx in 0..raw_cnt {
+        let ep = ptr + hdr_sz + (idx as u32) * ent_sz;
+        let class_id = prom_u8(&mut rd32, ep);
+        if class_id != 1 {
+            continue;
+        }
+        let dev_idx = prom_u8(&mut rd32, ep + 1);
+        let dev_prov_idx = prom_u8(&mut rd32, ep + 2);
+        let rel_byte = prom_u8(&mut rd32, ep + 3);
+        let flags = prom_u8(&mut rd32, ep + 4);
+        let rel_loc = rel_byte & 0x0f;
+        let tgt_gpu = (rel_byte >> 4) & 0x01;
+        // Matches `_nv000263rm` `0x2a4a24..0x2a4a44`: relLoc <= 4 and bit 7 must be clear.
+        if rel_loc > 4 || (rel_byte & 0x80) != 0 {
+            reset_vbios_thermal_channel(out);
+            return false;
+        }
+
+        // Provider min/max bounds (`_nv016161rm`); `offset_sw_fxp` comes from BAR0
+        // (`0x2_04a0` / `0x2_06f8`, `_nv058977rm`) rather than VBIOS.
+        let (min_temp_fxp, max_temp_fxp) = raw_provider_temp_bounds(dev_prov_idx);
+
+        out.channel_mask |= 1u32 << idx;
+        let e = &mut out.entries[idx];
+        e.ch_type = 1;
+        e.rel_loc = rel_loc;
+        e.tgt_gpu = tgt_gpu;
+        e.flags = flags;
+        e.therm_dev_idx = dev_idx;
+        e.therm_dev_prov_idx = dev_prov_idx;
+        e.scaling_supported = 0;
+        e.scaling = 0x100;
+        e.min_temp_fxp = min_temp_fxp;
+        e.max_temp_fxp = max_temp_fxp;
+        e.offset_hw_fxp = 0;
+        e.offset_sw_fxp = 0;
+    }
+
+    // Apply Thermal Channel Adjustment Table v1.0 (`BIT 'P'` v2 slot `0x4c` -> `_nv000261rm`)
+    // when present; absent/zero slot returns `NV_ERR_NOT_SUPPORTED` which `_nv059427rm` accepts.
+    if let Some((adj_tok_ptr, adj_image0_end, adj_expansion_delta)) =
+        prom_bit_perf_v2_token(&mut rd32, THERMAL_CHANNEL_ADJ_TOKEN_SLOT + 4)
+    {
+        let raw_adj = prom_u32(&mut rd32, adj_tok_ptr + THERMAL_CHANNEL_ADJ_TOKEN_SLOT);
+        if raw_adj != 0 {
+            let Some(adj_ptr) = adjust_prom_ptr(raw_adj, adj_image0_end, adj_expansion_delta)
+            else {
+                reset_vbios_thermal_channel(out);
+                return false;
+            };
+            if PROM_BYTES - adj_ptr < 4 {
+                reset_vbios_thermal_channel(out);
+                return false;
+            }
+            let adj_ver = prom_u8(&mut rd32, adj_ptr);
+            let adj_hdr_sz = u32::from(prom_u8(&mut rd32, adj_ptr + 1));
+            let adj_ent_sz = u32::from(prom_u8(&mut rd32, adj_ptr + 2));
+            let adj_cnt = usize::from(prom_u8(&mut rd32, adj_ptr + 3));
+            let Some(adj_entries_bytes) = (adj_cnt as u32).checked_mul(adj_ent_sz) else {
+                reset_vbios_thermal_channel(out);
+                return false;
+            };
+            if (adj_ver & 0xf0) != 0x10
+                || adj_hdr_sz < 4
+                || (adj_cnt > 0 && adj_ent_sz < 5)
+                || adj_hdr_sz > PROM_BYTES - adj_ptr
+                || adj_entries_bytes > PROM_BYTES - adj_ptr - adj_hdr_sz
+            {
+                reset_vbios_thermal_channel(out);
+                return false;
+            }
+            for i in 0..adj_cnt {
+                let ep = adj_ptr + adj_hdr_sz + (i as u32) * adj_ent_sz;
+                let ch_idx = usize::from(prom_u8(&mut rd32, ep));
+                if ch_idx >= MAX_VBIOS_THERMAL_CHANNELS
+                    || (out.channel_mask & (1u32 << ch_idx)) == 0
+                {
+                    continue;
+                }
+                let scaling = crate::le::idx::u16(
+                    &[prom_u8(&mut rd32, ep + 1), prom_u8(&mut rd32, ep + 2)],
+                    0,
+                ) as i16;
+                let offset_hw = crate::le::idx::u16(
+                    &[prom_u8(&mut rd32, ep + 3), prom_u8(&mut rd32, ep + 4)],
+                    0,
+                ) as i16;
+                let e = &mut out.entries[ch_idx];
+                let (raw_min, raw_max) = raw_provider_temp_bounds(e.therm_dev_prov_idx);
+                e.scaling_supported = 1;
+                e.scaling = scaling;
+                e.offset_hw_fxp = i32::from(offset_hw);
+                e.min_temp_fxp = apply_channel_hw_scaling(raw_min, scaling, offset_hw);
+                e.max_temp_fxp = apply_channel_hw_scaling(raw_max, scaling, offset_hw);
+            }
+        }
+    }
+
+    for dst in &mut out.pri_ch_idx {
+        let idx = usize::from(*dst);
+        if idx >= raw_cnt || (out.channel_mask & (1u32 << idx)) == 0 {
+            *dst = 0xff;
+        }
+    }
+    true
+}
+
+/// Provider raw min/max FXP bounds (`_nv016161rm`) before any `0x4c` adjustment scaling.
+const fn raw_provider_temp_bounds(dev_prov_idx: u8) -> (i32, i32) {
+    if dev_prov_idx == 0 {
+        (-40 << 8, 135 << 8)
+    } else {
+        (-256 << 8, 0xfff8)
+    }
+}
+
 /// 0x20808536 `_nv058643rm` (`NV2080_CTRL_CMD_THERMAL_DEVICE_GET_INFO`, 1812 bytes) served from
 /// a decoded VBIOS Thermal Device Table when available, else [`thermal_device_info`].
 #[inline(never)]
@@ -3571,6 +3913,94 @@ pub fn thermal_channel_info(params: &mut [u8]) -> NvStatus {
     ];
     apply_words(params, &WORDS);
     status::OK
+}
+
+/// 0x2080853a (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO`, 1456 bytes) driven by the decoded
+/// VBIOS Thermal Channel Table, optional Thermal Device Table, and optional live
+/// `ThermalEventRegs` BAR0 offset registers.
+#[inline(never)]
+pub fn thermal_channel_info_with_tables(
+    vbios_channel: Option<&VbiosThermalChannel>,
+    vbios_device: Option<&VbiosThermalDevice>,
+    thermal_event_regs: Option<&ThermalEventRegs>,
+    params: &mut [u8],
+) -> NvStatus {
+    let Some(vc) = vbios_channel else {
+        return thermal_channel_info(params);
+    };
+    if params.len() < 1456 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    put(params, 0x000, 0x1);
+    put(params, 0x004, vc.channel_mask);
+    put(params, 0x024, crate::le::idx::u32(&vc.pri_ch_idx, 0));
+    put(params, 0x028, u32::from(vc.pri_ch_idx[4]));
+    for ch in 0..MAX_VBIOS_THERMAL_CHANNELS {
+        if (vc.channel_mask & (1u32 << ch)) == 0 {
+            continue;
+        }
+        let base = 0x030 + ch * 0x2c;
+        if base + 0x28 > params.len() {
+            break;
+        }
+        let e = &vc.entries[ch];
+        put(
+            params,
+            base,
+            0x1 | (u32::from(e.rel_loc) << 8) | (u32::from(e.tgt_gpu) << 16),
+        );
+        put(params, base + 0x04, u32::from(e.ch_type));
+        put(params, base + 0x08, e.min_temp_fxp as u32);
+        put(params, base + 0x0c, e.max_temp_fxp as u32);
+        put(params, base + 0x10, u32::from(e.scaling_supported));
+        put(params, base + 0x14, i32::from(e.scaling) as u32);
+        put(params, base + 0x18, e.offset_hw_fxp as u32);
+        put(
+            params,
+            base + 0x1c,
+            resolve_channel_offset_sw_fxp(e, vbios_device, thermal_event_regs)
+                .unwrap_or(e.offset_sw_fxp) as u32,
+        );
+        put(params, base + 0x20, u32::from(e.flags) << 16);
+        put(
+            params,
+            base + 0x24,
+            u32::from(e.therm_dev_idx) | (u32::from(e.therm_dev_prov_idx) << 8),
+        );
+    }
+    status::OK
+}
+
+fn with_gpu_vbios_thermal_channel<R>(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    f: impl FnOnce(Option<&VbiosThermalChannel>) -> R,
+) -> R {
+    match gpu.vbios_thermal_channel {
+        Some(handle) => handle.with_table(|vc| {
+            // A configured handle whose live slot was retired or republished must fail closed
+            // rather than falling back to the unfiltered static GV100 table.
+            f(Some(vc.unwrap_or(&VbiosThermalChannel::EMPTY)))
+        }),
+        None => f(None),
+    }
+}
+
+/// 0x2080853a for an attached GPU, supplying both decoded VBIOS channel/adjustment tables and
+/// live BAR0 `0x204a0`/`0x206f8` `offsetSw` when captured.
+#[inline(never)]
+pub fn thermal_channel_info_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    with_gpu_vbios_thermal_channel(gpu, |vc| {
+        thermal_channel_info_with_tables(
+            vc,
+            gpu.vbios_thermal_device,
+            gpu.thermal_event_regs.as_ref(),
+            params,
+        )
+    })
 }
 
 /// 0x2080853a on GP100 (Tesla P100): the GPU_AVG and GPU_MAX channels of the GV100 answer
@@ -3654,30 +4084,133 @@ pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
-#[inline(never)]
-pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+fn thermal_channel_status_inner(
+    temp_celsius: i32,
+    zero_when_empty: bool,
+    eff_mask: impl FnOnce(u32) -> u32,
+    offset_sw_for: impl Fn(usize) -> i32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 1832 {
         return status::INVALID_PARAM_STRUCT;
+    }
+    let eff = eff_mask(get(params, 4));
+    if zero_when_empty && eff == 0 {
+        zero_slice(params);
+        return status::OK;
     }
     if temp_celsius <= 0 {
         return status::NOT_SUPPORTED;
     }
-    let req_mask = get(params, 4);
     zero_slice(params);
     put(params, 0, 0x1);
-    put(params, 4, req_mask);
-    let temp_fxp = (temp_celsius as u32) << 8;
+    put(params, 4, eff);
+    let temp_fxp = temp_celsius << 8;
     for ch in 0..32usize {
-        if (req_mask & (1u32 << ch)) != 0 {
+        if (eff & (1u32 << ch)) != 0 {
             let base = 0x28 + ch * 0x38;
             if base + 8 <= params.len() {
-                put(params, base, 0x1); // valid
-                put(params, base + 4, temp_fxp);
+                put(params, base, 0x1);
+                let ch_temp = temp_fxp.saturating_add(offset_sw_for(ch)) as u32;
+                put(params, base + 4, ch_temp);
             }
         }
     }
     status::OK
+}
+
+/// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
+#[inline(never)]
+pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_channel_status_inner(temp_celsius, false, |req_mask| req_mask, |_| 0, params)
+}
+
+/// Filters `vc.channel_mask` against `vbios_device` and `thermal_event_regs` so channels bound to
+/// unresolved/non-die devices (e.g. unsampled I2C or HBM2 sensors), non-local target GPUs,
+/// unsupported providers, or faulted live SW-offset registers are reported unavailable instead of
+/// publishing an unadjusted or fabricated GPU die temperature (SD-152).
+fn sampled_thermal_channel_mask(
+    vc: &VbiosThermalChannel,
+    vbios_device: Option<&VbiosThermalDevice>,
+    thermal_event_regs: Option<&ThermalEventRegs>,
+) -> u32 {
+    // SD-152: Fail closed when device metadata is absent, when a channel targets a non-local GPU
+    // or unsupported/unsampled provider, or when its live SW offset register (`0x204a0`/`0x206f8`)
+    // failed to read, so non-die or uncalibrated sensors never report fabricated die temperatures.
+    let mut sampled = 0u32;
+    for ch in 0..MAX_VBIOS_THERMAL_CHANNELS {
+        if (vc.channel_mask & (1u32 << ch)) == 0 {
+            continue;
+        }
+        if resolve_channel_offset_sw_fxp(&vc.entries[ch], vbios_device, thermal_event_regs)
+            .is_some()
+        {
+            sampled |= 1u32 << ch;
+        }
+    }
+    sampled
+}
+
+/// 0x2080853b (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes) driven by the decoded
+/// VBIOS Thermal Channel Table, optional Thermal Device Table, and optional live `ThermalEventRegs`.
+#[inline(never)]
+pub fn thermal_channel_status_with_tables(
+    temp_celsius: i32,
+    vbios_channel: Option<&VbiosThermalChannel>,
+    vbios_device: Option<&VbiosThermalDevice>,
+    thermal_event_regs: Option<&ThermalEventRegs>,
+    params: &mut [u8],
+) -> NvStatus {
+    let Some(vc) = vbios_channel else {
+        return thermal_channel_status(temp_celsius, params);
+    };
+    let allowed = sampled_thermal_channel_mask(vc, vbios_device, thermal_event_regs);
+    thermal_channel_status_inner(
+        temp_celsius,
+        true,
+        |req_mask| req_mask & allowed,
+        |ch| {
+            resolve_channel_offset_sw_fxp(&vc.entries[ch], vbios_device, thermal_event_regs)
+                .unwrap_or(0)
+        },
+        params,
+    )
+}
+
+/// 0x2080853b on GP100 (Tesla P100): masks requested `objMask` to the two GPU channels (`0x3`)
+/// advertised by `thermal_channel_info_gp100` so unsupported bits (such as channel 28 memory)
+/// never report a fabricated GPU die temperature.
+#[inline(never)]
+pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 1832 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let req_mask = get(params, 4);
+    thermal_channel_status_inner(
+        temp_celsius,
+        req_mask != 0,
+        |mask| mask & 0x0000_0003,
+        |_| 0,
+        params,
+    )
+}
+
+/// 0x2080853b for an attached GPU, supplying decoded VBIOS channel/device tables and live
+/// BAR0 `0x204a0`/`0x206f8` `offsetSw` when captured.
+#[inline(never)]
+pub fn thermal_channel_status_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    with_gpu_vbios_thermal_channel(gpu, |vc| {
+        thermal_channel_status_with_tables(
+            gpu.temp_celsius,
+            vc,
+            gpu.vbios_thermal_device,
+            gpu.thermal_event_regs.as_ref(),
+            params,
+        )
+    })
 }
 
 /// 0x2080a080 `_nv058498rm` (`NV2080_CTRL_CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS`,
@@ -12558,5 +13091,642 @@ mod tests {
         assert_ne!(static_ref, live_b);
         assert_ne!(live_a, live_b);
         assert_eq!(live_a, live_a);
+    }
+
+    #[test]
+    fn read_prom_vbios_thermal_channel_matches_p4_and_rejects_bad_tables() {
+        let mut hdr = [0u8; 0x400];
+        // Expansion ROM: image 0 ends at 0xf200, code_type 0x03 UEFI image size 0x10800 -> delta 0x10800.
+        hdr[0x00..0x02].copy_from_slice(&[0x55, 0xaa]);
+        hdr[0x18..0x1a].copy_from_slice(&0x01a0u16.to_le_bytes());
+        hdr[0x01a0..0x01a4].copy_from_slice(b"PCIR");
+        hdr[0x01b0..0x01b2].copy_from_slice(&(0xf200u16 / 512).to_le_bytes());
+        hdr[0x01b4] = 0x00;
+        hdr[0x01b5] = 0x00;
+
+        let mut uefi_hdr = [0u8; 0x40];
+        uefi_hdr[0x00..0x02].copy_from_slice(&[0x55, 0xaa]);
+        uefi_hdr[0x18..0x1a].copy_from_slice(&0x001cu16.to_le_bytes());
+        uefi_hdr[0x1c..0x20].copy_from_slice(b"PCIR");
+        uefi_hdr[0x2c..0x2e].copy_from_slice(&((0x1_0800u32 / 512) as u16).to_le_bytes());
+        uefi_hdr[0x30] = 0x03;
+        uefi_hdr[0x31] = 0x80;
+
+        // BIT header at 0x1e2 with BIT 'P' v2 pointing to dptr=0x2ee.
+        hdr[0x1e2..0x1e8].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        hdr[0x1ea] = 12;
+        hdr[0x1eb] = 6;
+        hdr[0x1ec] = 1;
+        hdr[0x1ee..0x1f4].copy_from_slice(&[b'P', 0x02, 0x9c, 0x00, 0xee, 0x02]);
+        let mut csum = 0u8;
+        for b in &hdr[0x1e2..0x1ee] {
+            csum = csum.wrapping_add(*b);
+        }
+        hdr[0x1ed] = csum.wrapping_neg();
+
+        // BIT 'P' + 0x48 = Thermal Channel Table (0x0200c5 -> 0x0308c5) and +0x4c = Thermal
+        // Adjustment Table (0x0200f6 -> 0x0308f6), matching Tesla P4 board.rom.
+        hdr[0x2ee + 0x48..0x2ee + 0x4c].copy_from_slice(&0x0002_00c5u32.to_le_bytes());
+        hdr[0x2ee + 0x4c..0x2ee + 0x50].copy_from_slice(&0x0002_00f6u32.to_le_bytes());
+        let mut p4_table = [0u8; 80];
+        let p4_bytes: [u8; 64] = [
+            0x10, 0x09, 0x05, 0x08, 0x00, 0x01, 0xff, 0xff, 0xff, // header
+            0x01, 0x00, 0x00, 0x00, 0xc1, // Ch0
+            0x01, 0x00, 0x01, 0x01, 0x01, // Ch1
+            0x00, 0x00, 0x00, 0x00, 0x00, // Ch2..Ch7 unused (class_id == 0)
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // pad to +0x31
+            0x10, 0x04, 0x05,
+            0x02, // slot 0x4c Thermal Adjustment Table 1.0 (2 entries @ 0x308f6)
+            0x00, 0x00, 0x01, 0x00, 0x00, // Ch0: scaling=0x100, offset_hw=0
+            0x01, 0x00, 0x01, 0x00, 0x00, // Ch1: scaling=0x100, offset_hw=0
+            0x00,
+        ];
+        // Align storage at 0x03_08c4 because `prom_u8` reads 4-byte aligned dwords.
+        p4_table[1..1 + p4_bytes.len()].copy_from_slice(&p4_bytes);
+
+        fn rd_sparse<'a>(
+            hdr: &'a [u8],
+            uefi_hdr: &'a [u8],
+            tbl: &'a [u8],
+        ) -> impl FnMut(u64) -> u32 + 'a {
+            move |addr: u64| -> u32 {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= hdr.len() {
+                    u32::from_le_bytes(hdr[off..off + 4].try_into().unwrap())
+                } else if off >= 0xf200 && off + 4 <= 0xf200 + uefi_hdr.len() {
+                    let i = off - 0xf200;
+                    u32::from_le_bytes(uefi_hdr[i..i + 4].try_into().unwrap())
+                } else if off >= 0x03_08c4 && off + 4 <= 0x03_08c4 + tbl.len() {
+                    let i = off - 0x03_08c4;
+                    u32::from_le_bytes(tbl[i..i + 4].try_into().unwrap())
+                } else {
+                    0
+                }
+            }
+        }
+
+        let mut ch = VbiosThermalChannel::EMPTY;
+        assert!(read_prom_vbios_thermal_channel_into(
+            rd_sparse(&hdr, &uefi_hdr, &p4_table),
+            &mut ch
+        ));
+        assert_eq!(ch.channel_mask, 0x3);
+        assert_eq!(ch.pri_ch_idx, [0x00, 0x01, 0xff, 0xff, 0xff]);
+        assert_eq!(ch.entries[0].scaling_supported, 1);
+        assert_eq!(ch.entries[1].scaling_supported, 1);
+
+        let p4_regs = ThermalEventRegs::read_with(|off| {
+            Some(match off {
+                0x2_0054 => 0x0000_5e00,
+                0x2_04a0 => 0x0000_0b00, // +11 C (Tesla P4)
+                0x2_06f8 => 0x0000_0500, // +5 C provider 9
+                0x2_070c => 0x0e10_6900,
+                _ => 0,
+            })
+        })
+        .unwrap();
+
+        let mut gpu_die_dev = VbiosThermalDevice::EMPTY;
+        gpu_die_dev.device_mask = 0x7;
+        gpu_die_dev.entries[0].dev_type = 0x01; // GPU die internal
+        gpu_die_dev.entries[1].dev_type = 0x03; // GPU die SCI
+        gpu_die_dev.entries[2].dev_type = 0x30; // non-die I2C board sensor
+
+        let mut info = [0xffu8; 1456];
+        assert_eq!(
+            thermal_channel_info_with_tables(
+                Some(&ch),
+                Some(&gpu_die_dev),
+                Some(&p4_regs),
+                &mut info,
+            ),
+            status::OK
+        );
+        let word = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+        assert_eq!(word(&info, 0x000), 1);
+        assert_eq!(word(&info, 0x004), 0x3);
+        assert_eq!(word(&info, 0x024), 0xffff_0100);
+        assert_eq!(word(&info, 0x028), 0xff);
+        assert_eq!(word(&info, 0x030), 0x1);
+        assert_eq!(word(&info, 0x034), 0x1);
+        assert_eq!(word(&info, 0x038), 0xffff_d800);
+        assert_eq!(word(&info, 0x03c), 0x8700);
+        assert_eq!(word(&info, 0x040), 0x1);
+        assert_eq!(word(&info, 0x044), 0x100);
+        assert_eq!(word(&info, 0x050), 0x00c1_0000);
+        assert_eq!(word(&info, 0x054), 0x0);
+        assert_eq!(word(&info, 0x05c), 0x101);
+        assert_eq!(word(&info, 0x060), 0x1);
+        assert_eq!(word(&info, 0x064), 0xffff_0000);
+        assert_eq!(word(&info, 0x068), 0xfff8);
+        assert_eq!(word(&info, 0x06c), 0x1);
+        assert_eq!(word(&info, 0x070), 0x100);
+        assert_eq!(word(&info, 0x078), 0x0b00);
+        assert_eq!(word(&info, 0x07c), 0x0001_0000);
+        assert_eq!(word(&info, 0x080), 0x100);
+        assert!(info[0x500..0x528].iter().all(|&b| b == 0));
+
+        // P40-style case: only Ch1 listed in slot 0x4c and BAR0 0x204a0 = +10 C (0x0a00) ->
+        // Ch0 +0x10 (`0x040`) = 0, Ch1 +0x10 (`0x06c`) = 1, Ch1 +0x1c (`0x078`) = 0x0a00.
+        p4_table[1 + 0x31 + 3] = 1; // 1 entry in slot 0x4c
+        p4_table[1 + 0x31 + 4..1 + 0x31 + 9].copy_from_slice(&[0x01, 0x00, 0x02, 0x00, 0x01]);
+        let mut p40_ch = VbiosThermalChannel::EMPTY;
+        assert!(read_prom_vbios_thermal_channel_into(
+            rd_sparse(&hdr, &uefi_hdr, &p4_table),
+            &mut p40_ch
+        ));
+        assert_eq!(p40_ch.entries[0].scaling_supported, 0);
+        assert_eq!(p40_ch.entries[1].scaling_supported, 1);
+        assert_eq!(p40_ch.entries[1].scaling, 0x0200);
+        assert_eq!(p40_ch.entries[1].offset_hw_fxp, 0x0100);
+        assert_eq!(p40_ch.entries[1].min_temp_fxp, (-256 << 8) * 2 + 0x0100);
+        assert_eq!(p40_ch.entries[1].max_temp_fxp, 0xfff8 * 2 + 0x0100);
+        // Stock `_nv016161rm` (`0xa779c2..0xa77a25`) sign-dependent rounding when bit 7 of the
+        // product is set (`prod < 0` rounds away from zero by -1, matching `scale_bound`).
+        assert_eq!(apply_channel_hw_scaling(1, -0x80, 0), -2);
+        assert_eq!(apply_channel_hw_scaling(-1, 0x80, 0), -2);
+        assert_eq!(apply_channel_hw_scaling(1, 0x80, 0), 1);
+        assert_eq!(
+            apply_channel_hw_scaling(-0x101, 0x80, 0x0100),
+            (-0x81 - 1) + 0x0100
+        );
+        // Stock `_nv016161rm` uses 32-bit `imul` (`i32::wrapping_mul`): `0x8000` (`-32768`) with
+        // `-65536` (`-256 C`) wraps 32-bit `0x8000_0000` (`i32::MIN`) -> `-8388608`, matching `scale_bound`.
+        assert_eq!(apply_channel_hw_scaling(-65536, i16::MIN, 0), -8_388_608);
+        let p40_regs = ThermalEventRegs {
+            offset_204a0: 0x0000_0a00,
+            ..p4_regs
+        };
+        assert_eq!(
+            thermal_channel_info_with_tables(
+                Some(&p40_ch),
+                Some(&gpu_die_dev),
+                Some(&p40_regs),
+                &mut info,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&info, 0x040), 0);
+        assert_eq!(word(&info, 0x06c), 1);
+        assert_eq!(word(&info, 0x070), 0x0200);
+        assert_eq!(word(&info, 0x074), 0x0100);
+        assert_eq!(word(&info, 0x078), 0x0a00);
+
+        // Non-local (`tgt_gpu != 0`) and non-die (I2C/HBM2) provider 1/9 channels must NOT
+        // inherit the local GPU's `0x204a0`/`0x206f8` SW offset in `0x2080853a` (`GET_INFO`).
+        let mut mixed_ch = ch;
+        mixed_ch.channel_mask = 0x3f;
+        mixed_ch.entries[2] = VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 0,
+            tgt_gpu: 1, // non-local provider 1
+            flags: 0x01,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 1,
+            ..VbiosThermalChannelEntry::ZERO
+        };
+        mixed_ch.entries[3] = VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 0,
+            tgt_gpu: 1, // non-local provider 9
+            flags: 0x01,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 9,
+            ..VbiosThermalChannelEntry::ZERO
+        };
+        mixed_ch.entries[4] = VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 2,
+            tgt_gpu: 0,
+            flags: 0x01,
+            therm_dev_idx: 2, // non-die I2C device, provider 1
+            therm_dev_prov_idx: 1,
+            ..VbiosThermalChannelEntry::ZERO
+        };
+        mixed_ch.entries[5] = VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 3,
+            tgt_gpu: 0,
+            flags: 0x01,
+            therm_dev_idx: 2, // non-die I2C device, provider 9
+            therm_dev_prov_idx: 9,
+            ..VbiosThermalChannelEntry::ZERO
+        };
+        assert_eq!(
+            thermal_channel_info_with_tables(
+                Some(&mixed_ch),
+                Some(&gpu_die_dev),
+                Some(&p4_regs),
+                &mut info,
+            ),
+            status::OK
+        );
+        // Local GPU die provider 1 still gets `0x204a0` (+0x0b00); non-local & non-die stay 0.
+        assert_eq!(word(&info, 0x030 + 0x2c + 0x1c), 0x0b00);
+        for skipped in 2..=5 {
+            assert_eq!(word(&info, 0x030 + skipped * 0x2c + 0x1c), 0);
+        }
+        // Without device metadata (`vbios_device: None`), provider 1 also stays 0.
+        assert_eq!(
+            thermal_channel_info_with_tables(Some(&mixed_ch), None, Some(&p4_regs), &mut info),
+            status::OK
+        );
+        assert_eq!(word(&info, 0x030 + 0x2c + 0x1c), 0);
+
+        // Missing thermal-device table fails closed (returns 0 sampled channels instead of
+        // fabricating die readings for unresolved sensors).
+        let mut missing_dev_stat = [0xaa; 1832];
+        missing_dev_stat[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_with_tables(
+                37,
+                Some(&ch),
+                None,
+                Some(&p4_regs),
+                &mut missing_dev_stat,
+            ),
+            status::OK
+        );
+        assert!(missing_dev_stat.iter().all(|&b| b == 0));
+
+        // GP100 GET_STATUS must align with GP100 GET_INFO (channels 0 and 1 only): unsupported
+        // mask bits such as `1 << 28` (memory) must return zeroed status instead of fabricating
+        // a 37 C memory reading, and mixed masks (`0x1000_0003`) must report only `0x3`.
+        let mut gp100_mem_only = [0xaa; 1832];
+        gp100_mem_only[4..8].copy_from_slice(&(1u32 << 28).to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_gp100(37, &mut gp100_mem_only),
+            status::OK
+        );
+        assert!(gp100_mem_only.iter().all(|&b| b == 0));
+
+        let mut gp100_mixed = [0u8; 1832];
+        gp100_mixed[4..8].copy_from_slice(&0x1000_0003u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_gp100(37, &mut gp100_mixed),
+            status::OK
+        );
+        assert_eq!(word(&gp100_mixed, 4), 0x3);
+        assert_eq!(word(&gp100_mixed, 0x28 + 4), 37 << 8);
+        assert_eq!(word(&gp100_mixed, 0x28 + 0x38 + 4), 37 << 8);
+        assert_eq!(word(&gp100_mixed, 0x28 + 28 * 0x38), 0);
+        assert_eq!(word(&gp100_mixed, 0x28 + 28 * 0x38 + 4), 0);
+
+        // Status: zero effective objMask returns all zeroes (even when temp_celsius <= 0) when a
+        // decoded VBIOS table is present, while non-zero active masks require temp_celsius > 0;
+        // req_mask=0x1000_0003 filters to 0x3 with Ch1 +11 C / +10 C offset.
+        let mut stat0 = [0xaa; 1832];
+        stat0[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_with_tables(
+                0,
+                Some(&ch),
+                Some(&gpu_die_dev),
+                Some(&p4_regs),
+                &mut stat0
+            ),
+            status::OK
+        );
+        assert!(stat0.iter().all(|&b| b == 0));
+
+        let mut stat0_active = [0xAAu8; 1832];
+        stat0_active[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_with_tables(
+                0,
+                Some(&ch),
+                Some(&gpu_die_dev),
+                Some(&p4_regs),
+                &mut stat0_active
+            ),
+            status::NOT_SUPPORTED
+        );
+        // Failed `NOT_SUPPORTED` status checks must preserve caller's buffer untouched.
+        assert!(stat0_active[..4].iter().all(|&b| b == 0xAA));
+        assert_eq!(word(&stat0_active, 4), 0x3);
+        assert!(stat0_active[8..].iter().all(|&b| b == 0xAA));
+        assert_eq!(
+            thermal_channel_status(0, &mut stat0_active),
+            status::NOT_SUPPORTED
+        );
+        assert!(stat0_active[..4].iter().all(|&b| b == 0xAA));
+        assert_eq!(word(&stat0_active, 4), 0x3);
+        assert!(stat0_active[8..].iter().all(|&b| b == 0xAA));
+
+        let mut stat0_valid = [0xaa; 1832];
+        stat0_valid[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_with_tables(
+                37,
+                Some(&ch),
+                Some(&gpu_die_dev),
+                Some(&p4_regs),
+                &mut stat0_valid
+            ),
+            status::OK
+        );
+        assert_eq!(word(&stat0_valid, 0x00), 0);
+        assert_eq!(word(&stat0_valid, 0x04), 0);
+
+        // GP100 empty-mask responses must match legacy behavior:
+        // temp > 0 with mask=0 returns OK and sets word[0]=1; temp <= 0 returns NOT_SUPPORTED
+        // without touching the caller buffer.
+        let mut gp100_empty_zero_temp = [0xaa; 1832];
+        gp100_empty_zero_temp[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_gp100(0, &mut gp100_empty_zero_temp),
+            status::NOT_SUPPORTED
+        );
+        assert!(gp100_empty_zero_temp[..4].iter().all(|&b| b == 0xAA));
+        assert_eq!(word(&gp100_empty_zero_temp, 0x04), 0);
+        assert!(gp100_empty_zero_temp[8..].iter().all(|&b| b == 0xAA));
+
+        let mut gp100_empty_ok = [0xaa; 1832];
+        gp100_empty_ok[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_gp100(37, &mut gp100_empty_ok),
+            status::OK
+        );
+        assert_eq!(word(&gp100_empty_ok, 0x00), 1);
+        assert_eq!(word(&gp100_empty_ok, 0x04), 0);
+
+        let mut stat3 = [0u8; 1832];
+        stat3[4..8].copy_from_slice(&0x1000_0003u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_with_tables(
+                37,
+                Some(&ch),
+                Some(&gpu_die_dev),
+                Some(&p4_regs),
+                &mut stat3
+            ),
+            status::OK
+        );
+        assert_eq!(word(&stat3, 0x00), 1);
+        assert_eq!(word(&stat3, 0x04), 0x3);
+        assert_eq!(word(&stat3, 0x28), 1);
+        assert_eq!(word(&stat3, 0x2c), 37 << 8);
+        assert_eq!(word(&stat3, 0x60), 1);
+        assert_eq!(word(&stat3, 0x64), (37 << 8) + 0x0b00);
+        stat3[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_with_tables(
+                37,
+                Some(&p40_ch),
+                Some(&gpu_die_dev),
+                Some(&p40_regs),
+                &mut stat3
+            ),
+            status::OK
+        );
+        assert_eq!(word(&stat3, 0x64), (37 << 8) + 0x0a00);
+
+        // Absent slot 0x4c (0) leaves scaling_supported=0 and preserves channel table.
+        hdr[0x2ee + 0x4c..0x2ee + 0x50].copy_from_slice(&0u32.to_le_bytes());
+        assert!(read_prom_vbios_thermal_channel_into(
+            rd_sparse(&hdr, &uefi_hdr, &p4_table),
+            &mut ch
+        ));
+        assert_eq!(ch.channel_mask, 0x3);
+        assert_eq!(ch.entries[0].scaling_supported, 0);
+        assert_eq!(ch.entries[1].scaling_supported, 0);
+
+        // `raw == 0` -> empty channel table (`channel_mask == 0`), returning `true`.
+        hdr[0x2ee + 0x48..0x2ee + 0x4c].copy_from_slice(&0u32.to_le_bytes());
+        assert!(read_prom_vbios_thermal_channel_into(
+            rd_sparse(&hdr, &uefi_hdr, &p4_table),
+            &mut ch
+        ));
+        assert_eq!(ch.channel_mask, 0);
+        assert_eq!(ch.pri_ch_idx, [0xff; 5]);
+
+        // Unsupported v2.0 version -> returns `false` without claiming slot.
+        hdr[0x2ee + 0x48..0x2ee + 0x4c].copy_from_slice(&0x0002_00c5u32.to_le_bytes());
+        p4_table[1] = 0x20;
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_sparse(&hdr, &uefi_hdr, &p4_table),
+            &mut ch
+        ));
+
+        // Unreadable BIT 'C' token data must not prevent decoding a valid thermal channel table.
+        let mut c_fail = [0u8; 0x1000];
+        c_fail[0x00..0x02].copy_from_slice(&[0x55, 0xaa]);
+        c_fail[0x1e2..0x1e8].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        c_fail[0x1ea] = 12;
+        c_fail[0x1eb] = 6;
+        c_fail[0x1ec] = 2; // 2 tokens: 'C' v2 pointing to unreadable page 0x1000, then 'P' v2.
+        c_fail[0x1ee..0x1f4].copy_from_slice(&[b'C', 0x02, 0x0c, 0x00, 0x00, 0x10]);
+        c_fail[0x1f4..0x1fa].copy_from_slice(&[b'P', 0x02, 0x4c, 0x00, 0xee, 0x02]);
+        let mut csum2 = 0u8;
+        for b in &c_fail[0x1e2..0x1ee] {
+            csum2 = csum2.wrapping_add(*b);
+        }
+        c_fail[0x1ed] = csum2.wrapping_neg();
+        c_fail[0x2ee + 0x48..0x2ee + 0x4c].copy_from_slice(&0x0000_0401u32.to_le_bytes());
+        c_fail[0x401..0x401 + p4_bytes.len()].copy_from_slice(&p4_bytes);
+        let mut page_buf = [0u8; 4096];
+        let mut acpi_cache = CachedPromPage::new(&mut page_buf);
+        let rd_c_fail = |cache: &mut CachedPromPage<'_>, addr: u64| {
+            cache.read32(addr, |pg, dst| {
+                if pg == 0 {
+                    dst.copy_from_slice(&c_fail);
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        let _ = prom_perf_tables(&mut |addr| rd_c_fail(&mut acpi_cache, addr), 0x4c);
+        assert!(acpi_cache.take_read_failure());
+        let mut ch_c_fail = VbiosThermalChannel::EMPTY;
+        assert!(read_prom_vbios_thermal_channel_into(
+            |addr| rd_c_fail(&mut acpi_cache, addr),
+            &mut ch_c_fail
+        ));
+        assert!(!acpi_cache.take_read_failure());
+        assert_eq!(ch_c_fail.channel_mask, 0x3);
+
+        // Unreadable PROM -> returns `false`.
+        assert!(!read_prom_vbios_thermal_channel_into(
+            |_| 0xffff_ffff,
+            &mut ch
+        ));
+
+        // Clean zero offset reads (`0x204a0` / `0x206f8`) must retain `ThermalEventRegs` even
+        // when all threshold registers are 0 or unreadable, while unprogrammed threshold events
+        // still decode as `None` and all-unreadable/faulted captures return `None`.
+        let zero_offset_only = ThermalEventRegs::read_with(|off| match off {
+            0x2_04a0 => Some(0),
+            0x2_0054 | 0x2_070c | 0x2_0714 | 0x2_0718 => Some(0),
+            _ => None,
+        })
+        .expect("clean zero SW offset must retain ThermalEventRegs");
+        assert_eq!(zero_offset_only.channel_offset_sw_fxp(1), Some(0));
+        assert_eq!(zero_offset_only.channel_offset_sw_fxp(9), None);
+        for ev in [0x0a, 0x0c, 0x0d, 0x15, 0x16] {
+            assert!(zero_offset_only.decode_event(ev, false, false).is_none());
+        }
+        assert!(ThermalEventRegs::read_with(|_| Some(u32::MAX)).is_none());
+
+        // Readable programmed offset registers retain `ThermalEventRegs` even when all thresholds
+        // are 0/unreadable (preserving valid `0` in the sibling offset), while all-unreadable
+        // captures return `None`.
+        let mixed_offsets_only = ThermalEventRegs::read_with(|off| match off {
+            0x2_0054 | 0x2_070c => Some(0),
+            0x2_04a0 => Some(0),
+            0x2_06f8 => Some(0x0000_0500),
+            _ => None,
+        })
+        .expect("programmed offset register must retain ThermalEventRegs");
+        assert_eq!(mixed_offsets_only.channel_offset_sw_fxp(1), Some(0));
+        assert_eq!(mixed_offsets_only.channel_offset_sw_fxp(9), Some(0x0500));
+        for ev in [0x0a, 0x0c, 0x0d, 0x16] {
+            assert!(mixed_offsets_only.decode_event(ev, false, false).is_none());
+        }
+
+        let nonzero_offset_only = ThermalEventRegs::read_with(|off| match off {
+            0x2_04a0 => Some(0x0000_0b00),
+            _ => None,
+        })
+        .expect("readable nonzero offset must be retained");
+        assert_eq!(nonzero_offset_only.channel_offset_sw_fxp(1), Some(0x0b00));
+        assert!(ThermalEventRegs::read_with(|_| None).is_none());
+
+        // Duplicate `0x4c` adjustment rows for the same `ch_idx` overwrite `(scaling, offset_hw)`
+        // and apply the final scaling once to raw provider bounds rather than compounding them.
+        let mut dup_adj = c_fail;
+        dup_adj[0x1ec] = 1;
+        dup_adj[0x1ed] = 0;
+        dup_adj[0x1ee..0x1f4].copy_from_slice(&[b'P', 0x02, 0x50, 0x00, 0xee, 0x02]);
+        let mut dup_csum = 0u8;
+        for b in &dup_adj[0x1e2..0x1ee] {
+            dup_csum = dup_csum.wrapping_add(*b);
+        }
+        dup_adj[0x1ed] = dup_csum.wrapping_neg();
+        dup_adj[0x2ee + 0x4c..0x2ee + 0x50].copy_from_slice(&0x0000_0480u32.to_le_bytes());
+        dup_adj[0x480..0x484].copy_from_slice(&[0x10, 0x04, 0x05, 0x02]);
+        dup_adj[0x484..0x489].copy_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x00]); // scale=0x200
+        dup_adj[0x489..0x48e].copy_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x01]); // offset_hw=+0x100
+        let mut dup_ch = VbiosThermalChannel::EMPTY;
+        assert!(read_prom_vbios_thermal_channel_into(
+            |addr| {
+                let idx = usize::try_from(addr.saturating_sub(PROM_BASE)).unwrap_or(usize::MAX);
+                if idx + 4 <= dup_adj.len() {
+                    u32::from_le_bytes([
+                        dup_adj[idx],
+                        dup_adj[idx + 1],
+                        dup_adj[idx + 2],
+                        dup_adj[idx + 3],
+                    ])
+                } else {
+                    0
+                }
+            },
+            &mut dup_ch
+        ));
+        assert_eq!(dup_ch.entries[0].scaling, 0x0200);
+        assert_eq!(dup_ch.entries[0].offset_hw_fxp, 0x0100);
+        assert_eq!(dup_ch.entries[0].min_temp_fxp, (-40 * 2 + 1) << 8);
+        assert_eq!(dup_ch.entries[0].max_temp_fxp, (135 * 2 + 1) << 8);
+
+        // Mixed Static/Live VbiosTableRef comparisons stay consistently non-equal for Eq transitivity.
+        fn live_provider_a(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosThermalChannel>)) {
+            cb(Some(&VbiosThermalChannel::EMPTY));
+        }
+        fn live_provider_b(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosThermalChannel>)) {
+            cb(Some(&VbiosThermalChannel::EMPTY));
+        }
+        let static_ref = VbiosTableRef::Static(&VbiosThermalChannel::EMPTY);
+        let live_a = VbiosTableRef::Live {
+            gpu_id: 0,
+            generation: 1,
+            with_table: live_provider_a,
+        };
+        let live_b = VbiosTableRef::Live {
+            gpu_id: 1,
+            generation: 2,
+            with_table: live_provider_b,
+        };
+        assert_ne!(live_a, static_ref);
+        assert_ne!(static_ref, live_b);
+        assert_ne!(live_a, live_b);
+        assert_eq!(live_a, live_a);
+
+        // Negative malformed-table fixtures:
+        // (1) entry count > MAX_VBIOS_THERMAL_CHANNELS (33), (2) undersized hdr/ent,
+        // (3) invalid rel_loc / bit 7, (4) truncated slot 0x4c adjustment table.
+        let rd_vec = |buf: &[u8]| {
+            let b = buf.to_vec();
+            move |addr: u64| {
+                let idx = usize::try_from(addr.saturating_sub(PROM_BASE)).unwrap_or(usize::MAX);
+                if idx + 4 <= b.len() {
+                    u32::from_le_bytes([b[idx], b[idx + 1], b[idx + 2], b[idx + 3]])
+                } else {
+                    0
+                }
+            }
+        };
+        let mut bad_base = dup_adj;
+        bad_base[0x2ee + 0x48..0x2ee + 0x4c].copy_from_slice(&0x0000_0400u32.to_le_bytes());
+        bad_base[0x2ee + 0x4c..0x2ee + 0x50].copy_from_slice(&0u32.to_le_bytes());
+        bad_base[0x400..0x40e].copy_from_slice(&[
+            0x10, 0x09, 0x05, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, // header
+            0x01, 0x00, 0x00, 0x00, 0x00, // 1 valid entry
+        ]);
+        let mut bad_ch = VbiosThermalChannel::EMPTY;
+        assert!(read_prom_vbios_thermal_channel_into(
+            rd_vec(&bad_base),
+            &mut bad_ch
+        ));
+
+        let mut too_many = bad_base;
+        too_many[0x403] = 33;
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&too_many),
+            &mut bad_ch
+        ));
+
+        let mut short_hdr = bad_base;
+        short_hdr[0x401] = 8;
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&short_hdr),
+            &mut bad_ch
+        ));
+
+        let mut short_ent = bad_base;
+        short_ent[0x402] = 4;
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&short_ent),
+            &mut bad_ch
+        ));
+
+        let mut bad_rel_loc = bad_base;
+        bad_rel_loc[0x40c] = 5; // rel_loc > 4
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&bad_rel_loc),
+            &mut bad_ch
+        ));
+        bad_rel_loc[0x40c] = 0x80; // bit 7 set
+        assert!(!read_prom_vbios_thermal_channel_into(
+            rd_vec(&bad_rel_loc),
+            &mut bad_ch
+        ));
+
+        let mut trunc_adj = bad_base;
+        trunc_adj[0x2ee + 0x4c..0x2ee + 0x50].copy_from_slice(&0x000f_fffcu32.to_le_bytes());
+        let base_rd = rd_vec(&trunc_adj);
+        assert!(!read_prom_vbios_thermal_channel_into(
+            |addr| {
+                if addr == PROM_BASE + 0x000f_fffc {
+                    // Valid v1.0 adjustment header (hdr_sz=4, ent_sz=5, cnt=1) right at the PROM
+                    // boundary so the entry extends past PROM_BYTES and hits the bounds check.
+                    0x0105_0410u32
+                } else {
+                    base_rd(addr)
+                }
+            },
+            &mut bad_ch
+        ));
     }
 }

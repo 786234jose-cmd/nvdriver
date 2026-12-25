@@ -19098,6 +19098,7 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     gp104.thermal_event_regs = Some(ThermalEventRegs {
         shutdown_20054: 0x0070_5e00,
         offset_204a0: 0xbadf_5040,
+        offset_206f8: 0,
         evt_ext_overt_2070c: 0,
         evt_thermal0_20714: u32::MAX,
         evt_thermal1_20718: 0x0210_6600,
@@ -19150,6 +19151,7 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     gp104.thermal_event_regs = Some(ThermalEventRegs {
         shutdown_20054: 0x0000_5e00,
         offset_204a0: 0,
+        offset_206f8: 0,
         evt_ext_overt_2070c: 0,
         evt_thermal0_20714: 0,
         evt_thermal1_20718: 0x0210_6600,
@@ -19188,8 +19190,16 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     assert_eq!(word(&params, 4), 90 << 8);
     assert_eq!(params[0x14], 7);
 
-    // Unprogrammed hardware snapshot returns None; signed SFXP9.5 decodes negative offsets.
-    assert_eq!(ThermalEventRegs::read_with(|_| Some(0)), None);
+    // Unprogrammed threshold registers still decode as None even when clean zero SW offsets
+    // (`0x204a0`/`0x206f8`) retain the capture; faulted/unreadable captures return None.
+    let all_zero = ThermalEventRegs::read_with(|_| Some(0))
+        .expect("clean zero SW offset registers retain ThermalEventRegs");
+    assert_eq!(all_zero.channel_offset_sw_fxp(1), Some(0));
+    assert_eq!(all_zero.channel_offset_sw_fxp(9), Some(0));
+    for ev in [0x0a, 0x0c, 0x0d, 0x15, 0x16] {
+        assert_eq!(all_zero.decode_event(ev, false, false), None);
+    }
+    assert_eq!(ThermalEventRegs::read_with(|_| Some(u32::MAX)), None);
     assert_eq!(
         ThermalEventRegs::decode_nv_therm_temp_fxp((-5i32 << 8) as u32 & 0x1_fff8),
         -5 << 8
@@ -19421,6 +19431,30 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(params[0x027], 0xff, "no memory primary channel");
     assert_eq!((word(&params, 0x030), word(&params, 0x05c)), (0x1, 0x101));
     assert!(params[0x500..0x528].iter().all(|&b| b == 0));
+    let mut p100_status = std::vec![0u8; 1832];
+    p100_status[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+    {
+        let f = p100.node.gpus.facts_mut(p100.gpu_id).unwrap();
+        f.temp_celsius = 37;
+        f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(
+            &crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY,
+        ));
+    }
+    let mut p100_info_after = std::vec![0u8; 1456];
+    assert_eq!(
+        p100.control(0x2080_853a, &mut p100_info_after),
+        status::OK.0
+    );
+    assert_eq!(
+        word(&p100_info_after, 0x004),
+        0x3,
+        "GP100 GET_INFO survives empty table publication"
+    );
+    assert_eq!(p100_info_after[0x027], 0xff);
+    assert_eq!(p100.control(0x2080_853b, &mut p100_status), status::OK.0);
+    assert_eq!(word(&p100_status, 0x000), 1);
+    assert_eq!(word(&p100_status, 0x004), 0x3);
+    assert_eq!(word(&p100_status, 0x02c), 37 << 8);
     let mut params = std::vec![0u8; 1456];
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
     assert_eq!(word(&params, 0x004), 0x1000_0003);
@@ -19437,10 +19471,55 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
         };
         dev
     };
+    // Tesla P4 (GP104) with VBIOS thermal channel table reports only channels 0/1 and 0xff for
+    // priChIdx[3] (Memory Current Temp : N/A), while channel status applies Ch1's +11 C offset.
+    static P4_CHANNEL: crate::rmapi::nvml_ctrl::VbiosThermalChannel = {
+        let mut ch = crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY;
+        ch.channel_mask = 0x3;
+        ch.pri_ch_idx = [0x00, 0x01, 0xff, 0xff, 0xff];
+        ch.entries[0] = crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 0,
+            tgt_gpu: 0,
+            flags: 0xc1,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 0,
+            scaling_supported: 1,
+            scaling: 0x100,
+            min_temp_fxp: -40 << 8,
+            max_temp_fxp: 135 << 8,
+            offset_hw_fxp: 0,
+            offset_sw_fxp: 0,
+        };
+        ch.entries[1] = crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 1,
+            tgt_gpu: 0,
+            flags: 0x01,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 1,
+            scaling_supported: 1,
+            scaling: 0x100,
+            min_temp_fxp: -256 << 8,
+            max_temp_fxp: 0xfff8,
+            offset_hw_fxp: 0,
+            offset_sw_fxp: 0,
+        };
+        ch
+    };
     let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
     {
         let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
         f.vbios_thermal_device = Some(&P4_DEVICE);
+        f.temp_celsius = 37;
+        f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(&P4_CHANNEL));
+        f.thermal_event_regs = crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|off| {
+            Some(match off {
+                0x2_0054 => 0x0000_5e00,
+                0x2_04a0 => 0x0000_0b00,
+                _ => 0,
+            })
+        });
     }
     let mut dev_params = std::vec![0u8; 1812];
     assert_eq!(v100.control(0x2080_8536, &mut dev_params), status::OK.0);
@@ -19453,6 +19532,196 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(word(&dev_params, 0x014), 1);
     assert_eq!(word(&dev_params, 0x018), 0x100);
     assert!(dev_params[0x01c..].iter().all(|&b| b == 0));
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(p4.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3);
+    assert_eq!(word(&params, 0x024), 0xffff_0100);
+    assert_eq!(params[0x027], 0xff);
+    assert_eq!(word(&params, 0x078), 0x0b00);
+    let mut status_params = std::vec![0u8; 1832];
+    status_params[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+    assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
+    assert_eq!(word(&status_params, 0x02c), 37 << 8);
+    assert_eq!(word(&status_params, 0x064), (37 << 8) + 0x0b00);
+    // Live BAR0 0x204a0 = +10 C (0x0a00, as on Tesla P40) drives both 0x078 and 0x2080853b.
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.thermal_event_regs = crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|off| {
+            Some(match off {
+                0x2_0054 => 0x0000_5e00,
+                0x2_04a0 => 0x0000_0a00,
+                _ => 0,
+            })
+        });
+    }
+    params.fill(0);
+    assert_eq!(p4.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x078), 0x0a00);
+    status_params.fill(0);
+    status_params[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+    assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
+    assert_eq!(word(&status_params, 0x064), (37 << 8) + 0x0a00);
+
+    // Non-die (e.g. I2C TMP411) or unresolved thermal devices must be reported unavailable in
+    // `0x2080853b` rather than returning the GPU die temperature under a non-die sensor identity.
+    static MIXED_DEVICE: crate::rmapi::nvml_ctrl::VbiosThermalDevice = {
+        let mut dev = P4_DEVICE;
+        dev.device_mask = 0x3;
+        dev.entries[1] = crate::rmapi::nvml_ctrl::VbiosThermalDeviceEntry {
+            dev_type: 0x09, // I2C_TMP411 (unsampled)
+            param0: 0,
+        };
+        dev
+    };
+    static MIXED_CHANNEL: crate::rmapi::nvml_ctrl::VbiosThermalChannel = {
+        let mut ch = P4_CHANNEL;
+        ch.channel_mask = 0x7; // ch0/ch1 -> dev 0 (GPU_SCI), ch2 -> dev 1 (I2C_TMP411)
+        ch.entries[2] = crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry {
+            ch_type: 0x04, // BOARD
+            rel_loc: 0,
+            tgt_gpu: 0,
+            flags: 0x01,
+            therm_dev_idx: 1,
+            therm_dev_prov_idx: 0,
+            ..crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry::ZERO
+        };
+        ch
+    };
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.vbios_thermal_device = Some(&MIXED_DEVICE);
+        f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(
+            &MIXED_CHANNEL,
+        ));
+    }
+    status_params.fill(0);
+    status_params[4..8].copy_from_slice(&0x7u32.to_le_bytes());
+    assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
+    assert_eq!(word(&status_params, 0x004), 0x3);
+    assert_eq!(word(&status_params, 0x028), 1);
+    assert_eq!(word(&status_params, 0x060), 1);
+    assert_eq!(word(&status_params, 0x28 + 2 * 0x38), 0);
+    assert_eq!(word(&status_params, 0x28 + 2 * 0x38 + 4), 0);
+
+    // A channel whose `therm_dev_idx` has a clear `device_mask` bit must also be reported
+    // unavailable even if the unused entry holds a sampled die `dev_type`.
+    static UNMASKED_DEVICE: crate::rmapi::nvml_ctrl::VbiosThermalDevice = {
+        let mut dev = P4_DEVICE;
+        dev.device_mask = 0x1;
+        dev.entries[1] = crate::rmapi::nvml_ctrl::VbiosThermalDeviceEntry {
+            dev_type: 0x01, // GPU_INTERNAL, but bit 1 is clear in device_mask
+            param0: 0,
+        };
+        dev
+    };
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.vbios_thermal_device = Some(&UNMASKED_DEVICE);
+        f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(
+            &MIXED_CHANNEL,
+        ));
+    }
+    status_params.fill(0);
+    status_params[4..8].copy_from_slice(&0x7u32.to_le_bytes());
+    assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
+    assert_eq!(word(&status_params, 0x004), 0x3);
+    assert_eq!(word(&status_params, 0x028), 1);
+    assert_eq!(word(&status_params, 0x060), 1);
+    assert_eq!(word(&status_params, 0x28 + 2 * 0x38), 0);
+    assert_eq!(word(&status_params, 0x28 + 2 * 0x38 + 4), 0);
+
+    // A retired/republished `VbiosTableRef::Live` channel handle (whose callback passes `None`)
+    // must fail closed on both `0x2080853a` and `0x2080853b` rather than falling back to the
+    // static GV100 table (which advertises HBM2 memory channel 28 and reports die temp on it).
+    fn retired_channel_lookup(
+        _gpu_id: u32,
+        _generation: u64,
+        f: &mut dyn FnMut(Option<&crate::rmapi::nvml_ctrl::VbiosThermalChannel>),
+    ) {
+        f(None);
+    }
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.vbios_thermal_device = Some(&P4_DEVICE);
+        f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Live {
+            gpu_id: p4.gpu_id,
+            generation: 1,
+            with_table: retired_channel_lookup,
+        });
+    }
+    params.fill(0);
+    assert_eq!(p4.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0);
+    assert_eq!(word(&params, 0x024), 0xffff_ffff);
+    status_params.fill(0);
+    status_params[4..8].copy_from_slice(&((1u32 << 28) | 1u32).to_le_bytes());
+    assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
+    assert_eq!(word(&status_params, 0x004), 0);
+    assert_eq!(word(&status_params, 0x028), 0);
+    assert_eq!(word(&status_params, 0x02c), 0);
+    assert_eq!(word(&status_params, 0x28 + 28 * 0x38), 0);
+    assert_eq!(word(&status_params, 0x28 + 28 * 0x38 + 4), 0);
+
+    // Faulted provider 1 (`0x204a0`) or provider 9 (`0x206f8`) offset registers, unsupported
+    // providers (e.g. `4`), and non-local `tgt_gpu != 0` channels must fail closed in `0x2080853b`
+    // rather than reporting an unadjusted or non-local GPU die temperature as valid (SD-152).
+    static FILTERED_CHANNEL: crate::rmapi::nvml_ctrl::VbiosThermalChannel = {
+        let mut ch = P4_CHANNEL;
+        ch.channel_mask = 0x1f;
+        ch.entries[2] = crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 1,
+            tgt_gpu: 0,
+            flags: 0x01,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 9, // GV100 0x206f8 offset provider
+            ..crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry::ZERO
+        };
+        ch.entries[3] = crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 0,
+            tgt_gpu: 0,
+            flags: 0x01,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 4, // unsupported provider on accepted GPU die device
+            ..crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry::ZERO
+        };
+        ch.entries[4] = crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 0,
+            tgt_gpu: 1, // non-local target GPU
+            flags: 0x01,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 0,
+            ..crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry::ZERO
+        };
+        ch
+    };
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.vbios_thermal_device = Some(&P4_DEVICE);
+        f.vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(
+            &FILTERED_CHANNEL,
+        ));
+        f.thermal_event_regs = crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|off| {
+            Some(match off {
+                0x2_0054 => 0x0000_5e00,
+                0x2_04a0 => 0xbadf_5040, // PRI fault on provider 1 offset
+                0x2_06f8 => u32::MAX,    // bus fault on provider 9 offset
+                _ => 0,
+            })
+        });
+    }
+    status_params.fill(0);
+    status_params[4..8].copy_from_slice(&0x1fu32.to_le_bytes());
+    assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
+    assert_eq!(word(&status_params, 0x004), 0x1); // only ch0 (prov 0, tgt_gpu 0) survives
+    assert_eq!(word(&status_params, 0x028), 1);
+    assert_eq!(word(&status_params, 0x02c), 37 << 8);
+    for omitted in 1..=4 {
+        assert_eq!(word(&status_params, 0x28 + omitted * 0x38), 0);
+        assert_eq!(word(&status_params, 0x28 + omitted * 0x38 + 4), 0);
+    }
 }
 
 #[test]

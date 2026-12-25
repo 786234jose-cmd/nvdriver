@@ -3271,3 +3271,22 @@ a new entry starts at SD-26.
   more than 87381 entries.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`powergating_parameter_list`, comment `stock divergence SD-166`).
 - **Status:** open.
+
+### SD-152: `0x2080853b` omits unsampled non-die/non-local thermal channels and faulted SW-offset channels
+- **Stock:** `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`) queries each requested channel's backing
+  `THERM_DEVICE` provider (including I2C/PMU board sensors, HBM2 memory sensors, and additional GPU providers) and
+  propagates provider/offset read errors (such as `_nv058976rm`/`_nv058977rm` `0x56`).
+- **nvdriver:** when a decoded VBIOS Thermal Channel Table is active, `sampled_thermal_channel_mask` restricts
+  `0x2080853b` to local (`tgt_gpu == 0`) GPU die devices (`dev_type` in `0x01 | 0x03 | 0x10 | 0x12`) with verified
+  die providers (`0`, `1`, `9`) whose live BAR0 SW offset register (`0x204a0` for provider `1`, `0x206f8` for
+  provider `9`) read cleanly without a PRI fault. Unsampled I2C/HBM2 channels, non-local channels, unsupported
+  providers, and channels with a faulted offset register are excluded from the returned `objMask` rather than
+  returning an unadjusted or fabricated GPU die temperature.
+- **Why:** the legacy RM path currently samples only the local GPU die temperature and BAR0 SW thermal offset
+  registers, not I2C/PMU or HBM2 thermal sensors; failing closed prevents reporting the GPU die temperature under
+  a board/memory sensor identity or as an unadjusted hotspot reading.
+- **Stock's likely reason:** stock has live PMU/I2C/HBM2 thermal device drivers for every channel in the VBIOS table.
+- **Suspect it when:** `nvidia-smi -q -d TEMPERATURE` reports `N/A` for a board, memory, or secondary thermal
+  channel that stock reports on a board with I2C/HBM2 sensors, or omits the hotspot channel after a BAR0 PRI fault.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`sampled_thermal_channel_mask`, `resolve_channel_offset_sw_fxp`).
+- **Status:** open.

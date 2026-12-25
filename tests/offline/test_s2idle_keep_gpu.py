@@ -6,8 +6,10 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_drm_master_lifecycle import cc_cmd  # noqa: E402
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PRELUDE = r"""
@@ -118,7 +120,7 @@ class S2idleKeepGpu(unittest.TestCase):
             subprocess.run(
                 [*cc_cmd(), "-std=c2x", "-Wall", "-Wextra", "-Werror",
                  f"{directory}/test.c", "-o", program], check=True)
-            subprocess.run([program], check=True)
+            run_probe(program, "s2idle_keep_gpu")
 
 
 if __name__ == "__main__":

@@ -5012,10 +5012,9 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
-    if goes_on {
-        runtime_hbm_precharge(io, (xve_id >> 16) as u16);
-    }
-    let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers, goes_on);
+    let precharged = !goes_on || runtime_hbm_precharge(io, (xve_id >> 16) as u16);
+    let (hbm_session, hbm_write_tracker) =
+        runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
@@ -5242,16 +5241,18 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
 
 /// Raises the precharge time of the HBM2 to stock's 20 clocks on the 16 GB Tesla V100 boards
 /// (`_nv045929rm`), before a client uses the memory. As in stock a failure does not end the start.
+/// Returns whether the memory clock may be changed: the time needs no change, or the PMU answered
+/// with success and the time reads back.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) {
+fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) -> bool {
     use nv_rs_core::gpu::hbm_precharge as rp;
     if !rp::stock_sets_precharge(device_id) {
-        return;
+        return true;
     }
     let config0 = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
     if !rp::needs_stock_precharge(config0) {
-        return;
+        return rp::precharge_confirmed(true, config0);
     }
     let done = run_pmu_sequence(io, &rp::PRECHARGE_SEQUENCE, rp::PRECHARGE_VARIABLE_BYTES);
     let after = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
@@ -5259,6 +5260,7 @@ fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) {
     if !done {
         io.parts.notes.note(NOTE_HBM_PRECHARGE_FAILED, config0);
     }
+    rp::precharge_confirmed(done, after)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5430,6 +5432,7 @@ fn runtime_startup_p0_boost(
 fn runtime_hbm_startup(
     registers: &mut LockedGpuRegisters,
     goes_on: bool,
+    precharged: bool,
 ) -> (
     nv_rs_core::gpu::hbm_clock::HbmSession,
     nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
@@ -5437,9 +5440,16 @@ fn runtime_hbm_startup(
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
     let (mut hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
         registers,
-        if goes_on { init_hbm_snap.ndiv } else { 0 },
+        if goes_on && precharged {
+            init_hbm_snap.ndiv
+        } else {
+            0
+        },
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
+    if !precharged {
+        hbm_session.refuse_unconfirmed_precharge();
+    }
     if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
         from,
         to,

@@ -24,6 +24,12 @@ pub const fn needs_stock_precharge(config0: u32) -> bool {
     !is_pri_fault_word(config0) && precharge(config0) != STOCK_RP
 }
 
+/// The memory clock may be changed: the last request to the PMU, if one was needed, was answered with
+/// success, and RP reads as stock's.
+pub const fn precharge_confirmed(answered: bool, config0: u32) -> bool {
+    answered && !is_pri_fault_word(config0) && precharge(config0) == STOCK_RP
+}
+
 /// Bytes of the variables of [`PRECHARGE_SEQUENCE`]: the ten that stock reserves for every script
 /// (`_nv056273rm`) and one for each time stamp.
 pub const PRECHARGE_VARIABLE_BYTES: u8 = 12 * 4;
@@ -65,6 +71,15 @@ mod tests {
         assert!(needs_stock_precharge(0x0e40_f72d));
         assert!(!needs_stock_precharge(0x1440_f72d));
         assert!(!needs_stock_precharge(0xbadf_1100));
+    }
+
+    #[test]
+    fn a_missing_answer_an_old_value_or_a_failed_read_confirms_nothing() {
+        assert!(precharge_confirmed(true, 0x1440_f72d));
+        assert!(!precharge_confirmed(false, 0x1440_f72d));
+        for config0 in [0x0e40_f72d, 0xbadf_1100, u32::MAX] {
+            assert!(!precharge_confirmed(true, config0));
+        }
     }
 
     /// The instructions follow each other without a gap, and RP is set while the memory is stopped.

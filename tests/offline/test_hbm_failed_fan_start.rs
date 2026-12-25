@@ -74,6 +74,8 @@ impl RegisterIo for LockedGpuRegisters {
 struct Open {
     /// The fan start succeeded, so the open goes on.
     goes_on: bool,
+    /// The PMU confirmed the precharge time.
+    precharged: bool,
     /// `v100_hbm_ndiv`.
     requested: u8,
     /// An earlier runtime left the memory clock unknown.
@@ -82,8 +84,14 @@ struct Open {
     lose_lock_on_write: bool,
 }
 
-const FAILED: Open =
-    Open { goes_on: false, requested: 0, inherited: false, survey_fails: false, lose_lock_on_write: false };
+const FAILED: Open = Open {
+    goes_on: false,
+    precharged: true,
+    requested: 0,
+    inherited: false,
+    survey_fails: false,
+    lose_lock_on_write: false,
+};
 
 /// Runs the HBM start and the teardown. Returns the register writes, whether the clock is unknown
 /// afterwards, and the log lines as (outcome, NDIV).
@@ -96,7 +104,7 @@ fn run(open: Open) -> (Vec<(u32, u32)>, bool, Vec<(u32, u32)>) {
         gpu.cfg[3] = 0;
     }
     let mut regs = LockedGpuRegisters { gpu, writes: Vec::new(), lose_lock_on_write: open.lose_lock_on_write };
-    let (mut session, _) = runtime_hbm_startup(&mut regs, open.goes_on);
+    let (mut session, _) = runtime_hbm_startup(&mut regs, open.goes_on, open.precharged);
     runtime_hbm_teardown(&mut regs, &mut session);
     assert!(!regs.gpu.read_forbidden);
     (regs.writes, UNKNOWN.get(), LOGS.take())
@@ -124,6 +132,20 @@ fn a_failed_fan_start_still_restores_a_clock_that_an_earlier_runtime_left_unknow
         // Without a baseline there is nothing to restore, and the clock stays unknown.
         let open = Open { requested, inherited: true, survey_fails: true, ..FAILED };
         assert_eq!(run(open), (vec![], true, vec![]));
+    }
+}
+
+#[test]
+fn an_unconfirmed_precharge_writes_no_memory_clock_until_the_next_start() {
+    let refused = HbmOutcome::PrechargeUnconfirmed as u32;
+    for requested in [0, 78] {
+        for survey_fails in [false, true] {
+            let open = Open { goes_on: true, precharged: false, requested, survey_fails, ..FAILED };
+            assert_eq!(run(open), (vec![], false, vec![(refused, requested.into())]));
+            // A clock that an earlier runtime left unknown is not restored either. A survey names it.
+            let open = Open { goes_on: true, precharged: false, inherited: true, requested, survey_fails, ..FAILED };
+            assert_eq!(run(open), (vec![], survey_fails, vec![(refused, requested.into())]));
+        }
     }
 }
 

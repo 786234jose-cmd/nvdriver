@@ -988,6 +988,8 @@ pub enum HbmSessionState {
     SurveyFailed,
     RolledBack,
     ClockUnknown,
+    /// See [`HbmSession::refuse_unconfirmed_precharge`].
+    PrechargeUnconfirmed,
 }
 
 /// Safe HBM2 clock management session combining verified baseline survey/restore
@@ -1044,6 +1046,9 @@ pub enum HbmOutcome {
     /// Target requested but `PMC_BOOT_0` did not read as GV100 just before the attempt;
     /// clock untouched. Says nothing about the PLL coefficient.
     CanaryFailed = 9,
+    /// The PMU did not confirm the precharge time before the start; clock untouched, and
+    /// writes stay inhibited.
+    PrechargeUnconfirmed = 10,
 }
 
 impl HbmSession {
@@ -1159,6 +1164,14 @@ impl HbmSession {
         }
     }
 
+    /// Leaves the memory clock alone until the next bring-up, at teardown too: the PMU did not
+    /// confirm the script that sets the precharge time, so it may still hold the memory traffic
+    /// stopped (stock divergence SD-193).
+    pub const fn refuse_unconfirmed_precharge(&mut self) {
+        self.state = HbmSessionState::PrechargeUnconfirmed;
+        self.baseline = None;
+    }
+
     #[inline]
     pub const fn write_inhibited(&self) -> bool {
         !matches!(self.state, HbmSessionState::Ready)
@@ -1177,15 +1190,21 @@ impl HbmSession {
     /// runtime teardown and its startup survey failed (`SurveyFailed`, `current_khz == 0`).
     /// Performs read-only survey checks; once the transient fault clears, populates
     /// `baseline`/`current_khz` while keeping writes inhibited (`RolledBack`) so the caller
-    /// can release any retained PFIFO pause.
+    /// can release any retained PFIFO pause. `PrechargeUnconfirmed` stays as it is and gets
+    /// no `baseline`, which the teardown would write back.
     pub fn resurvey_inherited_unknown(&mut self, io: &mut impl RegisterIo) -> bool {
-        if self.state != HbmSessionState::SurveyFailed || self.current_khz != 0 {
+        let precharge_unconfirmed = self.state == HbmSessionState::PrechargeUnconfirmed;
+        if !(precharge_unconfirmed || self.state == HbmSessionState::SurveyFailed)
+            || self.current_khz != 0
+        {
             return false;
         }
         match survey_gv100_hbm_checked_with_mask(io) {
             Ok((cur, enabled_mask)) => {
-                self.state = HbmSessionState::RolledBack;
-                self.baseline = Some(cur);
+                if !precharge_unconfirmed {
+                    self.state = HbmSessionState::RolledBack;
+                    self.baseline = Some(cur);
+                }
                 self.current_khz = cur.khz();
                 self.backoff.active_ndiv = cur.ndiv();
                 self.backoff.ceiling_ndiv = cur.ndiv();
@@ -1205,6 +1224,9 @@ impl HbmSession {
     /// reserved for a start or step whose effective target was zero: a refused baseline
     /// restoration (`v100_hbm_ndiv = 0`) is classified by its actual skip reason.
     pub const fn outcome(&self, status: HbmUnlockStatus) -> HbmOutcome {
+        if matches!(self.state, HbmSessionState::PrechargeUnconfirmed) {
+            return HbmOutcome::PrechargeUnconfirmed;
+        }
         match status {
             HbmUnlockStatus::Unlocked { .. } => HbmOutcome::Unlocked,
             HbmUnlockStatus::AlreadyAtOrAbove { .. } => HbmOutcome::AlreadyAtTarget,
@@ -1214,7 +1236,9 @@ impl HbmSession {
                 // `FailedRolledBack` means the rollback itself was verified (an unverified
                 // one is `FailedUnverified`); the clock was lost by the survey after it.
                 HbmSessionState::ClockUnknown => HbmOutcome::RolledBackSurveyLost,
-                HbmSessionState::Ready | HbmSessionState::RolledBack => HbmOutcome::RolledBack,
+                HbmSessionState::Ready
+                | HbmSessionState::RolledBack
+                | HbmSessionState::PrechargeUnconfirmed => HbmOutcome::RolledBack,
             },
             HbmUnlockStatus::Skipped => {
                 if self.write_inhibited() {
@@ -3716,6 +3740,51 @@ mod tests {
         }
     }
 
+    /// SD-193: with an unconfirmed precharge nothing writes the PLL: not the start, a later
+    /// parameter write, an ECC error or the teardown. A failed survey does not change that.
+    #[test]
+    fn unconfirmed_precharge_keeps_every_clock_write_away() {
+        let mut gpu = MockGv100::new(65);
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
+        sess.refuse_unconfirmed_precharge();
+        assert_eq!(sess.outcome(st), HbmOutcome::PrechargeUnconfirmed);
+        assert_eq!(sess.current_khz, 877_500);
+        assert_eq!(sess.on_user_write(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_user_request(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
+        assert!(!sess.restore(&mut gpu, |_| {}));
+        assert!(sess.is_clock_verified(false));
+        assert!(!sess.resurvey_inherited_unknown(&mut gpu));
+        assert_eq!(gpu.writes, 0);
+    }
+
+    /// The clock is unknown from the session before, the first survey fails and the precharge is not
+    /// confirmed: a later survey may still find the clock, but it must not bring the writes back.
+    #[test]
+    fn unconfirmed_precharge_leaves_the_read_only_recovery() {
+        let mut gpu = cmp_100_210_three_stack();
+        gpu.fbio_fuse = 0;
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
+        sess.refuse_unconfirmed_precharge();
+        assert_eq!(sess.outcome(st), HbmOutcome::PrechargeUnconfirmed);
+        assert!(!sess.resurvey_inherited_unknown(&mut gpu));
+        assert!(sess.survey_fault.is_some());
+        assert!(!sess.is_clock_verified(true));
+
+        gpu.fbio_fuse = 0xf;
+        assert!(sess.resurvey_inherited_unknown(&mut gpu));
+        assert!(sess.is_clock_verified(true));
+        assert_eq!((sess.current_khz, sess.survey_fault), (877_500, None));
+        assert_eq!(sess.state, HbmSessionState::PrechargeUnconfirmed);
+        assert_eq!(sess.baseline, None);
+        assert_eq!(sess.on_user_write(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_user_request(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
+        assert!(!sess.restore(&mut gpu, |_| {}));
+        assert!(sess.is_clock_verified(true));
+        assert_eq!(gpu.writes, 0);
+    }
+
     #[test]
     fn hbm_session_outcome_names_every_start_and_step_result() {
         // Values are shared with nv_rs_hbm_clock_outcome_log in kernel-open/nvidia/gpu_owner.c.
@@ -3727,6 +3796,7 @@ mod tests {
         assert_eq!(HbmOutcome::RolledBack as u32, 5);
         assert_eq!(HbmOutcome::ClockUnknown as u32, 6);
         assert_eq!(HbmOutcome::WriteInhibited as u32, 7);
+        assert_eq!(HbmOutcome::PrechargeUnconfirmed as u32, 10);
         assert_eq!(HbmSurveyFaultKind::CanaryMismatch as u32, 1);
         assert_eq!(HbmSurveyFaultKind::CfgUnreadable as u32, 2);
         assert_eq!(HbmSurveyFaultKind::CoeffUnreadable as u32, 3);

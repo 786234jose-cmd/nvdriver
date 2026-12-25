@@ -5862,8 +5862,14 @@ pub fn gr_global_sm_order_for_arch(
                     seen += 1;
                 }
             }
-            if let Some(tpc_id) = found_tpc {
+            if let Some(bit) = found_tpc {
                 any = true;
+                // GM107 and GM108: the TPC's register index, as stock with a TPC disabled (`_nv033218rm`).
+                let tpc_id = if arch[0] == 0x110 {
+                    tpc_round as u16
+                } else {
+                    bit
+                };
                 for sm_in_tpc in 0..(sms_per_tpc as u16) {
                     if num_sm >= 0x200 {
                         break;
@@ -5893,6 +5899,13 @@ pub fn gr_global_sm_order_for_arch(
     status::OK
 }
 
+/// GPC and TPC register index of each TPC of a GV100, in the order of the SM ids it writes.
+fn gv100_tpcs(fs: &GrFloorsweeping) -> impl Iterator<Item = (usize, u32)> + '_ {
+    let gpcs = fs.gpc_mask.count_ones() as usize;
+    let tpc_counts = fs.tpc_masks.iter().take(gpcs).map(|mask| mask.count_ones());
+    crate::gpu::gr_golden::cwd_sm_order(tpc_counts)
+}
+
 /// 0x2080121b on GV100: the SM ids as `program_cwd_floorsweep` writes them to the TPCs, two SMs per
 /// TPC. `localTpcId` is the TPC's register index, `0..n-1` in its GPC. Stock divergence SD-178: stock
 /// numbers the SMs in another order, and gives a `virtualTpcId`, which is 0 here.
@@ -5904,16 +5917,14 @@ pub fn gr_global_sm_order_gv100(fs: &GrFloorsweeping, params: &mut [u8]) -> NvSt
         9240.. => (18, 0x2400),
         _ => return status::INVALID_PARAM_STRUCT,
     };
-    let gpcs = fs.gpc_mask.count_ones() as usize;
-    let tpc_counts = fs.tpc_masks.iter().take(gpcs).map(|mask| mask.count_ones());
     // No TPC in the fuse words, for example after failed reads: stock has no SM order then either.
-    if tpc_counts.clone().sum::<u32>() == 0 {
+    if gv100_tpcs(fs).next().is_none() {
         return status::INVALID_STATE;
     }
     clear(params);
     let (mut sms, mut tpcs) = (0u16, 0u16);
     // 0x100 TPCs fill the 0x200 entries; a GV100 has at most 42.
-    for (gpc, tpc) in crate::gpu::gr_golden::cwd_sm_order(tpc_counts).take(0x100) {
+    for (gpc, tpc) in gv100_tpcs(fs).take(0x100) {
         for local_sm in 0..crate::gpu::gr_init::SMS_PER_TPC as u16 {
             let entry = usize::from(sms) * stride;
             crate::le::idx::put_u16(params, entry, gpc as u16);
@@ -5927,6 +5938,17 @@ pub fn gr_global_sm_order_gv100(fs: &GrFloorsweeping, params: &mut [u8]) -> NvSt
     crate::le::idx::put_u16(params, counts, sms);
     crate::le::idx::put_u16(params, counts + 2, tpcs);
     status::OK
+}
+
+/// `gpcId`, `localTpcId` and `virtualTpcId` of SM `sm` in the Pascal order.
+fn pascal_sm(
+    pes: &crate::gpu::pascal_sm_order::PesMasks,
+    order: &crate::gpu::pascal_sm_order::SmOrder,
+    sm: usize,
+) -> Option<(u16, u16, u16)> {
+    let slot = order.get(sm)?;
+    let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
+    Some((u16::from(slot.gpc), tpc as u16, u16::from(slot.pes_tpc)))
 }
 
 /// 0x2080121b on Pascal: the SM order the graphics bring-up programmed (`pascal_sm_order`), as
@@ -5951,11 +5973,7 @@ pub fn gr_global_sm_order_pascal(
     } else {
         (18usize, 0x2400usize, 8usize)
     };
-    let slot_of = |sm: usize| {
-        let slot = order.get(sm)?;
-        let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
-        Some((u16::from(slot.gpc), tpc as u16, u16::from(slot.pes_tpc)))
-    };
+    let slot_of = |sm: usize| pascal_sm(pes, &order, sm);
     // Validate every entry before touching `params`, so a `None` leaves it for the fallback.
     if (0..order.len()).any(|sm| slot_of(sm).is_none()) {
         return None;
@@ -5977,6 +5995,74 @@ pub fn gr_global_sm_order_pascal(
     put16(tail_offset, count);
     put16(tail_offset + 2, count);
     Some(status::OK)
+}
+
+/// 0x2080120f `NV2080_CTRL_CMD_GR_GET_SM_TO_GPC_TPC_MAPPINGS` (`_nv058181rm`): GPC and TPC of each SM,
+/// the first two words of each entry of 0x2080121b. The reply has 240 pairs of words, then
+/// the SM count and the route. Stock leaves the pairs after the last SM, and answers INVALID_STATE while the
+/// order is not known. So does this, also for GM20x and for a Pascal without PES masks, where 0x2080121b still
+/// answers a round-robin order. GV100 has this driver's own order (stock divergence SD-178).
+#[inline(never)]
+pub fn gr_sm_to_gpc_tpc(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    const PAIRS: usize = 240;
+    if params.len() != 8 * PAIRS + 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    // Every check comes before the first write.
+    let fits = |sms: usize| match sms {
+        0 => status::INVALID_STATE,
+        n if n > PAIRS => status::INVALID_LIMIT,
+        _ => status::OK,
+    };
+    let mut count = 0;
+    let mut put = |gpc: u32, tpc: u32| {
+        crate::le::idx::put_u32(params, 8 * count, gpc);
+        crate::le::idx::put_u32(params, 8 * count + 4, tpc);
+        count += 1;
+    };
+    match (gpu.arch()[0], &gpu.gr_fs, &gpu.gr_pes) {
+        // GM107 and GM108 have one GPC: `_nv033218rm` numbers its TPCs in the order of their registers.
+        (0x110, Some(fs), _) if fs.gpc_mask.count_ones() == 1 => {
+            let tpcs = fs.tpc_masks[0].count_ones();
+            let status = fits(tpcs as usize);
+            if status != status::OK {
+                return status;
+            }
+            for tpc in 0..tpcs {
+                put(0, tpc);
+            }
+        }
+        (0x130, _, Some(pes)) => {
+            let Some(order) = pes.sm_order() else {
+                return status::INVALID_STATE;
+            };
+            if (0..order.len()).any(|sm| pascal_sm(pes, &order, sm).is_none()) {
+                return status::INVALID_STATE;
+            }
+            let status = fits(order.len());
+            if status != status::OK {
+                return status;
+            }
+            for (gpc, tpc, _) in (0..order.len()).filter_map(|sm| pascal_sm(pes, &order, sm)) {
+                put(u32::from(gpc), u32::from(tpc));
+            }
+        }
+        (0x140, Some(fs), _) => {
+            let sms_per_tpc = crate::gpu::gr_init::SMS_PER_TPC as usize;
+            let status = fits(gv100_tpcs(fs).count() * sms_per_tpc);
+            if status != status::OK {
+                return status;
+            }
+            for (gpc, tpc) in gv100_tpcs(fs) {
+                for _ in 0..sms_per_tpc {
+                    put(gpc as u32, tpc);
+                }
+            }
+        }
+        _ => return status::INVALID_STATE,
+    }
+    crate::le::idx::put_u32(params, 8 * PAIRS, count as u32);
+    status::OK
 }
 
 /// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes).
@@ -15626,6 +15712,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.props.on_battery = get(params, 0) == 1;
                 }
                 status
+            }
+            ctrl_ext6::CMD_GR_120F if matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) => {
+                gr_sm_to_gpc_tpc(gpu, params)
             }
             // `_nv057670rm`: LTC mask and count, slice mask and count of partition `params[0]`.
             ctrl_ext6::CMD_FB_1328

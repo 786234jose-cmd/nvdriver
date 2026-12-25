@@ -2482,13 +2482,14 @@ a new entry starts at SD-26.
   the TPC number that counts through the PES units; the TPC and GPC registers take the register index.
 - **nvdriver:** `program_cwd_floorsweep` counts the TPCs of GPC 0, then those of GPC 1, and so on: `0x03020100` and
   `1` in the same registers. It uses the register index in all of them. `gr_init.rs` calculates stock's order, but
-  nothing writes it. `0x2080121b` reports the numbers that nvdriver wrote.
-- **Why:** not a decision. The control has to agree with the hardware until the hardware gets stock's order.
+  nothing writes it. `0x2080121b` and `0x2080120f` report the numbers that nvdriver wrote.
+- **Why:** not a decision. The controls have to agree with the hardware until the hardware gets stock's order.
 - **Stock's likely reason:** inferred: work that does not fill the GPU is spread over the GPCs.
 - **Suspect it when:** an SM number on a GV100 names another GPC or TPC than with stock, or a load that is smaller
   than the GPU is slower than with stock.
 - **Code:** `src/nvidia/src/gpu/gr_golden.rs` (`cwd_sm_order`, `program_cwd_floorsweep`),
-  `src/nvidia/src/rmapi/gpu.rs` (`gr_global_sm_order_gv100`), comments `stock divergence SD-178`.
+  `src/nvidia/src/rmapi/gpu.rs` (`gr_global_sm_order_gv100`,
+  `gr_sm_to_gpc_tpc`), comments `stock divergence SD-178`.
 - **Status:** open. The effect on speed was not measured.
 
 ### SD-151: the PMU table walk checks only the rows of the application it looks for

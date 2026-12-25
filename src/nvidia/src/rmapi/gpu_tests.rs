@@ -31958,6 +31958,157 @@ fn gv100_global_sm_order_is_the_one_in_the_registers() {
     assert!(reply.iter().all(|&b| b == 0xa5));
 }
 
+/// 0x2080120f: GPC and TPC of each SM. GM107: replies of 580.178.04 run offline. GTX 1080 Ti: the order
+/// of the tables that stock programmed on the card. Tesla P100: the first two words of each entry of
+/// stock's 0x2080121b on the card. GV100: the order in which this driver numbers the SMs (SD-178),
+/// which `gv100_global_sm_order_is_the_one_in_the_registers` checks.
+#[test]
+fn sm_to_gpc_tpc_mapping_is_the_sm_order() {
+    use crate::gpu::pascal_sm_order::PesMasks;
+    type Set<'a> = &'a dyn Fn(&mut GpuFacts);
+    let ask_len = |boot0: u32, len: usize, set: Set<'_>| {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, 0x1380_10de);
+        set(node.gpus.facts_mut(0xb300).unwrap());
+        let engine = &mut super::channel::NoEngine;
+        let object = [owner, subdevice];
+        let mut reply = std::vec![0xa5; len];
+        // The dispatcher refuses another size than that of 580 itself.
+        let st = if len == 1944 {
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                object,
+                0x2080_120f,
+                &mut reply,
+                &mut [],
+            )
+        } else {
+            gr_sm_to_gpc_tpc(node.gpus.facts(0xb300).unwrap(), &mut reply).0
+        };
+        // The SM count, a word of padding and the 16 bytes of the route come after the pairs.
+        let counts = len - 24;
+        let count = if st == 0 {
+            word(&reply, counts) as usize
+        } else {
+            0
+        };
+        // Stock leaves the pairs after the last SM as the caller sent them; a refusal writes nothing.
+        assert!(reply[8 * count..counts].iter().all(|&b| b == 0xa5));
+        assert!(st == 0 || reply[counts..].iter().all(|&b| b == 0xa5));
+        let pairs: Vec<String> = (0..count)
+            .map(|sm| std::format!("{}.{}", word(&reply, 8 * sm), word(&reply, 8 * sm + 4)))
+            .collect();
+        (st, pairs.join(" "))
+    };
+    let ask = |boot0: u32, set: Set<'_>| ask_len(boot0, 1944, set);
+    let one_gpc = |mask: u32| {
+        move |facts: &mut GpuFacts| {
+            facts.gr_fs = Some(GrFloorsweeping {
+                gpc_mask: 1,
+                tpc_masks: [mask, 0, 0, 0, 0, 0, 0, 0],
+            });
+        }
+    };
+    let pes = |ppc_nr: u8, masks: [[u8; 3]; 6]| {
+        move |facts: &mut GpuFacts| {
+            facts.gr_pes = Some(PesMasks {
+                gpcs: 6,
+                ppc_nr,
+                masks,
+            });
+        }
+    };
+    let (gm107, gm108, gm206, gp102, gp100, gv100) = (
+        0x1170_00a2,
+        0x1180_00a1,
+        0x1260_00a1,
+        0x1320_00a1,
+        0x1300_00a1,
+        0x1400_00a1,
+    );
+    let ok = |pairs: &str| (0, String::from(pairs));
+    // The same GPC and TPC from 0x2080121b, and the rest of its entry. Stock gives these words offline for a
+    // GM107 with TPC 1 disabled.
+    for (boot0, mask) in [(gm107, 0x1f), (gm107, 0x1d), (gm108, 0x7)] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, 0x1380_10de);
+        one_gpc(mask)(node.gpus.facts_mut(0xb300).unwrap());
+        let mut reply = std::vec![0xa5; 9240];
+        let engine = &mut super::channel::NoEngine;
+        let object = [owner, subdevice];
+        let cmd = CMD_GR_GLOBAL_SM_ORDER;
+        let st = capability_control(&mut node, engine, &call, object, cmd, &mut reply, &mut []);
+        let mut expected = std::vec![0; 9240];
+        let tpcs = mask.count_ones() as u8;
+        for tpc in 0..tpcs {
+            let entry = 18 * usize::from(tpc);
+            (expected[entry + 2], expected[entry + 6]) = (tpc, tpc);
+        }
+        (expected[0x2400], expected[0x2402]) = (tpcs, tpcs);
+        assert!((st, reply) == (0, expected), "{boot0:#x} {mask:#x}");
+    }
+    assert_eq!(ask(gm107, &one_gpc(0x1f)), ok("0.0 0.1 0.2 0.3 0.4"));
+    // TPC 1 disabled in the fuses.
+    assert_eq!(ask(gm107, &one_gpc(0x1d)), ok("0.0 0.1 0.2 0.3"));
+    // Stock uses the same function for GM108, which has 3 TPCs [D].
+    assert_eq!(ask(gm108, &one_gpc(0x7)), ok("0.0 0.1 0.2"));
+    let four = [0x01, 0x0a, 0x04];
+    let five = [0x09, 0x12, 0x04];
+    assert_eq!(
+        ask(gp102, &pes(3, [four, four, five, five, five, five])),
+        ok(
+            "2.0 3.0 4.0 5.0 0.1 1.1 2.2 3.2 4.2 5.2 0.0 1.0 2.4 3.4 4.4 5.4 \
+            0.3 1.3 2.1 3.1 4.1 5.1 0.2 1.2 2.3 3.3 4.3 5.3"
+        )
+    );
+    let four = [0x05, 0x0a, 0];
+    let five = [0x15, 0x0a, 0];
+    assert_eq!(
+        ask(gp100, &pes(2, [five, four, four, five, five, five])),
+        ok(
+            "0.0 3.0 4.0 5.0 1.0 2.0 0.3 3.3 4.3 5.3 1.2 2.2 0.1 3.1 4.1 5.1 \
+            1.1 2.1 0.4 3.4 4.4 5.4 0.2 1.3 2.3 3.2 4.2 5.2"
+        )
+    );
+    let v100 = |facts: &mut GpuFacts| {
+        facts.gr_fs = Some(GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 0x7e, 0, 0],
+        });
+    };
+    let mut expected: Vec<String> = Vec::new();
+    for (gpc, tpcs) in [7, 7, 7, 6, 7, 6].into_iter().enumerate() {
+        expected.extend((0..2 * tpcs).map(|sm| std::format!("{gpc}.{}", sm / 2)));
+    }
+    assert_eq!(ask(gv100, &v100), ok(&expected.join(" ")));
+    // Another size has no known place for the count. 4120 is that of R615, which has no Maxwell to Volta.
+    let bad_size = (status::INVALID_PARAM_STRUCT.0, String::new());
+    for len in [1940, 1948, 4120] {
+        assert_eq!(ask_len(gv100, len, &v100), bad_size, "{len}");
+    }
+    // More SMs than pairs: stock's INVALID_LIMIT, and nothing written.
+    let too_many = |facts: &mut GpuFacts| {
+        facts.gr_fs = Some(GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x7fff_ffff, u32::MAX, u32::MAX, u32::MAX, 0, 0, 0, 0],
+        });
+    };
+    let limit = (status::INVALID_LIMIT.0, String::new());
+    assert_eq!(ask(gv100, &too_many), limit);
+    // The fuse masks alone do not give the order of GM20x and Pascal, and no masks give none: refused.
+    let refused = (status::INVALID_STATE.0, String::new());
+    for boot0 in [gm206, gp102, gp100] {
+        assert_eq!(ask(boot0, &|_| ()), refused, "{boot0:#x}");
+    }
+    // PES masks without a TPC give no order either.
+    assert_eq!(ask(gp102, &pes(3, [[0; 3]; 6])), refused);
+    for boot0 in [gm107, gm108, gv100] {
+        assert_eq!(ask(boot0, &|facts| facts.gr_fs = None), refused);
+        // Fuse words that show no TPC, for example after failed reads.
+        assert_eq!(ask(boot0, &one_gpc(0)), refused, "{boot0:#x}");
+    }
+}
+
 /// GR_GET_CAPS on a GTX 1060 3GB (GP106, 10de:1c02) in all three layouts, against stock 580.196.07
 /// on that card [O]. Before, `0x801102` was INVALID_ARGUMENT (the NVIDIA Vulkan ICD then fails
 /// `vkCreateInstance`), `0x801109` gave unrelated bytes and `0x20801227` the GV100 table.

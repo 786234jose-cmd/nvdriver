@@ -1061,8 +1061,10 @@ impl ReplayableFaultRing {
     /// every owed cancel) is not issued: a global cancel now would hit whatever faults the other servicer left
     /// stalled. A replay is issued in its place
     /// (it only retries stalled accesses): a fault it was for that is still stalled faults again and is serviced here,
-    /// and cancelled with the faults of this ownership if it is still fatal. The identities it was for go to RC
-    /// recovery.
+    /// and cancelled with the faults of this ownership if it is still fatal. The identities that waited for the
+    /// abandoned cancel are dropped, not handed to RC recovery: RC is told only of a cancel the hardware completed
+    /// (it then skips its own MMU cancel), and an access still fatal reaches it again through that later cancel.
+    /// Identities whose cancel completed before the hand-over stay queued for RC recovery.
     pub fn resync(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         if !self.enabled || self.max_entries == 0 {
             self.needs_resync = false;
@@ -1077,14 +1079,10 @@ impl ReplayableFaultRing {
         self.hw_get = get;
         self.cached_put = put;
         if self.pending_cancel_global {
-            if let Some(first) = self.pending_first_cancelled
-                && self.enqueue_cancelled(&first)
-            {
-                self.pending_first_cancelled = None;
-            }
+            self.pending_first_cancelled = None;
             self.pending_cancel_global = false;
             self.pending_cancel_count = 0;
-            self.cancelled_ready_len = self.cancelled_len;
+            self.cancelled_len = self.cancelled_ready_len;
             self.record_pending_replay_pdb(None, true);
             self.pending_replay_start = true;
         }
@@ -3087,7 +3085,8 @@ mod tests {
 
     /// The hand-over issues no cancel still owed, even with the MMU ready for it: a global cancel at the take could
     /// hit faults the other servicer has to answer. It is not issued after the give-back either: a replay goes in its
-    /// place, and its identities go to RC recovery.
+    /// place, and its identities are dropped, since RC recovery is told only of a completed cancel. The accesses
+    /// that are still fatal fault again, and those are cancelled here and then go to RC recovery.
     #[test]
     fn a_cancel_left_from_before_the_hand_over_becomes_a_replay() {
         let mut gpu = FlakyCursorGpu::new();
@@ -3108,19 +3107,25 @@ mod tests {
             .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
             .unwrap();
         assert_eq!(s.replay_issued, ReplayType::Start);
-        assert_eq!(
-            s.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
-            Some((0x10_0000, 0x7000_0000))
-        );
-        assert_eq!(
-            ring_state
-                .take_ready_cancelled(true)
-                .and_then(|s| s.first_cancelled)
-                .map(|f| (f.inst_ptr, f.page_va)),
-            Some((0x20_0000, 0x8000_0000))
-        );
+        assert!(s.first_cancelled.is_none(), "no cancel completed for them");
+        assert!(!ring_state.has_ready_cancelled());
+        assert!(ring_state.take_ready_cancelled(true).is_none());
         assert_eq!(ring_state.has_pending_faults(&mut gpu, &buf), Ok(false));
         assert_eq!(cancels(&gpu), 0);
+
+        // the replay finds the second access still fatal: it faults again, is cancelled here, and only then is it
+        // handed to RC recovery
+        let at = ring_state.cached_get as usize;
+        buf[at] = make_pkt(0x20_0000, 0x8000_0000, 1, 0, true);
+        gpu.inner.put = ring_state.cached_get + 1;
+        let s = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .unwrap();
+        assert_eq!(cancels(&gpu), 1);
+        assert_eq!(
+            s.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x20_0000, 0x8000_0000))
+        );
     }
 
     /// The hand-over issues a replay still owed, and only that: the cancel owed with it waits for the give-back.
@@ -3195,7 +3200,10 @@ mod tests {
         assert_eq!((ring_state.cached_get, ring_state.cached_put), (3, 4));
         assert!(!ring_state.pending_get_sync && !ring_state.pending_cancel_global);
         assert!(ring_state.pending_replay_start);
-        assert!(ring_state.has_ready_cancelled());
+        assert!(
+            !ring_state.has_ready_cancelled(),
+            "the abandoned cancel's identities are dropped"
+        );
         assert_eq!(cancels(&gpu), 0);
     }
 }

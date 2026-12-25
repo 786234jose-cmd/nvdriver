@@ -3815,6 +3815,26 @@ pub const fn pci_config_mirror_for_family(
 /// [`pci_config_mirror_for_family`] for a decoded boot ID. `GspFirmwareChipFamily::from_boot_id`
 /// folds Rubin (arch `0x1c`) into `Gb20x`, but 580.178.04 has no Rubin, so the GB20x evidence
 /// does not cover it and Rubin keeps `(0, 0)`.
+/// [`pci_config_mirror_for_family`] for an [`ArchFamily`](crate::gpu::chip_arch::ArchFamily).
+/// Reuses the single `pci_config_mirror_for_family` table so R580 and R620 bring-up agree on
+/// Turing/Ampere/Ada (`0x08_8000`), Hopper/Blackwell2 (`0x09_2000`), and Blackwell1/Rubin (`0`).
+pub const fn pci_config_mirror_for_arch_family(
+    family: crate::gpu::chip_arch::ArchFamily,
+) -> (u32, u32) {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+    let fw_family = match family {
+        ArchFamily::Turing => GspFirmwareChipFamily::Tu10x,
+        ArchFamily::Ampere => GspFirmwareChipFamily::Ga10x,
+        ArchFamily::Ada => GspFirmwareChipFamily::Ad10x,
+        ArchFamily::Hopper => GspFirmwareChipFamily::Gh100,
+        ArchFamily::Blackwell1 => GspFirmwareChipFamily::Gb10x,
+        ArchFamily::Blackwell2 => GspFirmwareChipFamily::Gb20x,
+        _ => GspFirmwareChipFamily::Null,
+    };
+    pci_config_mirror_for_family(fw_family)
+}
+
 pub const fn pci_config_mirror_for_boot(boot: &crate::gpu::chip_arch::BootId) -> (u32, u32) {
     if matches!(
         boot.arch_family(),
@@ -5990,6 +6010,51 @@ mod tests {
         for boot42 in [0x1a00_0000, 0x1a20_0000, 0x1a30_0000, 0x1a40_0000] {
             let gb10x = BootId::from_pmc_boot(0, boot42);
             assert_eq!(pci_config_mirror_for_boot(&gb10x), (0, 0), "{boot42:#x}");
+        }
+    }
+
+    #[test]
+    fn pci_config_mirror_for_arch_family_matches_boot_table() {
+        use crate::gpu::chip_arch::{ArchFamily, BootId};
+
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Turing),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Ampere),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Ada),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Hopper),
+            (0x09_2000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Blackwell1),
+            (0, 0)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Blackwell2),
+            (0x09_2000, 0x1000)
+        );
+        assert_eq!(pci_config_mirror_for_arch_family(ArchFamily::Rubin), (0, 0));
+        // Cross-check against BootId path for GB206, GH100, GB100, and Rubin.
+        for boot in [
+            BootId::from_pmc_boot(0x1b60_00a1, 0x1b6a_1000), // GB206 (Blackwell2)
+            BootId::from_pmc_boot(0, 0x1800_0000),           // GH100 (Hopper)
+            BootId::from_pmc_boot(0, 0x1a00_0000),           // GB100 (Blackwell1)
+            BootId::from_pmc_boot(0, 0x1c0a_1000),           // Rubin
+        ] {
+            let family = boot.arch_family().expect("known GSP boot id");
+            assert_eq!(
+                pci_config_mirror_for_arch_family(family),
+                pci_config_mirror_for_boot(&boot),
+                "{family:?}"
+            );
         }
     }
 

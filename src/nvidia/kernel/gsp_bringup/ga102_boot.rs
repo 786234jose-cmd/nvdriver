@@ -1880,14 +1880,8 @@ fn build_r620_system_info(
         GspFwRelease::V620_73_04 => ("620.73.04", 39357056u32),
         _ => ("620.70.06", 39357056u32),
     };
-    let (pci_config_mirror_base, pci_config_mirror_size) = if matches!(
-        family,
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
-    ) {
-            (0, 0)
-        } else {
-            (0x0008_8000, 0x0000_1000)
-        };
+    let (pci_config_mirror_base, pci_config_mirror_size) =
+        nv_rs_core::gpu::ga10x_gsp::pci_config_mirror_for_arch_family(family);
     R620SystemInfo {
         gpu_phys_addr: p.bar0_phys,
         gpu_phys_fb_addr: p.bar1_phys,
@@ -4088,5 +4082,51 @@ mod tests {
                 transcfg_restored: true,
             }
         )));
+    }
+
+    #[test]
+    fn build_r620_system_info_sets_pci_config_mirror_per_family() {
+        let pci = GspPciInfo {
+            bar0_phys: 0xb000_0000,
+            bar1_phys: 0xc000_0000,
+            bar2_phys: 0xd000_0000,
+            domain: 0,
+            bus: 1,
+            device: 0,
+            function: 0,
+            vendor_id: 0x10de,
+            device_id: 0x2b85,
+            subvendor_id: 0x10de,
+            subdevice_id: 0x2b85,
+            revision_id: 0xa1,
+            is_primary: 0,
+            pad: [0; 3],
+            max_user_va: 1 << 47,
+            host_page_size: 4096,
+        };
+        for (family, expected) in [
+            (ArchFamily::Turing, (0x08_8000, 0x1000)),
+            (ArchFamily::Ampere, (0x08_8000, 0x1000)),
+            (ArchFamily::Ada, (0x08_8000, 0x1000)),
+            (ArchFamily::Hopper, (0x09_2000, 0x1000)),
+            (ArchFamily::Blackwell1, (0, 0)),
+            (ArchFamily::Blackwell2, (0x09_2000, 0x1000)),
+            (ArchFamily::Rubin, (0, 0)),
+        ] {
+            let si = build_r620_system_info(
+                family,
+                GspFwRelease::V620_73_04,
+                &pci,
+                0x1000,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(
+                (si.pci_config_mirror_base, si.pci_config_mirror_size),
+                expected,
+                "{family:?}"
+            );
+        }
     }
 }

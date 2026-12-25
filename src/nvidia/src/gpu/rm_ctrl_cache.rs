@@ -3,7 +3,7 @@
 //!
 //! Only strictly GPU-lifetime-immutable controls (or immutable `GET_INFO` indices) with
 //! `accessRight == 0` are cached, after all host-side patches (`kernel_view`,
-//! `patch_fb_caps_gsp`, `answer_cpu_rm_entries`) have been applied. Valid all-zero.
+//! `patch_device_caps_gsp`, `answer_cpu_rm_entries`) have been applied. Valid all-zero.
 
 use crate::le::idx;
 use crate::rmapi::r620_translate::{

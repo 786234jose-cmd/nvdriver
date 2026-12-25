@@ -4770,8 +4770,8 @@ pub(crate) fn pre_for_file(
             };
             pma.patch_single_region_reply(params, pma_total, g.mem.client_last);
         }
-    } else if cmd == 0x0080_1307 && params.len() >= 3 {
-        patch_fb_caps_gsp(params);
+    } else if matches!(cmd, 0x0080_1307 | 0x0080_1713) {
+        patch_device_caps_gsp(cmd, params);
     } else if copied_back && cmd == nv_rs_core::rmapi::gpu::CMD_NVLINK_STATUS && m.class == 0x2080 {
         if let Some(facts) = node.gpus.facts_mut(m.gpu) {
             nv_rs_core::rmapi::gpu::complete_nvlink_status(facts, m.gpu, params);
@@ -5235,18 +5235,30 @@ fn class_list_v1_gsp(
     Some(0)
 }
 
-/// Patches `NV0080_CTRL_FB_CAPS` (`0x0080_1301` / `0x0080_1307`, 3 B) to match stock 580.196.07
-/// host `memmgrGetDeviceCaps` (`nv-kernel.o_binary` `0x2570d0` / `0x257197..0x2571a0`):
-/// GSP-RM does not own the host PMA scrubber (`PDB_PROP_MEMMGR_SCRUB_ON_FREE_ENABLED` at
-/// `MemoryManager + 0x470`, enabled by default on GP100+/TU102+/GA102+), so its `0x0080_1307`
-/// reply omits `capsTbl[2] & 0x02` (`NV0080_CTRL_FB_CAPS_VIDMEM_ALLOCS_ARE_CLEARED`).
-/// Without that bit, `libnvidia-eglcore.so` falls back to a legacy userspace `NV902D`
-/// `A8R8G8B8` solid-fill scrub inside `vkAllocateMemory` on 32-bit block-linear allocations,
-/// which triggers `Xid 13: 2D KIND Violation` on dedicated `VK_FORMAT_D24_UNORM_S8_UINT`
-/// (`NV_MMU_PTE_KIND_S8Z24 = 0x03`).
-fn patch_fb_caps_gsp(caps: &mut [u8]) {
-    if caps.len() >= 3 {
-        caps[2] |= 0x02;
+/// Patches GSP-RM's `NV0080_CTRL_CMD_FB_GET_CAPS_V2` (`0x0080_1307`, 3 B) and
+/// `NV0080_CTRL_CMD_FIFO_GET_CAPS_V2` (`0x0080_1713`, 2 B) replies, which the v1 forms (`0x0080_1301`,
+/// `0x0080_1701`) also read, into the tables NVIDIA's kernel side answers. Neither control routes to physical
+/// (flags 0x509 and 0x108): stock computes both on the kernel side, a GSP client.
+///
+/// - FB `capsTbl[2] & 0x02` (`VIDMEM_ALLOCS_ARE_CLEARED`) set: stock 580.196.07 host `memmgrGetDeviceCaps`
+///   (`nv-kernel.o_binary` `0x2570d0` / `0x257197..0x2571a0`). GSP-RM does not own the host PMA scrubber
+///   (`PDB_PROP_MEMMGR_SCRUB_ON_FREE_ENABLED` at `MemoryManager + 0x470`, enabled by default on
+///   GP100+/TU102+/GA102+), so its reply omits the bit. Without it, `libnvidia-eglcore.so` falls back to a legacy
+///   userspace `NV902D` `A8R8G8B8` solid-fill scrub inside `vkAllocateMemory` on 32-bit block-linear
+///   allocations, which triggers `Xid 13: 2D KIND Violation` on dedicated `VK_FORMAT_D24_UNORM_S8_UINT`
+///   (`NV_MMU_PTE_KIND_S8Z24 = 0x03`).
+/// - FB `capsTbl[2] & 0x08` (`PLC_BUG_3046774`) clear: `memmgrGetDeviceCaps` sets it from the kernel side's
+///   `bDisablePlcForCertainOffsetsBug3046774` (620.85.02 `mem_mgr_ctrl.c:116-119`), a HAL field the
+///   `PF_KERNEL_ONLY` variant fixes to `NV_FALSE` (`g_kern_mem_sys_nvoc.c:245-253`; 580.178.04 the same).
+///   GSP-RM, the physical variant, sets it on GA10x.
+/// - FIFO `capsTbl[0] & 0x80` (`NO_PIPELINED_PTE_BLIT`) set: `kfifoGetDeviceCaps_IMPL` (620.85.02
+///   `kernel_fifo.c:3063-3065`) sets it on a GSP client without pipelined PTE memory, which only an SR-IOV VF
+///   enables (`bPipelinedPteMemEnabled`, 580.178.04 `gpu.c:4244`). GSP-RM is no GSP client and leaves it clear.
+fn patch_device_caps_gsp(v2_cmd: u32, caps: &mut [u8]) {
+    match (v2_cmd, caps) {
+        (0x0080_1307, [_, _, fb2, ..]) => *fb2 = (*fb2 | 0x02) & !0x08,
+        (0x0080_1713, [fifo0, ..]) => *fifo0 |= 0x80,
+        _ => {}
     }
 }
 
@@ -5305,9 +5317,7 @@ fn dev_get_caps_v1_gsp(
             wr(top, 28, status(r));
             return Some(0);
         }
-        if cmd == 0x0080_1301 {
-            patch_fb_caps_gsp(v2);
-        }
+        patch_device_caps_gsp(v2_cmd, v2);
         let (class, sent, key) = if used_sub {
             (0x2080, 0x2080_1227, pre_sub)
         } else {
@@ -24992,8 +25002,8 @@ mod tests {
                 &[0x5a; 48],
                 &[0x5a; 23],
             ),
-            (0x0080_1301, 0x0080_1307, &[0x0b, 0x01, 0x10], &[0x0b, 0x01, 0x12]),
-            (0x0080_1701, 0x0080_1713, &[6, 32], &[6, 32]),
+            (0x0080_1301, 0x0080_1307, &[0x0b, 0x01, 0x1a], &[0x0b, 0x01, 0x12]),
+            (0x0080_1701, 0x0080_1713, &[6, 32], &[0x86, 32]),
         ];
         for (cmd, v2_cmd, reply_params, expected) in cases {
             let mut node = Node::new();
@@ -25047,6 +25057,27 @@ mod tests {
             assert_eq!(rd(&top, 28), 0, "{cmd:#x} canonical size status");
             assert_eq!(&nested[..], expected, "{cmd:#x} caps table");
         }
+    }
+
+    /// The kernel side's FB and FIFO caps (`memmgrGetDeviceCaps`, `kfifoGetDeviceCaps_IMPL`) replace GSP-RM's
+    /// physical-side bits: VIDMEM_ALLOCS_ARE_CLEARED and NO_PIPELINED_PTE_BLIT set, PLC_BUG_3046774 clear.
+    #[test]
+    fn device_caps_v2_match_the_kernel_side() {
+        let mut fb = [0x0b, 0x01, 0x18];
+        patch_device_caps_gsp(0x0080_1307, &mut fb);
+        assert_eq!(fb, [0x0b, 0x01, 0x12]);
+        let mut fb = [0x0b, 0x01, 0x12];
+        patch_device_caps_gsp(0x0080_1307, &mut fb);
+        assert_eq!(fb, [0x0b, 0x01, 0x12], "stock's table is a fixed point");
+        let mut fifo = [0x06, 0x00];
+        patch_device_caps_gsp(0x0080_1713, &mut fifo);
+        assert_eq!(fifo, [0x86, 0x00]);
+        let mut short = [0x08];
+        patch_device_caps_gsp(0x0080_1307, &mut short);
+        assert_eq!(short, [0x08], "a short FB table is left alone");
+        let mut other = [0x08, 0x08, 0x08];
+        patch_device_caps_gsp(0x0080_1b02, &mut other);
+        assert_eq!(other, [0x08; 3]);
     }
 
     #[test]

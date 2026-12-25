@@ -2434,6 +2434,23 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gv100_clock_steps.rs`, `CMD_PERF_E0_E0A6` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
+### SD-178: the SMs of a GV100 are not numbered in stock's order
+
+- **Stock:** 580.178.04 `_nv033220rm` takes for each SM id the TPC that keeps the load between the GPCs and the PES
+  units even. On a Tesla V100 with 40 TPCs it writes `0x40201000` to `0x405b60` and `0x12` to `0x504e08`
+  (`reports/original-mmiotrace-b3-first/b3-bar0.txt`, lines 170677 and 170564). `0x405b60..` and `0x405ba0..` take
+  the TPC number that counts through the PES units; the TPC and GPC registers take the register index.
+- **nvdriver:** `program_cwd_floorsweep` counts the TPCs of GPC 0, then those of GPC 1, and so on: `0x03020100` and
+  `1` in the same registers. It uses the register index in all of them. `gr_init.rs` calculates stock's order, but
+  nothing writes it. `0x2080121b` reports the numbers that nvdriver wrote.
+- **Why:** not a decision. The control has to agree with the hardware until the hardware gets stock's order.
+- **Stock's likely reason:** inferred: work that does not fill the GPU is spread over the GPCs.
+- **Suspect it when:** an SM number on a GV100 names another GPC or TPC than with stock, or a load that is smaller
+  than the GPU is slower than with stock.
+- **Code:** `src/nvidia/src/gpu/gr_golden.rs` (`cwd_sm_order`, `program_cwd_floorsweep`),
+  `src/nvidia/src/rmapi/gpu.rs` (`gr_global_sm_order_gv100`), comments `stock divergence SD-178`.
+- **Status:** open. The effect on speed was not measured.
+
 ### SD-151: the PMU table walk checks only the rows of the application it looks for
 
 - **Stock:** 580.178.04 `_nv037435rm` checks the descriptor header of every row of an application it knows, whatever the

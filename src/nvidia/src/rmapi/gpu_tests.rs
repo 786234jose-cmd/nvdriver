@@ -31637,6 +31637,79 @@ fn pascal_global_sm_order_matches_programmed_order_580_and_r620() {
     );
 }
 
+/// GV100 `0x2080121b` against the SM ids that this driver writes to the TPCs (`0x504608`, `0x504088`
+/// and `0x500c10`), with the fuse masks of a Tesla V100 whose GPCs 3 and 5 have a disabled TPC.
+#[test]
+fn gv100_global_sm_order_is_the_one_in_the_registers() {
+    use crate::gpu::gr_golden::{program_cwd_floorsweep, GoldenRegions, Io};
+    struct Writes(std::collections::BTreeMap<u32, u32>);
+    impl Io for Writes {
+        fn read32(&mut self, offset: u32) -> u32 {
+            panic!("read of {offset:#x}")
+        }
+        fn write32(&mut self, offset: u32, value: u32) {
+            self.0.insert(offset, value);
+        }
+        fn delay_us(&mut self, _: u32) {}
+    }
+    let mut regions = GoldenRegions {
+        gpc_count: 6,
+        tpc_count: 40,
+        ..Default::default()
+    };
+    regions.gpc_tpc_counts[..6].copy_from_slice(&[7, 7, 7, 6, 7, 6]);
+    let mut written = Writes(Default::default());
+    program_cwd_floorsweep(&mut written, &regions);
+
+    let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    node.gpus.facts_mut(0xb300).unwrap().gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 0x7e, 0, 0],
+    });
+    for (len, stride, counts) in [(9240, 18, 0x2400), (10_264, 20, 0x2800)] {
+        let mut reply = std::vec![0xa5u8; len];
+        let engine = &mut super::channel::NoEngine;
+        let object = [owner, subdevice];
+        let cmd = CMD_GR_GLOBAL_SM_ORDER;
+        let st = capability_control(&mut node, engine, &call, object, cmd, &mut reply, &mut []);
+        assert_eq!(st, 0);
+        let half = |at: usize| u32::from(u16::from_le_bytes([reply[at], reply[at + 1]]));
+        assert_eq!((half(counts), half(counts + 2)), (80, 40));
+        let mut seen = std::collections::BTreeSet::new();
+        for sm in 0..80 {
+            let entry = sm * stride;
+            let [gpc, tpc, local_sm, id] = [0, 2, 4, 6].map(|word| half(entry + word));
+            assert_eq!((local_sm, id), (sm as u32 % 2, sm as u32 / 2));
+            // A TPC that the GPC does not have has no write.
+            let gpc_base = 0x50_0000 + 0x8000 * gpc;
+            let tpc_base = gpc_base + 0x4000 + 0x800 * tpc;
+            for register in [
+                tpc_base + 0x608,
+                tpc_base + 0x88,
+                gpc_base + 0xc10 + 4 * tpc,
+            ] {
+                assert_eq!(
+                    written.0.get(&register),
+                    Some(&id),
+                    "SM {sm}: {register:#x}"
+                );
+            }
+            seen.insert((gpc, tpc));
+        }
+        assert_eq!(seen.len(), 40);
+    }
+    // Fuse words that show no TPC, for example after failed reads: no SM order, as in stock.
+    let facts = node.gpus.facts_mut(0xb300).unwrap();
+    facts.gr_fs.as_mut().unwrap().tpc_masks = [0; 8];
+    let mut reply = std::vec![0xa5u8; 9240];
+    let engine = &mut super::channel::NoEngine;
+    let object = [owner, subdevice];
+    let cmd = CMD_GR_GLOBAL_SM_ORDER;
+    let st = capability_control(&mut node, engine, &call, object, cmd, &mut reply, &mut []);
+    assert_eq!(st, status::INVALID_STATE.0);
+    assert!(reply.iter().all(|&b| b == 0xa5));
+}
+
 /// GR_GET_CAPS on a GTX 1060 3GB (GP106, 10de:1c02) in all three layouts, against stock 580.196.07
 /// on that card [O]. Before, `0x801102` was INVALID_ARGUMENT (the NVIDIA Vulkan ICD then fails
 /// `vkCreateInstance`), `0x801109` gave unrelated bytes and `0x20801227` the GV100 table.

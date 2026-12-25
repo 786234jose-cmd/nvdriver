@@ -677,6 +677,14 @@ fn write_cwd_pd_tables<I: Io>(
     }
 }
 
+/// GPC and TPC register index of each SM id that `program_cwd_floorsweep` writes, from the TPC count
+/// of each GPC. `0x2080121b` reports the same list. It is not stock's order (stock divergence SD-178).
+pub fn cwd_sm_order(tpc_counts: impl Iterator<Item = u32>) -> impl Iterator<Item = (usize, u32)> {
+    tpc_counts
+        .enumerate()
+        .flat_map(|(gpc, count)| (0..count).map(move |tpc| (gpc, tpc)))
+}
+
 /// `_nv033196rm` (`_nv033195rm` + `_nv033400rm`/`_nv033409rm` + `_nv033310rm`):
 /// programs per-TPC/GPC SM ID registers, CWD/PD per-GPC TPC counts (`0x405870..0x40587c`,
 /// `0x406028..0x406034`), `CWD_FS` (`0x405b00 = (tpc_count << 8) | gpc_count`),
@@ -691,26 +699,24 @@ pub fn program_cwd_floorsweep<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
     let mut sm_id = 0u32;
     let mut cwd_sm_words = [0u32; 16];
     let mut inv_sm_words = [0u32; 16];
-    for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
-        let tpc_cnt = usize::from(tpc_cnt_u8);
+    let counts = regions.gpc_tpc_counts.iter().take(gpc_count);
+    for (gpc, tpc) in cwd_sm_order(counts.map(|&count| u32::from(count))) {
         let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
-        for tpc in 0..tpc_cnt {
-            let tpc_base = gpc_base + TPC_IN_GPC_BASE + (tpc as u32) * TPC_STRIDE;
-            io.write32(tpc_base + 0x608, sm_id);
-            io.write32(gpc_base + 0xc10 + (tpc as u32) * 4, sm_id & 0xff);
-            io.write32(tpc_base + 0x088, sm_id);
+        let tpc_base = gpc_base + TPC_IN_GPC_BASE + tpc * TPC_STRIDE;
+        io.write32(tpc_base + 0x608, sm_id);
+        io.write32(gpc_base + 0xc10 + tpc * 4, sm_id & 0xff);
+        io.write32(tpc_base + 0x088, sm_id);
 
-            let word = (sm_id / 4) as usize;
-            let lane = (sm_id % 4) * 8;
-            if word < cwd_sm_words.len() {
-                cwd_sm_words[word] |= (((gpc as u32) & 0xf) << 4 | ((tpc as u32) & 0xf)) << lane;
-            }
-            let inv_idx = (tpc >> 2) * gpc_count + gpc;
-            if inv_idx < inv_sm_words.len() {
-                inv_sm_words[inv_idx] |= (sm_id & 0xff) << ((tpc & 3) * 8);
-            }
-            sm_id += 1;
+        let word = (sm_id / 4) as usize;
+        let lane = (sm_id % 4) * 8;
+        if word < cwd_sm_words.len() {
+            cwd_sm_words[word] |= (((gpc as u32) & 0xf) << 4 | (tpc & 0xf)) << lane;
         }
+        let inv_idx = (tpc as usize >> 2) * gpc_count + gpc;
+        if inv_idx < inv_sm_words.len() {
+            inv_sm_words[inv_idx] |= (sm_id & 0xff) << ((tpc & 3) * 8);
+        }
+        sm_id += 1;
     }
 
     write_cwd_pd_tables(io, regions, sm_id, &cwd_sm_words, &inv_sm_words);

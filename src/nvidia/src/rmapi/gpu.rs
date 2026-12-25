@@ -5787,10 +5787,7 @@ fn gr_caps_v2_pre_gsp(table: &[u8; GR_CAPS_TBL_SIZE], params: &mut [u8]) -> NvSt
 
 /// 0x2080121b `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`_nv058169rm` [D], 9240 bytes):
 /// round-robin across active GPCs and their active TPCs, `sms_per_tpc` SMs per TPC, 9 x u16 per SM.
-pub fn gr_global_sm_order(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
-    gr_global_sm_order_for_arch([0x140, 0, 0], fs, params)
-}
-
+/// Not for GV100 (`gr_global_sm_order_gv100`).
 pub fn gr_global_sm_order_for_arch(
     arch: [u32; 3],
     fs: &GrFloorsweeping,
@@ -5854,6 +5851,42 @@ pub fn gr_global_sm_order_for_arch(
     params[tail_offset + 1] = (num_sm >> 8) as u8;
     params[tail_offset + 2] = (num_tpc & 0xff) as u8;
     params[tail_offset + 3] = (num_tpc >> 8) as u8;
+    status::OK
+}
+
+/// 0x2080121b on GV100: the SM ids as `program_cwd_floorsweep` writes them to the TPCs, two SMs per
+/// TPC. `localTpcId` is the TPC's register index, `0..n-1` in its GPC. Stock divergence SD-178: stock
+/// numbers the SMs in another order, and gives a `virtualTpcId`, which is 0 here.
+#[inline(never)]
+pub fn gr_global_sm_order_gv100(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
+    // 580, or R620, which has one more word in each entry.
+    let (stride, counts) = match params.len() {
+        10_264.. => (20, 0x2800),
+        9240.. => (18, 0x2400),
+        _ => return status::INVALID_PARAM_STRUCT,
+    };
+    let gpcs = fs.gpc_mask.count_ones() as usize;
+    let tpc_counts = fs.tpc_masks.iter().take(gpcs).map(|mask| mask.count_ones());
+    // No TPC in the fuse words, for example after failed reads: stock has no SM order then either.
+    if tpc_counts.clone().sum::<u32>() == 0 {
+        return status::INVALID_STATE;
+    }
+    clear(params);
+    let (mut sms, mut tpcs) = (0u16, 0u16);
+    // 0x100 TPCs fill the 0x200 entries; a GV100 has at most 42.
+    for (gpc, tpc) in crate::gpu::gr_golden::cwd_sm_order(tpc_counts).take(0x100) {
+        for local_sm in 0..crate::gpu::gr_init::SMS_PER_TPC as u16 {
+            let entry = usize::from(sms) * stride;
+            crate::le::idx::put_u16(params, entry, gpc as u16);
+            crate::le::idx::put_u16(params, entry + 2, tpc as u16);
+            crate::le::idx::put_u16(params, entry + 4, local_sm);
+            crate::le::idx::put_u16(params, entry + 6, tpcs);
+            sms += 1;
+        }
+        tpcs += 1;
+    }
+    crate::le::idx::put_u16(params, counts, sms);
+    crate::le::idx::put_u16(params, counts + 2, tpcs);
     status::OK
 }
 
@@ -15275,6 +15308,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
+                Some(fs) if gpu.is_gv100() => gr_global_sm_order_gv100(fs, params),
                 Some(fs) => gpu
                     .gr_pes
                     .filter(|_| gpu.arch()[0] == 0x130)

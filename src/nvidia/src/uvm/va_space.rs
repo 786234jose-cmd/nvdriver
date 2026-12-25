@@ -550,6 +550,13 @@ pub trait Backend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable>;
+    /// Whether the last [`Self::map_external`], failed or not, was of system memory through the GPU's L2 cache.
+    fn last_map_cached_sysmem(&self) -> bool {
+        false
+    }
+    /// `uvm_mmu_l2_invalidate` for system memory, on a GPU whose RM sets `bNeedL2InvalidateAtUnmap` for such a
+    /// mapping. Stock ignores its status in release builds, so none is returned.
+    fn invalidate_l2_after_unmap(&mut self, _gpu_va_space: u64) {}
     /// Pre-splits any huge/large page-table entries covering the partial boundaries of the exact
     /// interval `[base, base + length)` so an immediate `unmap_external` of that exact interval
     /// (with no intervening mapping changes) cannot fail on split OOM. Preparing a larger aligned
@@ -1011,6 +1018,29 @@ struct ExternalMap {
     /// nvidia_rs: the reference [`Backend::pin_external`] gave for this mapping, so freeing
     /// the user's handle does not free memory the GPU still maps.
     pin: u32,
+    /// `need_l2_invalidate_at_unmap`; a split copies it to both pieces (`uvm_ext_gpu_map_split`, 620.73.04
+    /// `uvm_map_external.c:738`).
+    cached_sysmem: bool,
+}
+
+impl ExternalMap {
+    /// Unmaps `[base, end]` of this mapping, then invalidates the L2 if system memory was cached there, as
+    /// `uvm_ext_gpu_map_destroy` does (580.178.04 `uvm_map_external.c:1279-1295`). Stock invalidates before it clears
+    /// the PTEs; here the TLB invalidate is confirmed first, so no line can come back (stock divergence SD-25). An
+    /// unconfirmed unmap keeps the memory until the page tree goes ([`Backend::destroy_gpu_va_space`]).
+    fn unmap_piece(
+        &self,
+        backend: &mut impl Backend,
+        token: u64,
+        base: u64,
+        end: u64,
+    ) -> Result<UnmapOutcome, Unavailable> {
+        let outcome = backend.unmap_external_checked(token, base, end - base + 1)?;
+        if outcome == UnmapOutcome::Ok && self.cached_sysmem {
+            backend.invalidate_l2_after_unmap(token);
+        }
+        Ok(outcome)
+    }
 }
 
 const NO_MAP: ExternalMap = ExternalMap {
@@ -1021,6 +1051,7 @@ const NO_MAP: ExternalMap = ExternalMap {
     object: 0,
     offset: 0,
     pin: 0,
+    cached_sysmem: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1276,7 +1307,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for index in first..last {
             let map = self.maps[index];
             let outcome = if let Some(token) = token {
-                match backend.unmap_external_checked(token, map.start, map.end - map.start + 1) {
+                match map.unmap_piece(backend, token, map.start, map.end) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         self.remove_maps(first, index);
@@ -2486,6 +2517,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 };
                 result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+                let cached_sysmem = backend.last_map_cached_sysmem();
                 if result != status::OK {
                     if backend.external_map_rollback_pending(token) {
                         // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
@@ -2494,6 +2526,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
                     } else {
+                        if cached_sysmem {
+                            backend.invalidate_l2_after_unmap(token);
+                        }
                         backend.unpin_external(pin)?;
                     }
                     break;
@@ -2510,6 +2545,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         object: memory.object,
                         offset,
                         pin,
+                        cached_sysmem,
                     },
                 );
                 mapped |= 1 << gpu.id;
@@ -2996,7 +3032,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 Ok(pin) => pin,
                 Err(failed) => return Ok(failed),
             };
-            let outcome = match backend.unmap_external_checked(token, base, end - base + 1) {
+            let outcome = match head.unmap_piece(backend, token, base, end) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     // The tail piece is not stored: drop its reference, keep the first error.
@@ -3041,7 +3077,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut unconfirmed = status::OK;
         if head.start < base {
             // Trim right tail: keep [head.start, base - 1].
-            match backend.unmap_external_checked(token, base, head.end - base + 1)? {
+            match head.unmap_piece(backend, token, base, head.end)? {
                 UnmapOutcome::Ok => {}
                 UnmapOutcome::PreUnmapFailed(st) => return Ok(st),
                 UnmapOutcome::PostUnmapUnconfirmed(st) => unconfirmed = st,
@@ -3069,7 +3105,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if trim_tail {
             // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
-            match backend.unmap_external_checked(token, tail.start, end - tail.start + 1)? {
+            match tail.unmap_piece(backend, token, tail.start, end)? {
                 UnmapOutcome::Ok => {}
                 UnmapOutcome::PreUnmapFailed(st) => {
                     if unconfirmed != status::OK {

@@ -362,20 +362,31 @@ a new entry starts at SD-26.
   (`tlb_invalidate`), `src/nvidia/kernel/uvm_node.rs` (`flush_tlb_after_map`).
 - **Status:** open.
 
-### SD-25: GPU-cacheable sysmem frees do not evict the L2 on Hopper and GB10x
+### SD-25: some families do not evict the L2 when GPU-cached sysmem is freed or unmapped
 - **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
   before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
   `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
-  Hopper and later use `kmemsysCacheOp_GH100`.
+  Hopper and later use `kmemsysCacheOp_GH100`. From Ampere on, an unmap of system memory mapped through the L2 does the
+  same (`kmemsysNeedInvalidateGpuCacheOnUnmap_T194`): RM after the TLB invalidate (`dmaFreeMapping_GM107`), UVM with a
+  host method before it clears the PTEs (`uvm_ext_gpu_map_destroy`, 580.178.04 `uvm_map_external.c:1279-1295`).
+  Turing evicts when it maps instead (`kmemsysNeedInvalidateGpuCacheOnMap_GV100`).
 - **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
   its own sequence (`gb20x_evict_sysmem`, #1835). Maxwell, Pascal and Volta evict through the live engine (SD-70).
   Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
-- **Why:** the GH100 sequence was not derived for this change.
+  Unmaps evict on Ampere and Ada only, on both paths with the registers and after the TLB invalidate completed. The
+  map on Turing does not evict yet. Stock's RM has a flag per mapping. Here an RM unmap looks at the first page in each
+  2 MiB, and a memory mapper's unmap, the free of a range (`unsparsify_range`) or of a VA space at none: once a GPU has
+  had such a mapping, a mapper's unmap, a freed range with a 4 KiB page table and a freed VA space evict even without
+  one.
+- **Why:** the GH100 sequence was not derived for this change. After the TLB invalidate no engine can bring a line back.
 - **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
-- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs, or old data read
+  through a new mapping of system memory on Turing, Hopper and later.
 - **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
-  (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
-- **Status:** open (Hopper and GB10x).
+  (`evict_sysmem_from_l2`, `invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`unmap4k_range_seen`, `unsparsify_range`), `src/nvidia/kernel/gsp_route.rs` (`exec_mm_op`),
+  `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
+- **Status:** open (Turing maps, Hopper and later).
 
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
 - **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export

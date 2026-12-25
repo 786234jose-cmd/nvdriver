@@ -101,6 +101,8 @@ struct Mock {
     /// The live references `pin_external` gave (not logged).
     pins: Vec<u32>,
     next_pin: u32,
+    /// The memory mapped next is system memory that goes through the GPU's L2.
+    cached_sysmem: bool,
     /// `VaSpace` tables allocated and not yet freed (not logged).
     tables: usize,
     /// When true, `table` has no memory.
@@ -344,6 +346,14 @@ impl Backend for Mock {
             }
         }
         Ok(result)
+    }
+    fn last_map_cached_sysmem(&self) -> bool {
+        self.cached_sysmem
+    }
+    /// Logs the live references too: the mapping's own must still be there.
+    fn invalidate_l2_after_unmap(&mut self, token: u64) {
+        self.log
+            .push(format!("invalidate_l2 {token:x} pins {}", self.pins.len()));
     }
     fn prepare_unmap_external_split(
         &mut self,
@@ -5854,6 +5864,98 @@ fn external_object_follows_a_split_mapping() {
         file.external_object(0x2_0030_0000, 0x1000),
         Some((0xc1d0_0001, 0x5c00_0052, 0x30_0000))
     );
+}
+
+/// `uvm_ext_gpu_map_destroy` invalidates the GPU's L2 for a mapping with `need_l2_invalidate_at_unmap`, once per
+/// destroyed piece and before the memory can go; `uvm_ext_gpu_map_split` copies the flag to both pieces.
+#[test]
+fn cached_sysmem_mappings_invalidate_the_l2_before_their_memory_goes() {
+    let (mut file, mut mock) = ready();
+    let one = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2_0000_0000u64;
+    let page = |n: u64| base + n * PAGE_SIZE;
+    let size = 16 * PAGE_SIZE;
+    let create = ioctl::UVM_CREATE_EXTERNAL_RANGE;
+    assert_eq!(range(&mut file, &mut mock, create, base, size), 0);
+    // [0, 8) is cached system memory, [8, 16) is not.
+    mock.cached_sysmem = true;
+    assert_eq!(map(&mut file, &mut mock, base, size / 2, &one, 1), 0);
+    mock.cached_sysmem = false;
+    assert_eq!(map(&mut file, &mut mock, page(8), size / 2, &one, 1), 0);
+    mock.taken();
+    // A hole: the memory keeps its reference and the piece after the hole takes another.
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, page(2), PAGE_SIZE, &UUID_A),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200002000 1000",
+            "invalidate_l2 101 pins 3"
+        ]
+    );
+    // The tail of the first piece, all of the second, the head of the uncached mapping.
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, page(1), 8 * PAGE_SIZE, &UUID_A),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200001000 1000",
+            "invalidate_l2 101 pins 3",
+            "unmap_external 101 200003000 5000",
+            "invalidate_l2 101 pins 3",
+            "unmap_external 101 200008000 1000"
+        ]
+    );
+    // UVM_FREE takes the rest.
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200000000 1000",
+            "invalidate_l2 101 pins 2",
+            "unmap_external 101 200009000 7000"
+        ]
+    );
+    assert!(mock.pins.is_empty());
+
+    // The head of a cached mapping: the rest of it is still cached.
+    assert_eq!(range(&mut file, &mut mock, create, base, size), 0);
+    mock.cached_sysmem = true;
+    assert_eq!(map(&mut file, &mut mock, base, 2 * PAGE_SIZE, &one, 1), 0);
+    mock.taken();
+    for at in [base, page(1)] {
+        assert_eq!(
+            unmap_external(&mut file, &mut mock, at, PAGE_SIZE, &UUID_A),
+            0
+        );
+        let unmapped = format!("unmap_external 101 {at:x} 1000");
+        assert_eq!(mock.taken(), [&unmapped, "invalidate_l2 101 pins 1"]);
+    }
+    assert!(mock.pins.is_empty());
+
+    // A map that fails may have written some PTEs first.
+    mock.fail = Some(("map_external", status::NO_MEMORY));
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &one, 1),
+        status::NO_MEMORY.0
+    );
+    mock.fail = None;
+    assert_eq!(mock.taken().last().unwrap(), "invalidate_l2 101 pins 1");
+    assert!(mock.pins.is_empty());
+
+    // An unconfirmed unmap keeps the memory with the page tree.
+    assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &one, 1), 0);
+    mock.fail = Some(("unmap_external", crate::rmapi::status::TIMEOUT));
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, base, PAGE_SIZE, &UUID_A),
+        crate::rmapi::status::TIMEOUT.0
+    );
+    assert!(!mock.taken().iter().any(|l| l.starts_with("invalidate_l2")));
+    assert_eq!(mock.pins.len(), 1);
 }
 
 /// Each external mapping holds a reference to its RM memory (the original's

@@ -1526,7 +1526,12 @@ fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
     }
 }
 
+/// The TLB invalidate of `root` completed: nothing walks it any more.
 fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
+    // RM DMA mappings still in it go with it: their own unmaps come later and find the VA space gone.
+    if g.mem.cached_sysmem {
+        g.invalidate_l2_after_unmap();
+    }
     drain_unretired_gr_backing_for_root(g, root);
     free_space(g, root);
     if space_id != 0 {
@@ -1755,7 +1760,7 @@ fn unmap_ctx_bufs(
         return unmap_ok;
     }
     let invalidated = flush_and_invalidate_tlb(g, invalidate_pdb);
-    g.mem.retire_detached_tables(invalidate_pdb, invalidated);
+    g.settle_unmaps(invalidate_pdb, invalidated);
     unmap_ok && invalidated
 }
 
@@ -7169,6 +7174,28 @@ pub(crate) mod tests {
         fn fixture_gsp_regs(on: bool);
     }
 
+    pub(crate) const FB_FLUSH: u32 = 0x7_0000;
+    pub(crate) const TLB_INVALIDATE: u32 = 0xb8_30b0;
+    /// `kmemsysCacheOp_GM200` with `FB_CACHE_EVICT`: sysmembar, L2 dirty flush, L2 system-memory invalidate.
+    pub(crate) const L2_EVICT: [u32; 3] = [FB_FLUSH, 0x7_0010, 0xb8_0f00];
+    pub(crate) const PAGES_FREED: u32 = 1;
+
+    /// The operations above since the last call, in order, while a [`TestGspRegsGuard`] lives. Restarts the fixture,
+    /// whose log is short.
+    pub(crate) fn take_cache_ops() -> Vec<u32> {
+        let ops = crate::ga10x_mem::fixture_log::accesses()
+            .into_iter()
+            .filter_map(|(kind, offset, _)| match (kind, offset as u32) {
+                (b'w', reg) if reg == TLB_INVALIDATE || L2_EVICT.contains(&reg) => Some(reg),
+                (b'f', _) => Some(PAGES_FREED),
+                _ => None,
+            })
+            .collect();
+        // SAFETY: a fixture switch without other arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        ops
+    }
+
     pub(crate) struct TestGspRegsGuard;
 
     impl TestGspRegsGuard {
@@ -7300,6 +7327,49 @@ pub(crate) mod tests {
             assert!(g.objs.unretired_gr_backing.is_empty());
             assert_eq!(g.mem.int_used, 0);
             assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    /// The unmap of a context buffer settles what earlier unmaps left too: an L2 eviction, when one is owed.
+    #[test]
+    fn a_context_buffer_unmap_pays_an_owed_l2_eviction() {
+        const VA: u64 = 0x2_0000_0000;
+        with_ram_backed_test_gpu(0x0007_007d, 0x940_0000, 64, false, |g| {
+            g.test_set_ga102();
+            let _regs = TestGspRegsGuard::enable();
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            for owed in [false, true] {
+                g.mem.map4k_range_vram(root, VA, 0x2000_0000, 2, 0).unwrap();
+                if owed {
+                    g.mem.set_l2_stale(root);
+                }
+                assert!(unmap_ctx_bufs(g, root, &[VA], &[0x2000], root));
+                let evict = if owed { &L2_EVICT[..] } else { &[] };
+                assert_eq!(take_cache_ops(), [&[FB_FLUSH, TLB_INVALIDATE], evict].concat());
+                assert!(!g.mem.test_l2_stale(root));
+            }
+        });
+    }
+
+    /// The RM DMA mappings still in a VA space go with it: one L2 eviction, once its TLB invalidate completed.
+    #[test]
+    fn vas_retirement_evicts_the_l2_when_rm_mapped_cached_sysmem() {
+        with_ram_backed_test_gpu(0x0007_007c, 0x940_0000, 64, false, |g| {
+            g.test_set_ga102();
+            let _regs = TestGspRegsGuard::enable();
+            for (cached, tlb_ok) in [(false, true), (true, true), (true, false)] {
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                seed_test_vas(g, 0, 0xc1d0_6003, 0, 0x6003_0001, root, 9303);
+                g.mem.cached_sysmem = cached;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(tlb_ok)));
+                assert_eq!(vas_release(g, 0), tlb_ok);
+                assert_eq!(take_cache_ops(), if cached && tlb_ok { &L2_EVICT[..] } else { &[] });
+                if !tlb_ok {
+                    TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                    assert_eq!(retry_unretired_vas(g, root, 9303), Some(true));
+                    assert_eq!(take_cache_ops(), L2_EVICT);
+                }
+            }
         });
     }
 

@@ -2459,6 +2459,14 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).boot_id }
     }
 
+    /// Makes a test GPU a GA102.
+    #[cfg(test)]
+    pub(crate) fn test_set_ga102(&mut self) {
+        // SAFETY: a test GPU's `gsp` is null or its fixture's, which outlives it.
+        let gsp = unsafe { self.gsp.as_mut() }.expect("the test GPU has a GSP");
+        gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0x1720_00a1);
+    }
+
     /// True if `NV_FUSE_STATUS_OPT_DISPLAY` reported display fused off during GSP boot.
     pub fn display_fused_off(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
@@ -2804,12 +2812,39 @@ impl Ga10xGpu {
         if flush.is_err() || stuck.is_some() {
             ga10x_gsp::error(
                 self.pci,
-                b"sysmem free: GPU cache evict failed (sysmembar rc, stuck register)\0",
+                b"sysmem: GPU cache evict failed (sysmembar rc, stuck register)\0",
                 flush.err().unwrap_or(0) as u64,
                 u64::from(stuck.unwrap_or(0)),
                 0,
                 0,
             );
+        }
+    }
+
+    /// Stock's `bNeedL2InvalidateAtUnmap`: system memory that was mapped through the L2 has been unmapped, and its TLB
+    /// invalidate completed. The CPU's later writes to it do not reach the L2, so the next mapping of the pages would
+    /// read old lines. `kmemsysNeedInvalidateGpuCacheOnUnmap_T194` asks for it from Ampere on (580.178.04
+    /// `g_kern_mem_sys_nvoc.c:687-692`), and `kmemsysCacheOp_GM200` turns the invalidate into an evict. Other
+    /// families: stock divergence SD-25.
+    pub fn invalidate_l2_after_unmap(&mut self) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        if matches!(
+            self.boot_id().arch_family(),
+            Some(ArchFamily::Ampere | ArchFamily::Ada)
+        ) {
+            self.evict_sysmem_from_l2();
+        }
+    }
+
+    /// Settles the unmaps of `root` (0: of every VA space) once the caller has flushed FB and invalidated the TLB
+    /// (`invalidated`: both succeeded). The page tables they detached are freed ([`Ga10xMem::retire_detached_tables`]),
+    /// then the L2 is invalidated if one may have been of system memory cached there, as `dmaFreeMapping_GM107` does
+    /// (620.73.04 `virt_mem_allocator_gm107.c:1569-1575`). Every flush and invalidate after an unmap in a live VA space
+    /// ends here.
+    #[inline(never)]
+    pub(crate) fn settle_unmaps(&mut self, root: u64, invalidated: bool) {
+        if self.mem.retire_detached_tables(root, invalidated) {
+            self.invalidate_l2_after_unmap();
         }
     }
 

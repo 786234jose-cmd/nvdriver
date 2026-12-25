@@ -1104,6 +1104,9 @@ impl SysmemPageTree {
             unsafe { nv_rs_uvm_hmm_tree_gone(self.gpu_id, self.va_space_key()) };
         }
         self.release_reserved_pages();
+        if !self.deferred_external_pins.is_empty() {
+            invalidate_l2_after_unmap(self.gpu_id);
+        }
         for &pin in self.deferred_external_pins.iter() {
             // SAFETY: a tree goes only under the RM API node lock (ioctl, file release, deferred drain, PCI
             // retirement), and each pin is dropped once: the list is cleared below.
@@ -4878,6 +4881,15 @@ fn evict_cached_external_sysmem_l2_with(
     }
 }
 
+/// `uvm_mmu_l2_invalidate` for system memory unmapped from `gpu_id`, with the registers stock RM uses for its own unmaps
+/// instead of UVM's host method (stock divergence SD-25). The caller holds the RM API node lock.
+fn invalidate_l2_after_unmap(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(g) = crate::ga10x::get(gpu_id) {
+        g.invalidate_l2_after_unmap();
+    }
+}
+
 fn finish_or_rollback_external_map(
     tree: &mut SysmemPageTree,
     base: u64,
@@ -5098,6 +5110,7 @@ pub unsafe extern "C" fn nv_rs_uvm_procfs_format_info(
 #[derive(Default)]
 struct KernelUvmBackend {
     diagnostic: ExternalMapDiagnostic,
+    last_map_cached_sysmem: bool,
     releasing_file: bool,
     /// [`Backend::defer_pageable_migrate`]: whether the migration goes to a GPU.
     pageable_migrate: Option<bool>,
@@ -5555,6 +5568,7 @@ impl Backend for KernelUvmBackend {
             };
             prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
+        self.last_map_cached_sysmem = cached && !is_video;
         let kind = if is_peer_vram {
             // UVM's default kind, whatever the object recorded (stock divergence SD-52)
             mmu_v2::PTE_KIND_PITCH
@@ -5754,6 +5768,16 @@ impl Backend for KernelUvmBackend {
                 };
                 Ok(failure.status)
             }
+        }
+    }
+
+    fn last_map_cached_sysmem(&self) -> bool {
+        self.last_map_cached_sysmem
+    }
+
+    fn invalidate_l2_after_unmap(&mut self, gpu_va_space: u64) {
+        if let Some(tree) = find_tree(gpu_va_space) {
+            invalidate_l2_after_unmap(tree.gpu_id);
         }
     }
 
@@ -9632,6 +9656,7 @@ mod tests {
     }
 
     unsafe extern "C" {
+        fn nv_rs_test_page_dma_batch(on: bool);
         fn nv_rs_test_fail_next_uvm_procfs_add();
         fn nv_rs_test_skip_uvm_procfs_add(skip: bool);
         fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
@@ -15529,9 +15554,6 @@ mod tests {
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn external_maps_write_the_kind_for_the_mapping_gpu() {
-        unsafe extern "C" {
-            fn nv_rs_test_page_dma_batch(on: bool);
-        }
         const GPU: u32 = 0x4200;
         let _tlb = TlbInvalidateGuard::completes();
         let _rm_lock = rmapi_node::lock_test_engine_pool();
@@ -24509,7 +24531,7 @@ mod tests {
         const GPU: u32 = 41;
         const TOKEN: u64 = 0x4101;
         const H_SYSMEM: u32 = 0x4102;
-        const OS_TOKEN: u64 = 0x9410;
+        const OS_TOKEN: u64 = 0x9410_0000;
         let base = 0x6_0000_0000u64;
         let _vid = fake_vid_mem::install(GPU, 1, 32);
         let _tlb = TlbInvalidateGuard::completes();
@@ -24607,5 +24629,121 @@ mod tests {
         assert_eq!(fake_vid_mem::with(|f| f.scalar_writes), writes_before);
         let tree = find_tree_mut(TOKEN).unwrap();
         assert!(tree.pde0_of(base).is_none());
+
+        // `UVM_UNMAP_EXTERNAL` asks for an L2 invalidate only after a map through the L2, which video memory is not.
+        assert!(backend.last_map_cached_sysmem());
+        let mut video = 0x2100u32;
+        {
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
+            let node = unsafe { &mut *rm_node.node };
+            let class = nv_rs_core::rmapi::memory::CLASS_VIDEO;
+            node.server
+                .import_resource(&caller, client, device, &mut video, class, 0xed948f, false)
+                .unwrap();
+            let backing = nv_rs_core::rmapi::memory::Backing::Video {
+                offset: 0x40_0000, bytes: PAGE_4K, page: PAGE_4K, pte_kind: 0, scatter_id: 0,
+            };
+            let object = nv_rs_core::rmapi::memory::Object {
+                client, handle: video, gpu: GPU, size: PAGE_4K, backing, p2p: 0, device_read_only: false, duped: false,
+            };
+            node.classes.memory.insert(object).unwrap();
+        }
+        let mem_video = RmUserObject { control_fd: -1, client, object: video };
+        assert_eq!(
+            backend.map_external(TOKEN, &mem_video, base + PAGE_4K, PAGE_4K, 0, &attrs),
+            Ok(status::OK)
+        );
+        assert!(!backend.last_map_cached_sysmem());
+        assert_eq!(
+            backend.map_external(TOKEN, &mem, base, PAGE_4K, 0, &attrs),
+            Ok(nv_rs_core::rmapi::status::TIMEOUT)
+        );
+        assert!(backend.last_map_cached_sysmem());
+        let uncached = MappingAttributes {
+            caching_type: 1, // ForceUncached
+            ..attrs
+        };
+        // SAFETY: sets a flag of this thread in the C test stubs.
+        unsafe { nv_rs_test_page_dma_batch(true) };
+        assert_eq!(
+            backend.map_external(TOKEN, &mem, base, PAGE_4K, 0, &uncached),
+            Ok(status::OK)
+        );
+        // SAFETY: as above.
+        unsafe { nv_rs_test_page_dma_batch(false) };
+        assert!(!backend.last_map_cached_sysmem());
+    }
+
+    /// The memory of an unmap that was not confirmed goes with the page tree, which evicts the L2 first. Stock asks for
+    /// that from Ampere on (`kmemsysNeedInvalidateGpuCacheOnUnmap_T194`).
+    #[test]
+    fn the_l2_is_evicted_before_deferred_external_pins_go() {
+        use crate::ga10x_objects::tests::{L2_EVICT, PAGES_FREED, TestGspRegsGuard, take_cache_ops};
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        const GPU: u32 = 43;
+        const TOKEN: u64 = 0x4301;
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let page_trees = PageTreesTestGuard::lock();
+        let mut tree = tree_with_root(GPU);
+        tree.token = TOKEN;
+        page_trees.push(tree);
+        let rm = crate::rmapi_node::test_rmapi_node();
+        // System memory only a UVM mapping still holds.
+        let pin = |handle| {
+            // SAFETY: the test's own node; no other reference to it lives here.
+            let memory = unsafe { &mut (*rm.node).classes.memory };
+            let object = Object {
+                client: 1,
+                handle,
+                gpu: GPU,
+                size: PAGE_4K,
+                backing: Backing::System {
+                    pages: 0x9430_0000,
+                    contiguous: false,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind: 0,
+                    spilled: false,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            memory.insert(object).unwrap();
+            let pin = memory.pin_object(1, handle).unwrap();
+            memory.remove(1, handle).unwrap();
+            pin
+        };
+        let mut backend = KernelUvmBackend::default();
+        for (boot42, evict) in [
+            (0x1660_00a1, &[][..]),    // TU106
+            (0x1720_00a1, &L2_EVICT), // GA102
+            (0x1920_00a1, &L2_EVICT), // AD102
+        ] {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, boot42);
+                crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                    let _regs = TestGspRegsGuard::enable();
+                    backend.invalidate_l2_after_unmap(TOKEN);
+                    assert_eq!(take_cache_ops(), evict, "{boot42:#x}");
+                    backend.invalidate_l2_after_unmap(TOKEN + 1);
+                    assert!(take_cache_ops().is_empty());
+
+                    for pinned in [false, true] {
+                        let mut tree = tree_with_root(GPU);
+                        let mut expected = Vec::new();
+                        if pinned {
+                            assert!(tree.deferred_external_pins.push(pin(2)).is_some());
+                            expected = [evict, &[PAGES_FREED]].concat();
+                        }
+                        // SAFETY: host unit test synchronized under the simulated RM API lock.
+                        unsafe { with_rmapi_lock(|| tree.destroy(&mut SemaphorePoolTable::new())) };
+                        assert_eq!(take_cache_ops(), expected, "{boot42:#x}");
+                    }
+                });
+            });
+        }
     }
 }

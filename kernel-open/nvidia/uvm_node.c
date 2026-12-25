@@ -843,7 +843,7 @@ void *nv_rs_uvm_kvzalloc(size_t size)
 }
 
 /* Budget for eagerly allocated UVM kernel pages (semaphore pools, managed mmap ranges):
- * half of RAM, like the RM sysmem budget on a runtime engine. */
+ * half of RAM. (The RM API's system memory may take 7/8 of it, stock divergence SD-162.) */
 u64 nv_rs_uvm_eager_budget_bytes(void)
 {
     return ((u64)totalram_pages() << PAGE_SHIFT) / 2;

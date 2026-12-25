@@ -10780,6 +10780,118 @@ mod tests {
         assert_eq!(table.scatter_segment_count(), 0);
     }
 
+    /// The request of `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` as video memory
+    /// on a 24 GiB GA102 heap with a 256 MiB static BAR1 window: `NVOS32_ALLOC_FLAGS` 0x400d, attr NONCONTIGUOUS and
+    /// write-combined. 12, 18 and 23 GiB are granted on an empty heap, and on one fragmented by a 2 MiB object every
+    /// GiB they are granted as a chain of extents (one per hole, not one per page) that covers the size exactly.
+    #[test]
+    fn a_noncontiguous_video_request_of_most_of_a_24_gib_heap_is_granted_across_extents() {
+        const GIB: u64 = 1 << 30;
+        let region = VideoRegion {
+            base: 0x0090_0000,
+            last: 0x5_f000_0000 - 1,
+        };
+        let request = |size: u64| {
+            let mut block = make_video_block(size, 1, 0x400d, 0);
+            put(&mut block, 24, 0x4800_0000);
+            block
+        };
+        for (fragmented, size) in [
+            (false, 12),
+            (false, 18),
+            (false, 23),
+            (true, 12),
+            (true, 18),
+            (true, 23),
+        ] {
+            let mut table: Table = Table::new();
+            table.set_bar1_mappable_end(5, 0x1000_0000);
+            if fragmented {
+                for i in 1..24u64 {
+                    table
+                        .insert(Object {
+                            client: 1,
+                            handle: i as u32,
+                            gpu: 5,
+                            size: PAGE_2M,
+                            backing: Backing::Video {
+                                offset: i * GIB,
+                                bytes: PAGE_2M,
+                                page: PAGE_2M,
+                                pte_kind: 0x06,
+                                scatter_id: 0,
+                            },
+                            p2p: 0,
+                            device_read_only: false,
+                            duped: false,
+                        })
+                        .unwrap();
+                }
+            }
+            let mut block = request(size * GIB);
+            let granted = table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap_or_else(|st| panic!("{size} GiB (fragmented {fragmented}): {st:?}"));
+            assert_eq!(granted.size, size * GIB);
+            assert_eq!(Params::read(&block).physicality(), 1);
+            let segments = table.scatter_segment_count();
+            if fragmented {
+                assert_ne!(granted.scatter_id, 0, "{size} GiB spans holes");
+                assert!(
+                    (2..=25).contains(&segments),
+                    "{size} GiB: {segments} segments"
+                );
+            } else {
+                assert_eq!(
+                    (granted.scatter_id, segments),
+                    (0, 0),
+                    "{size} GiB in one span"
+                );
+            }
+            let object = Object {
+                client: 1,
+                handle: 0x100,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: 0x06,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            for off in [0, size * GIB / 2, size * GIB - 0x1000] {
+                let (phys, _) = table.video_phys_at(&object, off).expect("backed");
+                assert!(phys >= region.base && phys <= region.last);
+            }
+        }
+    }
+
+    /// What that CTS case really asks for: attr 0x4a000000 is LOCATION PCI (26:25 = 1), NONCONTIGUOUS (28:27 = 1)
+    /// and WRITE_COMBINE (31:29 = 2), so `NV_ESC_RM_VID_HEAP_CONTROL` makes it class 0x3e, and the 18 GiB come
+    /// from the operating system as 4 KiB write-combined pages. They are refused only by the operating-system
+    /// budget (`nv_rs_rmapi_memory_max_pages`, stock divergence SD-162), not here.
+    #[test]
+    fn the_18_gib_host_visible_request_is_4k_write_combined_system_pages() {
+        let mut block = make_video_block(9 << 31, 1, 0x400d, 0);
+        put(&mut block, 24, 0x4a00_0000);
+        let request = system_for_arch(&mut block, true).expect("accepted");
+        assert_eq!(
+            (
+                request.size,
+                request.page,
+                request.contiguous,
+                request.cache
+            ),
+            (18 << 30, PAGE_4K, false, 2)
+        );
+        assert_eq!(Params::read(&block).physicality(), 1);
+    }
+
     #[test]
     fn video_cache_matches_exact_rebuild_across_mutations() {
         let mut table: Table = Table::new();

@@ -2198,6 +2198,34 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
 - **Status:** open.
 
+## System memory allocation
+
+### SD-162: the RM API holds system memory up to 7/8 of RAM
+- **Stock:** 580.178.04 has no budget for `NV01_MEMORY_SYSTEM` (0x3e) pages. `nv_alloc_pages` (`kernel-open/nvidia/nv.c`)
+  calls `nv_alloc_system_pages` (`nv-vm.c:482-537`), which asks the page allocator for one page or chunk after another
+  with `NV_GFP_KERNEL | __GFP_RETRY_MAYFAIL` (`nv_compute_gfp_mask`, `nv-vm.c:231-276`) and returns `NV_ERR_NO_MEMORY`
+  only when the page allocator fails. Pinned user memory (0x71) has no budget either.
+- **nvdriver:** one ceiling for everything `rmapi_node.c` holds, allocations, their page arrays and DMA maps, the
+  retained pools and pinned user pages together: 7/8 of `totalram_pages()` (`nv_rs_rmapi_total_max_pages`). With
+  `runtime_engines=1` (the default) the driver's own pages may take all of it (`nv_rs_rmapi_memory_max_pages`); with
+  `runtime_engines=0`, 256 MiB per live GPU. Past it the allocation is `NV_ERR_NO_MEMORY` (0x51) before a page is
+  allocated. The page allocation itself uses stock's flags.
+  - Before this entry the driver's pages had a ceiling of their own, half of RAM. A 32 GiB host then refused the 18 GiB
+    host-visible buffer of `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` (and `_varptr`):
+    `NV_ESC_RM_VID_HEAP_CONTROL` `ALLOC_SIZE`, flags `0x400d`, attr `0x4a000000` (LOCATION PCI, NONCONTIGUOUS,
+    WRITE_COMBINE), 0x51 five times, and the CTS reported NotSupported. Stock 620.85.02 grants it on the same host.
+- **Why:** an allocation of all free memory with `__GFP_RETRY_MAYFAIL` reclaims the host's page cache and swaps its
+  programs out before it fails; the ceiling keeps an eighth of RAM for the host. It was there before this entry; only
+  the half-of-RAM split for the driver's own pages is gone.
+- **Stock's likely reason:** the page allocator is the budget, and `__GFP_RETRY_MAYFAIL` keeps the OOM killer out.
+- **Suspect it when:** a system-memory (or host-visible Vulkan) allocation of more than 7/8 of RAM, or one that with the
+  driver's other pages and pinned user memory passes 7/8 of RAM, fails with 0x51 where stock allocates it; Vulkan reports
+  `VK_ERROR_OUT_OF_DEVICE_MEMORY`, the CTS NotSupported "Out of memory" for a buffer of 4 GiB or more.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_total_max_pages`, `nv_rs_rmapi_memory_max_pages`, comments
+  `stock divergence SD-162`), `src/nvidia/src/rmapi/alloc_registry.rs` (`AllocLedger::can_admit`, which applies them),
+  `tests/offline/test_rmapi_sysmem_budget.py`.
+- **Status:** open, to stay.
+
 ## System memory release
 
 ### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta

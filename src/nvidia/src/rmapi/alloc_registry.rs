@@ -1257,6 +1257,41 @@ mod tests {
     extern crate alloc;
     use super::*;
 
+    /// `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` on a 32 GiB host: one 18 GiB
+    /// write-combined system allocation and its DMA map (`nv_rs_rmapi_os_alloc_pages`: `reserve`, then
+    /// `reserve_map`), beside 1 GiB of driver pages already charged and a full 160 MiB PAT pool. The driver ceiling
+    /// rmapi_node.c passes since stock divergence SD-162 (the combined 7/8 of RAM) admits it; the half of RAM it
+    /// passed before refused it with NO_MEMORY, while stock allocates it.
+    #[test]
+    fn a_driver_allocation_of_more_than_half_of_ram_fits_the_combined_ceiling() {
+        const RAM: u64 = 32_082_172 / 4;
+        const TOTAL: u64 = RAM - RAM / 8;
+        const COUNT: u64 = (18 << 30) >> 12;
+        const MAP: u64 = COUNT / 512 + COUNT / 128 + 2;
+        const POOL: u64 = (160 << 20) >> 12;
+        let mut slots = [None; 2];
+        let mut charged = AllocLedger::new();
+        charged
+            .insert(
+                &mut slots,
+                0x1000,
+                (1 << 30) >> 12,
+                (1 << 30) >> 12,
+                0,
+                false,
+            )
+            .unwrap();
+        for (mem_max, admitted) in [(TOTAL, true), (RAM / 2, false)] {
+            let mut ledger = charged;
+            let fits = ledger.reserve(COUNT, false, true, POOL, TOTAL, mem_max)
+                && ledger.reserve_map(MAP, false, POOL, TOTAL, mem_max);
+            assert_eq!(fits, admitted, "driver ceiling {mem_max} pages");
+        }
+        // The combined ceiling still bounds it: 26 GiB more does not fit.
+        let mut ledger = charged;
+        assert!(!ledger.reserve((26 << 30) >> 12, false, true, POOL, TOTAL, TOTAL));
+    }
+
     #[test]
     fn insert_charges_only_what_the_caller_asks_for() {
         // A range of one MAP_SHARED file pinned by a second process maps pages the first

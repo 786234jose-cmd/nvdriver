@@ -641,15 +641,66 @@ class GpuBindingTests(unittest.TestCase):
 
 
 class RunStage8bTests(unittest.TestCase):
+    def run_script(self, unload_lines: str, *, bad_start=False) -> tuple[subprocess.CompletedProcess, list[str]]:
+        """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gpu, module = root / "sys/bus/pci/drivers/nvidia_rs/0000:b3:00.0", root / "sys/module/nvidia_rs"
+            for path in (root / "bin", gpu.parent, module.parent, root / "proc/sys/kernel"):
+                path.mkdir(parents=True)
+            (root / "proc/sys/kernel/tainted").write_text("0\n")
+            (root / "log").write_text("[   10.5] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000\n")  # an older run
+            if bad_start:
+                with (root / "log").open("a") as log:
+                    log.write("no timestamp\n")
+            sudo = f"""#!/bin/sh
+echo "$*" >> '{root}/calls'
+case "$1 ${{2##*/}}" in
+"dmesg ") cat '{root}/log' ;;
+"insmod nvidia_rs.ko") mkdir '{module}' ;;
+"tee bind") mkdir '{gpu}' ;;
+"tee unbind") rmdir '{gpu}'; printf '%s\\n' "$NEW_LINES" >> '{root}/log' ;;
+"rmmod nvidia_rs") rmdir '{module}' ;;
+esac
+"""
+            for name, text in (("sudo", sudo), ("ps", "#!/bin/sh\n"), ("timeout", "#!/bin/sh\n")):
+                (root / "bin" / name).write_text(text)
+                (root / "bin" / name).chmod(0o755)
+            script = (ROOT / "tools/run_stage8b.sh").read_text()
+            script = script.replace("/sys/bus/", f"{root}/sys/bus/").replace("/sys/module/", f"{root}/sys/module/")
+            (root / "run.sh").write_text(script.replace("/proc/sys/", f"{root}/proc/sys/"))
+            env = {"PATH": f"{root}/bin:{os.environ['PATH']}", "NEW_LINES": unload_lines}
+            proc = subprocess.run(["sh", "run.sh"], cwd=root, env=env, capture_output=True, text=True)
+            return proc, (root / "calls").read_text().splitlines()
+
+    def test_unreadable_start_time_cannot_reuse_an_old_unload(self) -> None:
+        proc, calls = self.run_script("", bad_start=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(calls, ["dmesg"])
+
+    def test_only_the_unload_note_of_its_own_gpu_allows_the_restore(self) -> None:
+        note = "[   20.5] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
+        other = note.replace("b3:", "1a:")
+        for lines, allowed in ((note, True), (other, False), (f"{other}\n{note}", True), (note + "0", False),
+                               (note + "A", False), (note.replace("bringup note", "copied from 0000:1a:00.0:"), False),
+                               (note + "\n" + note.replace("00000000", "00000065"), False),
+                               (note.replace("0000:b3", "10000:b3"), False), (note.replace("00.0:", "00:0:"), False),
+                               (note.replace("0000:b3", "x0000:b3"), False), (note.replace("00.0:", "00.0.1:"), False),
+                               (note.replace("00000000", "00000065"), False)):
+            with self.subTest(lines=lines):
+                proc, calls = self.run_script(lines)
+                self.assertIn("rmmod nvidia_rs", calls, proc.stderr)
+                self.assertEqual(proc.returncode, 0 if allowed else 2, proc.stdout + proc.stderr)
+                self.assertEqual("python3 tools/gpu_binding.py restore 0000:b3:00.0" in calls, allowed)
+                self.assertEqual("UNSAFE TO REBIND" in proc.stdout, not allowed)
+
     def test_shell_syntax_and_posix_awk_under_system_awk(self) -> None:
         subprocess.run(["sh", "-n", str(ROOT / "tools" / "run_stage8b.sh")], check=True)
-        dmesg = "[   10.5] nvidia_rs: old\n[  100.25] nvidia_rs: new\n"
-        ts_prog = 'END { if (match($0, /^\\[[ ]*[0-9]+\\.[0-9]+\\]/)) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", s); print s } else print 0 }'
-        ts = subprocess.check_output(["awk", ts_prog], input=dmesg, text=True).strip()
-        self.assertEqual(ts, "100.25")
-        filt_prog = '{ if (match($0, /^\\[[ ]*[0-9]+\\.[0-9]+\\]/)) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", s); if ((s + 0) > (ts + 0)) print } }'
-        filtered = subprocess.check_output(["awk", "-v", "ts=10.5", filt_prog], input=dmesg, text=True)
-        self.assertEqual(filtered.strip(), "[  100.25] nvidia_rs: new")
+        note = "nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
+        proc, _ = self.run_script(f"[   10.5] {note}\n[  100.25] {note}")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("[   10.5]", proc.stdout)
+        self.assertIn(f"[  100.25] {note}", proc.stdout)
 
 
 if __name__ == "__main__":

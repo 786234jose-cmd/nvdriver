@@ -70,7 +70,7 @@ const ST_ERROR: u32 = 0x6f;
 static SHADOW_PENDING: dv::DeviceNotes = dv::DeviceNotes::new();
 /// Devices whose DEVINIT launch was never acknowledged.
 static DEVINIT_UNACKED: dv::DeviceNotes = dv::DeviceNotes::new();
-/// Devices whose PMU was handed to PRE_OS (started or failed) and not reset since.
+/// Devices whose PMU was left owned by PRE_OS or an unacknowledged DEVINIT and not reset since.
 static PMU_HELD_BY_PREOS: dv::DeviceNotes = dv::DeviceNotes::new();
 
 struct Io<'a> {
@@ -134,9 +134,9 @@ pub(crate) fn run(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> 
     Ok(())
 }
 
-/// Resets the PMU falcon before the legacy ACR upload if PRE_OS was given it on this device
-/// (nouveau `gm200_flcn_fw_reset`). Does nothing otherwise, so modes 0 to 2 are unaffected.
-/// `Err` means the PMU could not be reset and must not be reused.
+/// Resets the PMU falcon before the legacy ACR upload if PRE_OS or an unacknowledged DEVINIT
+/// may still own it on this device (nouveau `gm200_flcn_fw_reset`). No-op on a clean mode 0..=2
+/// boot. `Err` means the PMU could not be reset and must not be reused.
 #[inline(never)]
 pub(crate) fn reset_pmu_before_acr(
     guard: &mut LockedGpuRegisters,
@@ -247,20 +247,20 @@ fn attempt(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> Result<
 
     // Reserve recovery slots before touching the PMU so neither DEVINIT nor PRE_OS can run
     // without guaranteed tracking. Preserve any pre-existing DEVINIT_UNACKED obligation if
-    // PRE_OS reservation fails before launching DEVINIT.
+    // PMU-reset reservation fails before launching DEVINIT.
     let had_unacked = DEVINIT_UNACKED.get(dev_key).is_some();
     if !DEVINIT_UNACKED.set(dev_key, 1) {
         fail(pci, 10, dv::Error::DevinitTimeout);
         return Err(-5);
     }
-    let want_preos = mode >= 3 && plan.preos.is_some();
-    if want_preos && !PMU_HELD_BY_PREOS.set(dev_key, 1) {
+    if !PMU_HELD_BY_PREOS.set(dev_key, 1) {
         if !had_unacked {
             DEVINIT_UNACKED.clear(dev_key);
         }
         fail(pci, 10, dv::Error::Io(NvStatus(0xffff)));
         return Err(-5);
     }
+    let want_preos = mode >= 3 && plan.preos.is_some();
     mark(pci, ST_EXEC, plan.devinit.init_addr_pmu);
     let result = {
         let mut io = Io { guard };
@@ -275,10 +275,8 @@ fn attempt(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> Result<
     let preos = match result {
         Ok(p) => p,
         Err(e) => {
-            // DEVINIT failed before PRE_OS was started; keep DEVINIT_UNACKED set.
-            if want_preos {
-                PMU_HELD_BY_PREOS.clear(dev_key);
-            }
+            // DEVINIT failed or timed out; keep both DEVINIT_UNACKED and PMU_HELD_BY_PREOS set
+            // so a later open resets the PMU before legacy ACR writes Falcon memory.
             fail(pci, 6, e);
             return Err(-5);
         }
@@ -286,9 +284,7 @@ fn attempt(guard: &mut LockedGpuRegisters, dev_key: usize, mode: u32) -> Result<
     DEVINIT_UNACKED.clear(dev_key);
     match preos {
         dv::PreOs::NotRun => {
-            if want_preos {
-                PMU_HELD_BY_PREOS.clear(dev_key);
-            }
+            PMU_HELD_BY_PREOS.clear(dev_key);
         }
         dv::PreOs::Started => mark(pci, ST_PREOS_STARTED, plan.preos.map_or(0, |p| p.init_addr_pmu)),
         dv::PreOs::Failed(e) => mark(pci, ST_PREOS_FAILED, e.code()),

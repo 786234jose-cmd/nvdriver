@@ -7,6 +7,8 @@ import re
 # Assertions of tests/vm/rmapi_user_test.c.
 RMAPI_USER_CHECKS = (460, 476)  # No heap (MSI), then GTT spill, mmap grants and VMA lifetime (INTx).
 RMAPI_BATCH_EXTRA_CHECKS = 2
+# Assertions of tests/vm/gp100_profile.c.
+GP100_CHECKS = 80
 
 
 def _exact_int(record, field, expected):
@@ -127,4 +129,17 @@ def validate_guest_results(results, serial, iommu):
                 "rmapi memory:", "Bad page state", "BUG: Bad page"):
         if bad in serial:
             errors.append("guest reported a lifetime/context violation: " + bad)
+    return errors
+
+
+def validate_gp100_result(serial, iommu):
+    """The last module load of a boot, which runs the GP100 profile and nothing else."""
+    errors = []
+    domain = "true" if iommu else "false"
+    expected = f'{{"checks":{GP100_CHECKS},"iommu_dma_domain":{domain},"gpu_parity":false}}'
+    found = re.findall(r"NV_RS_VM_GP100_PASS ([^\r\n]*)", serial)
+    if found != [expected]:
+        errors.append(f"expected one GP100 result {expected}, found {found}")
+    if serial.count("NV_RS_VM_GP100_CLEAN_UNLOAD") != 1:
+        errors.append("missing clean unload after the GP100 profile")
     return errors

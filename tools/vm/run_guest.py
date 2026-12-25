@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from emulated_qemu import qemu_command
-from guest_results import validate_guest_results
+from guest_results import validate_gp100_result, validate_guest_results
 
 
 def _decode_stream(chunk):
@@ -131,6 +131,8 @@ def run_guest(R, O, options, build_busy=False):
         message = f"EDU guest command exited with status {code} without a valid guest result"
         validation_errors.append(f"{message}: {detail}" if detail else message)
     validation_errors.extend(validate_guest_results(results, out, options.iommu))
+    if results:  # Without any result the guest never came to its last load.
+        validation_errors.extend(validate_gp100_result(out, options.iommu))
 
     input_hashes = {}
     for artifact in required_inputs:
@@ -147,7 +149,7 @@ def run_guest(R, O, options, build_busy=False):
         "timeout": timeout,
         "guest_results": results,
         "command": args,
-        "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
+        "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks, and the GP100 first open behind a register model, in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
         "inputs": input_hashes,
         "specification": "https://www.qemu.org/docs/master/specs/edu.html",
     }

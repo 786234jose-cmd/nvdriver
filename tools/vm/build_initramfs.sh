@@ -232,6 +232,12 @@ for irq_mode in 2 4; do
         mark NV_RS_VM_MODULE_FAIL_$irq_mode
     fi
 done
+# The GP100 profile (tests/vm/gp100_profile.c). Its start needs the engines, which this build leaves off.
+if insmod /test.ko gp100=1 runtime_engines=1 && rmmod nv_rs_edu_test; then
+    mark NV_RS_VM_GP100_CLEAN_UNLOAD
+else
+    mark NV_RS_VM_GP100_LOAD_OR_UNLOAD_FAIL
+fi
 INIT
 cat "$ROOT/tools/vm/guest_poweroff.sh" >> "$FS/init"
 echo guest_poweroff >> "$FS/init"

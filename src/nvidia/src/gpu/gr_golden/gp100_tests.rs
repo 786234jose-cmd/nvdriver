@@ -252,7 +252,7 @@ fn sm_ids_and_distributor_tables_are_those_of_stock() {
         // The other TPCs carry the ids of `pascal_sm_order`, and every SM is named once.
         let lists = lists();
         let (regions, pascal) = card(masks, &lists);
-        let pes = pes_masks(&regions, &pascal).unwrap();
+        let pes = pes_masks(regions.gpc_count, &pascal).unwrap();
         let all = pes.reg_sm_ids(&pes.sm_order().unwrap()).unwrap();
         let mut named = 0u32;
         for (gpc, ppcs) in masks.iter().enumerate() {

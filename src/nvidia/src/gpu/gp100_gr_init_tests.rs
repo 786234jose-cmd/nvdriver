@@ -82,6 +82,10 @@ fn topology_is_read_from_the_active_units() {
     let regions = topology.regions();
     assert_eq!((regions.gpc_count, regions.tpc_count), (6, 28));
     assert_eq!(regions.gpc_tpc_counts[..7], [4, 4, 5, 5, 5, 5, 0]);
+    let pes = topology.pes_masks().unwrap();
+    assert_eq!((pes.gpcs, pes.ppc_nr), (6, 2));
+    assert_eq!(pes.masks, pascal.ppc_tpc_masks);
+    assert_eq!(pes.sm_order().unwrap().len(), 28);
 }
 
 #[test]

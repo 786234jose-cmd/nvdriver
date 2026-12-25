@@ -8834,6 +8834,19 @@ impl LiveEngine {
         self.pascal_userd_bar1.is_some()
     }
 
+    /// The PES masks of a GP100, which `0x2080120f` and `0x2080121b` number the SMs from. `None` on
+    /// every other chip, and when PGRAPH does not answer with the units of a GP100. Reads only: it
+    /// needs PGRAPH out of reset, not a running FECS.
+    #[inline(never)]
+    pub(crate) fn gp100_pes_masks(&mut self) -> Option<nv_rs_core::gpu::pascal_sm_order::PesMasks> {
+        if self.arch_mode != EngineArchMode::Pascal(ChipId::Gp100) {
+            return None;
+        }
+        nv_rs_core::gpu::gp100_gr_init::read_topology(self)
+            .ok()?
+            .pes_masks()
+    }
+
     fn live_pascal_userd(&self) -> Option<PascalUserdBar1> {
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
 
@@ -17480,6 +17493,42 @@ mod tests {
         eng.gpu_id = 0x100;
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         eng
+    }
+
+    /// The SM order controls get the masks that PGRAPH of a Tesla P100 reports. Nothing is written,
+    /// and a GPC that does not answer leaves them without masks.
+    #[test]
+    fn gp100_pes_masks_come_from_the_gpcs() {
+        const P100: [[u8; 2]; 6] = [
+            [0x15, 0x0a],
+            [0x05, 0x0a],
+            [0x05, 0x0a],
+            [0x15, 0x0a],
+            [0x15, 0x0a],
+            [0x15, 0x0a],
+        ];
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x40_9604, 0x1008_0006), (0x12_006c, 0x10)]);
+        for (gpc, [pes0, pes1]) in P100.into_iter().enumerate() {
+            let base = 0x50_0000 + 0x8000 * gpc as u64;
+            set_reg(base + 0x2608, (pes0 | pes1).count_ones());
+            set_reg(base + 0xc30, u32::from(pes0));
+            set_reg(base + 0xc34, u32::from(pes1));
+        }
+        mock.with(|m| m.reg_writes.clear());
+
+        let pes = eng.gp100_pes_masks().unwrap();
+        assert_eq!((pes.gpcs, pes.ppc_nr), (6, 2));
+        assert_eq!(pes.masks, P100.map(|[pes0, pes1]| [pes0, pes1, 0]));
+
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        assert_eq!(eng.gp100_pes_masks(), None);
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        for bad in [0, u32::MAX, 0xbadf_5040] {
+            set_reg(0x52_8c34, bad);
+            assert_eq!(eng.gp100_pes_masks(), None, "{bad:#x}");
+        }
+        assert!(mock.with(|m| m.reg_writes.is_empty()));
     }
 
     /// GP100 loads no NVDEC or NVENC firmware: a bind to one of them is refused, not mapped to the

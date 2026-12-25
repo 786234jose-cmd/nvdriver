@@ -3100,9 +3100,9 @@ pub struct GpuFacts {
     /// The active GPCs, from the last good read of `0x22430` and `0x21c1c`. Unlike `gr_fs` it does not need
     /// the TPC words: the clock tables of the Tesla P40 and P4 use only this mask.
     pub gpc_mask: Option<u32>,
-    /// Pascal: the PES masks the graphics bring-up read and numbered the SMs from
-    /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` until a Pascal
-    /// runtime publishes them, and on every other chip.
+    /// Pascal: the PES masks the SMs are numbered from (`gpu::pascal_sm_order`); `0x2080120f` and
+    /// `0x2080121b` answer that order. The runtime of a GP100 reads them at activation. `None`
+    /// without a runtime, and on every other chip.
     pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// The loaded GV100 runtime has published KernelGraphics static information.
     pub gv100_gr_static_info_loaded: bool,

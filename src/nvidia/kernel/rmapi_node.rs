@@ -7653,6 +7653,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }
+        let pes_masks = engines
+            .by_gpu_mut(gpu_id)
+            .and_then(|engine| engine.gp100_pes_masks());
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(profile.id, total_vram);
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
@@ -7697,6 +7700,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 last: legacy_video_last,
             });
             facts.vram_total_bytes = total_vram;
+            facts.gr_pes = pes_masks;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // GP100 uses dedicated thermal channel handlers (`thermal_channel_info_gp100` /
@@ -7976,6 +7980,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
                 facts.gp104_topology = None;
+                facts.gr_pes = None;
                 facts.maxwell_thermal_limits = None;
             }
             clear_live_fan_slot(facts, gpu_id);
@@ -10924,6 +10929,33 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
     assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(node, 0, 5, 0) }, 0);
     stop(b);
     assert_eq!(links(c), [down; 6]);
+}
+
+/// The PES masks of a GP100 are what its runtime read: they go with it, and the next one reads
+/// them again.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_stopped_runtime_leaves_no_pes_masks_in_the_facts() {
+    use nv_rs_core::gpu::pascal_sm_order::PesMasks;
+    let _lock = lock_test_engine_pool();
+    let _quarantine = crate::gsp_bringup::test_quarantine_lock();
+    crate::gsp_bringup::reset_native_quarantine_for_test();
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    let gpu_id = add_test_gpu(node, 4, 0x15f8, 0x1300_00a1);
+    // SAFETY: the test owns the node, and no reference into it is held across a call.
+    unsafe { (*node).gpus.facts_mut(gpu_id).unwrap() }.gr_pes = Some(PesMasks {
+        gpcs: 6,
+        ppc_nr: 2,
+        masks: [[0x15, 0x0a, 0]; 6],
+    });
+    nv_rs_test_pci_gpu_id_set(gpu_id);
+    // SAFETY: the lock and PCI stubs do not read the handle; no engine is active.
+    let result = unsafe { deactivate_runtime(ptr::dangling_mut()) };
+    nv_rs_test_pci_gpu_id_set(u32::MAX);
+    assert_eq!(result, Ok(()));
+    // SAFETY: as above.
+    assert_eq!(unsafe { (*node).gpus.facts(gpu_id).unwrap().gr_pes }, None);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]

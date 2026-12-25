@@ -62,9 +62,9 @@ fn required_attrib_cb_bytes(regions: &GoldenRegions<'_>, pascal: &PascalTopology
 
 /// The PES masks [`PesMasks::sm_order`] numbers the SMs from, or `None` for a PPC 2 (GP100 has
 /// none) or masks that give no order.
-fn pes_masks(regions: &GoldenRegions<'_>, pascal: &PascalTopology) -> Option<PesMasks> {
+pub(in crate::gpu) fn pes_masks(gpc_count: u8, pascal: &PascalTopology) -> Option<PesMasks> {
     let pes = PesMasks {
-        gpcs: regions.gpc_count,
+        gpcs: gpc_count,
         ppc_nr: PPCS_PER_GPC as u8,
         masks: pascal.ppc_tpc_masks,
     };
@@ -111,7 +111,7 @@ pub fn validate(
     let buffers_ok = validate_global_cb_vas(cb)?
         && cb.bundle_cb_size == BUNDLE_CB_BYTES
         && cb.attrib_cb_size >= required_attrib_cb_bytes(regions, pascal);
-    if !lists_ok || !buffers_ok || pes_masks(regions, pascal).is_none() {
+    if !lists_ok || !buffers_ok || pes_masks(regions.gpc_count, pascal).is_none() {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     Ok(())
@@ -187,7 +187,7 @@ fn program_floorsweep<I: Io>(
     regions: &GoldenRegions<'_>,
     pascal: &PascalTopology,
 ) -> NvStatus {
-    let Some(pes) = pes_masks(regions, pascal) else {
+    let Some(pes) = pes_masks(regions.gpc_count, pascal) else {
         return NvStatus::INVALID_ARGUMENT;
     };
     let mut dist = [0u32; MAX_DIST_WORDS];

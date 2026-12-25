@@ -2,15 +2,15 @@
 //! with GP100's functions (`nvkm/engine/gr/{gf100,gk104,gm107,gm200,gp100}.c`), over
 //! [`gr_golden::Io`](super::gr_golden::Io).
 //!
-//! [`read_topology`] finds the active GPCs, TPCs and PPCs; [`init`] replays `sw_nonctx`, copies
-//! the FB MMU words into the GPC MMUs, and programs zcull, the active LTC and ROP counts and the
-//! exception enables. The caller has just reset GR and lets no channel reach it.
+//! [`read_topology`] finds the active GPCs, TPCs and PPCs, and writes nothing. [`init`] replays
+//! `sw_nonctx`, copies the FB MMU words into the GPC MMUs, and programs zcull, the active LTC and
+//! ROP counts and the exception enables; its caller has just reset GR and lets no channel reach it.
 use super::gr_golden::{
-    crstr_share, encode_crstr_tile_map, gp100::PPCS_PER_GPC, is_pri_error, pascal_tile_map,
+    crstr_share, encode_crstr_tile_map, gp100, gp100::PPCS_PER_GPC, is_pri_error, pascal_tile_map,
     GoldenRegions, Io, PascalTopology, GENERIC, GPC_STRIDE, GPC_UNICAST_BASE, GR_ACTIVITY_PENDING,
     MAX_POLLS, PPC_IN_GPC_BASE, PPC_STRIDE, TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
 };
-use super::pascal_sm_order::{MAX_GPCS, MAX_TPCS_PER_GPC};
+use super::pascal_sm_order::{PesMasks, MAX_GPCS, MAX_TPCS_PER_GPC};
 use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
@@ -42,6 +42,11 @@ impl Topology {
         };
         idx::copy(&mut regions.gpc_tpc_counts, &self.tpcs);
         regions
+    }
+
+    /// What [`PesMasks::sm_order`] numbers the SMs from.
+    pub fn pes_masks(&self) -> Option<PesMasks> {
+        gp100::pes_masks(self.gpc_count, &self.pascal)
     }
 
     fn gpcs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {

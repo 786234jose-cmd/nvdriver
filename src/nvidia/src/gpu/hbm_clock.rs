@@ -8,6 +8,8 @@
 //! CMP 100-210), readback verification, and automatic rollback on failure.
 //!
 //! Hardware register map & safety invariants derived from `FBR-RAM-Downloader` (`v100-unlock`, MIT).
+use crate::fifo::load::SCHEDULING_DISABLE;
+use crate::gpu::legacy_hal::{fifo::ptop_runlist_mask, mmu_v1::NV_PTOP_DEVICE_INFO_BASE};
 use crate::gpu::registers::RegisterIo;
 
 /// `NV_PMC_BOOT_0` chip-ID canary register (`0x000000`).
@@ -643,6 +645,53 @@ fn set_gv100_hbm_ndiv_noted_with_fallback(
         .map_or((HbmUnlockStatus::Skipped, None), |(st, fault, _)| {
             (st, fault)
         })
+}
+
+/// What [`pause_gv100_runlists`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunlistPause {
+    /// The runlists of the card. `None`: its device table could not be read, nothing was done.
+    pub runlists: Option<u32>,
+    /// The bits this call set, which its owner has to clear again. `None`: nothing written.
+    pub added: Option<u32>,
+    /// The last word read from the register, `None` when that read failed.
+    pub readback: Option<u32>,
+    /// All runlists of the card read back as paused.
+    pub paused: bool,
+}
+
+/// Pauses scheduling on all runlists of the card and leaves bits that others set alone. The
+/// register holds no bit without a runlist (13 on GV100), so the mask comes from the card's
+/// device table. The bits are read back, because the caller changes the memory PLL next: a runlist
+/// that is still scheduled could start work on a memory clock that is changing.
+/// stock divergence SD-192.
+pub fn pause_gv100_runlists(io: &mut impl RegisterIo) -> RunlistPause {
+    let mut pause = RunlistPause {
+        runlists: None,
+        added: None,
+        readback: None,
+        paused: false,
+    };
+    let table = (0..64).map(|i| NV_PTOP_DEVICE_INFO_BASE + i * 4);
+    let Some(runlists) = ptop_runlist_mask(table.map(|off| io.read32(off).unwrap_or(u32::MAX)))
+    else {
+        return pause;
+    };
+    pause.runlists = Some(runlists);
+    pause.readback = safe_read(io, SCHEDULING_DISABLE);
+    let Some(prev) = pause.readback else {
+        return pause;
+    };
+    let added = runlists & !prev;
+    if added != 0 {
+        if io.write32(SCHEDULING_DISABLE, prev | added).is_err() {
+            return pause;
+        }
+        pause.readback = safe_read(io, SCHEDULING_DISABLE);
+    }
+    pause.added = Some(added);
+    pause.paused = pause.readback.is_some_and(|v| v & runlists == runlists);
+    pause
 }
 
 /// Stock GV100 Tesla V100 HBM2 NDIV (`65` = 877.5 MHz at 27 MHz XTAL / 2).
@@ -3056,6 +3105,168 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// The device table of a Tesla V100 (`reports/hardware-inventory-original-b3.json`).
+    #[rustfmt::skip]
+    const PTOP_GV100: [u32; 54] = [
+        0x8006183e, 0x80000003, 0x00400205, 0xb4028c3e, 0x8000004f, 0x0010407d, 0xb8030e3e,
+        0x8000004f, 0x04104085, 0x98c3aa3e, 0x8000004f, 0x0810408d, 0x84289e3e, 0x80000043,
+        0x00084055, 0, 0, 0, 0x8c679c3e, 0x80000037, 0x00087075, 0x8848243e, 0x8000003b,
+        0x001c805d, 0x9080a63e, 0x8000003b, 0x041cc065, 0x9ce52c3e, 0x8000004f, 0x0c104095,
+        0xa105ae3e, 0x8000004f, 0x1010409d, 0xa521303e, 0x8000004f, 0x141040a5, 0x94a2083e,
+        0x8000003b, 0x081d006d, 0x800b320e, 0x8000004b, 0x00a00001, 0xa947123e, 0x8000004f,
+        0x181040ad, 0xad60143e, 0x8000004f, 0x1c1040b5, 0xb181963e, 0x8000004f, 0x201040bd,
+        0x800d800a, 0x80000053, 0x00110015,
+    ];
+
+    /// The device table of a Tesla V100 and its `SCHEDULING_DISABLE`.
+    #[derive(Default)]
+    struct Runlists {
+        disabled: u32,
+        writes: usize,
+        fail_write: bool,
+        fail_readback: bool,
+        ignored_bits: u32,
+    }
+
+    impl RegisterIo for Runlists {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == SCHEDULING_DISABLE {
+                if self.fail_readback && self.writes != 0 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                return Ok(self.disabled);
+            }
+            let row = (offset - NV_PTOP_DEVICE_INFO_BASE) as usize / 4;
+            assert!(row < 64, "{offset:#x}");
+            Ok(PTOP_GV100.get(row).copied().unwrap_or(0))
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            assert_eq!(offset, SCHEDULING_DISABLE);
+            self.writes += 1;
+            if self.fail_write {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            // The register holds one bit for each of the 13 runlists and drops the rest.
+            self.disabled = value & 0x1fff & !self.ignored_bits;
+            Ok(())
+        }
+    }
+
+    /// The pause has to work on a register that holds only the runlists the card has: with a
+    /// 16-bit mask it never read back, and no live step or ECC backoff was ever applied.
+    #[test]
+    fn runlist_pause_uses_the_runlists_of_the_device_table() {
+        let mut gpu = Runlists {
+            disabled: 1 << 5, // held by another owner
+            ..Default::default()
+        };
+        let first = RunlistPause {
+            runlists: Some(0x1fff),
+            added: Some(0x1fdf),
+            readback: Some(0x1fff),
+            paused: true,
+        };
+        assert_eq!(pause_gv100_runlists(&mut gpu), first);
+        assert_eq!(gpu.writes, 1);
+        // Already paused: nothing to write and nothing new to own.
+        let again = RunlistPause {
+            added: Some(0),
+            ..first
+        };
+        assert_eq!(pause_gv100_runlists(&mut gpu), again);
+        assert_eq!(gpu.writes, 1);
+        assert_eq!(ptop_runlist_mask([0x8006183e, u32::MAX]), None);
+        assert_eq!(ptop_runlist_mask([0; 64]), None);
+    }
+
+    #[test]
+    fn runlist_pause_keeps_ownership_only_after_a_successful_write() {
+        let held = 1 << 5;
+        let added = 0x1fff & !held;
+        for (fail_write, fail_readback, ignored_bits, owned, readback) in [
+            (true, false, 0, None, Some(held)),
+            (false, true, 0, Some(added), None),
+            (false, false, 1, Some(added), Some(0x1ffe)),
+        ] {
+            let mut gpu = Runlists {
+                disabled: held,
+                writes: 0,
+                fail_write,
+                fail_readback,
+                ignored_bits,
+            };
+            let pause = pause_gv100_runlists(&mut gpu);
+            assert_eq!(gpu.writes, 1);
+            assert!(!pause.paused);
+            assert_eq!(pause.added, owned);
+            assert_eq!(pause.readback, readback);
+        }
+    }
+
+    /// A card that does nothing but answer the driver's own register accesses. Each access is
+    /// PCIe traffic, which an idle counter with bit 29 in its mask counts as busy.
+    struct IdleCardWithPcieTraffic {
+        card: MockGv100,
+        fb_mask: u32,
+        fb_count: u32,
+    }
+
+    impl IdleCardWithPcieTraffic {
+        fn access(&mut self) {
+            if self.fb_mask & 1 << 29 != 0 {
+                self.fb_count += 1;
+            }
+        }
+    }
+
+    impl RegisterIo for IdleCardWithPcieTraffic {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            use crate::gpu::pmu_pmgr::{PMU_IDLE_COUNT_BASE, PMU_IDLE_STRIDE};
+            self.access();
+            if offset == PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE {
+                return Ok(self.fb_count);
+            }
+            self.card.read32(offset)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            use crate::gpu::pmu_pmgr::{PMU_IDLE_COUNT_BASE, PMU_IDLE_MASK_BASE, PMU_IDLE_STRIDE};
+            self.access();
+            if offset == PMU_IDLE_MASK_BASE + 2 * PMU_IDLE_STRIDE {
+                self.fb_mask = value;
+            } else if offset == PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE {
+                self.fb_count = 0;
+            }
+            self.card.write32(offset, value)
+        }
+    }
+
+    /// The driver's own register reads must not count as memory traffic: they come between the
+    /// counter reset and the check before the PLL write, so the step would never be applied.
+    #[test]
+    fn dbe_backoff_is_applied_although_the_driver_reads_registers() {
+        let mut io = IdleCardWithPcieTraffic {
+            card: MockGv100::new(65),
+            fb_mask: 0,
+            fb_count: 0,
+        };
+        crate::gpu::pmu_pmgr::init_hw_idle_counters(&mut io);
+        let (mut sess, _) = HbmSession::begin(&mut io, 82, |_| {});
+        let mut def = HbmDeferredStep::new();
+        def.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        crate::gpu::pmu_pmgr::reset_hw_idle_counters(&mut io);
+        def.poll_and_apply_quiesced(
+            &mut sess,
+            &mut io,
+            true,
+            |io, _| is_gv100_pre_write_quiescent(io),
+            |_| {},
+        )
+        .expect("the step down after a double-bit error must be applied on an idle card");
+        assert_eq!(HbmCoeff(io.card.coeff[0]).ndiv(), STOCK_V100_NDIV);
     }
 
     #[test]

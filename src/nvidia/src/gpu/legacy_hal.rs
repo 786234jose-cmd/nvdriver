@@ -1947,6 +1947,32 @@ pub mod fifo {
         })
     }
 
+    /// The runlist that a PTOP device-info word names. The caller checks that it is an enum word (tag 2).
+    const fn ptop_runlist(word: u32) -> Option<u8> {
+        if word & 16 != 0 {
+            Some((word >> 21 & 15) as u8)
+        } else {
+            None
+        }
+    }
+
+    /// One bit for each runlist that the card's PTOP device-info table names. `None`: a failed read,
+    /// or no runlist.
+    pub fn ptop_runlist_mask(words: impl IntoIterator<Item = u32>) -> Option<u32> {
+        let mut mask = 0;
+        for word in words {
+            if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+                return None;
+            }
+            if word & 3 == 2
+                && let Some(runlist) = ptop_runlist(word)
+            {
+                mask |= 1 << runlist;
+            }
+        }
+        (mask != 0).then_some(mask)
+    }
+
     /// Runlists 1..=5 are video runlists. 16-byte runlist chips always skip the hardware TSG
     /// preempt there. Maxwell keeps that guard unless PTOP confirms a copy engine on the runlist.
     /// Pascal puts copy engines there, so it preempts in hardware.
@@ -1983,7 +2009,7 @@ pub mod fifo {
             fields |= 1 << tag;
             match tag {
                 1 => instance = Some(((word >> 26) & 15) as usize),
-                2 if word & 16 != 0 => runlist = Some(((word >> 21) & 15) as u8),
+                2 => runlist = ptop_runlist(word).or(runlist),
                 3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
                 _ => {}
             }

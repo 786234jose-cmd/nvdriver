@@ -76,9 +76,10 @@ pub const PMU_IDLE_MASK_2_STRIDE: u32 = 4;
 pub const IDLE_MASK_GR: u32 = 0x0038_0001;
 pub const IDLE_MASK_1_GR: u32 = 0x0070_0000;
 pub const IDLE_MASK_2_GR: u32 = 0x0000_0007;
-/// Bit 7 is FB / LTC memory busy, bit 29 is PCIE. stock divergence SD-67: stock's GV100 memory
-/// counter has bit 7 only. This counter also gates HBM PLL writes, so bit 29 stays.
-pub const IDLE_MASK_FB: u32 = 0x2000_0080;
+/// Bit 7 is FB / LTC memory busy, and stock's GV100 memory counter has nothing else. Bit 29 (PCIe)
+/// must stay out: this counter has to read zero before an HBM PLL write, and the driver's own
+/// register accesses are PCIe traffic (about 500,000 counts a second on an idle V100).
+pub const IDLE_MASK_FB: u32 = 0x80;
 
 /// Idle counter and mask of NVDEC, NVENC0, NVENC1 and NVENC2. The masks and the NVENC counters are
 /// stock's for GV100 (`_nv050376rm`, `_nv050454rm`; which engine has which: `_nv050822rm`), and a

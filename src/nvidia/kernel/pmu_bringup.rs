@@ -241,11 +241,6 @@ const NOTE_HBM_PRECHARGE_FAILED: u32 = 0x504d_001f;
 /// Failed to restore `NV_PFIFO_SCHED_DISABLE` (`0x2630`) after pausing it for an HBM step.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
-/// All 16 GV100 runlists (`0..=15`) in `NV_PFIFO_SCHED_DISABLE` (`0x2630`). Keeping bits
-/// `31:16` clear avoids colliding with the PCI bus-error sentinel `u32::MAX` checked by
-/// `LiveEngine::deactivate`.
-#[cfg(not(nv_rs_edu_guest))]
-const GV100_HBM_PAUSE_SCHED_MASK: u32 = 0x0000_ffff;
 
 #[cfg(not(nv_rs_edu_guest))]
 fn restore_hbm_pfifo_sched(
@@ -3574,7 +3569,7 @@ fn run_runtime_engines(
                                         unsafe { nv_rs_rmapi_node_unlock() };
                                     }
                                     // Hold RMAPI admission (`nv_rs_rmapi_node_trylock`) and pause
-                                    // all 16 GV100 runlists in `NV_PFIFO_SCHED_DISABLE` (`0x2630`)
+                                    // all runlists of the card in `NV_PFIFO_SCHED_DISABLE` (`0x2630`)
                                     // across the survey + PLL write + lock + readback window so
                                     // neither RMAPI work nor direct userspace doorbells can start
                                     // VRAM traffic while `HBMPLL_COEFF_MC` is being reprogrammed.
@@ -3631,44 +3626,25 @@ fn run_runtime_engines(
                                                 crate::rmapi_node::hbm_sched_pause_mask(
                                                     this_gpu_id,
                                                 );
-                                            let saved_sched = regs
-                                                .read32(0x2630)
-                                                .ok()
-                                                .filter(|&v| {
-                                                    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
-                                                        v,
-                                                    )
-                                                });
-                                            let paused = if let Some(prev) = saved_sched {
-                                                let added_bits =
-                                                    GV100_HBM_PAUSE_SCHED_MASK & !prev;
-                                                let pause_val = prev | added_bits;
-                                                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
-                                                    pause_val,
-                                                ) {
-                                                    false
-                                                } else if added_bits == 0 {
-                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
-                                                        this_gpu_id,
-                                                        GV100_HBM_PAUSE_SCHED_MASK,
-                                                    );
-                                                    true
-                                                } else if regs.write32(0x2630, pause_val).is_ok() {
+                                            let pause =
+                                                nv_rs_core::gpu::hbm_clock::pause_gv100_runlists(
+                                                    regs,
+                                                );
+                                            if let (Some(runlists), Some(added_bits)) =
+                                                (pause.runlists, pause.added)
+                                            {
+                                                if added_bits != 0 {
                                                     crate::rmapi_node::set_hbm_sched_pause_mask(
                                                         this_gpu_id,
                                                         existing_owned | added_bits,
                                                     );
-                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
-                                                        this_gpu_id,
-                                                        GV100_HBM_PAUSE_SCHED_MASK,
-                                                    );
-                                                    regs.read32(0x2630) == Ok(pause_val)
-                                                } else {
-                                                    false
                                                 }
-                                            } else {
-                                                false
-                                            };
+                                                crate::rmapi_node::set_hbm_sched_guard_mask(
+                                                    this_gpu_id,
+                                                    runlists,
+                                                );
+                                            }
+                                            let paused = pause.paused;
                                             let mut last_pgraph_status = 0u32;
                                             let mut pgraph_read_failed = false;
                                             let drained = if paused && active_quiesce {
@@ -3744,7 +3720,7 @@ fn run_runtime_engines(
                                                 quiesce_abort = Some(if !paused {
                                                     (
                                                         nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::SchedDisableFailed,
-                                                        saved_sched.unwrap_or(u32::MAX),
+                                                        pause.readback.unwrap_or(u32::MAX),
                                                     )
                                                 } else if pgraph_read_failed {
                                                     (

@@ -100,6 +100,9 @@ LEGACY_FAMILY_BUNDLES = {
     "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
 }
 
+# GM107 GR netlist: FECS/GPCCS non-secure images and init lists (`_nv032796rm`, HAL 0x18).
+GM107_GR_DESCRIPTORS = (0x1147e08,)
+
 # Direct descriptors used by the GP104 protected-region image writer.
 GP104_WPR_DESCRIPTORS = (
     0x11484f8,  # Graphics netlist
@@ -123,6 +126,7 @@ GP100_WPR_DESCRIPTORS = (
     0x1153898, 0x11538b0, 0x11538f8,  # SEC2
 )
 FAMILY_DESCRIPTORS = {
+    "gm20x": GM107_GR_DESCRIPTORS,
     "gp100": GP100_WPR_DESCRIPTORS,
     "gp104-runtime": GP104_WPR_DESCRIPTORS,
 }

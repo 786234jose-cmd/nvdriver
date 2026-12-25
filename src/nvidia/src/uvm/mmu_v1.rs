@@ -70,44 +70,71 @@ pub const fn index_bits(depth: u32, page_size: u64, big_128k: bool) -> u32 {
 pub const fn make_pde(big: Option<(u64, bool)>, small: Option<(u64, bool)>) -> u64 {
     let mut pde = 0u64; // SIZE_FULL = 0
     if let Some((phys, is_video)) = big {
-        let shifted = phys >> 12;
-        pde |= PDE_VOL_BIG_TRUE;
-        if is_video {
-            pde |= PDE_APERTURE_BIG_VIDEO | ((shifted & 0x01ff_ffff) << 4);
-        } else {
-            pde |= PDE_APERTURE_BIG_SYS_COHERENT | ((shifted & 0x0fff_ffff) << 4);
-        }
+        pde |= pde_half_bits(phys, is_video, false);
     }
     if let Some((phys, is_video)) = small {
-        let shifted = phys >> 12;
-        pde |= PDE_VOL_SMALL_TRUE;
-        if is_video {
-            pde |= PDE_APERTURE_SMALL_VIDEO | ((shifted & 0x01ff_ffff) << 36);
-        } else {
-            pde |= PDE_APERTURE_SMALL_SYS_COHERENT | ((shifted & 0x0fff_ffff) << 36);
-        }
+        pde |= pde_half_bits(phys, is_video, true);
     }
     pde
+}
+
+/// Shared Ver1 PDE half packing (`phys >> 12` masked to 25 VID / 28 SYS frame
+/// bits, aperture, `VOL`): formula is identical in 580 `make_pde_maxwell` and
+/// 470 `big_half_pde_kepler`/`small_half_pde_kepler` for VID/SYS present halves.
+pub(crate) const fn pde_half_bits(phys: u64, is_video: bool, small: bool) -> u64 {
+    let shifted = phys >> 12;
+    if small {
+        if is_video {
+            PDE_VOL_SMALL_TRUE | PDE_APERTURE_SMALL_VIDEO | ((shifted & 0x01ff_ffff) << 36)
+        } else {
+            PDE_VOL_SMALL_TRUE | PDE_APERTURE_SMALL_SYS_COHERENT | ((shifted & 0x0fff_ffff) << 36)
+        }
+    } else if is_video {
+        PDE_VOL_BIG_TRUE | PDE_APERTURE_BIG_VIDEO | ((shifted & 0x01ff_ffff) << 4)
+    } else {
+        PDE_VOL_BIG_TRUE | PDE_APERTURE_BIG_SYS_COHERENT | ((shifted & 0x0fff_ffff) << 4)
+    }
 }
 
 /// Exact `make_pte_maxwell` (`uvm_maxwell_mmu.c:213-287`).
 #[inline]
 pub const fn make_pte(aperture: Aperture, phys: u64, prot: Protection, cached: bool) -> u64 {
-    let mut pte = PTE_VALID_TRUE;
-    if matches!(prot, Protection::ReadOnly) {
-        pte |= PTE_READ_ONLY_TRUE | PTE_WRITE_DISABLE_TRUE;
-    }
     let shifted = phys >> 12;
+    let read_only = matches!(prot, Protection::ReadOnly);
     match aperture {
-        Aperture::SystemCoherent => {
-            pte |= ((shifted & 0x0fff_ffff) << 4) | PTE_APERTURE_SYS_COHERENT;
-        }
+        Aperture::SystemCoherent => assemble_pte(
+            shifted,
+            0x0fff_ffff,
+            PTE_APERTURE_SYS_COHERENT,
+            read_only,
+            cached,
+        ),
         Aperture::Video => {
-            pte |= ((shifted & 0x01ff_ffff) << 4) | PTE_APERTURE_VIDEO;
+            assemble_pte(shifted, 0x01ff_ffff, PTE_APERTURE_VIDEO, read_only, cached)
         }
-        Aperture::Peer(id) => {
-            pte |= ((shifted & 0x01ff_ffff) << 4) | (((id as u64) & 0x7) << 29) | PTE_APERTURE_PEER;
-        }
+        Aperture::Peer(id) => assemble_pte(
+            shifted,
+            0x01ff_ffff,
+            PTE_APERTURE_PEER | (((id as u64) & 0x7) << 29),
+            read_only,
+            cached,
+        ),
+    }
+}
+
+/// Shared Ver1 valid-PTE bit packing (VALID, READ_ONLY/WRITE_DISABLE, frame,
+/// aperture/peer bits, VOL, KIND=PITCH): identical in 580 Maxwell and 470
+/// Kepler once each caller applies its own aperture/width policy.
+pub(crate) const fn assemble_pte(
+    frame: u64,
+    frame_mask: u64,
+    aperture_and_peer_bits: u64,
+    read_only: bool,
+    cached: bool,
+) -> u64 {
+    let mut pte = PTE_VALID_TRUE | ((frame & frame_mask) << 4) | aperture_and_peer_bits;
+    if read_only {
+        pte |= PTE_READ_ONLY_TRUE | PTE_WRITE_DISABLE_TRUE;
     }
     if !cached {
         pte |= PTE_VOL_TRUE;

@@ -116,6 +116,102 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
             ):
                 self.assertEqual(mod.find_rustfmt(), str(fake))
 
+    def test_eight_scripts_share_elf64_reader_helpers(self):
+        import struct
+        import sys
+
+        with mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            import _elf64_reader as reader
+
+        for rel in (
+            "tools/generate_engine_discovery_tables.py",
+            "tools/generate_pf_board_ids.py",
+            "tools/gpu_check_lpwr108.py",
+            "tools/gpu_error_policy_table.py",
+            "tools/gpu_generate_legacy_hal_data.py",
+            "tools/gpu_generate_gv100.py",
+            "tools/gpu_generate_clock_object_metadata.py",
+            "tools/gpu_generate_register_policy_oracle.py",
+        ):
+            mod = _load(Path(rel).stem, rel)
+            with self.subTest(script=rel):
+                self.assertIs(mod.parse_elf64, reader.parse_elf64_sections)
+                if rel in (
+                    "tools/gpu_generate_clock_object_metadata.py",
+                    "tools/gpu_generate_register_policy_oracle.py",
+                ):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        t = Path(tmp)
+                        fallback = t / "nvidia/nv-kernel.o_binary"
+                        fallback.parent.mkdir(parents=True)
+                        fallback.write_bytes(b"ok")
+                        with mock.patch.dict(
+                            os.environ,
+                            {"NV_RS_RM_OBJECT": str(t / "missing.o"), "NV_RS_KERNEL_SRC": str(t)},
+                            clear=True,
+                        ):
+                            with self.assertRaisesRegex(SystemExit, "NV_RS_RM_OBJECT not found"):
+                                mod.find_rm_object()
+                elif rel == "tools/gpu_generate_gv100.py":
+                    with tempfile.TemporaryDirectory() as tmp:
+                        t = Path(tmp)
+                        fallback = t / "nvidia/nv-kernel.o_binary"
+                        fallback.parent.mkdir(parents=True)
+                        fallback.write_bytes(b"ok")
+                        with mock.patch.dict(
+                            os.environ,
+                            {"NV_RS_RM_OBJECT": str(t / "missing.o"), "NV_RS_KERNEL_SRC": str(t)},
+                            clear=True,
+                        ):
+                            self.assertEqual(mod.find_rm_object(), fallback)
+                        home_obj = t / "extracted/kernel/nvidia/nv-kernel.o_binary"
+                        home_obj.parent.mkdir(parents=True)
+                        home_obj.write_bytes(b"home")
+                        with (
+                            mock.patch.dict(os.environ, {}, clear=True),
+                            mock.patch.object(mod, "DEFAULT_ANALYSIS_ROOT", t),
+                        ):
+                            self.assertEqual(mod.find_rm_object(), home_obj)
+                else:
+                    self.assertIs(mod.find_rm_object, reader.find_rm_object)
+
+        # strict_env=False falls through a missing NV_RS_RM_OBJECT to NV_RS_KERNEL_SRC,
+        # and explicit beats strict_env=True when the explicit file exists.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fallback = t / "nvidia/nv-kernel.o_binary"
+            fallback.parent.mkdir(parents=True)
+            fallback.write_bytes(b"ok")
+            with mock.patch.dict(
+                os.environ,
+                {"NV_RS_RM_OBJECT": str(t / "missing.o"), "NV_RS_KERNEL_SRC": str(t)},
+                clear=True,
+            ):
+                self.assertEqual(reader.find_rm_object(), fallback)
+                self.assertEqual(reader.find_rm_object(explicit=fallback, strict_env=True), fallback)
+                with self.assertRaisesRegex(SystemExit, "NV_RS_RM_OBJECT not found"):
+                    reader.find_rm_object(strict_env=True)
+
+        # Extended section header count (e_shnum=0) and shstrndx (SHN_XINDEX=0xFFFF).
+        shstr = b"\x00.shstrtab\x00"
+        sh_off = 64 + len(shstr)
+        ehdr = bytearray(64)
+        ehdr[0:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 1, 62, 1, 0, 0, sh_off, 0, 64, 0, 0, 64, 0, 0xFFFF)
+        sh0 = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 2, 1, 0, 0, 0)
+        sh1 = struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, 64, len(shstr), 0, 0, 1, 0)
+        elf_bytes = bytes(ehdr) + shstr + sh0 + sh1
+        sections, by_name = reader.parse_elf64_sections(elf_bytes)
+        self.assertEqual(len(sections), 2)
+        self.assertEqual(by_name, {"": 0, ".shstrtab": 1})
+        parsed = reader.Elf64Relocatable(elf_bytes)
+        self.assertEqual(parsed.section_index(".shstrtab"), 1)
+        self.assertEqual(parsed.section_data(".shstrtab"), shstr)
+
+        # Truncated section header table is rejected cleanly.
+        with self.assertRaisesRegex(SystemExit, "exceeds file size"):
+            reader.parse_elf64_sections(bytes(ehdr) + shstr + sh0)
+
 
 if __name__ == "__main__":
     unittest.main()

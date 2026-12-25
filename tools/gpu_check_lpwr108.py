@@ -3,56 +3,20 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_SHA256 = '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
-DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
+if str(ROOT / 'tools') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tools'))
 
-
-def find_rm_object() -> Path:
-    candidates = []
-    if os.environ.get('NV_RS_RM_OBJECT'):
-        candidates.append(Path(os.environ['NV_RS_RM_OBJECT']))
-    if os.environ.get('NV_RS_KERNEL_SRC'):
-        base = Path(os.environ['NV_RS_KERNEL_SRC'])
-        candidates.extend([base / 'nvidia/nv-kernel.o_binary', base])
-    analysis = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', str(DEFAULT_ANALYSIS_ROOT)))
-    candidates.append(analysis / 'extracted/kernel/nvidia/nv-kernel.o_binary')
-    candidates.extend([
-        Path('/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary'),
-        Path('/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary'),
-    ])
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise SystemExit('Cannot find 580.178.04 nv-kernel.o_binary; set NV_RS_RM_OBJECT or NV_RS_KERNEL_SRC')
-
-
-def parse_elf64(raw: bytes):
-    if len(raw) < 64 or raw[:4] != b'\x7fELF' or raw[4] != 2 or raw[5] != 1:
-        raise SystemExit('nv-kernel.o_binary is not a valid 64-bit little-endian ELF file')
-    e_shoff, = struct.unpack_from('<Q', raw, 40)
-    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', raw, 58)
-    sh0 = struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff)
-    if e_shnum == 0:
-        e_shnum = sh0[5]
-    if e_shstrndx == 0xFFFF:
-        e_shstrndx = sh0[6]
-    hdrs = [struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff + i * e_shentsize) for i in range(e_shnum)]
-    str_off, str_size = hdrs[e_shstrndx][4], hdrs[e_shstrndx][5]
-    shstr = raw[str_off:str_off + str_size]
-    sections = []
-    by_name = {}
-    for idx, h in enumerate(hdrs):
-        nul = shstr.find(b'\x00', h[0])
-        name = shstr[h[0]:nul if nul != -1 else len(shstr)].decode('utf-8', errors='replace')
-        sections.append((name, h))
-        by_name[name] = idx
-    return sections, by_name
+from _elf64_reader import (
+    EXPECTED_RM_OBJECT_SHA256 as EXPECTED_SHA256,
+    find_rm_object,
+    parse_elf64_sections as parse_elf64,
+)
 
 
 def load_symbols(raw: bytes, sections, sym_idx: int):

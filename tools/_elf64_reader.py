@@ -20,18 +20,31 @@ STT_OBJECT = 1
 STT_FUNC = 2
 
 
-def find_rm_object(explicit: Path | None = None) -> Path:
+def find_rm_object(
+    explicit: Path | None = None,
+    *,
+    strict_env: bool = False,
+    analysis_root: Path | None = None,
+) -> Path:
     candidates: list[Path] = []
     if explicit is not None:
+        if strict_env and explicit.is_file():
+            return explicit
         candidates.append(explicit)
     env_obj = os.environ.get('NV_RS_RM_OBJECT')
     if env_obj:
-        candidates.append(Path(env_obj))
+        env_path = Path(env_obj)
+        if strict_env:
+            if env_path.is_file():
+                return env_path
+            raise SystemExit(f'NV_RS_RM_OBJECT not found: {env_path}')
+        candidates.append(env_path)
     env_ksrc = os.environ.get('NV_RS_KERNEL_SRC')
     if env_ksrc:
         base = Path(env_ksrc)
         candidates.extend([base / 'nvidia/nv-kernel.o_binary', base])
-    analysis = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', str(DEFAULT_ANALYSIS_ROOT)))
+    default_root = DEFAULT_ANALYSIS_ROOT if analysis_root is None else analysis_root
+    analysis = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', str(default_root)))
     candidates.append(analysis / 'extracted/kernel/nvidia/nv-kernel.o_binary')
     candidates.extend([
         Path('/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary'),
@@ -61,47 +74,65 @@ def verify_rm_object_sha256(path: Path, expected: str = EXPECTED_RM_OBJECT_SHA25
     return actual
 
 
+def parse_elf64_sections(
+    raw: bytes,
+) -> tuple[list[tuple[str, tuple[int, ...]]], dict[str, int]]:
+    """Parse ELF64 little-endian section headers into ``([(name, shdr)], by_name)``."""
+    if len(raw) < 64 or raw[:4] != b'\x7fELF' or raw[4] != 2 or raw[5] != 1:
+        raise SystemExit('input is not a valid 64-bit little-endian ELF file')
+    e_shoff, = struct.unpack_from('<Q', raw, 40)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', raw, 58)
+    if e_shoff == 0 or e_shentsize < 64:
+        raise SystemExit('ELF section header table is missing or malformed')
+    if e_shoff + e_shentsize > len(raw):
+        raise SystemExit('ELF section header 0 exceeds file size')
+
+    sh0 = struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff)
+    if e_shnum == 0:
+        e_shnum = sh0[5]  # sh_size
+    if e_shstrndx == SHN_XINDEX:
+        e_shstrndx = sh0[6]  # sh_link
+    if e_shnum == 0 or e_shstrndx >= e_shnum:
+        raise SystemExit('ELF section header count/shstrndx is invalid')
+    if e_shoff + e_shentsize * e_shnum > len(raw):
+        raise SystemExit('ELF section header table exceeds file size')
+
+    headers = [
+        struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff + idx * e_shentsize)
+        for idx in range(e_shnum)
+    ]
+    str_off, str_size = headers[e_shstrndx][4], headers[e_shstrndx][5]
+    if str_off + str_size > len(raw):
+        raise SystemExit('ELF section string table exceeds file size')
+    shstrtab = raw[str_off:str_off + str_size]
+
+    sections: list[tuple[str, tuple[int, ...]]] = []
+    by_name: dict[str, int] = {}
+    for idx, hdr in enumerate(headers):
+        sh_name, sh_type, _, _, sh_offset, sh_size, _, _, _, _ = hdr
+        nul = shstrtab.find(b'\x00', sh_name)
+        name = shstrtab[sh_name:nul if nul != -1 else len(shstrtab)].decode('utf-8', errors='replace')
+        if sh_type != SHT_NOBITS and sh_offset + sh_size > len(raw):
+            raise SystemExit(f'ELF section {name!r} exceeds file size')
+        sections.append((name, hdr))
+        by_name[name] = idx
+    return sections, by_name
+
+
 class Elf64Relocatable:
     """Pure-stdlib ELF64 little-endian section/symtab/rela reader."""
 
     def __init__(self, raw: bytes):
-        if len(raw) < 64 or raw[:4] != b'\x7fELF' or raw[4] != 2 or raw[5] != 1:
-            raise SystemExit('input is not a valid 64-bit little-endian ELF file')
-        e_shoff, = struct.unpack_from('<Q', raw, 40)
-        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', raw, 58)
-        if e_shoff == 0 or e_shentsize < 64:
-            raise SystemExit('ELF section header table is missing or malformed')
-        if e_shoff + e_shentsize > len(raw):
-            raise SystemExit('ELF section header 0 exceeds file size')
-
-        sh0 = struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff)
-        if e_shnum == 0:
-            e_shnum = sh0[5]  # sh_size
-        if e_shstrndx == SHN_XINDEX:
-            e_shstrndx = sh0[6]  # sh_link
-        if e_shnum == 0 or e_shstrndx >= e_shnum:
-            raise SystemExit('ELF section header count/shstrndx is invalid')
-        if e_shoff + e_shentsize * e_shnum > len(raw):
-            raise SystemExit('ELF section header table exceeds file size')
-
+        parsed_sections, by_name = parse_elf64_sections(raw)
         self._raw = raw
-        headers = [
-            struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff + idx * e_shentsize)
-            for idx in range(e_shnum)
-        ]
-        str_off, str_size = headers[e_shstrndx][4], headers[e_shstrndx][5]
-        if str_off + str_size > len(raw):
-            raise SystemExit('ELF section string table exceeds file size')
-        shstrtab = raw[str_off:str_off + str_size]
-
         self.sections: list[dict] = []
-        self._by_name: dict[str, int] = {}
-        for idx, (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_addralign, sh_entsize) in enumerate(headers):
-            nul = shstrtab.find(b'\x00', sh_name)
-            name = shstrtab[sh_name:nul if nul != -1 else len(shstrtab)].decode('utf-8', errors='replace')
-            if sh_type != SHT_NOBITS and sh_offset + sh_size > len(raw):
-                raise SystemExit(f'ELF section {name!r} exceeds file size')
-            entry = {
+        self._by_name: dict[str, int] = by_name
+        for idx, (name, hdr) in enumerate(parsed_sections):
+            (
+                _sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+                sh_link, sh_info, sh_addralign, sh_entsize,
+            ) = hdr
+            self.sections.append({
                 'index': idx,
                 'name': name,
                 'sh_type': sh_type,
@@ -113,9 +144,7 @@ class Elf64Relocatable:
                 'sh_info': sh_info,
                 'sh_addralign': sh_addralign,
                 'sh_entsize': sh_entsize,
-            }
-            self.sections.append(entry)
-            self._by_name[name] = idx
+            })
 
     @classmethod
     def from_path(cls, path: Path) -> 'Elf64Relocatable':

@@ -4,6 +4,7 @@ pub mod context;
 pub mod deadline;
 pub mod ids;
 pub mod init;
+pub mod kepler_bus_irq_1100;
 pub mod kepler_channel;
 pub mod kepler_channel_group;
 pub mod kepler_pfifo_2a04;

@@ -9,6 +9,12 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
+# The privileged steps below all call sudo, also when this runs as root.
+if ! command -v sudo >/dev/null 2>&1; then
+  echo "ERROR: install.sh needs sudo, also when run as root. Install the sudo package first." >&2
+  exit 2
+fi
+
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
 if [[ "$KREL" != "$RUNNING_KREL" ]]; then

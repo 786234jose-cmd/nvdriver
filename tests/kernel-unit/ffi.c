@@ -1240,6 +1240,8 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
+bool nv_rs_rmapi_gtt_evict_enabled(void) { return false; }
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_gtt_coherent, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 /* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */
 static unsigned long freed_page_calls;

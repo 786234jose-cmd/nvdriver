@@ -683,6 +683,63 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     Ok(())
 }
 
+/// Copies between video memory and system memory on the scrub channel and waits for the end.
+/// Only `Done` makes the destination valid. The caller keeps both ends allocated on `RetirePending { submitted: true }`:
+/// the copy engine may still be writing.
+#[inline(never)]
+pub(crate) fn copy(g: &mut Ga10xGpu, path: ce::CopyPath<'_>) -> ce::ScrubCeOutcome {
+    if !activate(g) {
+        return if g.scrub.client_live {
+            ce::ScrubCeOutcome::RetirePending { submitted: false }
+        } else {
+            ce::ScrubCeOutcome::Unavailable
+        };
+    }
+    let Some(bytes) = path.copy_size() else {
+        return ce::ScrubCeOutcome::Unavailable;
+    };
+    let mut done = 0;
+    while done < bytes {
+        let seq = g.scrub.last_submit.wrapping_add(1).max(1);
+        let encoded = unsafe {
+            let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
+            ce::encode_copy_at(path, done, SCRUB_SEM_VA, seq, words)
+        };
+        // Every earlier push has completed, so nothing of this copy is in flight here.
+        let Some((dwords, covered)) = encoded.filter(|&(_, n)| n != 0 && n <= bytes - done) else {
+            return ce::ScrubCeOutcome::Unavailable;
+        };
+        if let Err(e) =
+            drain_for(g, 1).and_then(|()| submit_and_wait(g, dwords, seq, SCRUB_TIMEOUT_US))
+        {
+            ga10x_gsp::error(
+                g.pci,
+                b"CE copy timeout/error, retiring the scrub channel (errno, bytes done, bytes, seq)\0",
+                e as u64,
+                done,
+                bytes,
+                u64::from(seq),
+            );
+            let _ = retire(g);
+            return if g.scrub.client_live {
+                ce::ScrubCeOutcome::RetirePending { submitted: true }
+            } else {
+                ce::ScrubCeOutcome::Unavailable
+            };
+        }
+        done += covered;
+    }
+    ce::ScrubCeOutcome::Done
+}
+
+/// Whether no copy of [`copy`] can still write: tries to stop a client that a failed copy left behind.
+pub(crate) fn copy_retired(g: &mut Ga10xGpu) -> bool {
+    !client_may_write(g) || {
+        let _ = retire(g);
+        !g.scrub.client_live
+    }
+}
+
 /// Brings the CE scrubber up. False when it cannot be used (init failed, or a previous
 /// retire left it failed). Does not submit the heap scrub.
 #[inline(never)]
@@ -1047,6 +1104,56 @@ mod tests {
     #[cfg(test)]
     static SCRUB_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// A failed copy whose channel the firmware does not stop must keep both ends allocated until the stop is confirmed.
+    #[test]
+    fn failed_copy_is_pending_until_the_firmware_confirms_the_stop() {
+        let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_gsp_regs(on: bool);
+        }
+        let gpu = 0x7777_00f4u32;
+        let dma_pci = unsafe { fixture_pci_create() };
+        assert!(!dma_pci.is_null());
+        unsafe { fixture_gsp_regs(true) };
+        let mut free_fail = [0u8; 16];
+        fw::wr32(&mut free_fail, 12, 0x65).unwrap(); // NV_ERR_TIMEOUT
+        let free_ok = [0u8; 16];
+        let replies: &[(u32, &[u8])] = &[
+            (fw::function::FREE, &free_fail),
+            (fw::function::FREE, &free_fail),
+            (fw::function::FREE, &free_ok),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).expect("test gpu");
+                g.sys.open(dma_pci, 0x1000).expect("open test syspool");
+                g.scrub.client_live = true;
+                g.scrub.state = STATE_ACTIVE;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring");
+                let path = ce::CopyPath::Evict {
+                    vram: 0x1000,
+                    pages: &[0x2000],
+                };
+                g.set_scrub_rc_for_test();
+                assert!(copy(g, path) == ce::ScrubCeOutcome::RetirePending { submitted: true });
+                // The next copy starts nothing.
+                assert!(copy(g, path) == ce::ScrubCeOutcome::RetirePending { submitted: false });
+                assert!(!copy_retired(g));
+                assert!(copy_retired(g));
+                assert!(copy(g, path) == ce::ScrubCeOutcome::Unavailable);
+                assert!(g.sys.close());
+            });
+        });
+        unsafe {
+            fixture_gsp_regs(false);
+            assert_eq!(fixture_pci_close(dma_pci), 0);
+        }
+    }
+
     #[test]
     fn quarantined_other_client_vas_does_not_hold_back_scrubber() {
         let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1169,7 +1276,10 @@ mod tests {
                     g.scrub.ring.live,
                     "scrubber ring must be retained while SCRUB_VAS TLB invalidate is stuck"
                 );
-                assert!(!rearm(g), "rearm must refuse while SCRUB_VAS is still quarantined");
+                assert!(
+                    !rearm(g),
+                    "rearm must refuse while SCRUB_VAS is still quarantined"
+                );
 
                 // Negative control: when SCRUB_CLIENT is still live, both `client_may_write`
                 // and `take_fault` report that the client may still write.
@@ -1248,15 +1358,7 @@ mod tests {
                 // physical root page and gets quarantined, `rearm(g)` MUST still release the
                 // scrubber's retained buffers without blocking on the recycled root.
                 let scrub_root_3 = 0x4_0000_u64;
-                objs::seed_test_vas(
-                    g,
-                    1,
-                    SCRUB_CLIENT,
-                    SCRUB_DEVICE,
-                    SCRUB_VAS,
-                    scrub_root_3,
-                    0,
-                );
+                objs::seed_test_vas(g, 1, SCRUB_CLIENT, SCRUB_DEVICE, SCRUB_VAS, scrub_root_3, 0);
                 g.scrub.vas_root = scrub_root_3;
                 g.scrub.vas_space_id = 0;
                 g.scrub.vas_unretired = false;
@@ -1305,7 +1407,10 @@ mod tests {
                     SCRUB_VAS,
                     scrub_root_retained,
                 );
-                assert_eq!(objs::vas_root_and_space_id(g, SCRUB_CLIENT, SCRUB_VAS), None);
+                assert_eq!(
+                    objs::vas_root_and_space_id(g, SCRUB_CLIENT, SCRUB_VAS),
+                    None
+                );
                 g.scrub.vas_root = 0;
                 g.scrub.vas_space_id = 0;
                 g.scrub.vas_unretired = false;

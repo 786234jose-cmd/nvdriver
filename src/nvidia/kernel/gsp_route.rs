@@ -14156,6 +14156,24 @@ pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
 }
 
+/// [`crate::ga10x_scrub::copy`]. `None`: not a GSP-RM gpu.
+pub(crate) fn scrub_copy(
+    gpu: u32,
+    path: nv_rs_core::gpu::gv100_ce_scrub::CopyPath<'_>,
+) -> Option<nv_rs_core::gpu::gv100_ce_scrub::ScrubCeOutcome> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::copy(g, path))
+}
+
+/// [`crate::ga10x_scrub::copy_retired`]. `None`: not a GSP-RM gpu, or its firmware is stopped.
+pub(crate) fn scrub_copy_retired(gpu: u32) -> Option<bool> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::copy_retired(g))
+}
+
+/// Whether a channel of `client` keeps its USERD or error notifier in the memory object `memory`.
+pub(crate) fn channel_holds_memory(gpu: u32, client: u32, memory: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| objs::channel_using_memory(g, client, memory).is_some())
+}
+
 /// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.
 pub(crate) fn scrub_active(gpu: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::is_active(g))
@@ -20991,7 +21009,7 @@ mod tests {
             fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
                 status::OK
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> { Ok(()) }
             fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
                 Err(status::NOT_SUPPORTED)
             }

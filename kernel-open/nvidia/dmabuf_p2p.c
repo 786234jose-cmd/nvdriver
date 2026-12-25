@@ -1438,6 +1438,9 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
 
     if (!pdev || size == 0 || (size & (PAGE_SIZE - 1)) || (bar1_offset & (PAGE_SIZE - 1)))
         return ERR_PTR(-EINVAL);
+    /* No object of the RM stands behind a raw offset: nothing would keep its memory in place. */
+    if (nv_rs_rmapi_gtt_evict_enabled())
+        return ERR_PTR(-EOPNOTSUPP);
 
     bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
     bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
@@ -1483,6 +1486,9 @@ int nv_rs_p2p_get_pages(struct pci_dev *pdev,
 
     if (!pdev || !page_table || length == 0)
         return -EINVAL;
+    /* As nv_rs_dmabuf_export_bar1. */
+    if (nv_rs_rmapi_gtt_evict_enabled())
+        return -EOPNOTSUPP;
     if ((bar1_offset & (NV_RS_P2P_PAGE_SIZE_64KB - 1)) ||
         (length & (NV_RS_P2P_PAGE_SIZE_64KB - 1)))
         return -EINVAL;

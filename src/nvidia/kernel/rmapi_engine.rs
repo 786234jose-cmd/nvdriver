@@ -13,6 +13,7 @@ use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gr_global_buffers;
+use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
@@ -1338,23 +1339,10 @@ pub struct TsgGrCtx {
     pub vram: u64,
 }
 
+pub use nv_rs_core::gpu::gv100_ce_scrub::ScrubCeOutcome;
+
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
 /// (`NV01_MEMORY_LOCAL_USER` `0x40`) and fast golden GR context cloning.
-/// Outcome of an internal GV100 CE scrub/copy request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ScrubCeOutcome {
-    /// CE operation completed cleanly.
-    Done,
-    /// CE scrubber is unavailable (never initialized or cleanly retired); no CE work is in flight,
-    /// so PRAMIN fallback is safe where permitted.
-    Unavailable,
-    /// A timed-out CE operation could not be retired (`TSG_PREEMPT`/runlist `PENDING` or channel
-    /// busy/loaded remained set). CE work may still be in flight; callers must fail closed and
-    /// must not fall back to PRAMIN. `submitted` is `true` only when this call submitted a CE
-    /// operation targeting the caller's destination range (requiring quarantine of that range).
-    RetirePending { submitted: bool },
-}
-
 #[derive(Clone, Copy)]
 pub struct ScrubCeState {
     pub active: bool,
@@ -2068,10 +2056,10 @@ impl LiveEngine {
         }
     }
 
-    fn record_channel(&mut self, channel: u32) {
-        if !self.tracked_channels.as_slice().contains(&channel) {
-            let _ = self.tracked_channels.push(channel);
-        }
+    /// False without memory for the record: the caller must not give the hardware a channel that no teardown unbinds.
+    #[must_use]
+    fn record_channel(&mut self, channel: u32) -> bool {
+        self.tracked_channels.as_slice().contains(&channel) || self.tracked_channels.push(channel).is_some()
     }
 
     fn record_tsg(&mut self, tsg_id: u32, runlist: u8) {
@@ -5400,9 +5388,7 @@ impl LiveEngine {
                 }
                 (status, None)
             })?;
-        if !self.tracked_channels.as_slice().contains(&hw_chid)
-            && self.tracked_channels.push(hw_chid).is_none()
-        {
+        if !self.record_channel(hw_chid) {
             self.vram_cursor = saved_cursor;
             if has_bar2_plan {
                 self.unmap_bar2_method_buffers(Some(mb_group));
@@ -7146,7 +7132,16 @@ impl LiveEngine {
             return;
         };
         let gpu_id = self.gpu_id;
-        let _ = self.bind(gpu_id, u32::from(SCRUB_CHID), bind_word);
+        if self.bind(gpu_id, u32::from(SCRUB_CHID), bind_word) != status::OK {
+            // Nothing was written.
+            if !reused_backing {
+                self.vram_cursor = saved_cursor;
+                self.unmap_bar2_method_buffers(Some(METHOD_BUF_GROUP_INTERNAL));
+            }
+            self.scrub_ce.init_retry_pending = true;
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
+            return;
+        }
         let _ = self.enable(gpu_id, u32::from(SCRUB_CHID));
 
         self.scrub_ce.pde3 = pde3;
@@ -7598,15 +7593,29 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
-        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
-            nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
-                dst_phys.wrapping_add(done),
-                src_phys.wrapping_add(done),
-                rem,
-                SCRUB_SEM_VA,
-                seq,
-                scratch,
-            )
+        self.scrub_ce_transfer(
+            CopyPath::Local {
+                dst: dst_phys,
+                src: src_phys,
+                bytes,
+            },
+            runlists,
+        )
+    }
+
+    /// Keep both endpoints pinned until completion or confirmed retirement.
+    /// Only Done permits publishing the destination, even after a partial copy.
+    #[inline(never)]
+    pub fn scrub_ce_transfer(
+        &mut self,
+        path: CopyPath<'_>,
+        runlists: &dyn RunlistOwner,
+    ) -> ScrubCeOutcome {
+        let Some(bytes) = path.copy_size() else {
+            return ScrubCeOutcome::Unavailable;
+        };
+        self.scrub_ce_chunks(bytes, runlists, |done, _, seq, scratch| {
+            encode_copy_at(path, done, SCRUB_SEM_VA, seq, scratch)
         })
     }
 
@@ -7653,8 +7662,8 @@ impl LiveEngine {
             let Some((dwords, covered)) = encoded else {
                 return ScrubCeOutcome::Unavailable;
             };
-            if dwords == 0 || covered == 0 {
-                break;
+            if dwords == 0 || covered == 0 || covered > rem {
+                return ScrubCeOutcome::Unavailable;
             }
             match self.scrub_ce_submit(dwords, seq, 2_000_000, runlists) {
                 ScrubCeOutcome::Done => {}
@@ -10827,13 +10836,17 @@ impl Engine for LiveEngine {
     }
 
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
-        self.record_channel(channel);
+        if !self.record_channel(channel) {
+            return status::NO_MEMORY;
+        }
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
         status::OK
     }
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        self.record_channel(channel);
+        if !self.record_channel(channel) {
+            return status::NO_MEMORY;
+        }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         // Only GV100 reports a failed access. The other chips go on, as before: a schedule that
         // failed here would be new on boards whose CCSR reads were never recorded.
@@ -13377,7 +13390,93 @@ impl LiveEnginePool {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+impl LiveEnginePool {
+    fn eviction_ready(&self, gpu: u32) -> bool {
+        // A GSP-RM gpu has a copy channel of its own, and only memory that no channel can reach is moved.
+        if crate::gsp_route::scrub_active(gpu) {
+            return true;
+        }
+        // The node lock serializes RM, not submissions from already bound channels.
+        self.by_gpu(gpu).is_some_and(|e| {
+            e.arch_mode == EngineArchMode::VoltaGv100
+                && !e.pci.is_null()
+                // or `scrub_ce_chunks` starts it again
+                && (e.scrub_ce.active || (e.scrub_ce.init_retry_pending && !e.scrub_ce.retire_pending))
+                && !e.ce_topo_hw_dirty
+                && !e.ce_topo_switch_pending
+                && e.used_runlists == 1 << SCRUB_RUNLIST
+                && matches!(e.tracked_channels.as_slice(), [id] if *id == u32::from(SCRUB_CHID))
+        }) && self.engines.iter().all(|e| {
+            !e.pt_quiescence_unconfirmed()
+                && ((e.active && e.gpu_id == gpu)
+                    || (!e.active && e.used_runlists == 0 && e.tracked_channels.is_empty()))
+        })
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::rmapi::gpu::EvictionEngine for LiveEnginePool {
+    fn hardware_pinned(&self, source: &nv_rs_core::rmapi::memory::Object) -> bool {
+        let nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. } = source.backing else {
+            return true;
+        };
+        offset
+            .checked_add(bytes)
+            .is_none_or(|end| crate::uvm_interface_ffi::fb_pinned(self, source.gpu, offset..end))
+            || crate::gsp_route::channel_holds_memory(source.gpu, source.client, source.handle)
+    }
+
+    fn copy_eviction(
+        &mut self,
+        gpu: u32,
+        path: CopyPath<'_>,
+        runlists: &dyn RunlistOwner,
+    ) -> ScrubCeOutcome {
+        if !self.eviction_ready(gpu) {
+            return ScrubCeOutcome::Unavailable;
+        }
+        if let Some(outcome) = crate::gsp_route::scrub_copy(gpu, path) {
+            return outcome;
+        }
+        self.by_gpu_mut(gpu)
+            .map_or(ScrubCeOutcome::Unavailable, |e| {
+                e.scrub_ce_transfer(path, runlists)
+            })
+    }
+
+    fn copy_ready(&self, gpu: u32) -> bool {
+        self.eviction_ready(gpu)
+    }
+
+    fn eviction_retired(&mut self, gpu: u32, runlists: &dyn RunlistOwner) -> bool {
+        if let Some(retired) = crate::gsp_route::scrub_copy_retired(gpu) {
+            return retired;
+        }
+        self.by_gpu_mut(gpu)
+            .is_some_and(|e| !e.scrub_ce.retire_pending || e.stop_scrub_ce(runlists))
+    }
+}
+
 impl Engine for LiveEnginePool {
+    #[cfg(not(nv_rs_edu_guest))]
+    fn eviction_engine(
+        &mut self,
+        gpu: u32,
+    ) -> Option<&mut dyn nv_rs_core::rmapi::gpu::EvictionEngine> {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
+        }
+        // Also while no copy can start (`copy_ready`): an earlier one may still hold memory that can go.
+        let copies = crate::ga10x::get(gpu).is_some()
+            || self.by_gpu(gpu).is_some_and(|e| e.arch_mode == EngineArchMode::VoltaGv100);
+        if copies && unsafe { nv_rs_rmapi_gtt_evict_enabled() } {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
     }
@@ -14523,6 +14622,33 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn eviction_requires_exclusive_scrub_channel() {
+        let mut pool = LiveEnginePool::new();
+        let e = &mut pool.engines[0];
+        e.active = true;
+        e.gpu_id = 7;
+        e.pci = core::ptr::dangling_mut();
+        e.arch_mode = EngineArchMode::VoltaGv100;
+        e.scrub_ce.active = true;
+        e.used_runlists = 1 << SCRUB_RUNLIST;
+        assert!(e.record_channel(u32::from(SCRUB_CHID)));
+        assert!(pool.eviction_ready(7));
+        assert!(!pool.eviction_ready(8));
+        pool.engines[1].active = true;
+        assert!(!pool.eviction_ready(7));
+        pool.engines[1].active = false;
+        // Stopped after a copy that timed out: the next copy starts the channel again, once the stop is confirmed.
+        let scrub = &mut pool.engines[0].scrub_ce;
+        (scrub.active, scrub.init_retry_pending, scrub.retire_pending) = (false, true, false);
+        assert!(pool.eviction_ready(7));
+        pool.engines[0].scrub_ce.retire_pending = true;
+        assert!(!pool.eviction_ready(7));
+        pool.engines[0].scrub_ce.retire_pending = false;
+        assert!(pool.engines[0].record_channel(1));
+        assert!(!pool.eviction_ready(7));
+    }
 
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
         nv_rs_core::mmu::bar2_setup::Plan::new(nv_rs_core::mmu::bar2_setup::Inputs {
@@ -25520,7 +25646,7 @@ mod tests {
         eng.pci = mock.pci();
         eng.used_runlists = 1 << 3;
         eng.runlist_bufs[3] = [0x4_0000, 0x6_0000];
-        eng.record_channel(CHANNEL);
+        assert!(eng.record_channel(CHANNEL));
         eng.record_tsg(21, 3);
         eng.record_pending_unmap_invalidation(0x1000);
         let (lifetime, _) = pool.uvm_engine(GPU).unwrap();

@@ -49,7 +49,6 @@ pub struct NoAlloc;
 
 #[cfg(not(test))]
 pub struct EmptySlots<T>(core::marker::PhantomData<T>);
-#[cfg(not(test))]
 pub struct EmptyVec<T>(core::marker::PhantomData<T>);
 
 #[cfg(not(test))]
@@ -69,7 +68,6 @@ impl<T> SlotStorage<T> for EmptySlots<T> {
     }
 }
 
-#[cfg(not(test))]
 impl<T> VecStorage<T> for EmptyVec<T> {
     const EMPTY: Self = Self(core::marker::PhantomData);
     #[inline]

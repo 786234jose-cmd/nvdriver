@@ -2805,14 +2805,16 @@ impl Ga10xGpu {
 
     /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
     /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
-    /// Hopper and later use `kmemsysCacheOp_GH100`, not done here. Failures are logged; stock goes on too.
-    pub fn evict_sysmem_from_l2(&mut self) {
+    /// Hopper and later use `kmemsysCacheOp_GH100`, not done here: `NOT_SUPPORTED`. A timeout is logged; the free goes
+    /// on, as in stock.
+    pub fn evict_sysmem_from_l2(&mut self) -> Result<(), nv_rs_abi::NvStatus> {
+        use nv_rs_core::rmapi::status;
         use nv_rs_core::gpu::chip_arch::ArchFamily;
         if !matches!(
             self.boot_id().arch_family(),
             Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada)
         ) {
-            return;
+            return Err(status::NOT_SUPPORTED);
         }
         let flush = self.fb_flush();
         let deadline = ga10x_gsp::now_ns() + ga10x_gsp::GPU_TIMEOUT_US * 1000;
@@ -2831,7 +2833,9 @@ impl Ga10xGpu {
                 0,
                 0,
             );
+            return Err(status::TIMEOUT);
         }
+        Ok(())
     }
 
     /// Stock's `bNeedL2InvalidateAtUnmap`: system memory that was mapped through the L2 has been unmapped, and its TLB
@@ -2845,7 +2849,7 @@ impl Ga10xGpu {
             self.boot_id().arch_family(),
             Some(ArchFamily::Ampere | ArchFamily::Ada)
         ) {
-            self.evict_sysmem_from_l2();
+            let _ = self.evict_sysmem_from_l2();
         }
     }
 

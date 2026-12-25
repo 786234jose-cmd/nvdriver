@@ -277,8 +277,9 @@ impl OsMemory for Recorder {
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
-    fn flush_gpu_cache(&mut self, _: u32) {
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
         self.flushes += 1;
+        Ok(())
     }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)

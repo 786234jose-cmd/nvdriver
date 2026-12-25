@@ -559,7 +559,41 @@ pub fn select_async_ce_engine(
     None
 }
 
-/// Encodes a physical `LOCAL_FB -> LOCAL_FB` copy (`uvm_hal_volta_ce_memcopy`)
+/// Outcome of an internal GV100 CE scrub/copy request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScrubCeOutcome {
+    /// CE operation completed cleanly.
+    Done,
+    /// No CE work is in flight; PRAMIN fallback is safe where permitted.
+    Unavailable,
+    /// Failed to retire the channel. No PRAMIN fallback. If this call submitted
+    /// work, both endpoints must remain pinned until retirement is confirmed.
+    RetirePending { submitted: bool },
+}
+
+/// The host side is a list of coherent 4 KiB GPU DMA addresses, not CPU physical addresses.
+#[derive(Clone, Copy)]
+pub enum CopyPath<'a> {
+    Local { dst: u64, src: u64, bytes: u64 },
+    Evict { vram: u64, pages: &'a [u64] },
+    Promote { vram: u64, pages: &'a [u64] },
+}
+
+impl CopyPath<'_> {
+    pub fn copy_size(self) -> Option<u64> {
+        match self {
+            Self::Local { bytes, .. } => Some(bytes),
+            Self::Evict { vram, pages } | Self::Promote { vram, pages } => {
+                if vram & 4095 != 0 {
+                    return None;
+                }
+                (pages.len() as u64).checked_mul(4096)
+            }
+        }
+    }
+}
+
+/// Encodes a physical copy (`uvm_hal_volta_ce_memcopy`)
 /// followed by a SYS-flushed 1-word semaphore release.
 ///
 /// Returns `(dwords_written, bytes_covered)`.
@@ -571,8 +605,16 @@ pub fn encode_memcopy_push(
     seq: u32,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
-    let modes = (PHYS_MODE_LOCAL_FB, PHYS_MODE_LOCAL_FB);
-    encode_memcopy_push_inner(dst_phys, src_phys, modes, bytes, sem_va, seq, out)
+    encode_copy_runs(
+        CopyPath::Local {
+            dst: dst_phys,
+            src: src_phys,
+            bytes,
+        },
+        sem_va,
+        seq,
+        out,
+    )
 }
 
 /// The same between video memory and one contiguous range of system memory (`sysmem` is its bus address), as a system
@@ -600,19 +642,57 @@ pub fn encode_vram_sysmem_copy_push(
             (PHYS_MODE_COHERENT_SYSMEM, PHYS_MODE_LOCAL_FB),
         )
     };
-    encode_memcopy_push_inner(dst, src, modes, bytes, sem_va, seq, out)
+    encode_copy(
+        CopyPath::Local { dst, src, bytes },
+        modes,
+        0,
+        sem_va,
+        seq,
+        out,
+    )
 }
 
-/// `modes` are those of the source and of the destination.
-fn encode_memcopy_push_inner(
-    dst_phys: u64,
-    src_phys: u64,
-    modes: (u32, u32),
-    bytes: u64,
+/// One push covers a prefix of whole DMA pages.
+pub fn encode_copy_runs(
+    path: CopyPath<'_>,
     sem_va: u64,
     seq: u32,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
+    encode_copy_at(path, 0, sem_va, seq, out)
+}
+
+/// `completed` counts bytes acknowledged by earlier pushes of this same path.
+pub fn encode_copy_at(
+    path: CopyPath<'_>,
+    completed: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    // 580.178.04 uvm_hal_maxwell_ce_phys_mode at 0x73604: source then destination.
+    let modes = match path {
+        CopyPath::Local { .. } => (PHYS_MODE_LOCAL_FB, PHYS_MODE_LOCAL_FB),
+        CopyPath::Evict { .. } => (PHYS_MODE_LOCAL_FB, PHYS_MODE_COHERENT_SYSMEM),
+        CopyPath::Promote { .. } => (PHYS_MODE_COHERENT_SYSMEM, PHYS_MODE_LOCAL_FB),
+    };
+    encode_copy(path, modes, completed, sem_va, seq, out)
+}
+
+/// `modes` are those of the source and of the destination.
+fn encode_copy(
+    path: CopyPath<'_>,
+    modes: (u32, u32),
+    completed: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    const PAGE: u64 = 4096;
+    if !matches!(path, CopyPath::Local { .. }) && !completed.is_multiple_of(PAGE) {
+        return None;
+    }
+    let bytes = path.copy_size()?.checked_sub(completed)?;
     if bytes == 0 {
         return Some((0, 0));
     }
@@ -628,12 +708,38 @@ fn encode_memcopy_push_inner(
         return None;
     }
 
-    let mut cur_src = src_phys;
-    let mut cur_dst = dst_phys;
     let mut rem = total;
     while rem > 0 {
-        let chunk = rem.min(MAX_CHUNK_BYTES);
-        let is_last = chunk == rem;
+        let done = completed + (total - rem);
+        let limit = rem.min(MAX_CHUNK_BYTES);
+        let (cur_src, cur_dst, chunk) = match path {
+            CopyPath::Local { src, dst, .. } => {
+                (src.checked_add(done)?, dst.checked_add(done)?, limit)
+            }
+            CopyPath::Evict { vram, pages } | CopyPath::Promote { vram, pages } => {
+                let pages = &pages[(done / PAGE) as usize..];
+                let dma = pages[0];
+                if dma % PAGE != 0 {
+                    return None;
+                }
+                let mut run = PAGE;
+                while run < limit && pages[(run / PAGE) as usize] == dma.checked_add(run)? {
+                    run += PAGE;
+                }
+                let local = vram.checked_add(done)?;
+                if matches!(path, CopyPath::Evict { .. }) {
+                    (local, dma, run)
+                } else {
+                    (dma, local, run)
+                }
+            }
+        };
+        if cur_src.max(cur_dst).checked_add(chunk)? > 1 << 49 {
+            return None;
+        }
+        // Nine words per copy, six for the final semaphore release.
+        let is_last = chunk == rem
+            || (!matches!(path, CopyPath::Local { .. }) && out.len() - len < 2 * 9 + 6);
         let launch = if is_last {
             LAUNCH_DMA_PHYS_MEMCOPY_FLUSH
         } else {
@@ -658,15 +764,16 @@ fn encode_memcopy_push_inner(
         {
             return None;
         }
-        cur_src = cur_src.wrapping_add(chunk);
-        cur_dst = cur_dst.wrapping_add(chunk);
         rem -= chunk;
+        if is_last {
+            break;
+        }
     }
 
     if !push_semaphore_release(out, &mut len, sem_va, seq) {
         return None;
     }
-    Some((len, total))
+    Some((len, total - rem))
 }
 
 /// Maximum number of tracked asynchronously-scrubbed VRAM extents.
@@ -1659,6 +1766,108 @@ mod tests {
         assert_eq!(buf[12], LAUNCH_DMA_PHYS_MEMSET);
         assert_eq!(buf[12 + 7], LAUNCH_DMA_PHYS_MEMSET);
         assert_eq!(buf[12 + 14], LAUNCH_DMA_PHYS_MEMSET_FLUSH);
+    }
+
+    #[test]
+    fn migration_copy_uses_coherent_dma_on_the_host_side() {
+        let mut buf = [0u32; MAX_PUSH_DWORDS];
+        for (path, src, dst, modes) in [
+            (
+                CopyPath::Evict {
+                    vram: 0x3000,
+                    pages: &[0x1_0000_4000],
+                },
+                0x3000,
+                0x1_0000_4000,
+                [0, 1],
+            ),
+            (
+                CopyPath::Promote {
+                    vram: 0x3000,
+                    pages: &[0x1_0000_4000],
+                },
+                0x1_0000_4000,
+                0x3000,
+                [1, 0],
+            ),
+        ] {
+            let result = encode_copy_runs(path, 0x2000, 1, &mut buf);
+            assert_eq!(result, Some((18, 4096)));
+            assert_eq!(buf[0], 0x2002_8098);
+            assert_eq!(buf[1..3], modes);
+            assert_eq!((u64::from(buf[4]) << 32) | u64::from(buf[5]), src);
+            assert_eq!((u64::from(buf[6]) << 32) | u64::from(buf[7]), dst);
+            assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
+        }
+    }
+
+    #[test]
+    fn migration_round_trip_visits_each_page_once_per_direction() {
+        let pages = [0x8000, 0x3000, 0xa000];
+        let mut buf = [0; 18];
+        for path in [
+            CopyPath::Evict {
+                vram: 0x10000,
+                pages: &pages,
+            },
+            CopyPath::Promote {
+                vram: 0x10000,
+                pages: &pages,
+            },
+        ] {
+            let mut done = 0;
+            for dma in pages {
+                let (words, covered) = encode_copy_at(path, done, 0x1000, 1, &mut buf).unwrap();
+                assert_eq!((words, covered), (18, 4096));
+                let local = 0x10000 + done;
+                let expected = if matches!(path, CopyPath::Evict { .. }) {
+                    (local, dma)
+                } else {
+                    (dma, local)
+                };
+                assert_eq!((u64::from(buf[5]), u64::from(buf[7])), expected);
+                done += covered;
+            }
+            assert_eq!(path.copy_size(), Some(done));
+            assert_eq!(
+                encode_copy_at(path, done, 0x1000, 1, &mut buf),
+                Some((0, 0))
+            );
+        }
+    }
+
+    #[test]
+    fn migration_copy_stops_at_dma_gaps_and_flushes_each_push() {
+        let pages = [0x8000, 0x9000, 0x2000, 0x5000];
+        let mut buf = [0u32; 27];
+        let path = CopyPath::Promote {
+            vram: 0x10000,
+            pages: &pages,
+        };
+        assert_eq!(
+            encode_copy_runs(path, 0x1000, 2, &mut buf),
+            Some((27, 12288))
+        );
+        assert_eq!((buf[5], buf[7], buf[9]), (0x8000, 0x10000, 8192));
+        assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY);
+        assert_eq!((buf[14], buf[16], buf[18]), (0x2000, 0x12000, 4096));
+        assert_eq!(buf[20], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
+        assert_eq!(buf[26], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+        assert_eq!(
+            encode_copy_at(path, 12288, 0x1000, 3, &mut buf),
+            Some((18, 4096))
+        );
+        assert_eq!((buf[5], buf[7], buf[9]), (0x5000, 0x13000, 4096));
+        assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
+        assert_eq!(encode_copy_at(path, 12289, 0x1000, 3, &mut buf), None);
+        assert_eq!(encode_copy_at(path, 20480, 0x1000, 3, &mut buf), None);
+        for dma in [0x8001, 1 << 49, u64::MAX - 4095] {
+            let bad = CopyPath::Evict {
+                vram: 0,
+                pages: &[dma],
+            };
+            assert_eq!(encode_copy_runs(bad, 0x1000, 2, &mut buf), None);
+        }
     }
 
     #[test]

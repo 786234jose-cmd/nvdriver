@@ -353,6 +353,16 @@ impl PageDirectoryBacking {
     }
 }
 
+/// Caller holds the node mutex protecting the root and engine snapshots.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn fb_pinned(
+    engines: &crate::rmapi_engine::LiveEnginePool,
+    gpu: u32,
+    range: core::ops::Range<u64>,
+) -> bool {
+    PageDirectoryBacking::fb_in_use(gpu, &range) || engines.uvm_fb_backing_in_use(gpu, range)
+}
+
 #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) fn test_system_root_dma(phys: u64) -> u64 {
     phys + 0x1_0000
@@ -790,9 +800,8 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
             if !roots_pending {
                 backings.clear_and_free();
             }
-            let pending = iface.reclaim_pending_fb_frees(|gpu, range| {
-                PageDirectoryBacking::fb_in_use(gpu, &range) || engines.uvm_fb_backing_in_use(gpu, range)
-            });
+            let pending =
+                iface.reclaim_pending_fb_frees(|gpu, range| fb_pinned(engines, gpu, range));
             HAS_PENDING_BACKINGS.store(pending || roots_pending, Ordering::Relaxed);
         });
     }
@@ -1478,7 +1487,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_free(va_space: u64, gpu_va: u64)
                     return false;
                 }
                 crate::rmapi_node::with_uvm_backing(|engines, _| {
-                    let pinned = PageDirectoryBacking::fb_in_use(gpu, &range) || engines.uvm_fb_backing_in_use(gpu, range);
+                    let pinned = fb_pinned(engines, gpu, range);
                     if pinned {
                         HAS_PENDING_BACKINGS.store(true, Ordering::Relaxed);
                     }

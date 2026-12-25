@@ -1858,6 +1858,46 @@ fn gp10x_class_lists_match_stock_attach() {
     assert_eq!(lines, 4 * 21);
 }
 
+/// `cliresCtrlCmdGpuGetUuidFromGpuId_IMPL` (620.85.02 `client_resource.c:5213-5229`): an unknown GPU is
+/// OBJECT_NOT_FOUND whatever the flags; only a GPU that exists refuses a non-SHA1 type with INVALID_FLAGS.
+#[test]
+fn uuid_from_gpu_id_looks_the_gpu_up_before_the_flags() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let gpu_id = node.gpus.gpu_id_of_minor(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (id, flags, expected) in [
+        (0xa5a5_a5a5u32, 0xa5a5_a5a5u32, status::OBJECT_NOT_FOUND),
+        (0xa5a5_a5a5, 0, status::OBJECT_NOT_FOUND),
+        (gpu_id, 4, status::INVALID_FLAGS),
+        (gpu_id, 0, status::OK),
+    ] {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&0x275u32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&268u32.to_le_bytes());
+        let mut params = std::vec![0xa5u8; 268];
+        params[0..4].copy_from_slice(&id.to_le_bytes());
+        params[4..8].copy_from_slice(&flags.to_le_bytes());
+        let before = params.clone();
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(word(&top, 28), expected.0, "gpu {id:#x} flags {flags:#x}");
+        if expected != status::OK {
+            assert_eq!(params, before, "gpu {id:#x} flags {flags:#x}");
+        }
+    }
+}
+
 #[test]
 fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());

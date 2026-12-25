@@ -11913,12 +11913,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let gpu_id = get(params, 0);
         let flags = get(params, 4);
-        if (flags & 4) != 0 {
-            return status::INVALID_FLAGS;
-        }
+        // `cliresCtrlCmdGpuGetUuidFromGpuId_IMPL` (620.85.02 `client_resource.c:5213-5229`): a non-SHA1 type
+        // fails the gpumgr cache, then the GPU is looked up, and only a GPU that exists refuses the type.
         let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
             return status::OBJECT_NOT_FOUND;
         };
+        if (flags & 4) != 0 {
+            return status::INVALID_FLAGS;
+        }
         let uuid = if gpu.uuid != [0u8; 16] {
             gpu.uuid
         } else {

@@ -159,31 +159,34 @@ pub(crate) fn reset_pmu_before_acr(
 }
 
 /// Attempts any pending ROM-shadow restore and resets the PMU falcon if PRE_OS or an
-/// unacknowledged DEVINIT may still own it, then clears all per-device recovery notes for
-/// `dev_key`. Called during device removal while BAR0 is still mapped so neither PMU ownership
-/// nor stale notes survive unbind/reload or hotplug reassignment at the same PCI BDF.
+/// unacknowledged DEVINIT may still own it during device removal while BAR0 is still mapped.
+/// Clears `SHADOW_PENDING` and `PMU_HELD_BY_PREOS` only on success so a failed restore or reset
+/// keeps its recovery obligation, and preserves `DEVINIT_UNACKED` until module unload.
 #[inline(never)]
 pub(crate) fn teardown_device<I: RegisterIo>(io: &mut I, pci: *mut c_void, dev_key: usize) -> i32 {
     let mut rc = 0;
     if let Some(orig) = SHADOW_PENDING.get(dev_key) {
-        if let Err(e) = dv::restore_rom_shadow(io, orig) {
-            fail(pci, 7, e);
-            mark(pci, ST_SHADOW_PENDING, orig);
-            rc = -5;
+        match dv::restore_rom_shadow(io, orig) {
+            Ok(()) => SHADOW_PENDING.clear(dev_key),
+            Err(e) => {
+                fail(pci, 7, e);
+                mark(pci, ST_SHADOW_PENDING, orig);
+                rc = -5;
+            }
         }
-        SHADOW_PENDING.clear(dev_key);
     }
     if PMU_HELD_BY_PREOS.get(dev_key).is_some() {
         match dv::pmu_falcon_reset(io, &mut |us| unsafe { nv_rs_os_busy_us(us) }) {
-            Ok(()) => mark(pci, ST_PMU_RESET_FOR_ACR, 2),
+            Ok(()) => {
+                PMU_HELD_BY_PREOS.clear(dev_key);
+                mark(pci, ST_PMU_RESET_FOR_ACR, 2);
+            }
             Err(e) => {
                 fail(pci, 9, e);
                 rc = -5;
             }
         }
-        PMU_HELD_BY_PREOS.clear(dev_key);
     }
-    DEVINIT_UNACKED.clear(dev_key);
     rc
 }
 

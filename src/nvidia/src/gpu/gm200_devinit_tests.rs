@@ -924,12 +924,29 @@ fn teardown_cleans_gm200_devinit_state_before_removal() {
         "GM200 devinit teardown must run while BAR0 is still mapped"
     );
     let devinit_rs = include_str!("../../kernel/maxwell_devinit.rs");
-    let td = &devinit_rs[devinit_rs
+    let td_start = devinit_rs
         .find("pub(crate) fn teardown_device")
-        .expect("teardown_device present")..];
+        .expect("teardown_device present");
+    let td_end = devinit_rs[td_start..]
+        .find("pub unsafe extern \"C\" fn nv_rs_gpu_cleanup_gm200_devinit")
+        .expect("teardown_device end");
+    let td = &devinit_rs[td_start..td_start + td_end];
     assert!(td.contains("restore_rom_shadow("));
     assert!(td.contains("pmu_falcon_reset("));
     assert!(td.contains("SHADOW_PENDING.clear(dev_key)"));
     assert!(td.contains("PMU_HELD_BY_PREOS.clear(dev_key)"));
-    assert!(td.contains("DEVINIT_UNACKED.clear(dev_key)"));
+    assert!(!td.contains("DEVINIT_UNACKED.clear(dev_key)"));
+}
+
+#[test]
+fn rejects_unsupported_pmu_table_version_and_wrapping_pmu_dest() {
+    let mut bad_ver = synthetic_rom();
+    bad_ver[0x2100] = 2;
+    let rom = Rom::new(&bad_ver).unwrap();
+    assert!(matches!(plan(&rom), Err(Error::OutOfBounds(0x2100))));
+
+    let mut wrap_pmu = synthetic_rom();
+    put32(&mut wrap_pmu, 0x2200 + 0x10, 0xffff_fffc);
+    let rom = Rom::new(&wrap_pmu).unwrap();
+    assert!(matches!(plan(&rom), Err(Error::OutOfBounds(0x2200))));
 }

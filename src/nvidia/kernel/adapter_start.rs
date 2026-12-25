@@ -4808,7 +4808,7 @@ mod pm_verify_tests {
         let lease = fixture.lease();
         // SAFETY: the fixture holds a live GPU lease and serializes register access.
         let mut guard = unsafe { lease.lock_register_io().unwrap() };
-        let result = run_legacy_acr_hs_falcon(&mut guard, &pack, chip, PMU as u32);
+        let result = run_legacy_acr_hs_falcon(&mut guard, &pack, chip, PMU as u32, 0);
         // SAFETY: back to the default of the module option.
         unsafe { fixture_gp100_cold_post_set(false) };
         result

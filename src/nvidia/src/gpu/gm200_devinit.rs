@@ -320,6 +320,10 @@ impl<'a> Rom<'a> {
         if table == 0 {
             return Ok(None);
         }
+        let ver = self.rd08(table)?;
+        if ver != 1 {
+            return Err(Error::OutOfBounds(table));
+        }
         let hdr = u32::from(self.rd08(checked_off(table, 1)?)?);
         let len = u32::from(self.rd08(checked_off(table, 2)?)?);
         let cnt = u32::from(self.rd08(checked_off(table, 3)?)?);
@@ -342,7 +346,13 @@ impl<'a> Rom<'a> {
                 .rd32(checked_off(d, 0x1c)?)?
                 .checked_sub(boot_lo)
                 .ok_or(Error::OutOfBounds(d))?;
-            let boot_addr_pmu = self.rd32(checked_off(d, 0x10)?)?.wrapping_add(boot_lo);
+            let boot_addr_pmu = self
+                .rd32(checked_off(d, 0x10)?)?
+                .checked_add(boot_lo)
+                .ok_or(Error::OutOfBounds(d))?;
+            let code_addr_pmu = boot_addr_pmu
+                .checked_add(boot_size)
+                .ok_or(Error::OutOfBounds(d))?;
             return Ok(Some(PmuApp {
                 init_addr_pmu: self.rd32(checked_off(d, 0x08)?)?,
                 args_addr_pmu: self.rd32(checked_off(d, 0x0c)?)?,
@@ -352,7 +362,7 @@ impl<'a> Rom<'a> {
                 code_addr: boot_addr
                     .checked_add(boot_size)
                     .ok_or(Error::OutOfBounds(d))?,
-                code_addr_pmu: boot_addr_pmu.wrapping_add(boot_size),
+                code_addr_pmu,
                 code_size: self.rd32(checked_off(d, 0x20)?)?,
                 data_addr: boot_addr
                     .checked_add(self.rd32(checked_off(d, 0x24)?)?)

@@ -1541,3 +1541,5 @@ void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+u32 nv_rs_maxwell_devinit(void) { return 0; }
+void nv_rs_stage_mark(void *, u32, u32) {}

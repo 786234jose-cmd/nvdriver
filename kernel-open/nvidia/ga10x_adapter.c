@@ -85,7 +85,8 @@ bool nv_rs_uvm_kchan_enabled(void)
 
 /* The UVM kernel channel's producer mutexes (uvm_kchan.rs), one per push port (MAX_GPUS in ga10x.rs), as stock has one
  * lock per channel pool: held for each push's submit and wait on that port, and while the port is claimed, published
- * or withdrawn. Leaves: nothing holding one takes another lock that may wait, another port's included. */
+ * or withdrawn. Leaves: nothing holding one takes another lock that may wait, another port's included. One entry per
+ * port: tests/offline/test_uvm_kchan_ports.py checks the table against MAX_GPUS. */
 static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex0);
 static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex1);
 static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex2);

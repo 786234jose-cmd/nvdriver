@@ -60,13 +60,18 @@ struct Producer {
 }
 
 impl Producer {
-    /// Takes `port`'s mutex; `None` for a port the C side has no mutex for (it then takes no push).
+    /// Takes `port`'s mutex; `None` for a port the C side has no mutex for (it then takes no push). The token is made
+    /// only once the C side reported the mutex taken, so a refusal never reaches [`Drop`]'s unlock.
     fn lock(port: &'static Port) -> Option<Self> {
         let index = u32::try_from(PORTS.iter().position(|q| ptr::eq(q, port))?).ok()?;
         // SAFETY: a scalar index the C side checks against its mutex array; a plain mutex that nothing holding it
         // waits for another lock to take (a leaf below the RM API node lock, `nv_rs_uvm_lock` and the HMM locks), and
         // no path holds two of them.
-        unsafe { nv_rs_uvm_kchan_lock(index) }.then_some(Self { port, index })
+        let taken = unsafe { nv_rs_uvm_kchan_lock(index) };
+        if !taken {
+            return None;
+        }
+        Some(Self { port, index })
     }
 
     /// The mutex of `gpu_id`'s port, if it has one and it is still `gpu_id`'s once the mutex is held.
@@ -139,6 +144,8 @@ const EMPTY_PORT: Port = Port {
     st: UnsafeCell::new(PortState::NONE),
 };
 
+/// One per GPU slot; `ga10x_adapter.c` has a producer mutex for each (`nv_rs_uvm_kchan_mutex`, as many entries as
+/// `MAX_GPUS`: `tests/offline/test_uvm_kchan_ports.py` checks the two tables agree).
 static PORTS: [Port; MAX_GPUS] = [EMPTY_PORT; MAX_GPUS];
 
 /// Whether `port` is in use by `gpu_id`.

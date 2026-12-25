@@ -436,16 +436,39 @@ for fwdir in /usr/src/nvidia*/firmware; do
   done
 done
 # Warn early when a host has non-580 stock GSP firmware (e.g. 595/620) but lacks the
-# 580.178.04 / 580.196.07 GSP-RM blobs required by default ga10x_gsp=1 (#501).
-if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
-   [ ! -f /lib/firmware/nvidia/580.196.07/gsp_ga10x.bin ]; then
-  other_gsp=$(ls /lib/firmware/nvidia/*/gsp_ga10x.bin 2>/dev/null | head -n 1 || true)
-  if [ -n "$other_gsp" ]; then
-    echo "WARN: /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin not found (only found $other_gsp)." >&2
-    echo "      Do NOT copy a 595/620 blob into 580.178.04/; extract genuine 580.178.04 gsp_ga10x.bin" >&2
-    echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
+# 580.178.04 / 580.196.07 GSP-RM image its GPUs load by default (#501): gsp_tu10x.bin on
+# Turing and GA100, gsp_ga10x.bin on every later GPU, none before Turing.
+# install.sh also runs without the desktop tools. Match nv_rs_gsp_image_present
+# in tools/desktop_release.sh, including GA100's 580.178.04-only Booters.
+need_tu=0 need_ga=0 ga100=0
+for d in /sys/bus/pci/devices/*; do
+  [[ -r $d/vendor && -r $d/class && -r $d/device ]] || continue
+  [[ $(<"$d/vendor") == 0x10de && $(<"$d/class") == 0x03* ]] || continue
+  case $(<"$d/device") in
+    0x20[89a-f]?) need_tu=1 ga100=1 ;;
+    0x1[ef]??|0x2[01]??) need_tu=1 ;;
+    0x2[2-9a-f]??|0x[3-9a-f]???) need_ga=1 ;;
+  esac
+done
+for gsp in gsp_tu10x.bin gsp_ga10x.bin; do
+  if [[ $gsp == gsp_tu10x.bin ]]; then
+    (( need_tu )) || continue
+  else
+    (( need_ga )) || continue
   fi
-fi
+  for store in /lib/firmware/nvidia /lib/firmware/nvdriver; do
+    [[ -f $store/580.178.04/$gsp ]] && continue 2
+    [[ $gsp == gsp_tu10x.bin && $ga100 == 1 ]] && continue
+    [[ -f $store/580.196.07/$gsp ]] && continue 2
+  done
+  for other_gsp in /lib/firmware/nvidia/*/"$gsp"; do
+    [[ -f $other_gsp ]] || continue
+    echo "WARN: /lib/firmware/nvidia/580.178.04/$gsp not found (only found $other_gsp)." >&2
+    echo "      Do NOT copy a 595/620 blob into 580.178.04/; extract the genuine 580.178.04 $gsp" >&2
+    echo "      from NVIDIA-Linux-x86_64-580.178.04.run." >&2
+    break
+  done
+done
 # Detect NVIDIA userspace library version mismatch early to prevent black screens on reboot (#1473).
 detect_nv_lib_version() {
   local base="$1" soname="$2" lib target cand ver

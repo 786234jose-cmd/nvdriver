@@ -168,6 +168,7 @@ pub mod kepler_clk_1371c0;
 pub mod kepler_flag_bits;
 pub mod kepler_gr_bundle;
 pub mod kepler_gr_idle;
+pub mod kepler_hal_slot_map;
 pub mod kepler_pclock_1371c4;
 pub mod kernel_mc;
 pub mod l2_cache;

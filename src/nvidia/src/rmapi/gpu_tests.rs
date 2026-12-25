@@ -2553,6 +2553,85 @@ fn hardware_fuse_sha1_uuid_matches_gv100_b3_silicon() {
     );
 }
 
+/// 0x274 `NV0000_CTRL_CMD_GPU_GET_UUID_INFO` on the client object: `gpumgrGetGpuFromUuid` (620.85.02
+/// `gpu_mgr.c:2484`) finds an attached GPU by the GID 0x275 reports for it; the sweep's all-0xa5 input finds none
+/// (OBJECT_NOT_FOUND, stock's 0x57) and leaves the buffer as it was.
+#[test]
+fn uuid_info_finds_the_open_gpu_by_the_gid_of_uuid_from_gpu_id() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let gpu_id = node.gpus.gpu_id_of_minor(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let control = |node: &mut Node, cmd: u32, params: &mut [u8]| {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let mut buf = params.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut buf);
+        assert_eq!(rc, 0);
+        params.copy_from_slice(&buf);
+        word(&top, 28)
+    };
+    for flags in [0u32, 2] {
+        let mut from_id = [0u8; 268];
+        from_id[0..4].copy_from_slice(&gpu_id.to_le_bytes());
+        from_id[4..8].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(control(&mut node, 0x275, &mut from_id), 0);
+        let len = word(&from_id, 0x108) as usize;
+        let mut info = [0xa5u8; 272];
+        info[..len].copy_from_slice(&from_id[8..8 + len]);
+        info[0x100..0x104].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(control(&mut node, 0x274, &mut info), 0, "flags {flags}");
+        assert_eq!(
+            [word(&info, 0x104), word(&info, 0x108), word(&info, 0x10c)],
+            [gpu_id, 0, 0]
+        );
+    }
+    let mut info = [0xa5u8; 272];
+    assert_eq!(
+        control(&mut node, 0x274, &mut info),
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert!(info.iter().all(|&b| b == 0xa5));
+}
+
+/// The GID controls (0x274, 0x275, 0x2080014a) share `GpuFacts::gid_uuid`: the UUID once there is one, and before
+/// that the value made from the PCI ids, `PMC_BOOT_0` and the GPU id that 0x275 used to make itself.
+#[test]
+fn gid_uuid_is_the_uuid_or_the_id_based_value() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    let gpu_id = node.gpus.gpu_id_of_minor(0).unwrap();
+    let facts = node.gpus.facts_mut(gpu_id).unwrap();
+    facts.uuid = [0; 16];
+    facts.pci_device_id = 0x1db1_10de;
+    facts.pci_subsystem_id = 0x1212_10de;
+    facts.boot0 = 0x1400_00a1;
+    let mut want = [0u8; 16];
+    let words = [
+        0x1db1_10de ^ 0x5631_3030u32,
+        0x1212_10de ^ 0x1400_00a1,
+        gpu_id ^ 0x4e56_5253,
+        0x1400_00a1u32.rotate_left(13) ^ gpu_id.rotate_right(5),
+    ];
+    for (i, w) in words.iter().enumerate() {
+        want[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    assert_eq!(facts.gid_uuid(gpu_id), want);
+    facts.uuid = [0x5a; 16];
+    assert_eq!(facts.gid_uuid(gpu_id), [0x5a; 16]);
+}
+
 #[test]
 fn try_compute_gpu_uuid_from_fuses_rejects_failed_or_sentinel_reads() {
     let healthy = |off: u64| -> Option<u32> {

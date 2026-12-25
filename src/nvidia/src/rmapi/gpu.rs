@@ -5526,23 +5526,30 @@ where
     ))
 }
 
+impl GpuFacts {
+    /// The 16 GID bytes the GID controls report for GPU `gpu_id`: the UUID read at probe or from GSP-RM, or while
+    /// there is none a value made from the PCI ids, `PMC_BOOT_0` and the GPU id.
+    pub fn gid_uuid(&self, gpu_id: u32) -> [u8; 16] {
+        if self.uuid != [0u8; 16] {
+            return self.uuid;
+        }
+        let mut fallback = [0u8; 16];
+        crate::le::idx::put_u32(&mut fallback, 0, self.pci_device_id ^ 0x5631_3030);
+        crate::le::idx::put_u32(&mut fallback, 4, self.pci_subsystem_id ^ self.boot0);
+        crate::le::idx::put_u32(&mut fallback, 8, gpu_id ^ 0x4e56_5253);
+        crate::le::idx::put_u32(
+            &mut fallback,
+            12,
+            self.boot0.rotate_left(13) ^ gpu_id.rotate_right(5),
+        );
+        fallback
+    }
+}
+
 /// 0x2080014a `NV2080_CTRL_CMD_GPU_GET_GID_INFO` (`_nv057810rm` [D], 268 bytes).
 pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let flags = get(params, 4);
-    let uuid = if gpu.uuid != [0u8; 16] {
-        gpu.uuid
-    } else {
-        let mut fallback = [0u8; 16];
-        let w0 = gpu.pci_device_id ^ 0x5631_3030;
-        let w1 = gpu.pci_subsystem_id ^ gpu.boot0;
-        let w2 = gpu_id ^ 0x4e56_5253;
-        let w3 = gpu.boot0.rotate_left(13) ^ gpu_id.rotate_right(5);
-        fallback[0..4].copy_from_slice(&w0.to_le_bytes());
-        fallback[4..8].copy_from_slice(&w1.to_le_bytes());
-        fallback[8..12].copy_from_slice(&w2.to_le_bytes());
-        fallback[12..16].copy_from_slice(&w3.to_le_bytes());
-        fallback
-    };
+    let uuid = gpu.gid_uuid(gpu_id);
     for byte in &mut params[12..268] {
         *byte = core::hint::black_box(0);
     }
@@ -11921,20 +11928,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if (flags & 4) != 0 {
             return status::INVALID_FLAGS;
         }
-        let uuid = if gpu.uuid != [0u8; 16] {
-            gpu.uuid
-        } else {
-            let mut fallback = [0u8; 16];
-            let w0 = gpu.pci_device_id ^ 0x5631_3030;
-            let w1 = gpu.pci_subsystem_id ^ gpu.boot0;
-            let w2 = gpu_id ^ 0x4e56_5253;
-            let w3 = gpu.boot0.rotate_left(13) ^ gpu_id.rotate_right(5);
-            fallback[0..4].copy_from_slice(&w0.to_le_bytes());
-            fallback[4..8].copy_from_slice(&w1.to_le_bytes());
-            fallback[8..12].copy_from_slice(&w2.to_le_bytes());
-            fallback[12..16].copy_from_slice(&w3.to_le_bytes());
-            fallback
-        };
+        let uuid = gpu.gid_uuid(gpu_id);
         for byte in &mut params[8..264] {
             *byte = core::hint::black_box(0);
         }

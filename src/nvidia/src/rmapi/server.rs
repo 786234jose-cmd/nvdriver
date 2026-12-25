@@ -3191,6 +3191,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_ATTACH_IDS => client::attach_ids(system, params),
             client::CMD_ACTIVE_DEVICE_IDS => client::active_device_ids(system, params),
             client::CMD_GSYNC_ATTACHED_IDS => client::gsync_attached_ids(params),
+            client::CMD_GPU_UUID_INFO => client::gpu_uuid_info(system, params),
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
             client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),

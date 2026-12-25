@@ -17,6 +17,7 @@
 //! | 0x136 | `_nv019698rm` | [`fabric_status`] |
 //! | 0x216 | `_nv019619rm` -> `_nv031389rm` | [`detach_ids`] |
 //! | 0x27b | `_nv019630rm` | [`memop_enable`] |
+//! | 0x274 | `cliresCtrlCmdGpuGetUuidInfo_IMPL` | [`gpu_uuid_info`] |
 //!
 //! The handlers read the GPU manager's probed table, its attached-GPU table and a few
 //! fields of each attached GPU object; [`SystemView`] supplies exactly those inputs.
@@ -39,6 +40,8 @@ pub const CMD_SYSTEM_CPU_INFO: u32 = 0x102;
 pub const CMD_P2P_GET_CAPS_V2: u32 = 0x127;
 pub const CMD_P2P_GET_CAPS_V2_EXT: u32 = 0x12b;
 pub const CMD_BUILD_VERSION_V2: u32 = 0x13e;
+/// `NV0000_CTRL_CMD_GPU_GET_UUID_INFO`.
+pub const CMD_GPU_UUID_INFO: u32 = 0x274;
 pub const CMD_FABRIC_STATUS: u32 = 0x136;
 pub const CMD_P2P_CAPS_MATRIX: u32 = 0x13a;
 pub const CMD_FEATURES: u32 = 0x1f0;
@@ -788,6 +791,10 @@ pub trait SystemView {
     fn fabric(&self) -> [bool; 3] {
         [false; 3]
     }
+    /// The GID bytes of GPU `gpu_id` ([`crate::rmapi::gpu::GpuFacts::gid_uuid`]), `None` for a GPU without them.
+    fn gid_uuid(&self, _gpu_id: u32) -> Option<[u8; 16]> {
+        None
+    }
     /// PCI `(domain, bus, slot)` for a probed GPU (`_nv031429rm`, 0x21b).
     fn pci_info(&self, gpu_id: u32) -> Option<(u32, u16, u16)> {
         (0..MAX_GPUS)
@@ -817,6 +824,49 @@ pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     params[8..10].copy_from_slice(&bus.to_le_bytes());
     params[10..12].copy_from_slice(&slot.to_le_bytes());
     status::OK
+}
+
+/// 0x274 `NV0000_CTRL_CMD_GPU_GET_UUID_INFO` (272 bytes): `gpuUuid[256]` (+0) and `flags` (+0x100) in, `gpuId`
+/// (+0x104), `deviceInstance` (+0x108) and `subdeviceInstance` (+0x10c) out.
+///
+/// `cliresCtrlCmdGpuGetUuidInfo_IMPL` (620.85.02 `client_resource.c:5180-5197`; 580.178.04 `:4587-4605`) takes the
+/// GPU from `gpumgrGetGpuFromUuid` (620.85.02 `gpu_mgr.c:2484-2527`; 580.178.04 `:2424-2467`), which walks the
+/// attached GPUs in GPU-instance order and asks each for its GID in the caller's format (`gpuGetGidInfo`,
+/// `gpu.c:5391-5455`). That call refuses a SHA-256 type (flags bit 2), and a refusal ends the walk with no GPU, so
+/// such a query finds nothing while any GPU is attached. A GID equal to the leading bytes of `gpuUuid` names the GPU:
+/// 16 bytes for FORMAT BINARY (flags bits 1:0 == 2), otherwise the 41-byte `GPU-` text with its NUL
+/// (`NV_UUID_STR_LEN`, `transformGidToUserFriendlyString`). No GPU is OBJECT_NOT_FOUND, with the outputs untouched.
+pub fn gpu_uuid_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 272 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let flags = get(params, 0x100);
+    for index in 0..MAX_GPUS {
+        let Some(gpu) = system.attached(index) else {
+            break;
+        };
+        if flags & 4 != 0 {
+            return status::OBJECT_NOT_FOUND;
+        }
+        let Some(uuid) = system.gid_uuid(gpu.gpu_id) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        // the text form's NUL is the zero byte after it
+        let mut gid = [0u8; 41];
+        let len = if flags & 3 == 2 {
+            crate::le::idx::copy(&mut gid[..16], &uuid);
+            16
+        } else {
+            crate::rmapi::gpu::write_uuid_text(&mut gid, b"GPU-", &uuid) + 1
+        };
+        if crate::le::idx::eq(&params[..len], &gid[..len]) {
+            put(params, 0x104, gpu.gpu_id);
+            put(params, 0x108, gpu.device_instance);
+            put(params, 0x10c, gpu.subdevice_instance);
+            return status::OK;
+        }
+    }
+    status::OBJECT_NOT_FOUND
 }
 
 /// 0x279 `NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE` (`_nv019647rm` -> `_nv031472rm`, 12 bytes):
@@ -2457,6 +2507,92 @@ pub(crate) mod tests {
         assert!(
             mat[72..1352].iter().all(|&b| b == 0xa5),
             "failed p2p_caps_matrix must not clobber output arrays"
+        );
+    }
+
+    /// `cliresCtrlCmdGpuGetUuidInfo_IMPL` / `gpumgrGetGpuFromUuid` (620.85.02 `client_resource.c:5180`,
+    /// `gpu_mgr.c:2484`): attached GPUs in instance order, each GID in the caller's format compared with the leading
+    /// bytes of `gpuUuid`; a SHA-256 type or no match is OBJECT_NOT_FOUND with the outputs untouched.
+    #[test]
+    fn gpu_uuid_info_finds_the_attached_gpu_by_its_gid() {
+        struct TwoAttached;
+        const UUIDS: [[u8; 16]; 2] = [
+            [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+                0x1e, 0x1f,
+            ],
+            [
+                0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad,
+                0xae, 0xaf,
+            ],
+        ];
+        const IDS: [u32; 2] = [0x0100, 0x4200];
+        impl SystemView for TwoAttached {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i < 2).then(|| AttachedGpu {
+                    gpu_id: IDS[i],
+                    gpu_instance: i as u32,
+                    device_instance: 3 + i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn gid_uuid(&self, gpu_id: u32) -> Option<[u8; 16]> {
+                IDS.iter().position(|&id| id == gpu_id).map(|i| UUIDS[i])
+            }
+        }
+        let query = |uuid: &[u8], flags: u32| {
+            let mut p = [0xa5u8; 272];
+            p[..uuid.len()].copy_from_slice(uuid);
+            put(&mut p, 0x100, flags);
+            let st = gpu_uuid_info(&TwoAttached, &mut p);
+            (st, p)
+        };
+        // binary: the second GPU's 16 bytes; whatever follows them in gpuUuid is not compared
+        let (st, p) = query(&UUIDS[1], 2);
+        assert_eq!(st, status::OK);
+        assert_eq!(
+            [get(&p, 0x104), get(&p, 0x108), get(&p, 0x10c)],
+            [0x4200, 4, 0]
+        );
+        // ASCII (format 0, and 1 and 3, which are not BINARY): the text with its NUL
+        let mut text = [0u8; 41];
+        crate::rmapi::gpu::write_uuid_text(&mut text, b"GPU-", &UUIDS[0]);
+        for flags in [0, 1, 3] {
+            let (st, p) = query(&text, flags);
+            assert_eq!(st, status::OK, "flags {flags}");
+            assert_eq!(
+                [get(&p, 0x104), get(&p, 0x108), get(&p, 0x10c)],
+                [0x0100, 3, 0]
+            );
+        }
+        // the text without its NUL does not match
+        let (st, p) = query(&text[..40], 0);
+        assert_eq!(st, status::OBJECT_NOT_FOUND);
+        assert!(p[0x104..].iter().all(|&b| b == 0xa5));
+        // binary bytes asked for as text, and SHA-256 (bit 2) even with a matching GID
+        assert_eq!(query(&UUIDS[0], 0).0, status::OBJECT_NOT_FOUND);
+        assert_eq!(query(&UUIDS[0], 6).0, status::OBJECT_NOT_FOUND);
+        assert_eq!(query(&text, 4).0, status::OBJECT_NOT_FOUND);
+        // the sweep's input: every byte 0xa5
+        let mut p = [0xa5u8; 272];
+        assert_eq!(
+            gpu_uuid_info(&TwoAttached, &mut p),
+            status::OBJECT_NOT_FOUND
+        );
+        assert!(p.iter().all(|&b| b == 0xa5));
+        assert_eq!(
+            gpu_uuid_info(&TwoAttached, &mut [0u8; 271]),
+            status::INVALID_PARAM_STRUCT
         );
     }
 

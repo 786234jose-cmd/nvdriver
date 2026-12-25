@@ -14,6 +14,29 @@ fn base_is_580_178_04_and_every_profile_carries_its_release() {
     }
 }
 
+/// `_gpuRefreshRecoveryActionInLock` (580.178.04 `gpu.c:6976-7050`, 620.85.02 `gpu.c:7501-7610`): the reboot flags
+/// first, then BUS_RESET, then DRAIN_P2P, else NONE.
+#[test]
+fn recovery_action_follows_the_refresh_order() {
+    let f = |drain_p2p, gpu_reboot, bus_reset, os_reboot, system_reboot| {
+        RecoveryFlags {
+            drain_p2p,
+            gpu_reboot,
+            bus_reset,
+            os_reboot,
+            system_reboot,
+        }
+        .action()
+    };
+    assert_eq!(RecoveryFlags::default().action(), 0);
+    assert_eq!(f(true, false, false, false, false), 3);
+    assert_eq!(f(true, false, true, false, false), 6);
+    assert_eq!(f(true, true, true, false, false), 2);
+    assert_eq!(f(true, false, true, true, false), 2);
+    assert_eq!(f(true, true, true, true, true), 7);
+    assert_eq!(f(false, true, false, false, false), 2);
+}
+
 #[test]
 fn lookups_by_name_and_number() {
     // 580.178.04 gives 0x1023 to NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE; 615.71.09 and later to TRIGGER_BUGCHECK and

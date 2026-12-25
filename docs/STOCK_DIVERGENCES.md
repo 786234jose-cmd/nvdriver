@@ -197,6 +197,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_ERROR_COUNT`, comment `stock divergence SD-118`); `src/nvidia/kernel/gsp_route.rs` (`mig_is_on`); `src/nvidia/src/rmapi/node.rs` (`refuses_rc_error_info`).
 - **Status**: Open.
 
+### SD-195 — The GPU recovery action is taken from GSP-RM's recovery events only
+
+- **Stock**: The kernel side keeps `currentRecoveryAction` (`gpuGetRecoveryAction_IMPL`, 620.85.02 `gpu.c:7478-7490`), the answer of `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION` (`0x208001b2`, flags 0x108, answered by CPU-RM). `_gpuRefreshRecoveryActionInLock` (580.178.04 `gpu.c:6976-7050`, 620.85.02 `gpu.c:7501-7610`) recomputes it whenever a recovery input changes: the reboot and bus-reset properties that GSP-RM's `RECOVERY_ACTION` events set (`_kgspRpcGspEventRecoveryAction`, 580.178.04 `kernel_gsp.c:1730-1761`); the GPU's connection state; the PBUS reset scratch bits (`gpuIsDeviceMarkedForReset`, `gpuIsDeviceMarkedForDrainAndReset`: `NV_PBUS_SW_SCRATCH30`, which survive a driver reload until the GPU is reset); 620's fabric memory state (RECOVER_IMEX_DOMAIN) and Blackwell's coupled reset. When the action changes after the first computation, it logs Xid 154 and raises `NV2080_NOTIFIERS_GPU_RECOVERY_ACTION`.
+- **nvdriver**: On a GSP-RM GPU (GA10x route) the kernel side answers `0x208001b2` from the flags of GSP-RM's recovery events alone (`RecoveryFlags::action`): SYSTEM_REBOOT, OS/NODE_REBOOT, BUS_RESET, DRAIN_P2P or NONE, in stock's order. It does not read the scratch bits or the connection state, so it never reports GPU_RESET (1) or DRAIN_AND_RESET (4), and it never reports RECOVER_IMEX_DOMAIN (5). It logs no Xid 154 and raises no event when the action changes. The flags are per GPU, where stock's SYS_* properties are system-wide.
+- **Why**: Before, the control went to GSP-RM, which answered OK without writing the reply. The event flags were already kept; the scratch-bit marking and Xid 154 belong to RC paths nvdriver does not have.
+- **Stock's likely reason**: Not applicable (stock owns all the inputs).
+- **Suspect it when**: `nvidia-smi -q` shows recovery action "None" on a GPU that stock (or the previous driver load) marked for reset or for drain-and-reset, a monitoring tool waits for a recovery-action event or an Xid 154 that never comes, or a system-wide reboot request on one GPU is not reported on the others.
+- **Code**: `src/nvidia/src/gpu/gsp_event.rs` (`RecoveryFlags::action`, comment `stock divergence SD-195`); `src/nvidia/kernel/ga10x_gsp.rs` (`recovery_action`); `src/nvidia/kernel/gsp_route.rs` (`0x2080_01b2`).
+- **Status**: Open.
+
 ---
 
 ## Clocks and P0 Restore

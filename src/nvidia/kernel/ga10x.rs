@@ -2230,6 +2230,18 @@ impl Ga10xGpu {
         }
     }
 
+    /// `NV2080_CTRL_GPU_RECOVERY_ACTION` from the recovery flags GSP-RM's events set (`gpuGetRecoveryAction_IMPL`);
+    /// NONE before GSP-RM runs.
+    pub(crate) fn recovery_action(&self) -> u32 {
+        if self.gsp.is_null() {
+            0
+        } else {
+            // SAFETY: a non-null `gsp` points to this GPU's live `Ga10xGsp` (as in the accessors around it); the
+            // flags are plain data read by value.
+            unsafe { (*self.gsp).recovery.flags.action() }
+        }
+    }
+
     pub(crate) fn scrub_rc_pending(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc }
     }

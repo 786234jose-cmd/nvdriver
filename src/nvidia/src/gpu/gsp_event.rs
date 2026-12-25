@@ -317,6 +317,50 @@ pub const RECOVERY_TYPES: &[&str] = &[
     "SYS_SYSTEM_REBOOT",
 ];
 
+/// The recovery flags the kernel side keeps from GSP-RM's `RECOVERY_ACTION` events, each set or cleared by the event's
+/// `value`. Every release sends only its own type names, so one set of flags serves them all:
+///
+/// | flag | type (release) | stock property |
+/// |---|---|---|
+/// | `drain_p2p` | GPU_DRAIN_P2P (all) | `PDB_PROP_GPU_RECOVERY_DRAIN_P2P_REQUIRED` |
+/// | `gpu_reboot` | GPU_REBOOT (580.178.04) | `PDB_PROP_GPU_RECOVERY_REBOOT_REQUIRED` |
+/// | `bus_reset` | GPU_BUS_RESET (615.71.09+) | `PDB_PROP_GPU_BUS_RESET_REQUIRED` |
+/// | `os_reboot` | SYS_REBOOT (580.178.04), SYS_OS_REBOOT (615.71.09+) | `PDB_PROP_SYS_RECOVERY_(OS_)REBOOT_REQUIRED` |
+/// | `system_reboot` | SYS_SYSTEM_REBOOT (615.71.09+) | `PDB_PROP_SYS_RECOVERY_SYSTEM_REBOOT_REQUIRED` |
+///
+/// The handler that sets them is `_kgspRpcGspEventRecoveryAction` (580.178.04 `kernel_gsp.c:1730-1761`, 620.85.02
+/// `kernel_gsp.c:1943`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryFlags {
+    pub drain_p2p: bool,
+    pub gpu_reboot: bool,
+    pub bus_reset: bool,
+    pub os_reboot: bool,
+    pub system_reboot: bool,
+}
+
+impl RecoveryFlags {
+    /// The `NV2080_CTRL_GPU_RECOVERY_ACTION` the kernel side's `_gpuRefreshRecoveryActionInLock` picks from these
+    /// flags (580.178.04 `gpu.c:6976-7050`, 620.85.02 `gpu.c:7501-7610`), which `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION`
+    /// (`gpuGetRecoveryAction_IMPL`, 620.85.02 `gpu.c:7478-7490`) reports: SYSTEM_REBOOT (7), then OS_REBOOT /
+    /// NODE_REBOOT (2, the same value) for a system reboot flag or 580's GPU reboot flag, then BUS_RESET (6), then
+    /// DRAIN_P2P (3), else NONE (0). The branches between BUS_RESET and DRAIN_P2P read state these flags do not
+    /// carry (stock divergence SD-195).
+    pub const fn action(self) -> u32 {
+        if self.system_reboot {
+            7
+        } else if self.os_reboot || self.gpu_reboot {
+            2
+        } else if self.bus_reset {
+            6
+        } else if self.drain_p2p {
+            3
+        } else {
+            0
+        }
+    }
+}
+
 /// The first field [`decode`] reads that `abi`'s structure lacks, sizes differently or gives another [`Shape`]:
 /// `(event, field)`.
 pub fn missing_field(abi: &RpcAbi) -> Option<(&'static str, &'static str)> {

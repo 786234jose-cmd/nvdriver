@@ -987,13 +987,7 @@ fn retain_untaken<T: Copy>(
 /// See [`Ga10xGsp::recovery`]. Plain fields: lives in zero-initialised memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RecoveryState {
-    pub drain_p2p: bool,
-    /// `PDB_PROP_GPU_BUS_RESET_REQUIRED` (615.71.09+) / the GPU reboot flag (580.178.04).
-    pub gpu_reset: bool,
-    /// `PDB_PROP_SYS_RECOVERY_OS_REBOOT_REQUIRED` (580.178.04: the one SYS_REBOOT flag).
-    pub sys_os_reboot: bool,
-    /// `PDB_PROP_SYS_RECOVERY_SYSTEM_REBOOT_REQUIRED`.
-    pub sys_system_reboot: bool,
+    pub flags: nv_rs_core::gpu::gsp_event::RecoveryFlags,
     pub refreshes: u32,
 }
 
@@ -3196,8 +3190,9 @@ impl Ga10xGsp {
     }
 
     /// `_kgspRpcGspEventRecoveryAction`: the type by the release's member name; an unknown one is
-    /// NV_ERR_INVALID_PARAMETER. `gpuRefreshRecoveryAction` (the action nvidia-smi reports, Xid 154) is not ported:
-    /// the flags are kept.
+    /// NV_ERR_INVALID_PARAMETER. The flags give the action GET_RECOVERY_ACTION reports
+    /// ([`nv_rs_core::gpu::gsp_event::RecoveryFlags::action`]); the Xid 154 and the NVML event stock raises when the
+    /// action changes are not ported (stock divergence SD-195).
     fn recovery_action(&mut self, abi: &nv_rs_core::gpu::gsp_event::RpcAbi, kind: u32, value: bool) {
         let r = &mut self.recovery;
         // names compared with `name_eq`: a string `match` calls `memcmp` through the GOT in the kernel object
@@ -3207,16 +3202,19 @@ impl Ga10xGsp {
             r.refreshes = r.refreshes.wrapping_add(1);
             true
         } else if is("GPU_DRAIN_P2P") {
-            r.drain_p2p = value;
+            r.flags.drain_p2p = value;
             true
-        } else if is("GPU_REBOOT") || is("GPU_BUS_RESET") {
-            r.gpu_reset = value;
+        } else if is("GPU_REBOOT") {
+            r.flags.gpu_reboot = value;
+            true
+        } else if is("GPU_BUS_RESET") {
+            r.flags.bus_reset = value;
             true
         } else if is("SYS_REBOOT") || is("SYS_OS_REBOOT") {
-            r.sys_os_reboot = value;
+            r.flags.os_reboot = value;
             true
         } else if is("SYS_SYSTEM_REBOOT") {
-            r.sys_system_reboot = value;
+            r.flags.system_reboot = value;
             true
         } else {
             false
@@ -7980,6 +7978,36 @@ unsafe extern "C" {
     fn nv_rs_test_last_text_line(out: *mut u8, len: u32) -> u32;
     /// The last line `nv_rs_ga10x_xid` printed since the previous call (tests/kernel-unit/ffi.c), 0 bytes for none.
     fn nv_rs_test_last_xid_line(out: *mut u8, len: u32) -> u32;
+}
+
+/// `_kgspRpcGspEventRecoveryAction` by release: 580.178.04's GPU_REBOOT (3) and SYS_REBOOT (2), 615.71.09's
+/// GPU_BUS_RESET (4) and SYS_SYSTEM_REBOOT (3) set their own flags, and the action follows them.
+#[cfg(test)]
+#[test]
+fn recovery_events_set_the_flags_of_their_release() {
+    use nv_rs_core::gpu::gsp_event::{RecoveryFlags, base::BASE};
+    let r615 = nv_rs_core::profile::PROFILES
+        .iter()
+        .find(|p| p.version == "615.71.09")
+        .unwrap()
+        .rpc;
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.recovery_action(&BASE, 3, true);
+    assert_eq!(gsp.recovery.flags, RecoveryFlags { gpu_reboot: true, ..Default::default() });
+    assert_eq!(gsp.recovery.flags.action(), 2);
+    gsp.recovery_action(&BASE, 3, false);
+    gsp.recovery_action(&BASE, 2, true);
+    assert_eq!(gsp.recovery.flags, RecoveryFlags { os_reboot: true, ..Default::default() });
+    gsp.recovery_action(&BASE, 2, false);
+    assert_eq!(gsp.recovery.flags.action(), 0);
+    gsp.recovery_action(r615, 4, true);
+    assert_eq!(gsp.recovery.flags, RecoveryFlags { bus_reset: true, ..Default::default() });
+    assert_eq!(gsp.recovery.flags.action(), 6);
+    gsp.recovery_action(r615, 3, true);
+    assert_eq!(gsp.recovery.flags.action(), 7);
+    gsp.recovery_action(r615, 0, true);
+    assert_eq!(gsp.recovery.refreshes, 1);
 }
 
 #[cfg(test)]

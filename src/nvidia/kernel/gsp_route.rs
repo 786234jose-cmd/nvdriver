@@ -3984,6 +3984,15 @@ pub(crate) fn pre_for_file(
             wr(top, 28, 0);
             return Some(0);
         }
+        // NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION (4 B, flags 0x108, no ROUTE_TO_PHYSICAL):
+        // `subdeviceCtrlCmdGpuGetRecoveryAction_IMPL` (620.85.02 `subdevice_ctrl_gpu_kernel.c:3878-3893`) reports the
+        // kernel side's own `currentRecoveryAction` (`gpuGetRecoveryAction_IMPL`, `gpu.c:7478-7490`): NONE (0) on a
+        // healthy GPU. GSP-RM's copy of the control returned OK without writing the reply.
+        0x2080_01b2 if m.class == 0x2080 && params.len() >= 4 => {
+            wr(params, 0, g.recovery_action());
+            wr(top, 28, 0);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_GPU_GET_ID (4 bytes): `subdeviceCtrlCmdGpuGetId_IMPL` returns `gpuId`.
         0x2080_0142 if m.class == 0x2080 && params.len() >= 4 => {
             wr(params, 0, g.gpu_id);
@@ -27622,6 +27631,71 @@ mod tests {
         assert_eq!(res, Some(0));
         assert_eq!(rd(&top, 28), 0);
         assert_eq!(params, [0xff]);
+    }
+
+    /// `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION` (`0x2080_01b2`, 4 B): the kernel side answers from its own recovery
+    /// state (`subdeviceCtrlCmdGpuGetRecoveryAction_IMPL`, 620.85.02 `subdevice_ctrl_gpu_kernel.c:3878`): NONE (0)
+    /// written over the caller's bytes on a healthy GPU, NODE_REBOOT (2) once GSP-RM asked for a GPU reboot; nothing
+    /// is sent to GSP-RM.
+    #[test]
+    fn gpu_get_recovery_action_is_the_kernel_sides_action() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0013u32;
+        let owner = 0x7713u64;
+        let client = 0xc1e0_0013u32;
+        let subdev = 0x2080_0013u32;
+        let run = |flags: nv_rs_core::gpu::gsp_event::RecoveryFlags| {
+            let mut node = Node::new();
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, 0x2080_01b2);
+            wr(&mut top, 24, 4);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut params = [0xa5u8; 4];
+            let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.recovery.flags = flags;
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            (res, rd(&top, 28), rd(&params, 0))
+        };
+        assert_eq!(run(Default::default()), (Some(0), 0, 0));
+        let reboot = nv_rs_core::gpu::gsp_event::RecoveryFlags {
+            gpu_reboot: true,
+            ..Default::default()
+        };
+        assert_eq!(run(reboot), (Some(0), 0, 2));
     }
 
     #[test]

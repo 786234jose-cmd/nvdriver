@@ -22,8 +22,8 @@ use nv_rs_abi::NvStatus;
 /// Maximum outputs tracked per display head group (matches `NVKMS_MAX_CONNECTORS_PER_DISP`).
 pub const MAX_BOARD_OUTPUTS: usize = 16;
 
-/// `NV_ERR_BUFFER_TOO_SMALL` (0x03) — DCB contains more outputs than `MAX_BOARD_OUTPUTS`.
-pub const NV_ERR_BUFFER_TOO_SMALL: NvStatus = NvStatus(0x03);
+/// `NV_ERR_BUFFER_TOO_SMALL` (0x02) — DCB contains more outputs than `MAX_BOARD_OUTPUTS`.
+pub const NV_ERR_BUFFER_TOO_SMALL: NvStatus = crate::rmapi::status::BUFFER_TOO_SMALL;
 /// `NV_ERR_INVALID_DATA` (0x25) — malformed DCB header, signature, or entry size.
 pub const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
 /// `NV_ERR_INVALID_OFFSET` (0x37) — DCB offset or table extends past the VBIOS image.
@@ -1867,5 +1867,15 @@ mod tests {
             board.validate_heads(&DisplayProfile::for_family(ArchFamily::Maxwell1)),
             Ok(())
         );
+    }
+
+    #[test]
+    fn buffer_too_small_matches_stock_nv_status_0x02() {
+        assert_eq!(NV_ERR_BUFFER_TOO_SMALL, NvStatus(0x02));
+        assert_eq!(
+            NV_ERR_BUFFER_TOO_SMALL,
+            crate::rmapi::status::BUFFER_TOO_SMALL
+        );
+        assert_ne!(NV_ERR_BUFFER_TOO_SMALL, crate::rmapi::status::BUSY_RETRY);
     }
 }

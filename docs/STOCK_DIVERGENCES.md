@@ -2146,6 +2146,32 @@ a new entry starts at SD-26.
 - **Status:** open. Card runs on two Quadro GV100 and a Tesla V100 PCIe on 2026-12-24: from 3 s after the start of a
   load no reading was more than 0.4 W above a limit. No load came near the limit of input 0 or the Tesla's input limits.
 
+### SD-189: the PMU's own power policies are not started on a GV100
+
+- **Stock:** after the clock groups (unit 0x0d) and PERF LOAD, 580.178.04 sends PMGR LOAD (unit 0x18, function 2,
+  `_nv051627rm` `0x94ea90`). The PMU then programs the power sensors and the hardware current limits, and on a 20 ms
+  timer reads the sensors and evaluates the Power Policy rows that are due (PMU image tag 0x23, `0x12ae9`, `0x15c5b`).
+  On a Quadro GV100 that includes the balance row: it moves the duty of a PWM (`0xe118`) to shift load between the
+  power inputs (`0x143a1`). A Tesla V100 PCIe has no such row. The policies change no clock themselves: the PMU sends
+  a message, and the RM sets its clock limits from it (`_nv050826rm` `0x8680f0`).
+- **nvdriver:** does not send LOAD. If it reads the power through the PMU, it uploads the tables of these policies,
+  because the readings need them. The clock governor keeps the limits (SD-186). Nothing balances the inputs, and the
+  PWM pin stays low.
+- **Why not LOAD alone:** its first evaluation looks for the GPC clock domain in the clock groups, which nvdriver does
+  not send, and ends in the PMU's error exit (`0x137b2` to `0x224ea`). LOAD itself may be answered OK before that. The
+  policies cannot be started one by one: the balance row needs the rows of the input limits and of the core. The
+  message queue must also be read all the time, or the PMU's power task blocks once the queue is full.
+- **Why not from the CPU:** the chip refuses the write. On a Quadro GV100 `0xe118` kept its value, and the error
+  record named the address and the data (`0x122120`, `0x122124`; code `0xbadf510c` in `0x12212c`).
+- **Stock's likely reason:** guess: balancing lets the board use all inputs up to their limits at the same time.
+- **Suspect it when:** input 0 of a Quadro GV100 stays at 21 to 22 % of the total under load, where stock has about 27
+  %, and the clock is lower than under stock with SW Power Cap as the reason. Or a hardware current limit differs from
+  stock's.
+- **Not known:** what a tripped current limit does on the board; whether the domain group of the clock groups is
+  enough for LOAD; and whether the error exit stops the PMU. If it does, nvdriver does not start it again.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_power_upload_groups`; `runtime_pmu_pmgr_init`, which
+  would send LOAD, has no caller). **Status:** open.
+
 ### SD-155: a power limit is refused on a GPU without a power governor
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
   outside the board's range gets 0x1f.

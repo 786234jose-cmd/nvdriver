@@ -6815,6 +6815,8 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     log(7, k, mw, 0);
 }
 
+/// Has no caller, and must not get one while the PMU has no clock groups: the first evaluation
+/// after LOAD would end in the PMU's error exit (stock divergence SD-189).
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
 #[inline(never)]

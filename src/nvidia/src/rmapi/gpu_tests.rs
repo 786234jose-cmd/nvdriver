@@ -3329,7 +3329,9 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
 /// A failed read (`0xbadxxxxx` or all ones) of an attach word gives no GPC, TPC, copy-engine or ECC state.
 /// The controls refuse, the next open reads again, and what a good read gave stays.
 mod failed_attach_reads {
-    use super::super::node::{ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_TEMPERATURE, ATTACH_VGX_FUSE};
+    use super::super::node::{
+        ATTACH_FB, ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_TEMPERATURE, ATTACH_VGX_FUSE,
+    };
     use super::*;
 
     type Words = [u32; ATTACH_REGISTERS.len()];
@@ -3815,6 +3817,119 @@ mod failed_attach_reads {
                     assert_eq!(values(&node), reference, "{case}");
                     assert!(!node.gpu_needs_attach_registers(0), "{case}");
                 }
+            }
+        }
+    }
+
+    const GP100: (u32, u32) = (0x1300_00a1, 0x15f9_10de);
+    const GP102: (u32, u32) = (0x1320_00a1, 0x1b06_10de);
+    const GP107: (u32, u32) = (0x1370_00a1, 0x1c82_10de);
+
+    /// The attach registers of each chip's copy-engine window: `PCE2LCE_CONFIG` words, then `GRCE_CONFIG`.
+    fn ce_window(chip: (u32, u32)) -> std::vec::Vec<usize> {
+        let pce = match chip {
+            GP100 | P100_PCIE => 6,
+            GP102 => 4,
+            GP107 => 3,
+            _ => 9,
+        };
+        (2..2 + pce).chain(11..13).collect()
+    }
+
+    /// Words of a copy-engine map that no default gives, with `unread` failed.
+    fn ce_words(unread: &[usize]) -> Words {
+        let mut words = v100_words();
+        words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+        words[11..13].fill(1 << 30);
+        for &index in unread {
+            words[index] = BAD[1];
+        }
+        words
+    }
+
+    fn decoded(chip: (u32, u32), words: &Words) -> CeState {
+        let ce: [u32; 11] = core::array::from_fn(|i| words[2 + i]);
+        let arch = GpuFacts::new(chip.0, chip.1, 0, 0xa1).arch();
+        CeState::Loaded(CeMapping::from_registers_for_arch(arch, &ce).unwrap())
+    }
+
+    /// The first open publishes a default or a partial map. A retry that reads more of the window replaces it,
+    /// though one word still fails. A retry that reads less does not.
+    #[test]
+    fn of_copy_engines_publish_what_a_retry_reads_more() {
+        for chip in [GP100, P100_PCIE, GP102, GP107] {
+            let window = ce_window(chip);
+            for &missing in &window {
+                let case = std::format!("{chip:x?} register {missing}");
+                let (mut node, ..) = open(chip);
+                attach_again(&mut node, &ce_words(&window));
+                let none_read = facts(&node).ce;
+                attach_again(&mut node, &ce_words(&[missing]));
+                let better = decoded(chip, &ce_words(&[missing]));
+                assert_ne!(none_read, better, "{case}");
+                assert_eq!(facts(&node).ce, better, "{case}");
+                for &other in window.iter().filter(|&&other| other != missing) {
+                    attach_again(&mut node, &ce_words(&[other]));
+                    assert_eq!(facts(&node).ce, better, "{case}, then {other}");
+                }
+                attach_again(&mut node, &ce_words(&window));
+                assert_eq!(facts(&node).ce, better, "{case}, then none");
+                attach_again(&mut node, &ce_words(&[]));
+                assert_eq!(facts(&node).ce, decoded(chip, &ce_words(&[])), "{case}");
+            }
+        }
+        // GV100 has no partial map.
+        for missing in ce_window(V100) {
+            let (mut node, ..) = open(V100);
+            attach_again(&mut node, &ce_words(&[missing]));
+            assert_eq!(facts(&node).ce, CeState::Unknown, "{missing}");
+            attach_again(&mut node, &ce_words(&[]));
+            assert_eq!(facts(&node).ce, decoded(V100, &ce_words(&[])));
+        }
+    }
+
+    /// The L2 slice word: the unicast one (37) comes before the broadcast one (38).
+    #[test]
+    fn of_geometry_publish_the_preferred_word_that_a_retry_reads() {
+        const UNICAST: usize = ATTACH_FB + 7;
+        const BROADCAST: usize = ATTACH_FB + 8;
+        for chip in [GP100, P100_PCIE, GP102, GP107, V100] {
+            let mut good = good_words(chip);
+            good[BROADCAST] = 0x0001_0080;
+            let without = |index: usize| {
+                let mut words = good;
+                words[index] = BAD[1];
+                words
+            };
+            let slices = |node: &Node| facts(node).fb_geo.unwrap().lts_count;
+            let case = std::format!("{chip:x?}");
+            let (mut node, ..) = open(chip);
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 2, "{case}");
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 2, "{case}");
+            attach_again(&mut node, &without(BROADCAST));
+            assert_eq!(slices(&node), 4, "{case}");
+            let preferred = facts(&node);
+            assert_eq!(preferred.props.l2_cache.total_l2_bytes, 4 * 128 * 1024);
+            // The other way: the fallback does not replace it.
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 4, "{case}");
+            // Nor does it when the unicast word answers, but with 0.
+            let mut zero = good;
+            zero[UNICAST] = 0;
+            attach_again(&mut node, &zero);
+            assert_eq!(slices(&node), 4, "{case}");
+            // Each geometry word failing with the retry: the unicast geometry is published when the decoder
+            // still has it, which is without the broadcast word and the two Maxwell words.
+            for word in 0..11 {
+                let (mut node, ..) = open(chip);
+                attach_again(&mut node, &without(UNICAST));
+                let mut words = good;
+                words[ATTACH_FB + word] = BAD[1];
+                attach_again(&mut node, &words);
+                let expected = if [6, 8, 10].contains(&word) { 4 } else { 2 };
+                assert_eq!(slices(&node), expected, "{case} word {word}");
             }
         }
     }

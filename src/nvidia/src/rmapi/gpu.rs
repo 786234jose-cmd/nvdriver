@@ -2583,6 +2583,12 @@ impl FbGeometry {
     /// Returns `None` if any required register reads as a PRI error (`0xbadxxxxx` / `0xffffffff`)
     /// or zero (e.g. before cold-POST Devinit completes).
     pub fn from_registers(boot0: u32, words: &[u32; Self::REGISTERS.len()]) -> Option<Self> {
+        Self::decode(boot0, words).map(|(geometry, _)| geometry)
+    }
+
+    /// [`Self::from_registers`], and the words the result rests on (bit i for word i). The unicast L2 word
+    /// (7) also counts as the broadcast word (8) that it goes before.
+    pub fn decode(boot0: u32, words: &[u32; Self::REGISTERS.len()]) -> Option<(Self, u16)> {
         let valid = |v: u32| (v >> 20) != 0xbad && v != u32::MAX;
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
         if !matches!(arch, 0x110 | 0x120 | 0x130 | 0x140) {
@@ -2654,6 +2660,11 @@ impl FbGeometry {
         if ltc_count == 0 {
             return None;
         }
+        let fbio_word = if matches!(arch, 0x110 | 0x120) { 10 } else { 9 };
+        let mut rests_on = 0x3f | 1u16 << fbio_word;
+        if matches!(arch, 0x110 | 0x120) && valid(words[6]) && (words[6] >> 28) != 0 {
+            rests_on |= 1 << 6;
+        }
         let (lts_count, l2_cache_bytes) = if arch == 0x110 {
             // GM10x Maxwell 1 (`_nv044940rm` + `_nv044963rm`): 16 ways * 128 sets * 128 B = 256 KiB/slice.
             let slices_per_ltc = if valid(words[6]) && (words[6] >> 28) != 0 {
@@ -2676,8 +2687,10 @@ impl FbGeometry {
             // Pascal / Volta (`_nv044942rm`): `TSTG_INFO_1` [20:16] = slices/LTC, [15:0] = KiB/slice.
             let tstg1_ok = |v: u32| valid(v) && (v & 0xffff) != 0 && ((v >> 16) & 0x1f) != 0;
             let tstg1 = if tstg1_ok(words[7]) {
+                rests_on |= 1 << 7 | 1 << 8;
                 words[7]
             } else if tstg1_ok(words[8]) {
+                rests_on |= 1 << 8;
                 words[8]
             } else {
                 return None;
@@ -2690,7 +2703,7 @@ impl FbGeometry {
         if lts_count == 0 || l2_cache_bytes == 0 {
             return None;
         }
-        Some(Self {
+        let geometry = Self {
             bus_width,
             ram_type,
             fbp_count,
@@ -2699,7 +2712,8 @@ impl FbGeometry {
             l2_cache_bytes,
             ltc_count,
             lts_count,
-        })
+        };
+        Some((geometry, rests_on))
     }
 }
 
@@ -2729,6 +2743,10 @@ pub struct GpuFacts {
     /// Bit i: attach register i came unread the last time that it was asked for, and the chip takes a value
     /// from it. The next open reads it again (`lacks_attach_register`).
     pub attach_unread: u64,
+    /// The words that the `Loaded` copy-engine map was made from (`CeMapping::words_read`).
+    pub ce_words: u32,
+    /// The words that `fb_geo` rests on (`FbGeometry::decode`).
+    pub fb_words: u16,
     /// The answer of `0x00800294`, from the branding registers (`brand_caps::from_attach`).
     pub brand_caps: u32,
     /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
@@ -3201,6 +3219,8 @@ impl GpuFacts {
             vbios_nvenc_flags: None,
             vbios_nvenc_flags_failed: false,
             attach_unread: 0,
+            ce_words: 0,
+            fb_words: 0,
             brand_caps: 0,
             pci_class: 0,
             display_fuse: None,
@@ -3822,6 +3842,17 @@ impl GpuFacts {
     pub fn display_fuse_read(&self) -> bool {
         let failed = crate::gpu::bar0_poll::is_pri_fault_word;
         self.display_fuse.is_some_and(|fuse| !failed(fuse.fuse))
+    }
+    /// Publishes the copy-engine map that `words` gave.
+    pub fn publish_ce(&mut self, mapping: CeMapping, words: &[u32; kernel_ce::REGISTERS.len()]) {
+        self.ce_words = CeMapping::words_read(self.arch(), words);
+        self.ce = CeState::Loaded(mapping);
+    }
+    /// Publishes a geometry of [`FbGeometry::decode`].
+    pub fn publish_fb_geo(&mut self, geometry: FbGeometry, rests_on: u16) {
+        self.fb_words = rests_on;
+        self.fb_geo = Some(geometry);
+        self.props.l2_cache.total_l2_bytes = geometry.l2_cache_bytes;
     }
     /// Reads `vbios_nvenc_flags` from the PROM. A failed read keeps what an earlier one gave.
     pub fn read_vbios_nvenc_flags(&mut self, rd32: impl FnMut(u64) -> Option<u32>) {

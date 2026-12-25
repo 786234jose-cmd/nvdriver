@@ -265,6 +265,14 @@ impl CeMapping {
         }
     }
 
+    /// The words that the map of this chip is made from and that `values` holds.
+    pub(crate) fn words_read(arch: [u32; 3], values: &[u32; REGISTERS.len()]) -> u32 {
+        (0..REGISTERS.len())
+            .filter(|&i| !register_unreadable(values[i]))
+            .fold(0, |read, i| read | 1 << i)
+            & Self::words_used(arch)
+    }
+
     /// The PCE words and the copy engines that a Pascal or GV11B chip has.
     fn pce_window(arch: [u32; 3]) -> (usize, u32) {
         if arch[0] == 0x130 && arch[1] == 0 {

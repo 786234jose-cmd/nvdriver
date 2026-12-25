@@ -535,13 +535,14 @@ impl GpuTable {
             if facts.ce != super::gpu::CeState::Invalidated {
                 continue;
             }
-            if let Some(mapping) = read_words(gpu_id).and_then(|words| {
+            if let Some((mapping, words)) = read_words(gpu_id).and_then(|words| {
                 super::providers::kernel_ce::CeMapping::from_registers_for_arch(
                     facts.arch(),
                     &words,
                 )
+                .map(|mapping| (mapping, words))
             }) {
-                facts.ce = super::gpu::CeState::Loaded(mapping);
+                facts.publish_ce(mapping, &words);
             } else {
                 any_remaining = true;
             }

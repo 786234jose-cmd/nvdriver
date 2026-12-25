@@ -7158,16 +7158,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             CeMapping::from_registers_for_arch(arch, &words)
         };
         // With a word of the chip's window unread, or not asked for, the map is partly or wholly a default:
-        // it does not replace one that an earlier open gave.
-        let ce_complete = complete(facts, 2, 2 + kernel_ce::REGISTERS.len());
-        facts.ce = match mapping {
+        // it replaces one that an earlier open gave only if it has each word of that one, and more.
+        let ce_read = CeMapping::words_read(arch, &words);
+        let ce_better = complete(facts, 2, 2 + kernel_ce::REGISTERS.len())
+            || (ce_read & facts.ce_words == facts.ce_words && ce_read != facts.ce_words);
+        match mapping {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
-            _ if facts.ce == CeState::Invalidated => facts.ce,
-            _ if !ce_complete && matches!(facts.ce, CeState::Loaded(_)) => facts.ce,
-            Some(mapping) => CeState::Loaded(mapping),
-            None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
-            None => facts.ce,
-        };
+            _ if facts.ce == CeState::Invalidated => {}
+            _ if !ce_better && matches!(facts.ce, CeState::Loaded(_)) => {}
+            Some(mapping) => facts.publish_ce(mapping, &words),
+            None if facts.ce == CeState::NotLoaded => facts.ce = CeState::Unknown, // `gpu_open` did this before
+            None => {}
+        }
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
         // (`DieSensor`). No reading is unknown (0), and does not replace an earlier one.
@@ -7177,15 +7179,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }) {
             facts.temp_celsius = celsius;
         }
-        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. `from_registers` puts a default in place of some
-        // unread words, so such a result does not replace an earlier one.
+        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. The decoder puts a default or a fallback word in
+        // place of some words, so a result replaces an earlier one only if it rests on each word of that one, and
+        // on more or on a complete read.
         let fb_words: [u32; super::gpu::FbGeometry::REGISTERS.len()] =
             core::array::from_fn(|i| values[ATTACH_FB + i]);
-        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words)
-            && (facts.fb_geo.is_none() || complete(facts, ATTACH_FB, ATTACH_VGX_FUSE))
+        if let Some((geo, rests_on)) = super::gpu::FbGeometry::decode(facts.boot0, &fb_words)
+            && (facts.fb_geo.is_none()
+                || (rests_on & facts.fb_words == facts.fb_words
+                    && (complete(facts, ATTACH_FB, ATTACH_VGX_FUSE) || rests_on != facts.fb_words)))
         {
-            facts.fb_geo = Some(geo);
-            facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+            facts.publish_fb_geo(geo, rests_on);
         }
         for (index, &value) in values.iter().enumerate() {
             if !failed(value) {

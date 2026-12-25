@@ -6021,13 +6021,14 @@ unsafe fn finish_runtime_activation(
                     // Restrict dynamic PCE2LCE register refreshes to Volta (GV100, arch 0x140)
                     // so legacy GPUs (such as P100 PCIe) retain their board-specific CE maps.
                     if f.arch()[0] == 0x140 {
-                        if let Some(mapping) = ce_words.and_then(|words| {
+                        if let Some((mapping, words)) = ce_words.and_then(|words| {
                             nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
                                 f.arch(),
                                 &words,
                             )
+                            .map(|mapping| (mapping, words))
                         }) {
-                            f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
+                            f.publish_ce(mapping, &words);
                         } else {
                             // Post-switch snapshot failed: invalidate any stale pre-switch mapping
                             // and block topology-dependent CE queries / copy-class admission until
@@ -10320,9 +10321,10 @@ fn refresh_live_fb_geometry(facts: &mut GpuFacts, try_rd: &impl Fn(u64) -> Optio
         };
         *dst = word;
     }
-    if let Some(geo) = nv_rs_core::rmapi::gpu::FbGeometry::from_registers(facts.boot0, &words) {
-        facts.fb_geo = Some(geo);
-        facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+    if let Some((geo, rests_on)) =
+        nv_rs_core::rmapi::gpu::FbGeometry::decode(facts.boot0, &words)
+    {
+        facts.publish_fb_geo(geo, rests_on);
     }
 }
 

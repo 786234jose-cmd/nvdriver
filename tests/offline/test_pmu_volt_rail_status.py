@@ -233,7 +233,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
-        self.assertIn("mw = pmu_power_read(&mut pio)?; " + check, source)
+        self.assertIn("let Some(mw) = pmu_power_read(&mut pio) else {", source)
+        self.assertIn("return None; }; " + check, source)
         self.assertIn("power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)", source)
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(

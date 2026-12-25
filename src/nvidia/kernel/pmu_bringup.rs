@@ -4538,7 +4538,11 @@ fn run_runtime_engines(
                                                 if power_not_asked {
                                                     return None;
                                                 }
-                                                let mw = pmu_power_read(&mut pio)?;
+                                                let Some(mw) = pmu_power_read(&mut pio) else {
+                                                    // Polling is still on: the deadline cut the read short.
+                                                    power_not_asked = field!(pio, status_shape).is_some();
+                                                    return None;
+                                                };
                                                 tick_limit_mw =
                                                     pmu_check_input_limits(&mut pio, tick_limit_mw, mw);
                                                 Some(mw)
@@ -6767,8 +6771,7 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
     ))
 }
 
-/// Whether the voltage work of this tick left too little time for a power read. A read that then got no answer
-/// would turn polling off, so the next tick asks.
+/// Whether the voltage work of this tick left too little time for a power read. Then the next tick asks.
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
     let needed_ns = crate::clock::LinuxClock.monotonic_ns() + POWER_READ_US * 1000;
@@ -6778,8 +6781,9 @@ fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
 /// One live board-power read (mW) for the monitor tick. None until this session's boot
 /// sequence completed.
 ///
-/// A failed read (including a reply timeout) turns polling off for the rest of the
-/// session and is logged once (stage 8: status, CPUCTL), so the tick never keeps
+/// A reply timeout that only the deadline of the tick caused (`RuntimeP0State::tick_budget`: less than the time of
+/// one PMU command was left) keeps polling on. Any other failed read (including a reply timeout) turns polling off
+/// for the rest of the session and is logged once (stage 8: status, CPUCTL), so the tick never keeps
 /// issuing commands to a PMU that stopped answering. The governor then falls back
 /// to its no-sensor behaviour. The transport itself cancels the timed-out sequence
 /// (`_nv028625rm`) and stays usable for later RPCs; a timed-out request may still
@@ -6788,6 +6792,8 @@ fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
 #[inline(never)]
 fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     let (mask, count) = (*field!(io, status_shape))?;
+    let full_ns = crate::clock::LinuxClock.monotonic_ns() + (TICK_PMU_US - 100_000) * 1000;
+    let cut_short = field!(io, budget).is_some_and(|budget| budget.spent(full_ns));
     let (st, cpuctl) = if pmu_write_copy_out(io, mask, count).is_ok() {
         pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD)
     } else {
@@ -6798,7 +6804,8 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     } else {
         None
     };
-    if record.is_none() {
+    let cut = cut_short && io.budget_spent() && st == pmu_fbq::TIMEOUT.0 && cpuctl & 0x10 == 0;
+    if record.is_none() && !cut {
         *field!(io, status_shape) = None;
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         unsafe { nv_rs_pmu_power_log(gpu_id, 8, st, cpuctl, 0) };

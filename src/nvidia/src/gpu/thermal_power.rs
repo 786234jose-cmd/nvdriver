@@ -567,6 +567,8 @@ pub struct PowerCapGovernor {
     limiting: bool,
     /// The power of this tick is too close to the limit (or above it) to raise a lowered cap.
     holding: bool,
+    /// Power above the limit or an outside cap has lowered `closed_loop_cap` at least once, also if it climbed back.
+    lowered: bool,
     /// The next tick may raise the cap to its target in one step ([`Self::follow_late_raise`]).
     late_raise: bool,
 }
@@ -587,6 +589,7 @@ impl PowerCapGovernor {
             closed_loop_cap: initial_ndiv,
             limiting: false,
             holding: false,
+            lowered: false,
             late_raise: false,
         }
     }
@@ -650,6 +653,7 @@ impl PowerCapGovernor {
                 self.closed_loop_cap = target_ndiv;
             }
             if mw > limit_mw {
+                self.lowered = true;
                 let overshoot_mw = mw - limit_mw;
                 let step = (overshoot_mw / 4_000).clamp(2, 24) as u16;
                 self.closed_loop_cap = self
@@ -693,7 +697,7 @@ impl PowerCapGovernor {
     /// nothing has lowered the cap since then, the next [`Self::tick`] raises it to its target in one step, as a
     /// start with that voltage does. The power must be below the limit as for each raise.
     pub fn follow_late_raise(&mut self, boot_ndiv: u16) {
-        self.late_raise = self.closed_loop_cap >= boot_ndiv;
+        self.late_raise = !self.lowered && self.closed_loop_cap >= boot_ndiv;
     }
 
     /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
@@ -701,6 +705,7 @@ impl PowerCapGovernor {
     /// applied NDIV.
     pub fn clamp_closed_loop_cap(&mut self, max_ndiv: u16) {
         if self.closed_loop_cap > max_ndiv {
+            self.lowered = true;
             self.closed_loop_cap = max_ndiv;
         }
     }
@@ -1376,6 +1381,18 @@ mod tests {
         // Only the next tick can do it.
         let (_, mut gov) = raised(None, 125_000, 120_000);
         assert_eq!(gov.tick(250_000, 172, Some(120_000)), 124 + 6);
+    }
+
+    #[test]
+    fn a_late_raise_does_not_jump_a_cap_that_the_limit_had_lowered_and_that_climbed_back() {
+        let mut gov = PowerCapGovernor::new(300_000, 74, 148);
+        assert_eq!(gov.tick(250_000, 148, Some(350_000)), 124);
+        assert_eq!(
+            [(); 4].map(|()| gov.tick(250_000, 148, Some(100_000))),
+            [130, 136, 142, 148]
+        );
+        gov.follow_late_raise(148);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 154);
     }
 
     #[test]

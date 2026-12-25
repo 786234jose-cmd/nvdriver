@@ -606,6 +606,13 @@ pub struct ReplayableFaultRing {
     /// slots were already consumed (`VALID` cleared); retried before the next pass finishes
     /// so fetched fatal/serviceable entries are never dropped.
     pub pending_get_sync: bool,
+    /// A give-back ([`Self::resync`]) whose register reads failed: the ring is serviced only once the hardware GET and
+    /// PUT were read, retried before each pass.
+    pub needs_resync: bool,
+    /// The GET the hardware is known to hold: read at enable and resync, or last written. While a GET write is owed
+    /// ([`Self::pending_get_sync`]) it is where the hardware still points, the oldest slot this servicer consumed
+    /// without publishing; a give-back that finds GET there keeps the write.
+    pub hw_get: u32,
     /// Per-engine ring queue of distinct cancelled fault identities retained until RC
     /// recovery consumes them: indices `0..cancelled_ready_len` have completed hardware
     /// `REPLAY_CANCEL_GLOBAL`; `cancelled_ready_len..cancelled_len` await cancel flush.
@@ -643,6 +650,8 @@ impl ReplayableFaultRing {
             pending_cancel_count: 0,
             pending_first_cancelled: None,
             pending_get_sync: false,
+            needs_resync: false,
+            hw_get: 0,
             cancelled_queue: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
             cancelled_head: 0,
             cancelled_len: 0,
@@ -811,6 +820,25 @@ impl ReplayableFaultRing {
         true
     }
 
+    /// Issues the replay still owed (`pending_replay_start`), if any: [`ReplayType::Start`] when it went out.
+    fn issue_pending_replay(&mut self, io: &mut impl RegisterIo) -> Result<ReplayType, NvStatus> {
+        if !self.pending_replay_start {
+            return Ok(ReplayType::None);
+        }
+        // Pascal's MMU drops a replay that names a PDB outside its PDB_ID cache (NVIDIA's
+        // `uvm_pascal_host.c`), so it gets one for all PDBs, as in nouveau's
+        // `gp100_vmm_fault_replay`. That also needs no aperture for a PDB in video memory.
+        let target_pdb = if self.pending_replay_multi_pdb || self.model == RingModel::Gp100 {
+            None
+        } else {
+            self.pending_replay_pdb
+        };
+        issue_mmu_replay(io, target_pdb, ReplayType::Start)?;
+        self.clear_pending_replay_start();
+        self.total_replays = self.total_replays.saturating_add(1);
+        Ok(ReplayType::Start)
+    }
+
     /// Retries any retained MMU replay/cancel operations from a prior timeout,
     /// returning `(replay_issued, cancelled_count, first_cancelled)` once completed.
     /// When `deliver_cancelled` is `false`, newly flushed cancelled identities remain
@@ -820,23 +848,9 @@ impl ReplayableFaultRing {
         io: &mut impl RegisterIo,
         deliver_cancelled: bool,
     ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
-        let mut issued = ReplayType::None;
+        let mut issued = self.issue_pending_replay(io)?;
         let mut cancelled = 0u32;
         let mut first_cancelled = None;
-        if self.pending_replay_start {
-            // Pascal's MMU drops a replay that names a PDB outside its PDB_ID cache (NVIDIA's
-            // `uvm_pascal_host.c`), so it gets one for all PDBs, as in nouveau's
-            // `gp100_vmm_fault_replay`. That also needs no aperture for a PDB in video memory.
-            let target_pdb = if self.pending_replay_multi_pdb || self.model == RingModel::Gp100 {
-                None
-            } else {
-                self.pending_replay_pdb
-            };
-            issue_mmu_replay(io, target_pdb, ReplayType::Start)?;
-            self.clear_pending_replay_start();
-            self.total_replays = self.total_replays.saturating_add(1);
-            issued = ReplayType::Start;
-        }
         if self.pending_cancel_global {
             issue_mmu_replay(io, None, ReplayType::CancelGlobal)?;
             cancelled = self.pending_cancel_count;
@@ -867,7 +881,10 @@ impl ReplayableFaultRing {
         let mut get_sync_err: Option<NvStatus> = None;
         if self.pending_get_sync {
             match self.write_get(io, self.cached_get) {
-                Ok(()) => self.pending_get_sync = false,
+                Ok(()) => {
+                    self.pending_get_sync = false;
+                    self.hw_get = self.cached_get;
+                }
                 Err(err) => get_sync_err = Some(err),
             }
         }
@@ -983,7 +1000,9 @@ impl ReplayableFaultRing {
         self.max_entries = max_entries;
         self.cached_get = get;
         self.cached_put = put;
+        self.hw_get = get;
         self.pending_get_sync = false;
+        self.needs_resync = false;
         self.clear_pending_replay_start();
         self.clear_pending_cancel();
     }
@@ -1002,11 +1021,124 @@ impl ReplayableFaultRing {
         }
     }
 
+    /// Hands the ring to another servicer (stock nvidia-uvm.ko's `nvUvmInterfaceOwnPageFaultIntr(TRUE)`, which then
+    /// reads GET and PUT, `uvm_gpu_replayable_faults.c:128-129`). The GET this servicer owes for packets it consumed
+    /// is written first, so the other servicer starts behind no slot whose `VALID` was cleared here, and a replay
+    /// still owed is issued (it only retries stalled accesses, which then fault into the other servicer's ring). A
+    /// cancel still owed is not issued: `REPLAY_CANCEL_GLOBAL` names no PDB and no address, so at the take it could
+    /// cancel faults the other servicer has to answer. It waits for [`Self::resync`], which turns it into a replay;
+    /// its identities stay queued for RC recovery, and its faults stay stalled until the replay or the other
+    /// servicer's next one. A replay that cannot be issued stays owed. While an earlier give-back is still unsettled
+    /// ([`Self::needs_resync`]) nothing is done: the GET and the replay owed are from before that earlier hand-over,
+    /// and the other servicer may have moved GET since.
+    ///
+    /// Fails, with the ring still this servicer's, when the owed GET cannot be written: stock nvidia-uvm.ko reads GET
+    /// after the take (`fault_buffer_reinit_replayable_faults`, `uvm_gpu_replayable_faults.c:218`) and its fetch spins
+    /// on an entry that is not valid (`fetch_fault_buffer_entries`, `:877`), so it would wait forever at a slot whose
+    /// `VALID` was cleared here. The caller refuses the take then, which stock handles
+    /// (`uvm_gpu_replayable_faults.c:188-193`).
+    pub fn hand_over(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+        if !self.enabled || self.max_entries == 0 || self.needs_resync {
+            return Ok(());
+        }
+        if self.pending_get_sync {
+            self.write_get(io, self.cached_get)?;
+            self.pending_get_sync = false;
+            self.hw_get = self.cached_get;
+        }
+        let _ = self.issue_pending_replay(io);
+        Ok(())
+    }
+
+    /// Takes the ring back after another servicer had it (stock nvidia-uvm.ko between
+    /// `nvUvmInterfaceOwnPageFaultIntr(TRUE)` and `(FALSE)`): GET and PUT are read again as
+    /// stock's `fault_buffer_init_replayable_faults` reads them when it starts servicing
+    /// (`uvm_gpu_replayable_faults.c:128-129`). A read that fails, an all-ones word (a GPU off the bus) or a cursor
+    /// outside the ring keeps the resync owed ([`Self::needs_resync`]) and the ring is not serviced until it succeeds.
+    /// The packets the other servicer consumed are behind the hardware GET and are not read again. A GET write still
+    /// owed is kept only when GET is where this servicer left it ([`Self::hw_get`]); otherwise the other servicer moved
+    /// past it and the write would move GET back. A cancel left from before the hand-over ([`Self::hand_over`] leaves
+    /// every owed cancel) is not issued: a global cancel now would hit whatever faults the other servicer left
+    /// stalled. A replay is issued in its place
+    /// (it only retries stalled accesses): a fault it was for that is still stalled faults again and is serviced here,
+    /// and cancelled with the faults of this ownership if it is still fatal. The identities it was for go to RC
+    /// recovery.
+    pub fn resync(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+        if !self.enabled || self.max_entries == 0 {
+            self.needs_resync = false;
+            return Ok(());
+        }
+        self.needs_resync = true;
+        let (get, put) = self.read_cursors(io)?;
+        if !(self.pending_get_sync && get == self.hw_get) {
+            self.cached_get = get;
+            self.pending_get_sync = false;
+        }
+        self.hw_get = get;
+        self.cached_put = put;
+        if self.pending_cancel_global {
+            if let Some(first) = self.pending_first_cancelled
+                && self.enqueue_cancelled(&first)
+            {
+                self.pending_first_cancelled = None;
+            }
+            self.pending_cancel_global = false;
+            self.pending_cancel_count = 0;
+            self.cancelled_ready_len = self.cancelled_len;
+            self.record_pending_replay_pdb(None, true);
+            self.pending_replay_start = true;
+        }
+        self.needs_resync = false;
+        Ok(())
+    }
+
+    /// A pass that cannot read the ring (a resync still owed) still hands RC recovery one identity whose cancel the
+    /// hardware already completed; it touches no register.
+    pub fn take_ready_cancelled(&mut self, deliver_cancelled: bool) -> Option<ServiceSummary> {
+        if !deliver_cancelled {
+            return None;
+        }
+        let first_cancelled = self.pop_ready_cancelled()?;
+        Some(ServiceSummary {
+            raw_fetched: 0,
+            coalesced_count: 0,
+            pages_mapped: 0,
+            already_mapped: 0,
+            cancelled: 0,
+            replay_issued: ReplayType::None,
+            first_cancelled: Some(first_cancelled),
+        })
+    }
+
+    /// GET and PUT as [`Self::resync`] reads them, without the flags, which stay for the next fetch: on GV100 an
+    /// all-ones word (a GPU off the bus) is refused, on Pascal a PRI error; a cursor outside the ring is refused on
+    /// both.
+    fn read_cursors(&self, io: &mut impl RegisterIo) -> Result<(u32, u32), NvStatus> {
+        match self.model {
+            RingModel::Gv100 => {
+                let raw_get = io.read32(FAULT_BUFFER_GET)?;
+                let raw_put = io.read32(FAULT_BUFFER_PUT)?;
+                let get = raw_get & PTR_MASK;
+                let put = raw_put & PTR_MASK;
+                if raw_get == u32::MAX
+                    || raw_put == u32::MAX
+                    || get >= self.max_entries
+                    || put >= self.max_entries
+                {
+                    return Err(INVALID_STATE);
+                }
+                Ok((get, put))
+            }
+            RingModel::Gp100 => gp100_fault_ring::read_cursors(io, self.max_entries),
+        }
+    }
+
     /// Disables the hardware fault buffer and resets software enable state. When this fails, the
     /// hardware may still write to the ring ([`Self::off_unconfirmed`]).
     pub fn disable(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         self.enabled = false;
         self.pending_get_sync = false;
+        self.needs_resync = false;
         self.clear_pending_replay_start();
         self.clear_pending_cancel();
         let disabled = match self.model {
@@ -1171,6 +1303,7 @@ impl ReplayableFaultRing {
                 }
             } else {
                 self.pending_get_sync = false;
+                self.hw_get = get;
             }
         }
 
@@ -2714,34 +2847,51 @@ mod tests {
         assert_eq!(ring_state.has_pending_faults(&mut gpu, &buf), Ok(false));
     }
 
+    /// [`MockGpu`] whose PUT reads fail while `fail_put_reads`.
+    /// A GPU whose PUT reads or GET writes can be made to fail.
+    struct FlakyCursorGpu {
+        inner: MockGpu,
+        fail_put_reads: bool,
+        fail_get_writes: bool,
+    }
+
+    impl FlakyCursorGpu {
+        fn new() -> Self {
+            Self {
+                inner: MockGpu::new(),
+                fail_put_reads: false,
+                fail_get_writes: false,
+            }
+        }
+    }
+
+    impl RegisterIo for FlakyCursorGpu {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == FAULT_BUFFER_PUT && self.fail_put_reads {
+                return Err(NvStatus(0x65));
+            }
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == FAULT_BUFFER_GET && self.fail_get_writes {
+                return Err(NvStatus(0x65));
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    /// Every fault cancelled.
+    struct RejectAll;
+
+    impl FaultPageMapper for RejectAll {
+        fn map_fault_page(&mut self, _fault: &CoalescedFault) -> FaultMapResult {
+            FaultMapResult::Cancel
+        }
+    }
+
     #[test]
     fn read_put_failure_still_delivers_ready_cancelled_and_preserves_unfinished_work() {
-        struct FailPutReadGpu {
-            inner: MockGpu,
-            fail_put_reads: bool,
-        }
-        impl RegisterIo for FailPutReadGpu {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                if offset == FAULT_BUFFER_PUT && self.fail_put_reads {
-                    return Err(NvStatus(0x65));
-                }
-                self.inner.read32(offset)
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                self.inner.write32(offset, value)
-            }
-        }
-        struct RejectAll;
-        impl FaultPageMapper for RejectAll {
-            fn map_fault_page(&mut self, _fault: &CoalescedFault) -> FaultMapResult {
-                FaultMapResult::Cancel
-            }
-        }
-
-        let mut gpu = FailPutReadGpu {
-            inner: MockGpu::new(),
-            fail_put_reads: false,
-        };
+        let mut gpu = FlakyCursorGpu::new();
         let mut ring_state = ReplayableFaultRing::new();
         ring_state.enable(&mut gpu, 0x5000_0000, 16, false).unwrap();
         let mut buf = [[0u32; 8]; 16];
@@ -2774,5 +2924,278 @@ mod tests {
         );
         assert!(ring_state.pending_get_sync);
         assert_eq!(ring_state.has_pending_faults(&mut gpu, &buf), Ok(true));
+    }
+
+    /// A give-back whose PUT read fails keeps the resync owed; the one that succeeds takes the other servicer's
+    /// cursors, and the cancelled identity this servicer queued before the handover is still owed to RC recovery.
+    #[test]
+    fn a_failed_resync_stays_owed_and_keeps_the_queued_cancels() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 16, false).unwrap();
+        let mut buf = [[0u32; 8]; 16];
+        buf[0] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        buf[1] = make_pkt(0x20_0000, 0x8000_0000, 1, 0, true);
+        gpu.inner.put = 2;
+        let mut scratch = [CoalescedFault::empty(); 16];
+        ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .unwrap();
+        assert!(
+            ring_state.has_ready_cancelled(),
+            "the second identity waits for RC recovery"
+        );
+        // the other servicer consumed 2..5; the GPU wrote two more
+        gpu.inner.get = 5;
+        gpu.inner.put = 7;
+        gpu.fail_put_reads = true;
+        assert!(ring_state.resync(&mut gpu).is_err());
+        assert!(ring_state.needs_resync);
+        gpu.fail_put_reads = false;
+        ring_state.resync(&mut gpu).unwrap();
+        assert!(!ring_state.needs_resync);
+        assert_eq!((ring_state.cached_get, ring_state.cached_put), (5, 7));
+        assert!(ring_state.has_ready_cancelled());
+    }
+
+    /// Two packets consumed and cancelled here, the second identity still queued for RC recovery.
+    fn ring_with_a_queued_cancel(
+        gpu: &mut FlakyCursorGpu,
+        buf: &mut [[u32; 8]; 16],
+    ) -> ReplayableFaultRing {
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(gpu, 0x5000_0000, 16, false).unwrap();
+        buf[0] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        buf[1] = make_pkt(0x20_0000, 0x8000_0000, 1, 0, true);
+        gpu.inner.put = 2;
+        let mut scratch = [CoalescedFault::empty(); 16];
+        ring_state
+            .service_batch(gpu, buf, &mut scratch, &mut RejectAll)
+            .unwrap();
+        assert!(ring_state.has_ready_cancelled());
+        ring_state
+    }
+
+    /// A give-back reading an all-ones word or a cursor outside the ring keeps the resync owed; GET 5 and PUT 7 then
+    /// complete it.
+    #[test]
+    fn a_resync_refuses_cursors_that_are_not_in_the_ring() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut ring_state = ring_with_a_queued_cancel(&mut gpu, &mut buf);
+        for (get, put) in [(u32::MAX, 7), (5, u32::MAX), (16, 7), (5, 16)] {
+            gpu.inner.get = get;
+            gpu.inner.put = put;
+            assert!(ring_state.resync(&mut gpu).is_err());
+            assert!(ring_state.needs_resync);
+            assert_eq!((ring_state.cached_get, ring_state.cached_put), (2, 2));
+        }
+        gpu.inner.get = 5;
+        gpu.inner.put = 7;
+        ring_state.resync(&mut gpu).unwrap();
+        assert!(!ring_state.needs_resync);
+        assert_eq!((ring_state.cached_get, ring_state.cached_put), (5, 7));
+    }
+
+    /// While the resync is owed, a cancel the hardware already completed still goes to RC recovery, without a
+    /// register access; with delivery off it stays queued.
+    #[test]
+    fn a_ready_cancel_is_delivered_while_the_resync_is_owed() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut ring_state = ring_with_a_queued_cancel(&mut gpu, &mut buf);
+        gpu.fail_put_reads = true;
+        assert!(ring_state.resync(&mut gpu).is_err());
+        assert_eq!(ring_state.take_ready_cancelled(false), None);
+        gpu.inner.writes.clear();
+        let summary = ring_state.take_ready_cancelled(true).unwrap();
+        assert_eq!(
+            summary.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x20_0000, 0x8000_0000))
+        );
+        assert_eq!(summary.replay_issued, ReplayType::None);
+        assert!(gpu.inner.writes.is_empty());
+        assert_eq!(ring_state.take_ready_cancelled(true), None);
+    }
+
+    /// The hand-over writes the GET still owed. When even that fails, a give-back that finds GET where this servicer
+    /// left it keeps the write (the slots behind it were consumed here); one that finds GET moved takes the other
+    /// servicer's. Nothing has to be read at the hand-over for that.
+    #[test]
+    fn an_owed_get_write_is_kept_only_while_get_has_not_moved() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut ring_state = ring_with_a_queued_cancel(&mut gpu, &mut buf);
+        // the GET write of that pass did not commit: the hardware still points at slot 0
+        gpu.inner.get = 0;
+        ring_state.hw_get = 0;
+        ring_state.pending_get_sync = true;
+        let owed = ring_state;
+        assert_eq!(ring_state.hand_over(&mut gpu), Ok(()));
+        assert_eq!((gpu.inner.get, ring_state.hw_get), (2, 2));
+        assert!(!ring_state.pending_get_sync);
+
+        for (moved_to, kept) in [(0, true), (4, false)] {
+            let mut ring_state = owed;
+            gpu.inner.get = 0;
+            gpu.inner.put = 4;
+            gpu.fail_get_writes = true;
+            assert!(
+                ring_state.hand_over(&mut gpu).is_err(),
+                "the take is refused"
+            );
+            assert!(ring_state.pending_get_sync);
+            gpu.fail_get_writes = false;
+            gpu.inner.get = moved_to;
+            ring_state.resync(&mut gpu).unwrap();
+            assert_eq!(ring_state.pending_get_sync, kept);
+            assert_eq!(ring_state.cached_get, if kept { 2 } else { 4 });
+            assert_eq!(ring_state.hw_get, moved_to);
+        }
+    }
+
+    /// Counts the `REPLAY_CANCEL_GLOBAL` commands written.
+    fn cancels(gpu: &FlakyCursorGpu) -> usize {
+        gpu.inner
+            .writes
+            .iter()
+            .filter(|&&(reg, val)| reg == MMU_INVALIDATE && val == 0x8000_00e3)
+            .count()
+    }
+
+    /// Two packets consumed and found fatal here, and their cancel timed out: it is still owed, the identities wait
+    /// for it.
+    fn ring_with_an_owed_cancel(
+        gpu: &mut FlakyCursorGpu,
+        buf: &mut [[u32; 8]; 16],
+    ) -> ReplayableFaultRing {
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(gpu, 0x5000_0000, 16, false).unwrap();
+        buf[0] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        buf[1] = make_pkt(0x20_0000, 0x8000_0000, 1, 0, true);
+        gpu.inner.put = 2;
+        gpu.inner.inv_status = 0x0000_8000; // FIFO stalled: the cancel times out
+        let mut scratch = [CoalescedFault::empty(); 16];
+        assert!(ring_state
+            .service_batch(gpu, buf, &mut scratch, &mut RejectAll)
+            .is_err());
+        gpu.inner.inv_status = 0x0020_8001;
+        assert!(ring_state.pending_cancel_global);
+        assert!(!ring_state.has_ready_cancelled());
+        ring_state
+    }
+
+    /// The hand-over issues no cancel still owed, even with the MMU ready for it: a global cancel at the take could
+    /// hit faults the other servicer has to answer. It is not issued after the give-back either: a replay goes in its
+    /// place, and its identities go to RC recovery.
+    #[test]
+    fn a_cancel_left_from_before_the_hand_over_becomes_a_replay() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut ring_state = ring_with_an_owed_cancel(&mut gpu, &mut buf);
+
+        gpu.inner.writes.clear();
+        assert_eq!(ring_state.hand_over(&mut gpu), Ok(()));
+        assert_eq!(cancels(&gpu), 0);
+        assert!(ring_state.pending_cancel_global);
+        assert!(!ring_state.has_ready_cancelled());
+        gpu.inner.writes.clear();
+        ring_state.resync(&mut gpu).unwrap();
+        assert!(!ring_state.pending_cancel_global);
+        assert!(ring_state.pending_replay_start);
+        let mut scratch = [CoalescedFault::empty(); 16];
+        let s = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .unwrap();
+        assert_eq!(s.replay_issued, ReplayType::Start);
+        assert_eq!(
+            s.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x7000_0000))
+        );
+        assert_eq!(
+            ring_state
+                .take_ready_cancelled(true)
+                .and_then(|s| s.first_cancelled)
+                .map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x20_0000, 0x8000_0000))
+        );
+        assert_eq!(ring_state.has_pending_faults(&mut gpu, &buf), Ok(false));
+        assert_eq!(cancels(&gpu), 0);
+    }
+
+    /// The hand-over issues a replay still owed, and only that: the cancel owed with it waits for the give-back.
+    #[test]
+    fn the_hand_over_issues_an_owed_replay_but_not_the_owed_cancel() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut ring_state = ring_with_an_owed_cancel(&mut gpu, &mut buf);
+        ring_state.record_pending_replay_pdb(None, true);
+        ring_state.pending_replay_start = true;
+        let replays = ring_state.total_replays;
+
+        gpu.inner.writes.clear();
+        assert_eq!(ring_state.hand_over(&mut gpu), Ok(()));
+        assert_eq!(ring_state.total_replays, replays + 1);
+        assert!(!ring_state.pending_replay_start);
+        assert_eq!(cancels(&gpu), 0);
+        assert!(ring_state.pending_cancel_global);
+
+        // a replay that cannot be issued stays owed, like the GET
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut stalled = ring_with_an_owed_cancel(&mut gpu, &mut buf);
+        stalled.record_pending_replay_pdb(None, true);
+        stalled.pending_replay_start = true;
+        gpu.inner.inv_status = 0x0000_8000;
+        assert_eq!(
+            stalled.hand_over(&mut gpu),
+            Ok(()),
+            "only an owed GET refuses the take"
+        );
+        assert!(stalled.pending_replay_start && stalled.pending_cancel_global);
+    }
+
+    /// A second take while the first give-back is still unsettled writes no GET and issues no cancel: both are from
+    /// before the first hand-over. The give-back that then succeeds takes the GET stock moved to, and the owed cancel
+    /// becomes a replay. (The kernel refuses a first take whose GET write fails, so a GET is not owed across a
+    /// hand-over there; the ring keeps the guard on its own.)
+    #[test]
+    fn a_take_before_the_give_back_settled_issues_nothing_owed() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut ring_state = ring_with_an_owed_cancel(&mut gpu, &mut buf);
+        // the GET write did not commit either
+        let consumed_to = ring_state.cached_get;
+        gpu.inner.get = 0;
+        ring_state.hw_get = 0;
+        ring_state.pending_get_sync = true;
+
+        gpu.fail_get_writes = true;
+        gpu.inner.inv_status = 0x0000_8000;
+        assert!(ring_state.hand_over(&mut gpu).is_err());
+        assert!(ring_state.pending_get_sync && ring_state.pending_cancel_global);
+        // stock serviced the ring up to 3; the give-back cannot read PUT
+        gpu.fail_get_writes = false;
+        gpu.inner.inv_status = 0x0020_8001;
+        gpu.inner.get = 3;
+        gpu.inner.put = 4;
+        gpu.fail_put_reads = true;
+        assert!(ring_state.resync(&mut gpu).is_err());
+        assert!(ring_state.needs_resync);
+
+        gpu.inner.writes.clear();
+        assert_eq!(ring_state.hand_over(&mut gpu), Ok(()));
+        assert_eq!(gpu.inner.get, 3, "GET is not moved back");
+        assert_eq!(cancels(&gpu), 0);
+        assert!(ring_state.pending_get_sync && ring_state.pending_cancel_global);
+        assert_eq!(ring_state.cached_get, consumed_to);
+
+        gpu.fail_put_reads = false;
+        ring_state.resync(&mut gpu).unwrap();
+        assert_eq!((ring_state.cached_get, ring_state.cached_put), (3, 4));
+        assert!(!ring_state.pending_get_sync && !ring_state.pending_cancel_global);
+        assert!(ring_state.pending_replay_start);
+        assert!(ring_state.has_ready_cancelled());
+        assert_eq!(cancels(&gpu), 0);
     }
 }

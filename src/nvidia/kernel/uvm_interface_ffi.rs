@@ -1512,14 +1512,33 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_service_device_interrupts_rm(device: u6
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_own_page_fault_intr(device: u64, own: bool) -> u32 {
-    unsafe {
-        if own {
-            // Yield hardware replayable fault buffer polling to stock nvidia-uvm.ko.
-            nv_rs_uvm_fault_poll_stop();
+    let gpu_id = {
+        // SAFETY: the bridge lock serializes the iface registry.
+        let _guard = unsafe { LockGuard::acquire() };
+        match unsafe { iface_mut() }.own_page_fault_intr(device) {
+            Ok(gpu_id) => gpu_id,
+            Err(st) => return st.0,
         }
-        let _guard = LockGuard::acquire();
-        iface_mut().own_page_fault_intr(device, own).0
+    };
+    // `kgmmuChangeReplayableFaultOwnership_GV100`: per GPU, both ways. Stock nvidia-uvm.ko taking the interrupt gets
+    // this GPU's ring with no pass of ours on it (the worker holds the node lock across a pass), with the GET and a
+    // replay nvidia_rs owed written and an owed cancel left for the give-back (`ReplayableFaultRing::hand_over`);
+    // giving it back has nvidia_rs service the ring again from the hardware GET. The node lock is taken after the
+    // bridge lock is released, as the teardown entry points do, so stopping the worker never waits under `rm_api`.
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Err(st) = crate::rmapi_node::with_uvm_backing(|engines, _| engines.set_fault_intr_owner(gpu_id, own)) {
+        // no slot for the take: refused, and nvidia_rs keeps servicing the ring
+        return st.0;
     }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        if own {
+            // SAFETY: only stops the fault worker.
+            unsafe { nv_rs_uvm_fault_poll_stop() };
+        }
+    }
+    NvStatus::OK.0
 }
 
 #[unsafe(no_mangle)]

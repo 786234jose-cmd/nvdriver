@@ -138,6 +138,14 @@ pub fn read_put(io: &mut impl RegisterIo, entries: u32) -> Result<PutStatus, NvS
     })
 }
 
+/// Reads `GET` and `PUT` without touching `INFO`, whose flags the next [`read_put`] reports.
+pub fn read_cursors(io: &mut impl RegisterIo, entries: u32) -> Result<(u32, u32), NvStatus> {
+    Ok((
+        read_index(io, REGS.get, entries)?,
+        read_index(io, REGS.put, entries)?,
+    ))
+}
+
 /// Frees the entries before `index`. `GET` has no flags to clear, so this is one write.
 pub fn write_get(io: &mut impl RegisterIo, index: u32) -> Result<(), NvStatus> {
     io.write32(REGS.get, index)

@@ -7729,8 +7729,8 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
             ptr::write(cancelled_va_out, 0);
         }
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
-        // the legacy rings are skipped once they gave the worker up (a ring disabled, stock nvidia-uvm.ko taking the
-        // interrupt) while an R620 buffer keeps it running
+        // the legacy rings are skipped once none wants the worker (the last ring nvidia_rs services disabled or taken
+        // by stock nvidia-uvm.ko) while an R620 buffer keeps it running; a ring stock owns is skipped in the pass
         let serviced = if legacy {
             with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper))
         } else {

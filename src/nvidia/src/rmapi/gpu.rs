@@ -4838,6 +4838,17 @@ pub fn virtualization_mode(system: &SystemProps, gpu: &GpuProps, params: &mut [u
     status::OK
 }
 
+/// 0x208001a3 `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO` (56 B in 580, 320 B in 615/620/621, `NvU8 state` at +0
+/// in both): `subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL` (flags 0x118, CPU-RM) stores only `state` =
+/// UNSUPPORTED (0) on a GPU without fabric probe (580.178.04 `subdevice_ctrl_gpu_kernel.c:3312-3316`, 620.85.02
+/// `subdevice_ctrl_gpu_kernel.c:3291-3295`); every other byte keeps the caller's, as stock copies the whole block in
+/// and back out. nvdriver runs no fabric probe on any GPU.
+pub fn fabric_probe_info(params: &mut [u8]) -> NvStatus {
+    const STATE_UNSUPPORTED: u8 = 0;
+    params[0] = STATE_UNSUPPORTED;
+    status::OK
+}
+
 /// 0x20800119 `NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO` (4 bytes) for a chip that is not
 /// one of the two the closed handler special-cases (`_nv054300rm`; GV100 is neither).
 pub fn simulation_info(gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
@@ -15816,10 +15827,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None if gpu.vbios_ecc_capable == Some(false) => status::NOT_SUPPORTED,
                 _ => status::OK,
             },
-            CMD_GPU_GET_FABRIC_PROBE_STATE => {
-                clear(params);
-                status::OK
-            }
+            CMD_GPU_GET_FABRIC_PROBE_STATE => fabric_probe_info(params),
             // The chip SKU comes from the board's VBIOS BIT `'i'` data (`chip_sku_from_bit_i`):
             // P100 PCIe 16 GB reports "15F8-892-A1", P106-090 "1C09-090-A1"; when no SKU
             // was read the legacy "896" fallback below is kept.

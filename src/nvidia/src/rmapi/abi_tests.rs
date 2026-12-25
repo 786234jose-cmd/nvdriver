@@ -249,7 +249,7 @@ fn native_bodies_only_on_unchanged_blocks() {
     // and, as the v1 form (both flags 0x10518, no ROUTE_TO_PHYSICAL), the kernel side's own control
     assert!(abi::native_body_applies(Abi::Gmc, 0x2080_183c, 28));
     // GET_GPU_FABRIC_PROBE_INFO (0x2080_01a3, flags 0x118, CPU-RM local): grew 56 -> 320 bytes in 615/620/621,
-    // with `NvU8 state` at offset 0 (`0 = UNSUPPORTED`), so nvdriver's zero-and-OK body matches both layouts
+    // with `NvU8 state` at offset 0 (`0 = UNSUPPORTED`), so nvdriver's body (`state` only) matches both layouts
     assert!(abi::native_body_applies(Abi::Gmc, 0x2080_01a3, 320));
     assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_01a3, 56));
     // the 580 interface is not affected

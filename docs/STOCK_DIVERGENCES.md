@@ -1384,10 +1384,21 @@ a new entry starts at SD-26.
   not bring it back, even if it answers again. That takes a reboot.
   `s2idle_keep_gpu=2` drops both conditions, for a desktop whose compositor uses the GPU, and refuses S3 (`EBUSY`
   from `.prepare`, before any device is suspended) while the GPU has a session to lose. Hibernation is not refused.
+  For the sleep nvdriver takes the clock boosts of the programs back (`NV2080_CTRL_CMD_PERF_BOOST`: libcuda asks for one
+  without an end and clears it about 15 s after the last work, which a frozen program cannot do) and asks for them again
+  at resume. The sleep can end a boost with an end early: one for CUDA returns for about two seconds only, also if it
+  had run out before, any other not at all. If a subdevice also holds a CUDA boost without an end, GSP-RM has one
+  without an end for both, and both return as such. GSP-RM counts the CUDA boosts of all programs together: if one did
+  not return, its program's own CLEAR would end another one's boost. At most 1,024 are taken back. One that GSP-RM
+  refuses or does not answer about is lost, and the program's CLEAR for it is answered without GSP-RM; if GSP-RM still
+  holds it, it stays until its subdevice is freed. Not taken back: a boost without the CUDA flag of a subdevice that
+  asked for both kinds, which no CLEAR reaches.
 - **Why**: suspend-to-idle does not cut the GPU's power, so its programs can go on without saving anything.
 - **Stock's likely reason**: a guess: the power. An idle GPU in D0 draws several watts for the whole sleep.
-- **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power.
-- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`).
+- **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power, or a program runs at
+  lower clocks after a sleep than before.
+- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`),
+  `src/nvidia/kernel/gsp_route.rs` (`pause_perf_boosts`, `resume_perf_boosts`).
 - **Status**: Open.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set

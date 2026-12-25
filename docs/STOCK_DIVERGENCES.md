@@ -119,7 +119,9 @@ a new entry starts at SD-26.
   alone counted 0 to 160 a second on an idle card and 5.6 to 14.6 million during copies from the host, so it does see a
   PCIe transfer that reaches the memory. Bit 29 counted about 500,000 a second on an idle card, probably from the
   driver's own register accesses: 64 reads added about 2,000. With it the counter never read zero, so no HBM PLL write
-  passed its check, not even the step down after a double-bit error. Not measured: CPU access through BAR1.
+  passed its check, not even the step down after a double-bit error. CPU access through BAR1 counts as well. The
+  highest reading in 2.2 seconds was 6 to 15 with an idle mapping, and 10.7 to 16.2 million while a program wrote and
+  read through it. The driver clears the counter every second, so that is the traffic of at most one second.
 
 ### SD-188: 0x20808542 gives the event mask only, no event records
 
@@ -148,6 +150,21 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: after a fault it only has to keep the faulted channel from running again.
 - **Suspect it when:** a memory clock step is never applied and `0x2630` does not read back as written, or work stands
   still after a step (note `504d001d`).
+- **What the pause does not cover:** CPU access through a BAR1 mapping, which uses no runlist. A requested step waits
+  for a second without memory traffic, so a busy mapping holds it off: with one, a Quadro GV100 and a Tesla V100 PCIe
+  took none of four requested steps within 12 seconds. For a step down after a double-bit error, the worker clears the
+  counters after the pause and waits 0.1 ms only if it had to quiesce the engines actively. An already idle tick skips
+  that reset and wait. On the Tesla the step came about 2 seconds after the load that made the
+  errors had started, with the mapping busy. 48 words read through the mapping in that second were wrong, and none
+  later. The run cannot tell whether the unstable clock or the step made them, or why the look at the counters found
+  no traffic: a gap in it, or a counter that missed it. An access that starts between that look and the PLL write is
+  not held off by anything.
+- **Read in the code, not shown by a run:** the worker thread holds the lock of the RM API node during the step, so no
+  RM call of a program runs beside it. A mapping that is counted in every look would hold off the step down as well,
+  second after second, while the memory goes on making errors. The pause leaves alone `0x1620` and bit 0 of `0x26f0`.
+  The PMU clears bits of the first and that bit of the second when a script of its sequencer stops the memory, and sets
+  them again when the script lets it go (stock's precharge script has both commands, SD-193). A Quadro with an active
+  display was not tested.
 - **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`pause_gv100_runlists`), `src/nvidia/kernel/pmu_bringup.rs`
   (`restore_hbm_pfifo_sched`). **Status:** open.
 

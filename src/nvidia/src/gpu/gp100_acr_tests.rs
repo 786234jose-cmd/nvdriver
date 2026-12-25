@@ -38,11 +38,11 @@ fn ucode(magic: u32, version: u32, size: u32, patch: [u32; 2]) -> Vec<u8> {
     file
 }
 
-fn early_release() -> Vec<u8> {
+pub(in crate::gpu) fn early_release() -> Vec<u8> {
     ucode(EARLY_RELEASE_MAGIC, 7, 0, [0x300, 0])
 }
 
-fn bootloader() -> Vec<u8> {
+pub(in crate::gpu) fn bootloader() -> Vec<u8> {
     let words = [
         (0, EARLY_RELEASE_MAGIC),
         (12, 0x18),

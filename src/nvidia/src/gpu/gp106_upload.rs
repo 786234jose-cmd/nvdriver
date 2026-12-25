@@ -28,7 +28,8 @@ pub struct Images<'a> {
     pub logical_bytes: u32,
     pub pages: &'a [u8],
 }
-struct Bus<'a, R>(&'a mut R);
+/// A register backend as the PRAMIN window takes it.
+pub(super) struct Bus<'a, R>(pub(super) &'a mut R);
 impl<R: RegisterIo> pramin::Registers for Bus<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.0.read32(offset)

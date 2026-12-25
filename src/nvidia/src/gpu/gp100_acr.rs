@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! GP100's high-secure ACR firmware for the PMU: the load records of driver 580.178.04 in
 //! `gp100.fw`, and linux-firmware's `nvidia/gp100/acr/{bl,ucode_unload}`. Parses both and prepares
-//! the images the falcon bootloader loads. Nothing calls it yet.
+//! the images the falcon bootloader loads. `gp100_secure_boot` runs them.
 //!
 //! Formats: Linux v6.8 Nouveau `include/nvfw/{acr,flcn,fw,hs}.h`, `nvkm/falcon/fw.c`; the load
 //! descriptor is `gm200_acr_load_setup`'s (`nvkm/subdev/acr/gm200.c`). `gp106_acr` and `gv11b_fw`
@@ -28,7 +28,7 @@ const MAGIC: u32 = 0x10de;
 const SIGNATURE_BYTES: usize = 16;
 /// The ACR wants the start and the size of the region on this boundary, as Nouveau reserves it
 /// (`ALIGN(size, 0x40000)`).
-const REGION_ALIGN: u32 = 0x4_0000;
+pub const REGION_ALIGN: u32 = 0x4_0000;
 
 /// Words of `struct flcn_bl_dmem_desc_v1`, the bootloader's data.
 pub const BOOT_DESCRIPTOR_WORDS: usize = 19;
@@ -339,4 +339,4 @@ impl<'a> AcrFirmware<'a> {
 
 #[cfg(test)]
 #[path = "gp100_acr_tests.rs"]
-mod tests;
+pub(super) mod tests;

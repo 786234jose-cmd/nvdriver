@@ -195,20 +195,20 @@ pub struct HardwareEngine {
     pub pbdmas: Pbdmas,
 }
 #[derive(Clone, Copy)]
-pub(super) struct Chain {
-    pub(super) enumeration: Option<u32>,
-    pub(super) device_type: Option<u32>,
-    pub(super) data: Option<u32>,
+pub(crate) struct Chain {
+    pub(crate) enumeration: Option<u32>,
+    pub(crate) device_type: Option<u32>,
+    pub(crate) data: Option<u32>,
 }
 /// Splits the 64 device-info words into chains. A chain ends at the first valid
 /// word with bit 31 clear; table end inside a chain is one `IncompleteChain`.
-pub(super) struct Chains<'a> {
+pub(crate) struct Chains<'a> {
     words: &'a [u32; 64],
     index: usize,
     chain: Chain,
 }
 impl<'a> Chains<'a> {
-    pub(super) fn new(words: &'a [u32; 64]) -> Self {
+    pub(crate) fn new(words: &'a [u32; 64]) -> Self {
         Self {
             words,
             index: 0,

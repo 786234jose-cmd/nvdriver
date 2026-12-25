@@ -100,6 +100,7 @@ pub mod gp100_inforom;
 pub mod gp100_perf_tables;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
+pub mod gp100_secure_boot;
 pub mod gp100_vbios_devinit;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;

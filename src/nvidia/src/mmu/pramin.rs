@@ -2,7 +2,7 @@
 //! The caller owns the framebuffer range and serializes the complete operation
 //! against other window users. This protocol grants no allocation/readiness.
 use nv_rs_abi::NvStatus;
-const WINDOW: u32 = 0x1700;
+pub(crate) const WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x700000;
 const CAPACITY: u64 = 0x100000;
 pub trait Registers {

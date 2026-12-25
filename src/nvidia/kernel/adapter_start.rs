@@ -94,6 +94,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn fixture_mmio_set(offset: u64, value: u32);
     #[cfg(test)]
+    fn fixture_mmio_get(offset: u64) -> u32;
+    #[cfg(test)]
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
     #[cfg(test)]
     fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
@@ -3149,6 +3151,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     // What ACR answered, or `None` when it did not run.
     let mut acr: Option<Result<u32, i32>> = None;
+    let mut fault_intr_on = false;
     let init_res: Result<(u64, bool), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
@@ -3213,6 +3216,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if let Ok(op) =
                 mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
             {
+                fault_intr_on = true;
                 let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
             }
         }
@@ -3241,6 +3245,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(pair) => pair,
         Err(err) => {
             restore_retained_memory_baselines(lease, pci, &mut guard);
+            // A diagnostic start (`bringup=`) leaves the interrupt on however it ends.
+            if runtime && fault_intr_on {
+                mask_pascal_fault_intr(&mut guard);
+            }
             return Err(err);
         }
     };
@@ -3290,6 +3298,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 userd_eligible,
             ) {
+                // The runtime stop below never runs, so take back here what this start changed,
+                // in the same order.
+                if profile.id.is_pascal()
+                    && let Ok(mut guard) = lease.lock_register_io()
+                {
+                    restore_retained_memory_baselines(lease, pci, &mut guard);
+                    mask_pascal_fault_intr(&mut guard);
+                }
                 // The activation error is the one to return; an unload that failed or was skipped is
                 // in the log.
                 let _ = unload_gm107_netlist_fecs(
@@ -3458,12 +3474,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 restore_err = Some(-5);
                             }
                         }
-                        if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
-                            mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
-                            false,
-                        ) {
-                            let _ = exec_legacy_mmio_ops(&mut g, &[op]);
-                        }
+                        mask_pascal_fault_intr(&mut g);
                     }
                     Err(err) => {
                         if lease.gp100_hbm_baseline().is_some() {
@@ -3559,6 +3570,19 @@ enum Gp100HbmTuneOutcome {
     FailedUnverified {
         baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
     },
+}
+
+/// Masks the replayable fault interrupt that a Pascal start enabled. Best effort: the GPU stops
+/// here either way.
+#[inline(never)]
+fn mask_pascal_fault_intr(guard: &mut LockedGpuRegisters) {
+    use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal;
+
+    if let Ok(op) =
+        mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, false)
+    {
+        let _ = exec_legacy_mmio_ops(guard, &[op]);
+    }
 }
 
 /// Best-effort restore of the memory clock (GP100) and the GDDR5X timings that an earlier session
@@ -4106,7 +4130,8 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 #[cfg(test)]
 mod pm_verify_tests {
     use super::{
-        fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_set,
+        fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_get,
+        fixture_mmio_set,
         fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_mmio_after_reads_seen_count,
         fixture_module_pins,
         fixture_pci_close, fixture_pci_create, fixture_pci_remove,
@@ -4252,6 +4277,55 @@ mod pm_verify_tests {
         assert_eq!(refused, (Err(-16), 0));
         assert_eq!(control, Err(-19));
         assert_ne!(control_writes, 0);
+    }
+
+    /// A Pascal start enables the replayable fault interrupt early. When it fails after that, no
+    /// runtime stop follows, so it has to mask the interrupt again itself.
+    #[test]
+    fn failed_pascal_start_masks_the_replayable_fault_interrupt_again() {
+        use nv_rs_core::gpu::legacy_hal::{
+            chip::{profile_for_chip, ChipId},
+            mmu_v2_pascal::{
+                NV_PMC_INTR_EN_CLEAR_0, NV_PMC_INTR_EN_SET_0, NV_PMC_INTR_REPLAYABLE_FAULT_BIT,
+            },
+            pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
+        };
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        // The context-size read of the start fails, or the start gets as far as the activation,
+        // which this fixture has no RM node for. A diagnostic start keeps the interrupt on.
+        for (runtime, fail_ctx_size, error) in
+            [(true, true, -5), (true, false, -19), (false, true, -5)]
+        {
+            let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1370_0000);
+            if fail_ctx_size {
+                // SAFETY: the fixture exclusively owns this test register map.
+                unsafe {
+                    fixture_mmio_fail_read_nth(u64::from(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0), 1)
+                };
+            }
+            let result = super::boot_maxwell_pascal_pre_gsp_inner(
+                &gpu.lease(),
+                profile_for_chip(ChipId::Gp107),
+                1,
+                runtime,
+            );
+            // SAFETY: as above; these read back what the start stored last.
+            let (set, clear) = unsafe {
+                (
+                    fixture_mmio_get(u64::from(NV_PMC_INTR_EN_SET_0)),
+                    fixture_mmio_get(u64::from(NV_PMC_INTR_EN_CLEAR_0)),
+                )
+            };
+
+            assert_eq!(result, Err(error));
+            assert_eq!(set, NV_PMC_INTR_REPLAYABLE_FAULT_BIT);
+            assert_eq!(
+                clear == NV_PMC_INTR_REPLAYABLE_FAULT_BIT,
+                runtime,
+                "runtime {runtime}, error {error}"
+            );
+        }
     }
 
     fn fail_cold_post() -> Result<(), i32> {

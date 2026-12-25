@@ -8441,24 +8441,10 @@ impl<A: RmAlloc> Table<A> {
         let Some((k0, k1)) = backing_index_key(gpu, backing) else {
             return false;
         };
-        if self.backing_objects_live > 0 {
-            let hit = if self.backing_index.is_active() {
-                self.backing_index
-                    .find(k0, k1, |slot| {
-                        self.objects[slot].is_some_and(|obj| {
-                            backing_shares_resource(obj.gpu, obj.backing, gpu, backing)
-                        })
-                    })
-                    .is_some()
-            } else {
-                self.objects
-                    .iter()
-                    .flatten()
-                    .any(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
-            };
-            if hit {
-                return true;
-            }
+        if self.backing_objects_live > 0
+            && self.object_holds(&self.backing_index, gpu, backing, usize::MAX)
+        {
+            return true;
         }
         if self.export_pins_live > 0 {
             let hit = if self.export_pin_index.is_active() {
@@ -8482,6 +8468,29 @@ impl<A: RmAlloc> Table<A> {
             .iter()
             .flatten()
             .any(|&(_, g, b)| backing_shares_resource(g, b, gpu, backing))
+    }
+    /// Whether an object in another slot than `skip` holds the memory of `backing` on `gpu`. `index` is
+    /// `backing_index` or a substitute for it; the objects are scanned when it is not active.
+    fn object_holds(
+        &self,
+        index: &HandleIndex<A>,
+        gpu: u32,
+        backing: Backing,
+        skip: usize,
+    ) -> bool {
+        let Some((k0, k1)) = backing_index_key(gpu, backing) else {
+            return false;
+        };
+        let holds = |slot: usize| {
+            slot != skip
+                && self.objects[slot]
+                    .is_some_and(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
+        };
+        if index.is_active() {
+            index.find(k0, k1, holds).is_some()
+        } else {
+            (0..self.objects.len()).any(holds)
+        }
     }
     /// Returns `Some((other.client, other.handle))` for another live (non-orphan) memory handle
     /// besides `(client, handle)` holding a `FLAG_SPARSE` `Backing::Virtual` reservation on `gpu`
@@ -8800,56 +8809,56 @@ impl<A: RmAlloc> Table<A> {
             region,
         ))
     }
-    /// Calls `each(client, bytes, share)` for every video memory object on `gpu`: what
+    /// Calls `each(pid, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
     /// object's length (`Memory::Length`). An object is shared when another object holds the
-    /// same memory (`pMemDesc->DupCount != 1`); found in O(N log N) using `self.scratch`.
+    /// same memory (`pMemDesc->DupCount != 1`); `share` looks that up when it is called, so the
+    /// objects of processes nobody asks about cost no lookup. `pid_of` gives the process of a client.
     pub fn video_usage(
-        &mut self,
+        &self,
         gpu: u32,
-        mut each: impl FnMut(u32, u64, VideoShare),
-    ) -> Result<(), NvStatus> {
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu && bytes != 0 {
-                    let ext = Extent {
-                        base: offset,
-                        last: offset.saturating_add(bytes - 1),
-                    };
-                    if !self.scratch.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
+        mut pid_of: impl FnMut(u32) -> u32,
+        mut each: impl FnMut(u32, u64, &dyn Fn() -> VideoShare),
+    ) {
+        // An index that could not grow once stays off. One made here keeps this call from a scan of all objects for
+        // each object; without memory for that, it is the scan.
+        let mut substitute = HandleIndex::new();
+        let index = if self.backing_index.is_active() {
+            &self.backing_index
+        } else {
+            for (slot, object) in self.objects.iter().enumerate() {
+                if let Some((k0, k1)) = object.and_then(|o| backing_index_key(o.gpu, o.backing)) {
+                    substitute.insert(k0, k1, slot);
                 }
             }
-        }
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        let sorted = self.scratch.as_slice();
-        for object in self.objects.iter().flatten() {
-            let Backing::Video { offset, bytes, .. } = object.backing else {
+            &substitute
+        };
+        // Stock asks per client, not per object (`_gpuMatchClientPid`). The objects of a client need not lie together,
+        // so eight `(client, pid)` are kept, by the low bits of the handle. They start as client 0, the kernel's, which
+        // has no process.
+        let mut pids = [(0u32, 0u32); 8];
+        for (slot, object) in self.objects.iter().enumerate() {
+            let Some(object) = object else {
                 continue;
             };
-            if object.gpu != gpu || bytes == 0 {
+            if object.gpu != gpu || !matches!(object.backing, Backing::Video { bytes: 1.., .. }) {
                 continue;
             }
-            let last = offset.saturating_add(bytes - 1);
-            let first = sorted.partition_point(|e| e.base < offset);
-            let holders = sorted[first..]
-                .iter()
-                .take_while(|e| e.base == offset)
-                .filter(|e| e.last == last)
-                .take(2)
-                .count();
-            let share = if holders <= 1 {
-                VideoShare::Private
-            } else if object.duped {
-                VideoShare::Duped
-            } else {
-                VideoShare::Owned
+            let known = &mut pids[object.client as usize % 8];
+            if known.0 != object.client {
+                *known = (object.client, pid_of(object.client));
+            }
+            let share = || {
+                if !self.object_holds(index, gpu, object.backing, slot) {
+                    VideoShare::Private
+                } else if object.duped {
+                    VideoShare::Duped
+                } else {
+                    VideoShare::Owned
+                }
             };
-            each(object.client, object.size, share);
+            each(known.1, object.size, &share);
         }
-        Ok(())
     }
     /// The `index`-th physical range the allocator of `gpu` has handed out (expanding
     /// non-contiguous scatter allocations into their constituent physical extents).
@@ -11801,27 +11810,182 @@ mod tests {
         ] {
             table.insert(o).unwrap();
         }
-        let mut seen = std::vec::Vec::new();
-        table
-            .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
-            .unwrap();
-        seen.sort_by_key(|&(client, bytes, _)| (client, bytes));
+        let (mut seen, asked) = video_usage_of(&table, 7);
+        seen.sort_by_key(|&(pid, bytes, _)| (pid, bytes));
         assert_eq!(
             seen,
             [
-                (1, 0x0100_0000, VideoShare::Owned),
-                (1, 0x0400_0000, VideoShare::Private),
-                (2, 0x0010_0000, VideoShare::Private),
-                (2, 0x0100_0000, VideoShare::Duped),
+                (4101, 0x0100_0000, VideoShare::Owned),
+                (4101, 0x0400_0000, VideoShare::Private),
+                (4102, 0x0010_0000, VideoShare::Private),
+                (4102, 0x0100_0000, VideoShare::Duped),
             ]
         );
+        assert_eq!(asked, [1, 2]);
         // the owner frees its handle: the duplicate is then the only holder
         table.remove(1, 2).unwrap();
-        let mut seen = std::vec::Vec::new();
-        table
-            .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
-            .unwrap();
-        assert!(seen.contains(&(2, 0x0100_0000, VideoShare::Private)));
+        let (seen, _) = video_usage_of(&table, 7);
+        assert!(seen.contains(&(4102, 0x0100_0000, VideoShare::Private)));
+    }
+
+    type VideoUsage = std::vec::Vec<(u32, u64, VideoShare)>;
+
+    /// The process of a client in the `video_usage` tests; the kernel's client 0 has none.
+    fn pid_of_client(client: u32) -> u32 {
+        match client {
+            0 => 0,
+            client => 4100 + client,
+        }
+    }
+
+    /// What [`Table::video_usage`] hands out, and the clients whose process it asked for.
+    fn video_usage_of(table: &Table, gpu: u32) -> (VideoUsage, std::vec::Vec<u32>) {
+        let (mut seen, mut asked) = (std::vec::Vec::new(), std::vec::Vec::new());
+        table.video_usage(
+            gpu,
+            |client| {
+                asked.push(client);
+                pid_of_client(client)
+            },
+            |pid, bytes, share| seen.push((pid, bytes, share())),
+        );
+        (seen, asked)
+    }
+
+    /// The same without the backing index: a sorted list of all extents, in which the holders of a memory are those with
+    /// its first and its last byte.
+    fn video_usage_by_sort(table: &Table, gpu: u32) -> VideoUsage {
+        let extent = |object: &Object| match object.backing {
+            Backing::Video { offset, bytes, .. } if object.gpu == gpu && bytes != 0 => {
+                Some(Extent {
+                    base: offset,
+                    last: offset + (bytes - 1),
+                })
+            }
+            _ => None,
+        };
+        let objects = || table.objects.iter().flatten();
+        let mut sorted: std::vec::Vec<Extent> = objects().filter_map(extent).collect();
+        sort_extents_by_base(&mut sorted);
+        objects()
+            .filter_map(|object| {
+                let own = extent(object)?;
+                let first = sorted.partition_point(|e| e.base < own.base);
+                let holders = sorted[first..]
+                    .iter()
+                    .take_while(|e| e.base == own.base)
+                    .filter(|e| e.last == own.last)
+                    .count();
+                let share = match (holders, object.duped) {
+                    (1, _) => VideoShare::Private,
+                    (_, true) => VideoShare::Duped,
+                    (_, false) => VideoShare::Owned,
+                };
+                Some((pid_of_client(object.client), object.size, share))
+            })
+            .collect()
+    }
+
+    /// Random allocations (whole and scattered), duplicates, kernel references, pins and frees on two GPUs:
+    /// `video_usage` gives what the sorted list gives, with the backing index, with one made for the call and without.
+    #[test]
+    fn video_usage_gives_what_a_sorted_list_of_the_extents_gives() {
+        for (clients, indexed) in [(7, true), (12, true), (12, false)] {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut random = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut table: Table = Table::new();
+            if !indexed {
+                crate::rmapi::slab::fail::set(Some("u32"));
+            }
+            table.insert(video_object(7, 1, 0, 0, 0)).unwrap(); // no memory
+            table.insert(video_object(8, 2, 0, 0x10_0000, 0)).unwrap();
+            crate::rmapi::slab::fail::set(None);
+            assert_eq!(table.backing_index.is_active(), indexed);
+            let region = VideoRegion {
+                base: 0,
+                last: 0x3ff_ffff,
+            };
+            let mut pins = std::vec::Vec::new();
+            let (mut scattered, mut shared) = (0, 0);
+            for handle in 0x100..0x700 {
+                let live = table.objects.iter().flatten().count() as u64;
+                let picked = table
+                    .objects
+                    .iter()
+                    .flatten()
+                    .nth(random(live) as usize)
+                    .copied()
+                    .unwrap();
+                let client = 1 + random(clients) as u32;
+                match random(10) {
+                    0..=3 => {
+                        let gpu = 7 + random(2) as u32;
+                        let size = 0x10_0000 * (1 + random(12));
+                        let mut block = make_video_block(size, 3, 0, 0);
+                        if let Ok(v) = table.video_alloc(gpu, &mut block, &region) {
+                            scattered += u32::from(v.scatter_id != 0);
+                            let object = video_object(gpu, handle, v.offset, v.size, v.scatter_id);
+                            table.insert(Object { client, ..object }).unwrap();
+                        }
+                    }
+                    4 => {
+                        let dup = Object {
+                            client,
+                            handle,
+                            duped: true,
+                            ..picked
+                        };
+                        table.insert(dup).unwrap();
+                    }
+                    5 if random(3) == 0 => {
+                        table.pin_object(picked.client, picked.handle).unwrap();
+                    }
+                    5 => {
+                        assert!(table.pin_export(picked.gpu, picked.backing));
+                        pins.push(picked);
+                    }
+                    _ if live > 2 => {
+                        let freed = if !pins.is_empty() && random(2) == 0 {
+                            let pin = pins.swap_remove(random(pins.len() as u64) as usize);
+                            table.unpin_export(pin.gpu, pin.backing);
+                            pin
+                        } else {
+                            table.remove(picked.client, picked.handle).unwrap()
+                        };
+                        if !table.has_backing_ref(freed.gpu, freed.backing) {
+                            table.release_video_scatter(freed.backing);
+                        }
+                    }
+                    _ => {}
+                }
+                for gpu in [7, 8] {
+                    // without the table's index, every other call has no memory for one of its own
+                    let scan = !indexed && handle % 2 == 0;
+                    crate::rmapi::slab::fail::set(scan.then_some("u32"));
+                    let (seen, mut asked) = video_usage_of(&table, gpu);
+                    assert_eq!(crate::rmapi::slab::fail::hits() != 0, scan);
+                    crate::rmapi::slab::fail::set(None);
+                    assert_eq!(seen, video_usage_by_sort(&table, gpu), "{handle:#x}, {gpu}");
+                    shared += seen.iter().filter(|s| s.2 == VideoShare::Owned).count();
+                    // `video_usage` has an entry for each of these seven clients and the kernel's
+                    if clients == 7 {
+                        let calls = asked.len();
+                        asked.sort();
+                        asked.dedup();
+                        assert_eq!(asked.len(), calls, "one question per client");
+                    }
+                }
+            }
+            assert!(
+                scattered > 50 && shared > 1000,
+                "{scattered} scattered, {shared} shared"
+            );
+        }
     }
 
     #[test]

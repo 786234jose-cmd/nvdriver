@@ -2354,6 +2354,23 @@ a new entry starts at SD-26.
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
 - **Status:** open, until the allocator has the stock classes and, for GP100, `0xc0e10101` answers with ECC on.
 
+### SD-253: `GPU_GET_PIDS` lists the processes in the order of nvdriver's object tables, not of the clients
+
+- **Stock:** `gpuGetProcWithObject_IMPL` (580.178.04 `gpu_rmapi.c:699`, the same in 620.73.04) walks the clients in the
+  order they were allocated: `rmclientConstruct_IMPL` appends to the list behind `serverutilGetFirstClientUnderLock`.
+- **nvdriver:** walks the object mirrors on GPUs with GSP-RM and the class entries on others. A new object can take a
+  slot that was freed in front of older ones, so a process that starts after another one ended can come before older
+  processes. Both stop at 950 PIDs (`GET_PIDS_MAX`). nvdriver lists each PID once. Stock looks for duplicates with the
+  global `ProcID`, so a caller in another PID namespace can get a process twice or miss one. The MPS query also asks for
+  a subdevice on the GPU, where stock is content with a device.
+- **Why:** these tables know the GPU of an object, and one pass over them answers the query.
+- **Stock's likely reason:** not applicable (its objects hang below the clients).
+- **Suspect it when:** `nvidia-smi` or a monitor shows the processes in another order than stock, or other ones in a
+  container or with more than 950 processes.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`get_pids`) and `src/nvidia/src/rmapi/node.rs` (`CMD_GET_PIDS`), comments
+  `stock divergence SD-253`.
+- **Status:** open.
+
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset

@@ -5511,6 +5511,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(st) => return st,
                 };
                 let mut count = 0usize;
+                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5552,17 +5553,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(n) => n,
                     Err(st) => return st,
                 };
-                let server = &self.server;
-                match self
-                    .classes
-                    .memory
-                    .video_usage(gpu, |client, bytes, share| {
-                        let pid = os.caller_ns_pid(server.client_pid(client).unwrap_or(0));
-                        pi::pid_info_add(params, count, pid, bytes, share);
-                    }) {
-                    Ok(()) => status::OK,
-                    Err(st) => st,
-                }
+                self.classes.memory.video_usage(
+                    gpu,
+                    |client| os.caller_ns_pid(self.server.client_pid(client).unwrap_or(0)),
+                    |pid, bytes, share| pi::pid_info_add(params, count, pid, bytes, share),
+                );
+                status::OK
             }
             _ => status::NOT_SUPPORTED,
         }

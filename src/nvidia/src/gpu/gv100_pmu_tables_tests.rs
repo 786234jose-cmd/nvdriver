@@ -1902,6 +1902,143 @@ fn pstate_sub_entries_that_spill_into_the_next_record_are_refused() {
     }
 }
 
+/// Group `class` of a ROM with these P-state rows (number byte, flag byte) and one VPSTATE
+/// row with number byte `vpstate`.
+fn perf_level_group(class: u8, pstates: &[(u8, u8)], vpstate: u8) -> Option<Vec<u8>> {
+    let mut rom = rom_with_p(0x80);
+    rom.resize(0x400, 0);
+    rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
+    rom[0x78..0x7c].copy_from_slice(&0x200u32.to_le_bytes());
+    // P-states: header 6, base 3, sub-entries 1 * 6. VPSTATEs: header 10, base 1, 1 * 4.
+    rom[0x100..0x106].copy_from_slice(&[0x50, 6, 3, pstates.len() as u8, 6, 1]);
+    for (i, &(id, flags)) in pstates.iter().enumerate() {
+        rom[0x106 + i * 9..0x109 + i * 9].copy_from_slice(&[id, flags, 0xff]);
+    }
+    rom[0x200..0x20b].copy_from_slice(&[0x20, 10, 1, 1, 4, 1, 0, 0, 0, 0, vpstate]);
+    let index = GROUPS.iter().position(|g| g.class == class).unwrap();
+    let mut out = vec![0u8; GROUPS[index].region as usize];
+    let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
+    emit(&vb, index, &mut |at, byte| out[at as usize] = byte)?;
+    Some(out)
+}
+
+/// The shapes and bytes are those of stock's own SETs on two Quadro GV100 (P2 and P0) and a
+/// Tesla V100 PCIe (P0 only).
+#[test]
+fn pstate_levels_and_flags_match_stock_on_quadro_and_tesla() {
+    let unused = (0xff, 0x00);
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let row = |i: usize| 0x10 + i * 0x420;
+
+    let quadro = [unused, unused, (0x0d, 0x08), (0x0f, 0x0c)];
+    let set = perf_level_group(0x1c, &quadro, 0x0f).unwrap();
+    assert_eq!((word(&set, 8), set[0x0d], set[0x0e]), (0b1100, 2, 1));
+    assert_eq!(
+        (word(&set, row(2) + 8), word(&set, row(2) + 12)),
+        (0x480, 4)
+    );
+    assert_eq!(
+        (word(&set, row(3) + 8), word(&set, row(3) + 12)),
+        (0x400, 1)
+    );
+    assert_eq!(perf_level_group(0x1b, &quadro, 0x0f).unwrap()[0x46], 1);
+    assert_eq!(perf_level_group(0x1b, &quadro, 0x0d).unwrap()[0x46], 0);
+
+    let tesla = [unused, unused, unused, (0x0f, 0x08)];
+    let set = perf_level_group(0x1c, &tesla, 0x0f).unwrap();
+    assert_eq!((word(&set, 8), set[0x0d], set[0x0e]), (0b1000, 3, 1));
+    assert_eq!(
+        (word(&set, row(3) + 8), word(&set, row(3) + 12)),
+        (0x480, 1)
+    );
+    assert_eq!(perf_level_group(0x1b, &tesla, 0x0f).unwrap()[0x46], 0);
+}
+
+/// From the instructions of `_nv000258rm` (0x280563..0x2805ad) and `_nv013055rm` (0x27ed35);
+/// no GV100 ROM at hand has these values.
+#[test]
+fn pstate_flag_bits_and_number_limits_follow_the_stock_parser() {
+    for (rom, flags) in [
+        (0x04, 0x000),
+        (0x00, 0x080),
+        (0x05, 0x100),
+        (0x06, 0x200),
+        (0x07, 0x000),
+        (0x1c, 0xc00),
+    ] {
+        assert_eq!(pstate_flags(rom), flags, "ROM flags {rom:#x}");
+    }
+    assert!(perf_level_group(0x1c, &[(0x10, 0)], 0x0f).is_none());
+    // P8 lies between P15 and P5: the first level at least as fast is P5's.
+    let rows = [(0x00, 0), (0x0a, 0)];
+    assert_eq!(perf_level_group(0x1b, &rows, 0x07).unwrap()[0x46], 1);
+    // Faster than every P-state: the last level, which stock never compares.
+    assert_eq!(perf_level_group(0x1b, &rows, 0x0f).unwrap()[0x46], 1);
+}
+
+/// Lowest output and linear coefficient sent for the last of `rows` type-1 VFE equations that
+/// all hold `min` and `linear`, on a board with these BIT 'i' names and VBIOS build in a token of
+/// `size` bytes.
+fn vfe_equation_offsets(
+    rows: usize,
+    (min, linear): (f32, f32),
+    names: &[u8; 12],
+    build: u32,
+    size: u8,
+) -> (f32, f32) {
+    let mut rom = rom_with_p(0x80);
+    rom[10] = 2;
+    rom[18..24].copy_from_slice(&[b'i', 2, size, 0, 0x00, 0x03]);
+    rom[0x307..0x30b].copy_from_slice(&build.to_le_bytes());
+    rom[0x330..0x33c].copy_from_slice(names);
+    rom[0x60..0x64].copy_from_slice(&0x100u32.to_le_bytes());
+    // VFE table: header 8, no variables, 24-byte equations.
+    rom[0x100..0x106].copy_from_slice(&[0x10, 8, 22, 0, 24, rows as u8]);
+    for i in 0..rows {
+        let row = 0x108 + i * 24;
+        rom[row..row + 3].copy_from_slice(&[1, 0, 0xff]);
+        rom[row + 3..row + 7].copy_from_slice(&min.to_le_bytes());
+        rom[row + 15..row + 19].copy_from_slice(&linear.to_le_bytes());
+    }
+    let index = GROUPS.iter().position(|g| g.class == 0x1a).unwrap();
+    let mut out = vec![0u8; GROUPS[index].region as usize];
+    let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
+    emit(&vb, index, &mut |at, byte| out[at as usize] = byte).expect("VFE equations");
+    let at = 0x110 + (rows - 1) * 0x90;
+    let float = |at: usize| f32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+    (float(at + 0x0c), float(at + 0x1c))
+}
+
+/// Stock `_nv051031rm` 0x8f4530 with the match row at `.data+0x5f890`.
+#[test]
+fn vfe_equation_4_loses_its_offsets_only_where_stock_drops_them() {
+    const OFFSETS: (f32, f32) = (-75000.0, -25000.0);
+    const TESLA: &[u8; 12] = b"8930G5000200";
+    const LIMIT: u32 = 0x0174_93e3;
+    // Stock reads the names only from a token longer than 0x40 bytes.
+    assert_eq!(
+        [0x41, 0x40].map(|size| vfe_equation_offsets(5, OFFSETS, TESLA, LIMIT - 1, size)),
+        [(0.0, 0.0), OFFSETS]
+    );
+    for (rows, offsets, names, build, why) in [
+        (5, OFFSETS, TESLA, LIMIT, "newer VBIOS"),
+        (5, OFFSETS, b"8750G5000500", LIMIT - 1, "Quadro GV100"),
+        (5, OFFSETS, b"8750G5000200", LIMIT - 1, "other chip"),
+        (5, OFFSETS, b"8930G5010200", LIMIT - 1, "other board"),
+        (5, OFFSETS, b"8930G5000201", LIMIT - 1, "other SKU"),
+        (4, OFFSETS, TESLA, LIMIT - 1, "equation 3"),
+        (6, OFFSETS, TESLA, LIMIT - 1, "equation 5"),
+        (5, (-75000.0, -24999.0), TESLA, LIMIT - 1, "coefficient"),
+        (5, (-74999.0, -25000.0), TESLA, LIMIT - 1, "lowest output"),
+    ] {
+        assert_eq!(
+            vfe_equation_offsets(rows, offsets, names, build, 0x60),
+            offsets,
+            "{why}"
+        );
+    }
+}
+
 /// PWR_DEVICE slot count = highest device index + 1: 8 for the reference board's mask
 /// (0x83), 16 for the #136 PCIe board's (0x83ff), where a fixed 8 faulted the PMU.
 #[test]

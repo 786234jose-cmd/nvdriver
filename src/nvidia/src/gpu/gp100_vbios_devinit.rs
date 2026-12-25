@@ -69,19 +69,21 @@ pub struct LoadPlan<'a> {
 }
 
 impl LoadPlan<'_> {
+    // Borrowed regions: iterating an array of eleven by value moves it with a `memcpy` call when
+    // the iterator is not inlined, and the module gate refuses that call.
     pub fn source_end(&self) -> usize {
         [
-            self.pmu_table,
-            self.pre_os.descriptor,
-            self.pre_os.boot,
-            self.pre_os.code,
-            self.pre_os.data,
-            self.devinit.descriptor,
-            self.devinit.boot,
-            self.devinit.code,
-            self.devinit.data,
-            self.tables_upload,
-            self.scripts_upload,
+            &self.pmu_table,
+            &self.pre_os.descriptor,
+            &self.pre_os.boot,
+            &self.pre_os.code,
+            &self.pre_os.data,
+            &self.devinit.descriptor,
+            &self.devinit.boot,
+            &self.devinit.code,
+            &self.devinit.data,
+            &self.tables_upload,
+            &self.scripts_upload,
         ]
         .iter()
         .map(|region| region.physical + region.bytes.len())
@@ -476,6 +478,39 @@ mod tests {
         );
         assert_eq!((p.tables.physical, p.scripts.physical), (0x900, 0x908));
     }
+    /// Each of the eleven regions decides the result once, so none can drop out of the array unseen.
+    #[test]
+    fn source_end_covers_every_region() {
+        type Pick = for<'p, 'a> fn(&'p mut LoadPlan<'a>) -> &'p mut Region<'a>;
+        let picks: [Pick; 11] = [
+            |p| &mut p.pmu_table,
+            |p| &mut p.pre_os.descriptor,
+            |p| &mut p.pre_os.boot,
+            |p| &mut p.pre_os.code,
+            |p| &mut p.pre_os.data,
+            |p| &mut p.devinit.descriptor,
+            |p| &mut p.devinit.boot,
+            |p| &mut p.devinit.code,
+            |p| &mut p.devinit.data,
+            |p| &mut p.tables_upload,
+            |p| &mut p.scripts_upload,
+        ];
+        let b = fixture();
+        let plan = parse(&b).unwrap();
+        assert_eq!(plan.source_end(), 0x910);
+        let long = [0u8; 0x100];
+        for (i, pick) in picks.iter().enumerate() {
+            let mut p = plan;
+            // Starts before the end of the others, so that its length decides.
+            *pick(&mut p) = Region {
+                logical: 0,
+                physical: 0x880 + i,
+                bytes: &long,
+            };
+            assert_eq!(p.source_end(), 0x980 + i, "region {i}");
+        }
+    }
+
     #[test]
     fn rejects_gp104_identity_in_legacy_pcir() {
         let mut b = fixture();

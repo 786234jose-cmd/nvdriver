@@ -4247,6 +4247,13 @@ pub(crate) fn pre_for_file(
             wr(top, 28, st);
             return Some(0);
         }
+        // NV2080_CTRL_CMD_BIF_GET_DATA (268 B): 620 CPU-RM's `paramSize` check for a caller served R620 or later
+        c if c == nv_rs_core::rmapi::r620_translate::CMD_BIF_GET_DATA && m.class == 0x2080 && !g.gmc() => {
+            if let Some(st) = bif_get_data_r620_on_580(|| node.negotiated_major(file_owner), params) {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
         // Host-side OS_UNIX controls (580.178.04 `subdeviceCtrlCmdOsUnix*` / `deviceCtrlCmdOsUnix*`):
         // never handled by GSP-RM; answer directly on the host matching exact 580.178.04 status rules.
         0x2080_3d01 | 0x2080_3d02 if params.len() >= 4 => {
@@ -5556,6 +5563,18 @@ fn fb_get_info_v1_gsp(
         0,
     );
     Some(0)
+}
+
+/// The status `NV2080_CTRL_CMD_BIF_GET_DATA` is answered with on the 580 firmware instead of 580 GSP-RM's answer: 620
+/// CPU-RM's `paramSize` check (`r620_translate::bif_get_data_r620_status`) for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later.
+/// `None` for every other caller and for a request that passes the check, which go to 580 GSP-RM (stock divergence
+/// SD-249). The release is asked only for a request that fails the check.
+fn bif_get_data_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &[u8]) -> Option<u32> {
+    let st = nv_rs_core::rmapi::r620_translate::bif_get_data_r620_status(params)?;
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(st)
 }
 
 /// Translates v1 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` (`0x0080_0201`, 16 B + nested `u32[]`)
@@ -23400,6 +23419,68 @@ mod tests {
                 assert_eq!(ask(&mut node, duplicate, 0), 0x400_0000);
                 drop_client(gpu, client);
             });
+        });
+    }
+
+    /// `BIF_GET_DATA` on the 580 firmware: a caller served R620 or later gets 620 CPU-RM's `paramSize` check
+    /// (620.85.02 `kernel_bif.c:1769-1772`) without a GSP-RM control and with its block untouched; a request that passes
+    /// it, and every request of a 580 caller, goes to 580 GSP-RM as before.
+    #[test]
+    fn bif_get_data_param_size_check_follows_the_caller_release_on_580_gsp_rm() {
+        let with_size = |size: u32| {
+            let mut p = [0xa5u8; 268];
+            wr(&mut p, 264, size);
+            p
+        };
+        assert_eq!(bif_get_data_r620_on_580(|| Some(620), &[0xa5; 268]), Some(0x1f));
+        assert_eq!(bif_get_data_r620_on_580(|| Some(630), &with_size(33)), Some(0x1f));
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(bif_get_data_r620_on_580(|| major, &[0xa5; 268]), None);
+        }
+        assert_eq!(bif_get_data_r620_on_580(|| panic!("release asked"), &with_size(32)), None);
+
+        // through `pre`: the 620 file's request is answered without GSP-RM, the 580 file's reaches the RPC (which
+        // fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_3b01u32, 0xc1e0_3b01u32, 0x2080_3b01u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x73b0_0620u64, &b"620.85.02"[..], (Some(0), 0x1f)),
+                    (0x73b0_0580u64, &b"580.178.04"[..], (None, 0)),
+                ] {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = [0xa5u8; 268];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::r620_translate::CMD_BIF_GET_DATA,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "{}", core::str::from_utf8(version).unwrap());
+                    if got.0.is_some() {
+                        assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    }
+                    drop_client(gpu, client);
+                }
+            })
         });
     }
 

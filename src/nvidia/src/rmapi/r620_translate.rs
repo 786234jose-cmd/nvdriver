@@ -1738,6 +1738,25 @@ pub fn gr_info_fill_r620_only(plan: &GrInfoPlan, nested: &mut [u8]) {
     }
 }
 
+/// `NV2080_CTRL_CMD_BIF_GET_DATA` (268 B: `featureId`, `paramId[32]`, `paramVal[32]`, `flags`, `paramSize`).
+pub const CMD_BIF_GET_DATA: u32 = 0x2080_3b01;
+/// `NV2080_CTRL_CMD_BIF_DATA_PARAMS_MAX` (620.85.02 `ctrl2080bif.h:63`): the entries of `paramId` and `paramVal`.
+const BIF_DATA_PARAMS_MAX: u32 = 32;
+/// `paramSize` of `NV2080_CTRL_BIF_GET_DATA_PARAMS`.
+const BIF_GET_DATA_PARAM_SIZE: usize = 264;
+
+/// The status stock 620.85.02 refuses `NV2080_CTRL_CMD_BIF_GET_DATA` with before anything else, `None` when its first
+/// check passes. 620's CPU-RM answers the control itself (flags 0x8, no ROUTE_TO_PHYSICAL):
+/// `subdeviceCtrlCmdBifGetData_IMPL` (`kernel_bif.c:1758-1801`) returns INVALID_ARGUMENT for a `paramSize` above
+/// `NV2080_CTRL_CMD_BIF_DATA_PARAMS_MAX` before it looks at `featureId` (`kernel_bif.c:1769-1772`), the block not
+/// copied back (no COPYOUT_ON_ERROR). 580.178.04 routes the control to GSP-RM (flags 0x48), which answered OK for
+/// the all-0xa5 sweep block.
+pub fn bif_get_data_r620_status(params: &[u8]) -> Option<u32> {
+    (params.len() >= BIF_GET_DATA_PARAM_SIZE + 4
+        && rd32(params, BIF_GET_DATA_PARAM_SIZE) > BIF_DATA_PARAMS_MAX)
+        .then_some(status::INVALID_ARGUMENT.0)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -3119,5 +3138,23 @@ mod tests {
         assert_eq!(rd32(&v580, 0x30 + 28 * 0x2c + 0xc), 0x7f00);
         assert_eq!(rd32(&r610, 0x34 + 28 * 0x3c + 0xc), 0x7f00);
         assert_eq!(r610[0x34], 1);
+    }
+
+    /// 620.85.02's first `BIF_GET_DATA` check: a `paramSize` above 32 is INVALID_ARGUMENT whatever the feature, the
+    /// all-0xa5 block included; 32 and below pass to the feature dispatch.
+    #[test]
+    fn bif_get_data_param_size_check_follows_620() {
+        let with_size = |size: u32| {
+            let mut p = [0xa5u8; 268];
+            wr32(&mut p, 264, size);
+            bif_get_data_r620_status(&p)
+        };
+        assert_eq!(bif_get_data_r620_status(&[0xa5; 268]), Some(0x1f));
+        assert_eq!(with_size(33), Some(0x1f));
+        assert_eq!(with_size(u32::MAX), Some(0x1f));
+        for size in [0, 1, 31, 32] {
+            assert_eq!(with_size(size), None);
+        }
+        assert_eq!(bif_get_data_r620_status(&[0xa5; 267]), None);
     }
 }

@@ -3608,6 +3608,8 @@ class SignalPolicyTests(unittest.TestCase):
     def test_handler_only_records_the_first_signal_and_never_raises(self) -> None:
         import signal as sg
         flag = vfio.SignalFlag()
+        # not the ignored SIGHUP of a test run under nohup, which install() keeps
+        self.addCleanup(sg.signal, sg.SIGHUP, sg.signal(sg.SIGHUP, sg.SIG_DFL))
         old = {s_: sg.getsignal(s_) for s_ in flag.SIGNALS}
         flag.install()
         try:
@@ -3620,6 +3622,23 @@ class SignalPolicyTests(unittest.TestCase):
         finally:
             flag.restore()
         self.assertEqual({s_: sg.getsignal(s_) for s_ in flag.SIGNALS}, old)
+
+    def test_an_inherited_ignore_of_sighup_is_kept(self) -> None:
+        # nohup starts the runner with SIGHUP ignored: a closed terminal must not stop the run
+        flag = vfio.SignalFlag()
+        old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            flag.install()
+            try:
+                os.kill(os.getpid(), signal.SIGHUP)
+                self.assertIsNone(flag.signum)
+                os.kill(os.getpid(), signal.SIGTERM)  # the other signals are still recorded
+                self.assertEqual(flag.signum, signal.SIGTERM)
+            finally:
+                flag.restore()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, old)
 
     def test_flag_set_before_popen_starts_no_child(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4081,6 +4100,33 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 out, rc, timed_out = vfio.run_qemu_streaming([sys.executable, "-c", code], Path(td) / "l.log", 0.5)
             self.assertTrue(timed_out)
             self.assertLess(time.monotonic() - t0, 10)
+
+    def test_a_guest_that_finished_before_a_late_deadline_check_is_not_a_timeout(self) -> None:
+        for closes_first in (False, True):
+            with self.subTest(closes_first=closes_first), tempfile.TemporaryDirectory() as td:
+                code = "import os; os.write(1, b'done\\n'); " + ("os.close(1); os.close(2); " if closes_first else "") + "os._exit(3)"
+
+                def late(pid: int) -> None:  # the runner is scheduled again only after the exit and the deadline
+                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                    time.sleep(max(0.0, deadline - time.monotonic()))
+                deadline = time.monotonic() + 0.3
+                out, rc, timed_out = vfio.run_qemu_streaming([sys.executable, "-c", code], Path(td) / "l.log", 0.2, on_start=late)
+                self.assertEqual((out, rc, timed_out), ("done\n", 3, False))
+
+    def test_a_directory_link_that_cannot_be_read_is_not_left_out_of_the_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            (top / "real").mkdir()
+            (top / "link").symlink_to("real")
+            self.assertEqual(vfio._walk_names(top), ["link"])
+            real_lstat = os.lstat
+
+            def lstat(path, *a, **k):
+                if os.fspath(path) == str(top / "link"):
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+                return real_lstat(path, *a, **k)
+            with mock.patch.object(os, "lstat", lstat), self.assertRaisesRegex(ValueError, "link"):
+                vfio._walk_names(top)
 
     def test_stock_modules_come_from_the_default_directories_when_there_is_no_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:

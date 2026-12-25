@@ -1175,7 +1175,8 @@ class SignalFlag:
 
     `check()` is the one place the flag is read; callers invoke it at fixed points (between host
     phases, right before Popen, once per poll-loop pass, right before the final publish). The stop
-    path never calls it, so a signal can never abort a reap."""
+    path never calls it, so a signal can never abort a reap. A SIGHUP that was already ignored (nohup)
+    stays ignored, here and in QEMU."""
     SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def __init__(self) -> None:
@@ -1188,6 +1189,8 @@ class SignalFlag:
 
     def install(self) -> "SignalFlag":
         for sig in self.SIGNALS:
+            if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                continue
             self._old[sig] = signal.signal(sig, self._on)
         return self
 
@@ -1328,6 +1331,16 @@ def _stat_kind(p: Any) -> Optional[int]:
         raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
 
 
+def _is_link(p: Any) -> bool:
+    """os.path.islink answers False for a path it cannot read; here that is a ValueError, as in `_stat_kind`."""
+    try:
+        return stat.S_ISLNK(os.lstat(p).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
+
+
 def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
     """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
     by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
@@ -1340,7 +1353,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
         d.update(os.fsencode(name) + b"\0")
         if not _lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
             d.update(b"absent")
-        elif p.is_symlink():
+        elif _is_link(p):
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
             mode = _stat_kind(real)
@@ -1375,7 +1388,7 @@ def _walk_names(top: Path) -> List[str]:
         raise ValueError(f"{exc.filename}: cannot list directory ({exc.strerror})")
     for dp, dns, fs in os.walk(top, onerror=fail):
         out += [os.path.relpath(os.path.join(dp, n), top) for n in fs]
-        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if os.path.islink(os.path.join(dp, n))]
+        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if _is_link(os.path.join(dp, n))]
     return out
 
 # `git rev-parse --local-env-vars`: an inherited GIT_DIR (e.g. from a git hook) would make git read another repository.
@@ -3091,6 +3104,9 @@ def run_qemu_streaming(
                     flag.check()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if proc.poll() is not None:  # it finished; only this check came after the deadline
+                        _drain_available(fd, 0.0)
+                        break
                     timed_out = True
                     _stop(proc, drain_output=True)
                     break
@@ -3110,6 +3126,9 @@ def run_qemu_streaming(
                 while rc is None:
                     if flag is not None:
                         flag.check()
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True

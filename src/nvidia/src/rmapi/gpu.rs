@@ -15287,7 +15287,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::NOT_SUPPORTED
             }
             CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
+                let regs = gpu.thermal_event_regs.as_ref();
+                crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(regs, params)
             }
             CMD_THERMAL_POLICY_GET_INFO => {
                 crate::rmapi::nvml_ctrl::thermal_policy_info_for_gpu(gpu, params)
@@ -15295,7 +15296,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control_for_gpu(gpu, params)
             }
-            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
+            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::thermal_device_info_gp100(params)
+            }
+            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_device_info(params)
             }
             CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info_with_vbios(
@@ -15312,7 +15316,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
             }
             CMD_THERMAL_EVENT_STATS => {
-                crate::rmapi::nvml_ctrl::thermal_event_stats(gpu.thermal_events, params)
+                let gp100 = crate::rmapi::nvml_ctrl::GP100_THERMAL_EVENTS;
+                let events = gpu.is_gp100().then_some(gp100).or(gpu.thermal_events);
+                crate::rmapi::nvml_ctrl::thermal_event_stats(events, params)
             }
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)

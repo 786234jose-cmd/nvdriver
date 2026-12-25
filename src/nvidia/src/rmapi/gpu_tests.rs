@@ -20347,6 +20347,73 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
     }
 }
 
+/// The thermal answers of GP100 are those of stock 580.178.04 on a Tesla P100 PCIe [O]: one device, two channels
+/// and the event mask. All words that are not named here are 0.
+#[test]
+fn gp100_thermal_tables_match_stock() {
+    type Words<'a> = &'a [(usize, u32)];
+    const DEVICES: Words = &[(0x000, 0x1), (0x004, 0x1), (0x014, 0x1), (0x018, 0x100)];
+    const EVENTS: Words = &[(0x000, 0x004c_3406)];
+    // 0x078 is the offset of GPU_MAX, from register 0x204a0.
+    let channels = |offset: u32| {
+        [
+            (0x000, 0x1),
+            (0x004, 0x3),
+            (0x024, 0xffff_0100),
+            (0x028, 0xff),
+            // GPU_AVG: -40 to 135 C, device 0, provider 0.
+            (0x030, 0x1),
+            (0x034, 0x1),
+            (0x038, 0xffff_d800),
+            (0x03c, 0x8700),
+            (0x040, 0x1),
+            (0x044, 0x100),
+            (0x050, 0x00c1_0000),
+            // GPU_MAX: device 0, provider 1.
+            (0x05c, 0x101),
+            (0x060, 0x1),
+            (0x064, 0xffff_0000),
+            (0x068, 0xfff8),
+            (0x06c, 0x1),
+            (0x070, 0x100),
+            (0x078, offset),
+            (0x07c, 0x1_0000),
+            (0x080, 0x100),
+        ]
+    };
+    let mut p100 = Gp100Subdevice::new();
+    let mut check = |cmd: u32, size: usize, stock: Words| {
+        let mut params = std::vec![0u8; size];
+        assert_eq!(p100.control(cmd, &mut params), status::OK.0, "{cmd:#x}");
+        for at in (0..size).step_by(4) {
+            let want = stock.iter().find(|(offset, _)| *offset == at);
+            let want = want.map_or(0, |(_, value)| *value);
+            assert_eq!(word(&params, at), want, "{cmd:#x} +{at:#x}");
+        }
+    };
+    check(0x2080_8536, 1812, DEVICES);
+    check(0x2080_8542, 504, EVENTS);
+    // The register was not read, a read that the bus refused, and +20 C as on the recorded card.
+    check(0x2080_853a, 1456, &channels(0));
+    for (value, offset) in [(0xbadf_5040, 0), (0x1400, 0x1400)] {
+        p100.facts().thermal_event_regs =
+            crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|at| {
+                Some(match at {
+                    0x2_0054 => 0x5500,
+                    0x2_04a0 => value,
+                    _ => 0,
+                })
+            });
+        let mut params = std::vec![0u8; 1456];
+        assert_eq!(p100.control(0x2080_853a, &mut params), status::OK.0);
+        assert_eq!(word(&params, 0x078), offset);
+        params[0x078..0x07c].fill(0);
+        for (at, want) in channels(0) {
+            assert_eq!(word(&params, at), want, "+{at:#x}");
+        }
+    }
+}
+
 /// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
 /// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
 /// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
@@ -20396,7 +20463,7 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(word(&params, 0x004), 0x1000_0003);
     assert_eq!(params[0x027], 0x1c);
 
-    // GV100 and GP100 keep the 13-device fallback on 0x20808536, while Tesla P4 (GP104) with
+    // GV100 keeps the 13-device fallback on 0x20808536, while Tesla P4 (GP104) with
     // a decoded VBIOS thermal device table reports device_mask = 0x1 (GPU_SCI).
     static P4_DEVICE: crate::rmapi::nvml_ctrl::VbiosThermalDevice = {
         let mut dev = crate::rmapi::nvml_ctrl::VbiosThermalDevice::EMPTY;
@@ -20459,8 +20526,6 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     }
     let mut dev_params = std::vec![0u8; 1812];
     assert_eq!(v100.control(0x2080_8536, &mut dev_params), status::OK.0);
-    assert_eq!(word(&dev_params, 0x004), 0xfa7f);
-    assert_eq!(p100.control(0x2080_8536, &mut dev_params), status::OK.0);
     assert_eq!(word(&dev_params, 0x004), 0xfa7f);
     assert_eq!(p4.control(0x2080_8536, &mut dev_params), status::OK.0);
     assert_eq!(word(&dev_params, 0x000), 1);

@@ -1837,7 +1837,7 @@ mod tests {
         // GP100 has GPU_AVG=0, GPU_MAX=1, no memory channel.
         let mut gp100_info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
         assert_eq!(
-            crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(&mut gp100_info),
+            crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(None, &mut gp100_info),
             nv_rs_abi::NvStatus::OK
         );
         let gp_map = parse_thermal_channels(&gp100_info);

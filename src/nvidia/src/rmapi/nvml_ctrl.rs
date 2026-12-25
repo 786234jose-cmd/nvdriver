@@ -3759,6 +3759,21 @@ pub fn thermal_device_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// 0x20808536 on GP100: one device, the GPU's own sensor. Stock 580.178.04 gave this on a Tesla P100 PCIe [O].
+#[inline(never)]
+pub fn thermal_device_info_gp100(params: &mut [u8]) -> NvStatus {
+    const DEVICE: VbiosThermalDevice = {
+        let mut table = VbiosThermalDevice::EMPTY;
+        table.device_mask = 0x1;
+        table.entries[0] = VbiosThermalDeviceEntry {
+            dev_type: 1,
+            param0: 1,
+        };
+        table
+    };
+    thermal_device_info_with_vbios(Some(&DEVICE), params)
+}
+
 /// Maximum number of thermal device entries in `NV2080_CTRL_BOARDOBJGRP_E32`.
 pub const MAX_VBIOS_THERMAL_DEVICES: usize = 32;
 
@@ -4417,14 +4432,26 @@ pub fn thermal_channel_info_for_gpu(
 /// [O]. This driver has no memory temperature source on GP100 either: the channel status
 /// copies the GPU temperature into every channel, so a memory channel would show the GPU
 /// temperature as "Memory Current Temp".
+///
+/// Both channels belong to the one device of [`thermal_device_info_gp100`], by its providers 0 and 1, with the
+/// limits of [`raw_provider_temp_bounds`]. The offset of GPU_MAX is the live register of provider 1, or 0 when it
+/// was not read. All words are those of the stock answer [O].
 #[inline(never)]
-pub fn thermal_channel_info_gp100(params: &mut [u8]) -> NvStatus {
+pub fn thermal_channel_info_gp100(regs: Option<&ThermalEventRegs>, params: &mut [u8]) -> NvStatus {
     let rc = thermal_channel_info(params);
     if rc != status::OK {
         return rc;
     }
     put(params, 0x004, 0x0000_0003); // channels 0, 1
     put(params, 0x024, 0xffff_0100); // priChIdx: GPU_AVG=0, GPU_MAX=1, BOARD/MEMORY=0xff
+    let offset = |provider| regs.and_then(|regs| regs.channel_offset_sw_fxp(provider));
+    for (base, provider) in [(0x030, 0), (0x05c, 1)] {
+        let (min, max) = raw_provider_temp_bounds(provider);
+        put(params, base + 0x08, min as u32);
+        put(params, base + 0x0c, max as u32);
+        put(params, base + 0x1c, offset(provider).unwrap_or(0) as u32);
+        put(params, base + 0x24, u32::from(provider) << 8);
+    }
     for offset in (0x500..0x528).step_by(4) {
         put(params, offset, 0);
     }
@@ -4444,9 +4471,12 @@ pub fn gm107_thermal_events(chip: [u32; 2], rd32: impl Fn(u64) -> Option<u32>) -
         .map(|value| value & 0x1ff)
 }
 
+/// The `0x20808542` event mask of GP100: the answer of stock 580.178.04 on a Tesla P100 PCIe [O].
+pub const GP100_THERMAL_EVENTS: u32 = 0x004c_3406;
+
 /// 0x20808542 `_nv058650rm` (504 bytes): the mask of the supported thermal events. `events` is
-/// [`gm107_thermal_events`]; without it the GV100 mask. No event record is filled: stock divergence
-/// SD-188.
+/// [`gm107_thermal_events`] or [`GP100_THERMAL_EVENTS`]; without it the GV100 mask. No event record is
+/// filled: stock divergence SD-188.
 #[inline(never)]
 pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 504 {

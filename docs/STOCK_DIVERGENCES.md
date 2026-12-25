@@ -1124,6 +1124,53 @@ a new entry starts at SD-26.
 
 ## GSP
 
+### SD-243: mapped CUDA memory moves to system memory when another program needs room
+
+- **Stock**: UVM never moves an external mapping (580.178.04 `uvm_migrate.c`, `uvm_va_block.c`, `uvm_pmm_gpu.c` and
+  `uvm_suspend.c` do not handle external ranges): `cuMemAlloc` memory stays in video memory until freed, and a request
+  that finds no room fails. Stock stops channels around a page directory change only for channels of the UVM session's
+  own client (`nvGpuOpsDisableVaSpaceChannels`, `nv_gpu_ops.c`).
+- **nvdriver**: with `gtt=1 gtt_evict=1 gtt_evict_mapped=1` (all off by default) a request that finds no room first
+  moves the oldest memory of other idle programs whose only users are its handle and its mappings in one GPU VA space. A
+  program is idle when it has channels on the GPU and for 5 s none of them, those of its process and of the RM client
+  that owns the memory, was busy in its status register or got new work (`GP_PUT`). With the option on, all channels are
+  sampled once a second while there are any, and again for each move. A channel that cannot be read, also one whose
+  USERD is in system memory, keeps its program's memory in place. On Ampere and later, whose status register is another
+  one, none can be read: nothing moves there. Nor does memory in a space that another RM client holds, whose channels
+  nobody has judged. All channels of that space stop (`NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`),
+  the memory is copied, its page table entries are written again, the channels start. Once a second, memory that moved
+  returns in the same way when a channel of its program was seen in use and its old place in video memory is free. After
+  256 MiB, which the last object may exceed, the rest waits for the next second. Nothing else moves for it, so two
+  programs in use take no memory from each other. It does not return to another place, nor after a failed try or after
+  it got a new user or mapping. No request above 1 GiB moves memory, no object above 1 GiB moves, and one request moves
+  at most 64 objects. A request that could not use system memory instead moves nothing. libcuda's own buffers stay:
+  those with a handle up to the client's highest when it ended its context creation
+  (`NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`); nothing of a client moves before that. A later context, also one on
+  another GPU, makes all memory that the program had by then stay too. The rule relies on libcuda counting its handles
+  up. If it is not certain which copy the entries point to, the channels stay stopped and both copies stay allocated
+  until the module is unloaded, and the GPU VA space takes no new mappings. When the
+  firmware refuses to start them (kernel log: `could not stop or start the channels of a VA space`), the start is tried
+  again after 1, 2, 4 to 64 s and then every 64 s, and their memory does not move meanwhile.
+  `nv_rs_p2p_get_pages` and the raw BAR1 export are refused already with `gtt_evict=1`, since nothing would keep their
+  memory in place.
+- **Why**: more than one program can use more video memory than the card has, as on Windows.
+- **Stock's likely reason**: guess: such memory may have been handed to a peer device by its physical address, so stock
+  treats all of it as pinned.
+- **Suspect it when**: a CUDA program becomes much slower after a pause of some seconds in which another one started; a
+  program hangs right after another one allocated (channels that were not started again); a page fault in a program
+  whose memory was moved; short stalls once a second in a program that works again after a pause.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped`, `return_mapped`, comment `Stock divergence SD-243`),
+  `src/nvidia/kernel/rmapi_node.rs` (`with_mapped_eviction`), `src/nvidia/src/rmapi/gpu.rs` (`move_mapped`,
+  `return_mapped`), `src/nvidia/src/gpu/channel_idle.rs`.
+- **Status**: Open. Run on an RTX 2080 with 580.178.04 firmware (2026-12-23): two CUDA programs with 11 GiB on the 8 GiB
+  card, 15 blocks of 256 MiB moved from the computing one, all data correct, and neither program stands still. A round
+  over a moved block takes 24 instead of 1.4 ms. The failure paths ran in host tests only. That run was before the idle
+  rule. With it, 14 + 20 blocks: 5 blocks moved from an idle program, none from one in a kernel of 11 s or from one with
+  a short kernel every 0.5 s; there the request spilled. One request of 1 GiB moved four blocks of an idle program in
+  0.2 s. Graphics programs were not tried. The return (2026-12-25): after the second program had freed its memory, all 5
+  blocks came back within 5.6 s of the first one's next kernel, and all 8 after requests of 1 GiB within 8.6 s; a round
+  then took 1.4 ms again.
+
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
 
 - **Stock:** 580.178.04 and 620.85.02 write the address of the LibOS arguments to the GSP falcon's `MAILBOX0/1`

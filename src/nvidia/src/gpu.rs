@@ -23,6 +23,7 @@ pub mod base_pre_init;
 pub mod bus_stage;
 pub mod capability_contract;
 pub mod cbc_compbit;
+pub mod channel_idle;
 pub mod chip_arch;
 pub mod cilp_preempt;
 pub mod class_db_580;

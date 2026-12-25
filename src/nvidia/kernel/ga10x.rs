@@ -69,6 +69,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_suspended(pci: *mut c_void) -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -2566,6 +2567,10 @@ impl Ga10xGpu {
     /// GSP-RM 615.71.09 (`ga10x_gsp_rm=615`).
     pub(crate) fn gmc(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
+    }
+
+    pub(crate) fn turing(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).turing() }
     }
 
     /// The GPU's and its root port's PCIe Link Capabilities and Link Control/Status registers,
@@ -6944,6 +6949,29 @@ pub(crate) fn sync_clock_overrides() -> bool {
 /// Module parameter `ga10x_gsp` (default on): off sends a GA10x GPU down gsp_bringup's own path.
 pub(crate) fn gsp_enabled() -> bool {
     unsafe { nv_rs_ga10x_gsp_enabled() }
+}
+
+/// [`objs::sample_channels`] for every GPU; false when none has a channel. The caller holds the RM API node's lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_sample_channels() -> bool {
+    let mut any = false;
+    each_active(|g| {
+        let asleep = unsafe { nv_rs_pci_is_suspended(g.pci) };
+        any |= crate::ga10x_objects::sample_channels(g, asleep);
+    });
+    any
+}
+
+/// `f` with the id of every GPU that does not sleep. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn for_each_awake(f: impl Fn(u32)) {
+    // A free slot keeps the id of its last GPU, which may be in another one now.
+    for s in SLOTS.iter().filter(|s| s.state.load(Ordering::Acquire) == ACTIVE) {
+        let gpu = s.gpu_id.load(Ordering::Relaxed);
+        if get(gpu).is_some_and(|g| !unsafe { nv_rs_pci_is_suspended(g.pci) }) {
+            f(gpu);
+        }
+    }
 }
 
 /// Whether any GA10x GPU is published.

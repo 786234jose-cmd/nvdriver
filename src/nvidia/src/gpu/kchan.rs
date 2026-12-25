@@ -144,6 +144,8 @@ pub mod kernel_client {
     pub const GR_SCRUBBER: u32 = 0xc1e0_f004;
     /// Owner of the client-heap chunks lent to a GA10x kernel-side area for context buffers.
     pub const KERNEL_SPILL: u32 = 0xc1e0_f005;
+    /// The client that stops other clients' channels (`ga10x_scrub::STOP_CLIENT`).
+    pub const STOP: u32 = 0xc1e0_f006;
 
     /// Whether `handle` lies in the kernel-client handle range.
     pub const fn contains(handle: u32) -> bool {

@@ -390,6 +390,8 @@ void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
+void nv_rs_channel_sample_schedule(void) {}
+bool nv_rs_pci_is_suspended(void *) { return false; }
 static _Thread_local struct {
     int rc;
     u32 status;
@@ -1241,6 +1243,9 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32,
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
 bool nv_rs_rmapi_gtt_evict_enabled(void) { return false; }
+bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
+bool nv_rs_uvm_trylock(void) { return true; }
+void nv_rs_uvm_unlock(void) {}
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_gtt_coherent, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 /* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */

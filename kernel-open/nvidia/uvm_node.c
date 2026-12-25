@@ -236,6 +236,20 @@ static int nv_rs_uvm_lock_with_node(bool interruptible)
     return 0;
 }
 
+/* For a holder of the RM node lock, which must not wait for a managed mmap. */
+bool nv_rs_uvm_trylock(void);
+void nv_rs_uvm_unlock(void);
+
+bool nv_rs_uvm_trylock(void)
+{
+    return mutex_trylock(&nv_rs_uvm_lock);
+}
+
+void nv_rs_uvm_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
 bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;

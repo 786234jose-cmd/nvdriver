@@ -14169,6 +14169,11 @@ pub(crate) fn scrub_copy_retired(gpu: u32) -> Option<bool> {
     ga10x::get(gpu).map(|g| crate::ga10x_scrub::copy_retired(g))
 }
 
+/// [`crate::ga10x_scrub::set_space_running`]. False when it failed, and on a gpu without GSP-RM.
+pub(crate) fn set_space_running(gpu: u32, space: u64, run: bool, space_of: &dyn Fn(u32, u32, u32) -> u64) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::set_space_running(g, space, run, space_of).is_ok())
+}
+
 /// Whether a channel of `client` keeps its USERD or error notifier in the memory object `memory`.
 pub(crate) fn channel_holds_memory(gpu: u32, client: u32, memory: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| objs::channel_using_memory(g, client, memory).is_some())

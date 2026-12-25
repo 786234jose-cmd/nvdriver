@@ -187,6 +187,13 @@ are not migrated. A grant that is in system memory, spilled or displaced, cannot
 channel allocation fails. On a Tesla V100 SXM2 16 GB a 32 MiB allocation moved to system memory and back before its first map
 with identical bytes ([#618](https://github.com/nvdriver/nvdriver/issues/618), branch `issue-618-tier2-ce` at `b0b500497`).
 
+`gtt_evict_mapped=1` on top of both (GPUs with GSP firmware) also moves CUDA
+memory that programs other than the requesting one have mapped: their channels
+are stopped, the memory is copied, the page table entries are written again and
+the channels continue. Moved memory returns once its program works again and its
+old place in video memory is free. Both ran on one RTX 2080 with 580.178.04
+firmware (`docs/STOCK_DIVERGENCES.md` SD-243).
+
 `eviction_holds_both_endpoints_across_handle_close_until_retired` checks that
 closing a handle cannot recycle either endpoint of an outstanding transfer.
 `eviction_publishes_only_completed_copies` checks subsequent CPU and GPU map

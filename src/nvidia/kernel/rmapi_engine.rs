@@ -1089,7 +1089,7 @@ const PRAMIN_BASE: u64 = 0x70_0000;
 const BUS_FLUSH_REG: u64 = 0x7_0000;
 const TIMER_LO_REG: u64 = 0x9400;
 const TIMER_HI_REG: u64 = 0x9410;
-const CCSR_BASE: u64 = 0x80_0000;
+pub(crate) const CCSR_BASE: u64 = 0x80_0000;
 const RUNLIST_BASE_REG: u64 = 0x2270;
 const RUNLIST_SUBMIT_REG: u64 = 0x2274;
 const SCHED_DISABLE_REG: u64 = 0x2630;
@@ -13460,6 +13460,16 @@ impl nv_rs_core::rmapi::gpu::EvictionEngine for LiveEnginePool {
 
     fn copy_ready(&self, gpu: u32) -> bool {
         self.eviction_ready(gpu)
+    }
+
+    fn set_space_running(
+        &mut self,
+        gpu: u32,
+        space: u64,
+        run: bool,
+        space_of: &dyn Fn(u32, u32, u32) -> u64,
+    ) -> bool {
+        crate::gsp_route::set_space_running(gpu, space, run, space_of)
     }
 
     fn eviction_retired(&mut self, gpu: u32, runlists: &dyn RunlistOwner) -> bool {

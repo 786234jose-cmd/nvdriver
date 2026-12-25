@@ -2999,6 +2999,25 @@ fn constructor_internal_children_enforce_max_resource_depth() {
     assert!(pos(depth6) < pos(client));
 }
 
+#[test]
+fn only_memory_from_after_the_context_creation_is_the_programs() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (ready, other) = (
+        client(&mut server, &mut objects),
+        client(&mut server, &mut objects),
+    );
+    assert!(!server.is_program_memory(ready, 0x5c00_008f), "still busy");
+    server.context_ready(ready, 0x5c00_008d);
+    assert!(!server.is_program_memory(ready, 0x5c00_000b));
+    assert!(!server.is_program_memory(ready, 0x5c00_008d));
+    assert!(server.is_program_memory(ready, 0x5c00_008f));
+    assert!(!server.is_program_memory(other, 0x5c00_008f));
+    assert!(!server.is_program_memory(0x1234, 0x5c00_008f), "no client");
+}
+
 /// The CLIENT targets of `NV_ESC_RM_SHARE` stop at 16 per resource: a 17th compose grant to a new client is
 /// refused and leaves the earlier grants in place, a grant to a client already named needs no entry whatever that
 /// policy's mask, and a plain share starts the list over.

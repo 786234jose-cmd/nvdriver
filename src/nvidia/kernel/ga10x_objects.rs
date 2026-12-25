@@ -13,6 +13,7 @@ use crate::dma::LinuxDma;
 use crate::ga10x::{is_ga10x_ambiguous_staged, Ga10xGpu};
 use crate::ga10x_gsp::{self, DmaBuf, EBUSY, EINVAL, ENOMEM, ENOSPC};
 use crate::kernel_vec::KernelVec;
+use nv_rs_core::gpu::channel_idle::Activity;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
@@ -30,6 +31,7 @@ unsafe extern "C" {
     pub(crate) fn nv_rs_os_tgid() -> u32;
     fn nv_rs_current_comm(out: *mut u8, len: usize);
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
+    fn nv_rs_channel_sample_schedule();
 }
 
 const CHIDS: usize = 2048;
@@ -196,6 +198,8 @@ struct Chan {
     /// The client's memory objects GSP-RM has the addresses of: USERD (`hUserdMemory[0]`) and the error notifier
     /// (`hObjectError` backing memory, 0 = none). The channel goes before either of them (`channel_using_memory`).
     userd_pa: u64,
+    /// `userd_pa` is in video memory, not a system address.
+    userd_vram: bool,
     userd_mem: u32,
     err_mem: u32,
     /// Original `NV01_CONTEXT_DMA` (`0x0002`) handle and monotonic `gpu::Table` entry identity
@@ -228,6 +232,7 @@ struct Chan {
     /// (VEID) `subctx`, the share's id (`pKernelCtxShareApi->pShareData->subctxId`).
     in_subctx: bool,
     subctx: u32,
+    activity: Activity,
     /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` (bit 4) of the allocation flags (`KernelChannel::runqueue`,
     /// `kernel_channel.c:227`): which of its engine's PBDMAs the channel runs on.
     runqueue: u32,
@@ -1715,6 +1720,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_size = 0;
     c.notif_index = 0;
     c.userd_pa = 0;
+    c.userd_vram = false;
     c.alloc_seq = 0;
     c.privileged = false;
     c.host_retired = false;
@@ -2243,6 +2249,7 @@ pub(crate) fn channel_alloc(
         c.err_size = if err_pa != 0 { err_size } else { 0 };
         c.notif_index = 1;
         c.userd_pa = userd_pa;
+        c.userd_vram = userd_vram;
         let userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
         let bound_err_mem = if err_pa != 0 { err_mem } else { 0 };
         c.userd_mem = userd_mem;
@@ -2260,6 +2267,8 @@ pub(crate) fn channel_alloc(
         c.alloc_pending = pending;
         c.in_subctx = subctx.is_some();
         c.subctx = subctx.unwrap_or(0);
+        c.activity = Activity::new(ga10x_gsp::now_ns());
+        unsafe { nv_rs_channel_sample_schedule() };
         c.uvm_retain_count = 0;
         c.free_deferred = false;
         c.runqueue = rq;
@@ -3266,9 +3275,111 @@ fn reconcile_pending_channel(g: &mut Ga10xGpu, client: u32, object: u32) -> Resu
 }
 
 // ---- channel queries and controls the kernel side answers ----
+/// Notes what every channel of the GPU does now, for [`program_idle`]; false without any channel. With `asleep` it
+/// reads nothing: a later sample still sees what changed. The caller holds the RM API node's lock.
+/// shortcut: Turing only. Ampere and later have the busy bit in `NV_CHRAM_CHANNEL`, which is not measured yet: there
+/// every program counts as in use and its memory stays.
+pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
+    if asleep {
+        return g.objs.active_channels().iter().any(|c| c.handle != 0 && !c.free_deferred);
+    }
+    let readable = |v: &u32| *v != u32::MAX && *v >> 20 != 0xbad;
+    let (now, turing, regs) = (ga10x_gsp::now_ns(), g.turing(), g.mem.regs);
+    let mut any = false;
+    for c in g.objs.chan[..g.objs.chan_end].iter_mut().filter(|c| c.handle != 0 && !c.free_deferred) {
+        any = true;
+        let status = (crate::rmapi_engine::CCSR_BASE + 4) as u32 + 8 * c.chid;
+        let status = if turing { regs.try_rd(status).ok().filter(readable) } else { None };
+        // Without a GP_PUT that can be read, the program is neither idle nor in use.
+        let readable_put = status.is_some() && c.userd_vram;
+        let put = readable_put.then(|| g.mem.try_rd32(c.userd_pa + crate::ga10x_scrub::USERD_GPPUT_OFF).ok()).flatten();
+        c.activity.sample(now, put.filter(readable), status);
+    }
+    any
+}
+
+/// Whether every channel of the process `pid` and of its RM client `client` was idle in the last [`sample_channels`].
+/// False without any: libcuda may be making a context, whose buffers must stay.
+pub(crate) fn program_idle(g: &Ga10xGpu, client: u32, pid: u32) -> bool {
+    let mut own = program_channels(g, client, pid).peekable();
+    own.peek().is_some() && own.all(|c| c.activity.is_idle())
+}
+
+/// Whether a channel of [`program_idle`]'s program was seen in use. One that could not be read was not.
+pub(crate) fn program_in_use(g: &Ga10xGpu, client: u32, pid: u32) -> bool {
+    program_channels(g, client, pid).any(|c| c.activity.is_in_use())
+}
+
+fn program_channels(g: &Ga10xGpu, client: u32, pid: u32) -> impl Iterator<Item = &Chan> {
+    let of_program = move |c: &&Chan| c.handle != 0 && !c.free_deferred && (c.client == client || c.process.pid == pid);
+    g.objs.active_channels().iter().filter(of_program)
+}
+
 /// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
 pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
     g.objs.find_channel_using_memory(client, memory)
+}
+
+/// `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS` (580.178.04 `ctrl2080fifo.h`).
+pub(crate) const FIFO_DISABLE_CHANNELS: u32 = 0x2080_110b;
+const DISABLE_CHANNELS_MAX: usize = 64;
+const DISABLE_CHANNELS_BYTES: usize = 24 + 8 * DISABLE_CHANNELS_MAX;
+/// Not on the stack, where the compiler would clear it with `memset`. Used under the RM API node's lock only.
+static mut DISABLE_CHANNELS_PARAMS: [u8; DISABLE_CHANNELS_BYTES] = [0; DISABLE_CHANNELS_BYTES];
+
+/// Stops (`run` false) or starts every channel in the RM VA space `space`, whichever client owns it. `space_of` answers
+/// the space of `(client, VA space handle, channel)`, 0 if not known: a space that UVM owns has no [`Vas`] here.
+/// After `Ok` of a stop none of them is on the hardware or gets there before the start: the control preempts them.
+/// `send` gives the parameters to [`FIFO_DISABLE_CHANNELS`] on a subdevice of the kernel's own client.
+///
+/// `Err` of a stop: some may be stopped, the caller starts them again. That includes a channel whose space or whose own
+/// state is not known, since it could go on using the memory. A start tries all channels and answers the first error.
+#[inline(never)]
+pub(crate) fn set_space_running(
+    g: &mut Ga10xGpu,
+    space: u64,
+    run: bool,
+    space_of: &dyn Fn(u32, u32, u32) -> u64,
+    mut send: impl FnMut(&mut Ga10xGpu, &mut [u8]) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    // SAFETY: the RM API node's lock serializes every caller, and `send` does not come back here.
+    let params = unsafe { &mut *core::ptr::addr_of_mut!(DISABLE_CHANNELS_PARAMS) };
+    let mut result = Ok(());
+    let mut slot = 0;
+    while slot < g.objs.chan_end {
+        nv_rs_core::le::idx::zero(params);
+        let mut count = 0;
+        while slot < g.objs.chan_end && count < DISABLE_CHANNELS_MAX {
+            let ch = &g.objs.chan[slot];
+            slot += 1;
+            // Freed in GSP-RM, the slot only waits for UVM's release.
+            if ch.handle == 0 || ch.free_deferred {
+                continue;
+            }
+            let (client, handle) = (ch.client, ch.handle);
+            let unsure = ch.alloc_pending || ch.host_retired;
+            match space_of(client, ch.vas, handle) {
+                other if other != space && other != 0 => continue,
+                other if other == space && !unsure => {}
+                _ if run => continue,
+                _ => return Err(EBUSY),
+            }
+            fw::wr32(params, 24 + 4 * count, client).map_err(|_| EINVAL)?;
+            fw::wr32(params, 24 + 4 * (DISABLE_CHANNELS_MAX + count), handle).map_err(|_| EINVAL)?;
+            count += 1;
+        }
+        if count == 0 {
+            break;
+        }
+        params[0] = u8::from(!run);
+        fw::wr32(params, 4, count as u32).map_err(|_| EINVAL)?;
+        let sent = send(g, params).and_then(|st| if st == 0 { Ok(()) } else { Err(ga10x_gsp::EIO) });
+        if sent.is_err() && !run {
+            return sent;
+        }
+        result = result.and(sent);
+    }
+    result
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (0xc36f010a):
@@ -4617,6 +4728,102 @@ pub(crate) mod tests {
         });
     }
 
+    /// Channels `first..first + count` of a client on its VA space 9.
+    fn seed_space_channels(g: &mut Ga10xGpu, client: u32, first: usize, count: usize) {
+        for slot in first..first + count {
+            g.objs.test_seed_chan(slot, client, 0, 0x100 + slot as u32, slot as u32);
+            g.objs.chan[slot].vas = 9;
+        }
+    }
+
+    /// Clients 1 and 3 have the same RM VA space. UVM owns it: there is no [`Vas`] for it.
+    fn test_space_of(client: u32, vas: u32, _channel: u32) -> u64 {
+        match (client, vas) {
+            (1 | 3, 9) => 0x1000,
+            (2, 9) => 0x2000,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn a_space_is_stopped_with_all_its_channels_and_no_others() {
+        with_zero_fb_replies(&[], |g| {
+            seed_space_channels(g, 1, 0, 70);
+            seed_space_channels(g, 2, 70, 3);
+            // Another client with the same address space.
+            seed_space_channels(g, 3, 73, 1);
+            for run in [false, true] {
+                let mut named = std::vec::Vec::new();
+                let mut calls = std::vec::Vec::new();
+                set_space_running(g, 0x1000, run, &test_space_of, |_, params| {
+                    assert_eq!(params.len(), 536);
+                    assert_eq!(params[0], u8::from(!run));
+                    assert!(params[8..24].iter().all(|&b| b == 0));
+                    let word = |at: usize| fw::rd32(params, at).unwrap();
+                    let count = word(4) as usize;
+                    calls.push(count);
+                    named.extend((0..count).map(|i| (word(24 + 4 * i), word(280 + 4 * i))));
+                    Ok(0)
+                })
+                .unwrap();
+                assert_eq!(calls, [64, 7]);
+                let mut expected: std::vec::Vec<_> = (0..70).map(|slot| (1, 0x100 + slot)).collect();
+                expected.push((3, 0x100 + 73));
+                assert_eq!(named, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_call_ends_a_stop_but_not_a_start() {
+        with_zero_fb_replies(&[], |g| {
+            seed_space_channels(g, 1, 0, 70);
+            for (run, expected) in [(false, 1), (true, 2)] {
+                let mut calls = 0;
+                let result = set_space_running(g, 0x1000, run, &test_space_of, |_, _| {
+                    calls += 1;
+                    Ok(u32::from(calls == 1))
+                });
+                assert_eq!((result, calls), (Err(ga10x_gsp::EIO), expected));
+            }
+        });
+    }
+
+    #[test]
+    fn a_space_with_an_unsure_channel_is_not_stopped_but_can_be_started() {
+        for case in ["pending", "retired", "space unknown", "refused"] {
+            with_zero_fb_replies(&[], |g| {
+                seed_space_channels(g, 1, 0, 2);
+                match case {
+                    "pending" => g.objs.chan[1].alloc_pending = true,
+                    "retired" => g.objs.chan[1].host_retired = true,
+                    "space unknown" => g.objs.chan[1].vas = 8,
+                    _ => {}
+                }
+                let status = if case == "refused" { 0x40 } else { 0 };
+                assert!(set_space_running(g, 0x1000, false, &test_space_of, |_, _| Ok(status)).is_err(), "{case}");
+                assert_eq!(set_space_running(g, 0x1000, true, &test_space_of, |_, _| Ok(0)), Ok(()), "{case}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_freed_channel_that_uvm_retains_is_neither_stopped_nor_in_the_way() {
+        with_zero_fb_replies(&[], |g| {
+            seed_space_channels(g, 1, 0, 2);
+            let freed = &mut g.objs.chan[1];
+            (freed.host_retired, freed.free_deferred, freed.vas) = (true, true, 8);
+            for run in [false, true] {
+                let mut count = 0;
+                let result = set_space_running(g, 0x1000, run, &test_space_of, |_, params| {
+                    count += fw::rd32(params, 4).unwrap();
+                    Ok(0)
+                });
+                assert_eq!((result, count), (Ok(()), 1));
+            }
+        });
+    }
+
     fn allocate_test_channel(g: &mut Ga10xGpu) -> Result<u32, i32> {
         let mut user = [0; 0x170];
         fw::wr32(&mut user, channel_layout(g).h_userd_memory, 4).unwrap();
@@ -5158,6 +5365,69 @@ pub(crate) mod tests {
             })
         });
         assert_eq!(owners, [Some(proc_a), Some(proc_b)]);
+    }
+
+    #[test]
+    fn a_program_is_idle_once_all_its_channels_are() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+        }
+        let set = |offset: u64, value: u32| assert_eq!(unsafe { nv_rs_pci_write32_irq(core::ptr::null_mut(), offset, value) }, 0);
+        let status = |chid: u64| 0x80_0004 + 8 * chid;
+        let put = |chid: u64| 0x70_0000 + 0x200 * chid + 0x8c;
+        let (client, child, other) = (0xc1e0_0010u32, 0xc1e0_0011u32, 0xc1e0_0020u32);
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.fw_family = nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Tu10x;
+            crate::ga10x::with_test_control_gpu(0x0007_0010, gsp, || {
+                let g = crate::ga10x::get(0x0007_0010).unwrap();
+                unsafe { fixture_gsp_regs(true) };
+                assert!(!sample_channels(g, false));
+                for (slot, client, chid, pid) in [(0, client, 8, 100), (1, child, 9, 100), (2, other, 10, 200)] {
+                    g.objs.test_seed_chan(slot, client, client, 0xc56f_0000 + chid, chid);
+                    let c = &mut g.objs.chan[slot];
+                    (c.process, c.userd_pa) = (test_process(pid, b"p"), 0x12_0000 + 0x200 * u64::from(chid));
+                    c.userd_vram = true;
+                }
+                let idle = |g: &Ga10xGpu| (program_idle(g, client, 100), program_idle(g, other, 200));
+                // A GPU that sleeps is not read, but its channels are there.
+                assert!(sample_channels(g, true));
+                assert_eq!(idle(g), (false, false));
+                // The channels were made at 0, longer ago than the quiet time.
+                assert!(sample_channels(g, false));
+                assert_eq!(idle(g), (true, true));
+                assert!(!program_idle(g, 0xc1e0_0030, 300), "no channel");
+                assert!(!program_in_use(g, 0xc1e0_0030, 300), "no channel");
+                assert!(!program_in_use(g, client, 100));
+                // A freed channel that UVM retains is no channel of the program.
+                g.objs.chan[2].free_deferred = true;
+                assert_eq!(idle(g), (true, false));
+                g.objs.chan[2].free_deferred = false;
+                // Another client of the same process sends work.
+                set(put(9), 1);
+                sample_channels(g, false);
+                assert_eq!(idle(g), (false, true));
+                assert!(program_in_use(g, client, 100) && !program_in_use(g, other, 200));
+                // A kernel that runs or waits; a status that cannot be read.
+                for word in [0x1700_0003, 0x1a00_0003, u32::MAX, 0xbadf_5040] {
+                    set(status(10), word);
+                    sample_channels(g, false);
+                    assert_eq!(idle(g), (false, false), "{word:#x}");
+                    assert_eq!(program_in_use(g, other, 200), word >> 20 == 0x170 || word >> 20 == 0x1a0, "{word:#x}");
+                    set(status(10), 1);
+                    g.objs.chan[2].activity = Activity::new(0);
+                    sample_channels(g, false);
+                    assert_eq!(idle(g), (false, true));
+                }
+                // A USERD in system memory is not read: its address is not one in video memory.
+                g.objs.chan[2].userd_vram = false;
+                g.objs.chan[2].activity = Activity::new(0);
+                set(put(10), 5);
+                sample_channels(g, false);
+                assert_eq!((program_idle(g, other, 200), program_in_use(g, other, 200)), (false, false));
+                unsafe { fixture_gsp_regs(false) };
+            })
+        });
     }
 
     /// A channel process as `channel_alloc` captures it (the kernel crate cannot reach `gsp_xid`'s test `process`).

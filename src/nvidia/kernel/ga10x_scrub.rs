@@ -26,6 +26,10 @@ const STATE_ACTIVE: u8 = 1;
 const STATE_FAILED: u8 = 2;
 
 const SCRUB_CLIENT: u32 = 0xc1e0_f002;
+/// The client that stops channels ([`set_space_running`]).
+const STOP_CLIENT: u32 = nv_rs_core::gpu::kchan::kernel_client::STOP;
+const STOP_DEVICE: u32 = 0xcaf0_0100;
+const STOP_SUBDEV: u32 = 0xcaf0_0101;
 const SCRUB_DEVICE: u32 = 0xcaf0_0100;
 const SCRUB_SUBDEV: u32 = 0xcaf0_0101;
 const SCRUB_GROUP: u32 = 0xcaf0_0102;
@@ -52,7 +56,7 @@ const SCRUB_SEM_VA: u64 = SCRUB_GPFIFO_VA + SEM_OFF;
 /// shared across Turing through Blackwell (`kfifoUpdateUsermodeDoorbell_{TU102,GA100}`).
 pub(crate) const VF_DOORBELL: u32 = 0x00bb_0090;
 /// `GPPut` dword offset inside `USERD` (`Nv*Control.GPPut`).
-const USERD_GPPUT_OFF: u64 = 0x8c;
+pub(crate) const USERD_GPPUT_OFF: u64 = 0x8c;
 
 const INIT_TIMEOUT_US: u64 = 500_000;
 const SCRUB_TIMEOUT_US: u64 = 2_000_000;
@@ -468,30 +472,22 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
 
     // 1. Private internal GSP-RM client, device, subdevice, and kernel-managed VA space.
     {
-        let p = &mut pb.get()[..120];
-        fw::zero(p);
-        fw::wr32(p, 0, SCRUB_CLIENT).map_err(|_| EINVAL)?;
-        fw::wr32(p, 4, u32::MAX).map_err(|_| EINVAL)?;
-        fw::copy(&mut p[8..17], b"nvidia_rs");
         g.scrub.client_live = true;
-        let st = g.rm_alloc(SCRUB_CLIENT, 0, SCRUB_CLIENT, 0, p)?;
-        if st != 0 {
+        if client_alloc(g, SCRUB_CLIENT, pb.get())? != 0 {
             g.scrub.client_live = false;
             return Err(EIO);
         }
     }
-    for (parent, object, class, len) in [
-        (SCRUB_CLIENT, SCRUB_DEVICE, 0x80u32, 0x38usize),
-        (SCRUB_DEVICE, SCRUB_SUBDEV, 0x2080, 4),
-        (SCRUB_DEVICE, SCRUB_VAS, 0x90f1, 0x38),
-    ] {
-        let p = &mut pb.get()[..len];
-        fw::zero(p);
-        let st = g.rm_alloc(SCRUB_CLIENT, parent, object, class, p)?;
-        if st != 0 {
-            return Err(EIO);
-        }
-    }
+    objects_alloc(
+        g,
+        SCRUB_CLIENT,
+        pb.get(),
+        &[
+            (SCRUB_CLIENT, SCRUB_DEVICE, 0x80, 0x38),
+            (SCRUB_DEVICE, SCRUB_SUBDEV, 0x2080, 4),
+            (SCRUB_DEVICE, SCRUB_VAS, 0x90f1, 0x38),
+        ],
+    )?;
 
     let (st, root) = objs::vas_kernel_side(g, SCRUB_CLIENT, SCRUB_DEVICE, SCRUB_VAS, 0)?;
     if st != 0 {
@@ -730,6 +726,90 @@ pub(crate) fn copy(g: &mut Ga10xGpu, path: ce::CopyPath<'_>) -> ce::ScrubCeOutco
         done += covered;
     }
     ce::ScrubCeOutcome::Done
+}
+
+/// [`objs::set_space_running`] through a client of its own, made for a stop and freed after the start: a failed copy
+/// frees the copy channel's client, and the stopped channels must start then too.
+#[inline(never)]
+pub(crate) fn set_space_running(
+    g: &mut Ga10xGpu,
+    space: u64,
+    run: bool,
+    space_of: &dyn Fn(u32, u32, u32) -> u64,
+) -> Result<(), i32> {
+    let client = if run { Ok(()) } else { stop_client_alloc(g) };
+    let send = |g: &mut Ga10xGpu| {
+        objs::set_space_running(g, space, run, space_of, |g, params| {
+            g.rm_control(STOP_CLIENT, STOP_SUBDEV, objs::FIFO_DISABLE_CHANNELS, params)
+        })
+    };
+    let mut set = client.and_then(|()| send(g));
+    if run && set.is_err() {
+        // Also a later try, whose client the one before has freed. Where it still exists, only the call is new.
+        let _ = stop_client_alloc(g);
+        set = send(g);
+    }
+    if let Err(e) = set {
+        ga10x_gsp::error(
+            g.pci,
+            b"could not stop or start the channels of a VA space (errno, start, space)\0",
+            e as u64,
+            u64::from(run),
+            space,
+            0,
+        );
+    }
+    if run {
+        let _ = g.rm_free(STOP_CLIENT, 0, STOP_CLIENT);
+    }
+    set
+}
+
+fn stop_client_alloc(g: &mut Ga10xGpu) -> Result<(), i32> {
+    let mut pb = crate::ga10x_mem::params(120)?;
+    if client_alloc(g, STOP_CLIENT, pb.get())? != 0 {
+        // The free after an earlier start may have failed: free that client now and try once more.
+        let _ = g.rm_free(STOP_CLIENT, 0, STOP_CLIENT);
+        if client_alloc(g, STOP_CLIENT, pb.get())? != 0 {
+            return Err(EIO);
+        }
+    }
+    objects_alloc(
+        g,
+        STOP_CLIENT,
+        pb.get(),
+        &[
+            (STOP_CLIENT, STOP_DEVICE, 0x80, 0x38),
+            (STOP_DEVICE, STOP_SUBDEV, 0x2080, 4),
+        ],
+    )
+}
+
+/// Allocates `(parent, object, class, length)` under `client` with zeroed parameters.
+fn objects_alloc(
+    g: &mut Ga10xGpu,
+    client: u32,
+    params: &mut [u8],
+    objects: &[(u32, u32, u32, usize)],
+) -> Result<(), i32> {
+    for &(parent, object, class, len) in objects {
+        let p = &mut params[..len];
+        fw::zero(p);
+        if g.rm_alloc(client, parent, object, class, p)? != 0 {
+            return Err(EIO);
+        }
+    }
+    Ok(())
+}
+
+/// A client of the kernel in GSP-RM; its status. `params` has at least 120 bytes.
+fn client_alloc(g: &mut Ga10xGpu, client: u32, params: &mut [u8]) -> Result<u32, i32> {
+    let p = &mut params[..120];
+    fw::zero(p);
+    fw::wr32(p, 0, client).map_err(|_| EINVAL)?;
+    fw::wr32(p, 4, u32::MAX).map_err(|_| EINVAL)?;
+    fw::copy(&mut p[8..17], b"nvidia_rs");
+    g.rm_alloc(client, 0, client, 0, p)
 }
 
 /// Whether no copy of [`copy`] can still write: tries to stop a client that a failed copy left behind.
@@ -1103,6 +1183,57 @@ mod tests {
 
     #[cfg(test)]
     static SCRUB_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The free after a start can fail, and the next stop makes the client again.
+    #[test]
+    fn a_stop_frees_a_client_that_an_earlier_start_left_behind() {
+        let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        unsafe { fixture_gsp_regs(true) };
+        let ok = [0u8; 64];
+        let mut exists = ok;
+        fw::wr32(&mut exists, 16, 0x19).unwrap(); // NV_ERR_INSERT_DUPLICATE_NAME
+        let replies: &[(u32, &[u8])] = &[
+            (fw::function::GSP_RM_ALLOC, &exists),
+            (fw::function::FREE, &ok),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_CONTROL, &ok),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7777_00f6, gsp, || {
+                let g = crate::ga10x::get(0x7777_00f6).expect("test gpu");
+                g.objs.test_seed_chan(0, 1, 0, 0x100, 0);
+                assert_eq!(set_space_running(g, 0x1000, false, &|_, _, _| 0x1000), Ok(()));
+            });
+        });
+        unsafe { fixture_gsp_regs(false) };
+    }
+
+    #[test]
+    fn a_later_start_makes_the_client_that_the_first_one_freed() {
+        let ok = [0u8; 64];
+        let mut no_client = ok;
+        fw::wr32(&mut no_client, 12, 0x23).unwrap(); // NV_ERR_INVALID_CLIENT
+        let replies: &[(u32, &[u8])] = &[
+            (fw::function::GSP_RM_CONTROL, &no_client),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_CONTROL, &ok),
+            (fw::function::FREE, &ok),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7777_00f5, gsp, || {
+                let g = crate::ga10x::get(0x7777_00f5).expect("test gpu");
+                g.objs.test_seed_chan(0, 1, 0, 0x100, 0);
+                assert_eq!(set_space_running(g, 0x1000, true, &|_, _, _| 0x1000), Ok(()));
+            });
+        });
+    }
 
     /// A failed copy whose channel the firmware does not stop must keep both ends allocated until the stop is confirmed.
     #[test]

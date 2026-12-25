@@ -129,4 +129,7 @@ void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
 
 /* gtt_evict is in effect: video memory may move to system memory. */
 bool nv_rs_rmapi_gtt_evict_enabled(void);
+/* gtt_evict_mapped is in effect: mapped video memory may move to system memory. */
+bool nv_rs_rmapi_evict_mapped_enabled(void);
+
 #endif

@@ -2008,6 +2008,23 @@ a new entry starts at SD-26.
   `src/nvidia/src/rmapi/providers/kernel_graphics.rs`.
 - **Status:** open.
 
+### SD-204: GPU_GET_VIDEO_LINKS is refused with two or more attached GPUs
+- **Stock:** `cliresCtrlCmdGpuGetVideoLinks_IMPL` (620.85.02 `client_resource_sli.c:44-53`, `0x219`) is
+  `gpumgrGetSliLinks` (`gpu_mgr_sli.c:497-586`; 580.178.04 `gpu_mgr_sli.c:496`, the same code). It sets all 1152
+  bytes to `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a
+  row per attached GPU (its `gpuId`, then the ids of its peers) from `gpuSliLinkRoute`, which `RmInitScalability`
+  (`sli.c:268`) fills at attach for NVLink P2P peers (`gpuDetectNvlinkLinkFromGpus_GP100`,
+  `kern_gpu_gp100.c:213-306`; open RM has no video-bridge detection).
+- **nvdriver:** answers the first case as stock. With two or more attached GPUs it answers `NOT_SUPPORTED` and leaves
+  the buffer, as it did for every case before.
+- **Why:** nvdriver keeps no SLI link routes, and its NVLink link records are filled on the pre-GSP path only, so it
+  cannot tell which rows have peers. Rows without peers would claim that no NVLink bridge exists.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a tool on a host with two or more GPUs gets `0x56` from `0x219`, or SLI or NVLink bridge
+  information is missing in a display or monitoring tool there.
+- **Code:** `src/nvidia/src/rmapi/client.rs` (`video_links`, comment `stock divergence SD-204`).
+- **Status:** open.
+
 ### SD-113: the ECC state of a GV100 can come from bit 0 of `0x9a050c`, and UVM is told that ECC is on
 - **Stock:** takes the ECC state from FECS register `0x409660`: bit 16 for the FBPA and 15 for L2 (`_nv031834rm`). A
   graphics unit is on with its own bit (12, 13, 14 and 17: `_nv033918rm`, `_nv033911rm`, `_nv033914rm`, `_nv033905rm`)

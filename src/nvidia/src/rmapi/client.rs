@@ -1185,6 +1185,30 @@ pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` (1152 bytes).
+pub const CMD_GPU_GET_VIDEO_LINKS: u32 = 0x219;
+
+/// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` (1152 bytes): 32 rows of `gpuId` and `connectedGpuIds[8]`.
+/// `cliresCtrlCmdGpuGetVideoLinks_IMPL` (620.85.02 `client_resource_sli.c:44-53`) is `gpumgrGetSliLinks`
+/// (`gpu_mgr_sli.c:497-586`; 580.178.04 `gpu_mgr_sli.c:496`, the same code), which first sets every word to
+/// `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a row per
+/// attached GPU, and its peers are those of the SLI link routes that `RmInitScalability` found between NVLink P2P peers
+/// at attach (`kern_gpu_gp100.c:213-306`, `sli.c:183-264`); nvdriver keeps no such routes, so it refuses that case
+/// as before (stock divergence SD-204).
+pub fn video_links<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    const WORDS: usize = MAX_GPUS * (1 + 8);
+    if params.len() < 4 * WORDS {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if system.attached(1).is_some() {
+        return status::NOT_SUPPORTED;
+    }
+    for word in 0..WORDS {
+        crate::le::idx::put_u32_opaque(params, 4 * word, INVALID_ID);
+    }
+    status::OK
+}
+
 fn find_attached<S: SystemView>(system: &S, gpu_id: u32) -> Option<AttachedGpu> {
     (0..MAX_GPUS)
         .map_while(|index| system.attached(index))
@@ -1963,6 +1987,62 @@ pub(crate) mod tests {
         attached: &[],
         imex: 0,
     };
+    /// `gpumgrGetSliLinks` (620.85.02 `gpu_mgr_sli.c:497-586`): every word INVALID_ID and OK with no or one attached
+    /// GPU, whatever the caller's buffer held (0xa5 in the control sweep); two attached GPUs need SLI link routes
+    /// nvdriver does not keep, so it stays NOT_SUPPORTED (SD-204) and the buffer is left.
+    #[test]
+    fn video_links_are_all_invalid_with_fewer_than_two_attached_gpus() {
+        const fn gpu(gpu_id: u32, gpu_instance: u32) -> AttachedGpu {
+            AttachedGpu {
+                gpu_id,
+                gpu_instance,
+                device_instance: gpu_instance,
+                subdevice_instance: 0,
+                board_id: 0,
+                numa_id: INVALID_ID,
+                sli_status: 0,
+                flags: IdFlags {
+                    ats: false,
+                    in_use: false,
+                    sli_linked: false,
+                    mobile: false,
+                    primary: false,
+                    bit4: false,
+                    soc: false,
+                    zero_fb: false,
+                    soc_display: false,
+                    soc_display_igpu: false,
+                },
+            }
+        }
+        const ATTACHED: [AttachedGpu; 2] = [gpu(0xb300, 0), gpu(0x1700, 1)];
+        for attached in [&ATTACHED[..0], &ATTACHED[..1]] {
+            let table = Table {
+                probed: &[],
+                attached,
+                imex: 0,
+            };
+            let mut links = [0xa5u8; 1152];
+            assert_eq!(video_links(&table, &mut links), status::OK);
+            assert!(links.iter().all(|byte| *byte == 0xff));
+            let mut links = [0u8; 1152];
+            assert_eq!(video_links(&table, &mut links), status::OK);
+            assert!(links.iter().all(|byte| *byte == 0xff));
+            assert_eq!(
+                video_links(&table, &mut [0u8; 1151]),
+                status::INVALID_PARAM_STRUCT
+            );
+        }
+        let two = Table {
+            probed: &[],
+            attached: &ATTACHED,
+            imex: 0,
+        };
+        let mut links = [0xa5u8; 1152];
+        assert_eq!(video_links(&two, &mut links), status::NOT_SUPPORTED);
+        assert!(links.iter().all(|byte| *byte == 0xa5));
+    }
+
     #[test]
     fn one_probed_gpu_that_is_not_attached() {
         let mut block = [0xa5u8; 384];

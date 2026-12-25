@@ -34545,6 +34545,36 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     assert_eq!(status[0x20 + 5 * 0xd0 + 0x0f], 2, "link 5 nvlinkVersion");
 }
 
+/// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` on the client object (`gpumgrGetSliLinks`, 620.85.02
+/// `gpu_mgr_sli.c:497-586`): with one attached GPU every word of the 1152 bytes is INVALID_ID and the status OK; with
+/// two it stays NOT_SUPPORTED and the buffer is left (SD-204).
+#[test]
+fn video_links_of_one_attached_gpu_are_all_invalid() {
+    for gpus in [1u32, 2] {
+        let mut node = shared_dir_node(gpus, false);
+        let who = caller(0, false, 0);
+        let client = root(&mut node, &who);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 1152];
+        let result = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, client],
+            0x219,
+            &mut params,
+            &mut [],
+        );
+        let (status, byte) = if gpus == 1 { (0, 0xff) } else { (0x56, 0xa5) };
+        assert_eq!(result, status, "{gpus} GPUs");
+        assert!(params.iter().all(|b| *b == byte), "{gpus} GPUs");
+    }
+}
+
 /// 0x139 `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID` on the client object: the id the module load set
 /// (`OBJSYS::rmInstanceId`), the same for every client.
 #[test]

@@ -23963,7 +23963,7 @@ mod tests {
                 class: 0x80,
                 ..EMPTY
             }));
-            let mut node = Node::new();
+            let mut node = std::boxed::Box::new(Node::new());
             let mut params = [0u8; 32];
             wr(&mut params, 12, 1); // engineType = GR0
             let (st, writes, ctrl3, ctrl4) = crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {

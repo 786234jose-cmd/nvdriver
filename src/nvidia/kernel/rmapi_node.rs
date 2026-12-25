@@ -5379,6 +5379,9 @@ unsafe fn finish_runtime_activation(
                     });
                 (uuid, pci_device_id, fault_ring_cpu, fault_ring_size)
             });
+        if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
+            log.clear();
+        }
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             activate_live_fan_slot_locked(facts, gpu_id);
             // InfoROM retired-page installation is activation's last fallible step, so the
@@ -6054,7 +6057,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_power_mw = 0;
         }
         #[cfg(test)]
-        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok, cur_gpc_khz);
+        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -6084,6 +6087,20 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             sample
         };
+        // Clocks of this call, never seeded ones (GV100: the HBM session's memory clock).
+        let mclk = (mclk_state == nv_rs_core::gpu::telemetry_validity::State::Valid)
+            .then_some(f.live_mclk_khz);
+        if let (Some(gpc_khz), Some(mclk_khz)) = (cur_gpc_khz, mclk)
+            && let Some(log) = node.gpus.clock_log_mut(gpu_id)
+        {
+            log.note(gpc_khz, mclk_khz, || {
+                nv_rs_core::rmapi::providers::tmr::time_ns(|reg| {
+                    let mut v = 0;
+                    (nv_rs_pci_read32(pci, u64::from(reg), &mut v) == 0).then_some(v)
+                })
+                .ok()
+            });
+        }
         drop(node_guard);
         #[cfg(not(test))]
         {
@@ -6095,6 +6112,70 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
+    }
+}
+
+/// The live telemetry logs the clocks for `0x20809040` only when both were read now, with a time, and changed.
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn the_clock_log_takes_only_changed_clocks_that_were_read() {
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn nv_rs_test_link_caps_arm(on: bool);
+        fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+    }
+    const BAD: u32 = 0xbadf_5040;
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    // SAFETY: the serial kernel-unit test owns the node, the fixture and its PCI handle; no reference into the node
+    // is held across a call that borrows it.
+    unsafe {
+        let pci = fixture_pci_create();
+        nv_rs_test_link_caps_arm(true);
+        let gpu_id = add_test_gpu(node, 4, 0x15f8, 0x1300_00a1);
+        nv_rs_test_pci_gpu_id_set(gpu_id);
+        // GPC request, HBM coefficient, PTIMER low word, and the place in the log after the tick.
+        // 0x13501 is 715.5 MHz and 0x13e01 is 837 MHz; NDIV 100 is 1265.625 MHz.
+        let ticks = [
+            (BAD, 0x1_3501, 0x20, 0),
+            (100 << 4, BAD, 0x20, 0),
+            (100 << 4, 0, 0x20, 0),
+            (100 << 4, 0x1_3501, 0x21, 0),
+            (100 << 4, 0x1_3501, 0x40, 1),
+            (100 << 4, 0x1_3501, 0x60, 1),
+            (100 << 4, 0x1_3e01, 0x80, 2),
+            (BAD, 0x1_3501, 0xa0, 2),
+            (50 << 4, 0x1_3e01, 0xc0, 3),
+        ];
+        let mut reply = [0u8; 4808];
+        for (gpc, hbm, time, place) in ticks {
+            fixture_mmio_enable();
+            for (reg, word) in [(0x13_2a58, gpc), (0x90_9250, hbm), (0x9400, time), (0x9410, 7)] {
+                fixture_mmio_set(reg, word);
+            }
+            update_live_telemetry(pci, 0, None, None, None, true);
+            let log = (*node).gpus.clock_log(gpu_id).unwrap();
+            assert_eq!(log.reply(1, 1, &mut reply).0, 0);
+            let word = nv_rs_core::le::idx::u32(&reply, 4);
+            assert_eq!(word, place * 0x30, "{gpc:#x} {hbm:#x} {time:#x}");
+        }
+        for (at, record) in [
+            (0x08, [0x40, 7, 1_265_625, 715_500]),
+            (0x38, [0x80, 7, 1_265_625, 837_000]),
+            (0x68, [0xc0, 7, 632_812, 837_000]),
+        ] {
+            let words = [0, 4, 0x10, 0x24].map(|off| nv_rs_core::le::idx::u32(&reply, at + off));
+            assert_eq!(words, record);
+        }
+        nv_rs_test_link_caps_arm(false);
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+        fixture_mmio_disable();
+        fixture_pci_close(pci);
     }
 }
 
@@ -6396,6 +6477,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             && let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id)
         {
             activate_live_fan_slot_locked(facts, gpu_id);
+            if let Some(log) = (&mut *node).gpus.clock_log_mut(gpu_id) {
+                log.clear();
+            }
         }
         drop(node_guard);
         if let Err(err) = retired_pages {

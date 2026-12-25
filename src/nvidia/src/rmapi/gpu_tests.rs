@@ -16963,6 +16963,69 @@ impl Gp100Subdevice {
     }
 }
 
+/// Two public stock 580 captures of `0x20809040` (#1834): time, graphics clock in stock's doubled
+/// domain, memory clock. Only the flags and the source of each clock are not compared (SD-168), and
+/// stock's records without a change are left out.
+#[test]
+fn clock_samples_answer_like_the_stock_captures() {
+    const TESLA_M10: &[(u64, u32, u32)] = &[
+        (0x18f2_9fd4_5800_f7c0, 0x4_1eb0, 0x6_2e08),
+        (0x18f2_9fd4_583e_2380, 0x1f_8268, 0x27_ac40),
+        (0x18f2_9fd6_e9d3_8ca0, 0x6_b8d5, 0x6_2e08),
+        (0x18f2_9fd7_8939_e640, 0x4_1eb0, 0x6_2e08),
+    ];
+    const QUADRO_K1200: &[(u64, u32, u32)] = &[
+        (0x18f2_9fd4_6ea2_ba40, 0xc_5c10, 0x6_2e08),
+        (0x18f2_9fd4_6eeb_3060, 0x1d_1d20, 0x26_3928),
+        (0x18f2_9fd6_ff63_5e00, 0xc_5c10, 0x6_2e08),
+    ];
+    // A Tesla P40 has stock's doubled domain. GM107 answers GPCCLK as domain 1 (`0x20809064`).
+    let p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
+    let gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    for (mut sub, domain, scale) in [(p40, 0x1000, 2), (gm107, 1, 1)] {
+        let mut ask = |samples: &[(u64, u32, u32)]| {
+            let log = sub.node.gpus.clock_log_mut(sub.gpu_id).unwrap();
+            log.clear();
+            for &(time, gpc, mclk) in samples {
+                log.note(gpc, mclk, || None);
+                log.note(gpc, mclk, || Some(time));
+                log.note(gpc, mclk, || unreachable!("no change"));
+            }
+            let mut params = std::vec![0xa5u8; 4808];
+            assert_eq!(sub.control(0x2080_9040, &mut params), 0);
+            assert_ne!(sub.control(0x2080_9040, &mut std::vec![0; 4804]), 0);
+            let words: Vec<_> = params.chunks(4).map(|bytes| word(bytes, 0)).collect();
+            assert_eq!(words[0], 0xa5a5_a5a5);
+            words[1..].to_vec()
+        };
+        for capture in [TESLA_M10, QUADRO_K1200] {
+            // An odd doubled rate loses its last kHz.
+            let samples: Vec<_> = capture.iter().map(|&(t, g, m)| (t, g / 2, m)).collect();
+            let mut expected = std::vec![0; 1201];
+            expected[0] = capture.len() as u32 * 0x30;
+            for (record, &(time, gpc, m)) in expected[1..].chunks_mut(12).zip(&samples) {
+                let (low, high, g) = (time as u32, (time >> 32) as u32, gpc * scale);
+                *record.first_chunk_mut().unwrap() =
+                    [low, high, 0, domain, g, g, 0, 0, 0x10, m, m, 0];
+            }
+            assert_eq!(ask(&samples), expected, "domain {domain:#x}");
+        }
+        // The ring starts again after 100 records.
+        let many: Vec<_> = (1..=101).map(|i| (u64::from(i), i, 1)).collect();
+        let ring = ask(&many);
+        assert_eq!(
+            (ring[0], ring[1], ring[13], ring[1189]),
+            (0x30, 101, 2, 100)
+        );
+        assert_eq!(ask(&[]), [0; 1201]);
+    }
+    for boot0 in [0x1400_00a1, 0x15b0_00a2, 0x1300_00a1] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, 0x15f8_10de);
+        let mut params = std::vec![0; 4808];
+        assert_eq!(sub.control(0x2080_9040, &mut params), 0x40, "{boot0:#x}");
+    }
+}
+
 /// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56
 /// and an unchanged buffer without an InfoROM, OK and two zero bytes with one.
 #[test]

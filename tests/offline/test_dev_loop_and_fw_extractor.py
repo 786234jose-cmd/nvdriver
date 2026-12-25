@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
 
 
@@ -449,7 +450,7 @@ class TestDevLoopScripts(unittest.TestCase):
             try:
                 proc = subprocess.run(
                     ["sh", str(script), "driver.ko", *extra_args],
-                    env=env, capture_output=True, text=True, timeout=5,
+                    env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
                 )
             finally:
                 if lock_readonly_dir:
@@ -1140,7 +1141,7 @@ class TestDevLoopScripts(unittest.TestCase):
                                NV_RS_CAPTURE_BDF="0000:01:00.0",
                                TRIGGER_STATUS=str(trigger_rc))
                     proc = subprocess.run(["sh", str(script), "restore"], env=env,
-                                          capture_output=True, text=True, timeout=5)
+                                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
                     self.assertIn("prepare-memory", proc.stdout)
                     if state is None:
@@ -1282,7 +1283,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(extra_env or {})
             proc = subprocess.run(
                 [bash, str(script), *args],
-                env=env, capture_output=True, text=True, timeout=5,
+                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             return proc, log.read_text() if log.exists() else ""
 
@@ -1390,7 +1391,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
             proc = subprocess.run(
                 [bash, str(script), "--bind"],
-                env=env, capture_output=True, text=True, timeout=5,
+                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             lines = log.read_text().splitlines()
@@ -1479,7 +1480,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
             proc = subprocess.run(["bash", str(script), *args], env=env,
-                                  capture_output=True, text=True, timeout=5)
+                                  capture_output=True, text=True, timeout=HANG_TIMEOUT)
             log = root / "calls"
             return proc, log.read_text().splitlines() if log.exists() else []
 

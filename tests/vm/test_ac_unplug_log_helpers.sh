@@ -114,22 +114,44 @@ case $(systemctl --user is-system-running 2>/dev/null) in
 esac
 sv=$(systemd-run --version 2>/dev/null | awk 'NR==1 {print $2 + 0}')
 [ "${sv:-0}" -ge 254 ] || { echo "SKIP: systemd ${sv:-?} < 254 (systemd-run --expand-environment=no), unit tests not run"; exit 77; }
-GPU_IDX=2; OUT=$T; UNIT_PREFIX="actest-$$-$(date +%s)"; LOAD_UNIT=""
+GPU_IDX=2
+# The unit cases are groups too (run with the end-to-end ones below): each has its own directory and unit names, and
+# stops its own units however it ends, because the EXIT trap above does not reach into a group's subshell.
+units_env() { # NAME
+  T=$ROOT/$1; OUT=$T; mkdir -p "$T"; UNITS=(); UNIT_PREFIX="actest-$$-$(date +%s)-$1"; LOAD_UNIT=""
+  trap 'trap "" INT TERM; eval "$(sed -n "/^SC() /p" "$SRC")"; stop_units 2>/dev/null || { sleep 2; stop_units; }' EXIT
+  trap 'exit 143' TERM
+}
+units_gone() {
+  stop_units || fail "stop_units at the end of the group"
+  local ul; ul=$(systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*") || fail "systemctl list-units failed: no proof that no units are left"
+  [ -z "$ul" ] || { echo "$ul" >&2; fail "units left after stop_units"; }
+}
 verdict_of() { # SUFFIX [-p PROP...] -- CMD: start a load unit and return its verdict after SETTLE seconds
   local s=$1; shift
   LOAD_UNIT="$UNIT_PREFIX-$s"
   run_unit "$s" "$T/$s.log" -p RemainAfterExit=yes "$@" || fail "cannot start $s"
   sleep "${SETTLE:-1.5}"; load_verdict 2>"$T/$s.err"; return $?
 }
+g_unit_verdicts() {
+units_env unit_verdicts
 SETTLE=0.5 verdict_of run -- sleep 30; [ $? -eq 1 ] || fail "running load not reported as running"
 SETTLE=1.5 verdict_of ok -- true; [ $? -eq 0 ] || fail "clean exit not accepted"
 verdict_of bad -- sh -c 'echo out; exit 3'; [ $? -eq 2 ] || fail "exit 3 accepted"
 grep -q out "$T/bad.log" || fail "load output not in its log"
 verdict_of fork -- sh -c 'sleep 60 & exit 0'; [ $? -eq 2 ] || fail "left-behind worker accepted"
 grep -q 'left process' "$T/fork.err" || fail "worker message"
+units_gone
+}
+g_unit_deadline() {
+units_env unit_deadline
 # a TERM-ignoring load still ends at its deadline: RuntimeMaxSec, then KILL after TimeoutStopSec
 SETTLE=10 verdict_of ign -p RuntimeMaxSec=2 -p TimeoutStopSec=2 -- sh -c 'trap "" TERM; while :; do sleep 1; done'
 [ $? -eq 2 ] || fail "deadline did not end a TERM-ignoring load"
+units_gone
+}
+g_unit_env() {
+units_env unit_env
 verdict_of lit -- echo '${HOME}x $$'; grep -qF '${HOME}x $$' "$T/lit.log" || fail "load argv was expanded by systemd"
 # the GPU selection is explicit, whatever the caller (or the user manager) has
 CUDA_VISIBLE_DEVICES=7 verdict_of env -- sh -c 'echo "$CUDA_VISIBLE_DEVICES $CUDA_DEVICE_ORDER"'; grep -qx '2 PCI_BUS_ID' "$T/env.log" || fail "CUDA selection not explicit: $(cat "$T/env.log")"
@@ -138,8 +160,11 @@ U_CG="?"; verdict_of cg -- true; [ $? -eq 0 ] || fail "clean exit refused"
 unit_show "$LOAD_UNIT"; [ "$U_TASKS" = "[not set]" ] && [ -z "$U_CG" ] || echo "note: this systemd reports tasks '$U_TASKS' cgroup '$U_CG'"
 LOAD_UNIT="$UNIT_PREFIX-nonexistent"; load_verdict 2>/dev/null; [ $? -eq 2 ] || fail "unreadable state accepted"
 # helpers_alive: a helper that exited is noticed, a running one is not a failure
-stop_units || fail "stop_units after the load cases"
-UNITS=(); LOAD_UNIT="x"; run_unit h1 "$T/h1.log" -- sleep 30 || fail "start h1"
+units_gone
+}
+g_unit_stop() {
+units_env unit_stop
+LOAD_UNIT="x"; run_unit h1 "$T/h1.log" -- sleep 30 || fail "start h1"
 helpers_alive || fail "running helper reported dead"
 run_unit h2 "$T/h2.log" -- true; sleep 1
 helpers_alive && fail "exited helper not noticed"
@@ -159,9 +184,8 @@ for pass in 1 2 3; do stop_units 2>/dev/null && fail "unconfirmed units accepted
 [ "${UNITS[*]}" = "$MOCK-a.service $MOCK-b.service $MOCK-c.service" ] || fail "order changed: ${UNITS[*]}"
 [ "$(tr '\n' ' ' < "$ORDER")" = "$MOCK-c.service $MOCK-b.service $MOCK-a.service $MOCK-c.service $MOCK-b.service $MOCK-a.service $MOCK-c.service $MOCK-b.service $MOCK-a.service " ] || fail "stop order: $(tr '\n' ' ' < "$ORDER")"
 UNITS=(); eval "$(sed -n '/^SC() /p' "$SRC")"
-ul=$(systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*") || fail "systemctl list-units failed: no proof that no units are left"
-[ -z "$ul" ] || {
-  systemctl --user list-units --all --plain --no-legend "$UNIT_PREFIX-*" >&2; fail "units left after stop_units"; }
+units_gone
+}
 
 # end-to-end with stub binaries in a private PATH (no GPU, no real nvidia-smi): success, failure, INT and TERM
 # The cases mostly wait on the script's own timers, so the groups below run concurrently. Each group has its own
@@ -278,6 +302,8 @@ E2E_D=6 e2e "$LDR sleep 1; touch $T/smistderr; sleep 8"; refuses "stderr text in
 g_helpers() {
 printf 3 > "$T/helperlife"; E2E_D=6 e2e "$LDR sleep 12"; refuses "helper dying mid-run" "helper exited mid-run" $?
 printf 5 > "$T/helperlife"; E2E_D=2 e2e "$LDR sleep 9"; refuses "helper dying in the final wait" "exited during the final wait" $?; rm -f "$T/helperlife"
+}
+g_refused_load() {
 : > "$T/jhint"; e2e "$LDR sleep 3"; refuses "journal without access reported complete" "capture incomplete" $?; rm -f "$T/jhint"
 e2e "$LDR exit 3"; refuses "failed load got the prompt" "failed before the prompt" $?
 ! grep -q 'UNPLUG NOW' "$T/e2e.out" || fail "failed load printed UNPLUG NOW"
@@ -301,10 +327,14 @@ E2E_NOLOAD=1 E2E_D=2 e2e ''; rc=$?
 g_overlap() {
 # overlap evidence: the load must be seen running AFTER the first AC transition; a later unplug or the same interval never counts
 o=$(ov 4.5 "$LD sleep 1"); okrun "$o" "end then unplug"; grep -q "not seen running after the first AC transition" <<<"$o" || fail "end then unplug not flagged"
+}
+g_overlap_after() {
 o=$(ov 1.5 "$LD sleep 4"); okrun "$o" "unplug then end"; grep -q "AC 1 -> 0" <<<"$o" || fail "unplug then end: transition not recorded"
 grep -q "unverified" <<<"$o" && fail "unplug then end (load still running after it) flagged"
 o=$(ov 0 "$LD sleep 1; printf 0 > $T/ps/ACAD/online"); okrun "$o" "same interval"; grep -q "not seen running after the first AC transition" <<<"$o" || fail "same interval not flagged"
 [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after a normal run"
+}
+g_prompt() {
 # F1: AC offline before the prompt is refused and the prompt is never printed; an unplug right after the prompt is accepted
 e2e "$LD printf 0 > $T/ps/ACAD/online; sleep 5"; rc=$?
 [ $rc -eq 1 ] && grep -q 'AC went offline before logging started' "$T/e2e.out" && ! grep -q 'UNPLUG NOW' "$T/e2e.out" || { cat "$T/e2e.out" >&2; fail "offline-before-prompt not refused (rc=$rc) or prompt printed"; }
@@ -314,6 +344,8 @@ grep -q "AC 1 -> 0" <<<"$o" || fail "unplug right after the prompt was refused o
 g_ready() {
 # ready line: identity alone is not process overlap; ready then unplug is verified; a load that ends or stalls before ready is unverified
 o=$(ov 1 "$LI sleep 4"); okrun "$o" "identity without ready"; grep -q "AC 1 -> 0" <<<"$o" && grep -q "never printed load_ready=1" <<<"$o" || fail "identity without ready not reported unverified"
+}
+g_ready_then() {
 o=$(ov 1 "$LI sleep 2; echo load_ready=1; sleep 5"); okrun "$o" "ready then unplug"; grep -q "AC 1 -> 0" <<<"$o" && ! grep -q unverified <<<"$o" || fail "ready then unplug not verified: $o"
 o=$(ov 0.5 "$LI exit 0"); okrun "$o" "load exits before ready"; grep -q "never printed load_ready=1" <<<"$o" || fail "load exiting before ready not reported"
 }
@@ -345,12 +377,16 @@ grep -q "AC 1 -> 0" <<<"$o" && ! grep -q unverified <<<"$o" || fail "ready print
 #   ready after the wait, before AC ........ running after AC -> verified (late ready above); ended before AC -> "not seen running" (regression row, passes on the old script too)
 #   ready only after AC .................... running / ended -> "became ready only after the first recorded unplug"
 #   no AC transition ....................... "no AC transition was observed"
+}
+g_late_ready_ended() {
 o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=8 ov 4 "$LI sleep 1; echo load_ready=1; sleep 1"); okrun "$o" "ready after wait, load ended before AC"
 grep -q "not seen running after the first AC transition" <<<"$o" || fail "ready after the wait, load ended before AC: wrong warning: $o"
 }
 g_state_late() {
 o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=8 ov 0.5 "$LI sleep 4; echo load_ready=1; sleep 6"); okrun "$o" "ready after AC, load running"
 grep -q "became ready only after the first recorded unplug" <<<"$o" || fail "ready after AC (running) not flagged as late: $o"
+}
+g_state_late_ended() {
 o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=8 ov 0.5 "$LI sleep 4; echo load_ready=1"); okrun "$o" "ready after AC, load ended"
 grep -q "became ready only after the first recorded unplug" <<<"$o" || fail "ready after AC (ended) not flagged as late: $o"
 }
@@ -361,6 +397,8 @@ grep -q "AC 1 -> 0" <<<"$o" && grep -q "became ready only after the first record
 #   ready printed after the last sample, load exits: only the final latch sees it -> "no AC transition", not "never printed"
 o=$(AC_UNPLUG_READY_WAIT=1 E2E_D=3 E2E_I=2 ov 99 "$LI sleep 3.5; echo load_ready=1"); okrun "$o" "ready after the last sample"
 grep -q "no AC transition was observed" <<<"$o" || fail "ready seen only by the final latch reported wrongly: $o"
+}
+g_final_loop() {
 # F3: transition recorded in the LAST sample iteration; only the final wait loop sees the load running after it
 o=$(E2E_D=4 E2E_I=2 ov 1 "$LD sleep 6"); okrun "$o" "final-loop case"; grep -q "AC 1 -> 0" <<<"$o" || fail "final-loop case: no transition recorded"
 grep -q "unverified" <<<"$o" && fail "final wait loop did not count the load running after the transition"
@@ -377,21 +415,25 @@ for sg in INT:130 TERM:143; do
   [ "$(units_left "$(base_of)")" = 0 ] || fail "units left after SIG${sg%%:*}"
 done
 }
+GROUPS_E2E="health battery refusals samples helpers refused_load capture overlap overlap_after prompt ready ready_then ready_wait
+  slow_query late_ready late_ready_ended state_late state_late_ended final_latch final_loop signals"
+GROUPS_UNIT="unit_verdicts unit_deadline unit_env unit_stop"
 sandbox "$ROOT/probe"
-[ "$(PATH=$STUB:$PATH command -v nvidia-smi)" = "$STUB/nvidia-smi" ] || { echo "SKIP: stub binaries not executable here (noexec tmp?), end-to-end part not run"; exit 77; }
+noexec=0
+[ "$(PATH=$STUB:$PATH command -v nvidia-smi)" = "$STUB/nvidia-smi" ] || { noexec=1; GROUPS_E2E=""; }
 T=$ROOT
-GROUPS_E2E="health battery refusals samples helpers capture overlap ready ready_wait slow_query late_ready state_late final_latch signals"
 # set -m: a process group per group, so that an interrupted run can stop everything a group started
-for g in $GROUPS_E2E; do
+for g in $GROUPS_UNIT $GROUPS_E2E; do
   set -m
-  ( sandbox "$ROOT/$g"; "g_$g" ) > "$ROOT/$g.out" 2>&1 < /dev/null & E2E_PIDS+=($!)
+  ( case $g in unit_*) ;; *) sandbox "$ROOT/$g";; esac; "g_$g" ) > "$ROOT/$g.out" 2>&1 < /dev/null & E2E_PIDS+=($!)
   set +m
 done
 bad=0; n=0
-for g in $GROUPS_E2E; do
+for g in $GROUPS_UNIT $GROUPS_E2E; do
   wait "${E2E_PIDS[$n]}" || { echo "--- group $g failed" >&2; cat "$ROOT/$g.out" >&2; bad=1; }
   n=$((n + 1))
 done
 stop_groups # also what a failed group left running
-[ "$bad" -eq 0 ] || fail "end-to-end cases"
+[ "$bad" -eq 0 ] || fail "unit or end-to-end cases"
+[ "$noexec" -eq 0 ] || { echo "SKIP: stub binaries not executable here (noexec tmp?), end-to-end part not run"; exit 77; }
 echo "ac_unplug_log helpers: ok"

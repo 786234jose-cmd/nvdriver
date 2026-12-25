@@ -431,6 +431,32 @@ class KernelModuleGate(unittest.TestCase):
             self.assertTrue(check(object_path)["checks"]["module_present"])
             CASES_RUN.append("module-required")
 
+    @unittest.skipIf(len(os.sched_getaffinity(0)) < 2, "one CPU: the disassembly is not split")
+    def test_split_disassembly_finds_a_fault_in_any_part(self):
+        calls = OUT / "objdump-calls"
+        with tempfile.TemporaryDirectory() as tools:
+            wrapper = Path(tools) / "objdump"
+            wrapper.write_text(f'#!/bin/sh\necho call >>"{calls}"\nexec "{shutil.which("objdump")}" "$@"\n')
+            wrapper.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}")
+            for bad in (None, 0, 100, 199):
+                with self.subTest(fault_in_section=bad):
+                    source = "".join(f'.section .text.f{i},"ax"\n.type f{i}, @function\nf{i}:\n endbr64\n'
+                                     + (" movaps %xmm0, %xmm1\n" if i == bad else " nop\n") + " ret\n" for i in range(200))
+                    path = OUT / "split-disassembly.o"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    reports, counts = [], []
+                    for cpus in (sorted(os.sched_getaffinity(0)), sorted(os.sched_getaffinity(0))[:1]):
+                        calls.unlink(missing_ok=True)
+                        run = subprocess.run([sys.executable, str(CHECKER), "--object-only", str(path)], env=env,
+                                             capture_output=True, text=True, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+                        reports.append(json.loads(run.stdout[run.stdout.index("{"):run.stdout.rindex("}") + 1]))
+                        counts.append(len(calls.read_text().split()))
+                    self.assertEqual(reports[0], reports[1])
+                    self.assertGreater(counts[0], 1, "the disassembly was not split")
+                    self.assertEqual(counts[1], 1)
+                    self.assertEqual(reports[0]["checks"]["no_SIMD_x87_registers"], bad is None)
+
     def test_rethunk_checks_compiler_builtin_names(self):
         # The name must not exempt code emitted by an unhardened compiler_builtins.
         OUT.mkdir(parents=True, exist_ok=True)

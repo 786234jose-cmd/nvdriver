@@ -776,6 +776,9 @@ impl SystemView for GpuTable {
     fn memop(&self) -> bool {
         self.props.memop
     }
+    fn rm_instance_id(&self) -> u64 {
+        self.props.rm_instance_id
+    }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
     }

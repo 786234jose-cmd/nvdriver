@@ -3939,6 +3939,8 @@ pub struct SystemProps {
     pub cpu_info_valid: bool,
     /// Host CPU facts reported by `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
+    /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
+    pub rm_instance_id: u64,
 }
 
 impl SystemProps {
@@ -3951,6 +3953,7 @@ impl SystemProps {
             chipset: Chipset::new(),
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
+            rm_instance_id: 0,
         }
     }
 }

@@ -768,6 +768,10 @@ pub trait SystemView {
     fn memop(&self) -> bool {
         false
     }
+    /// `OBJSYS::rmInstanceId`, reported by 0x139.
+    fn rm_instance_id(&self) -> u64 {
+        0
+    }
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` adds P2P Atomics).
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
@@ -1336,6 +1340,27 @@ pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
     }
     put(params, 0, 0);
     status::OK
+}
+
+/// `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID`.
+pub const CMD_RM_INSTANCE_ID: u32 = 0x139;
+
+/// 0x139 `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID` (8 bytes): `rm_instance_id` (+0).
+/// `cliresCtrlCmdSystemGetRmInstanceId_IMPL` (620.85.02 `client_resource.c:1444-1454`) returns `OBJSYS::rmInstanceId`,
+/// which `sysConstruct` sets once, when the module loads, from `osGetSystemTime` as seconds * 1000000 + microseconds
+/// (`system.c:202-204`; on Linux `os_get_system_time`, `ktime_get_real_ts64`, `os-interface.c:773-786`).
+pub fn rm_instance_id<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    crate::le::idx::put_u64(params, 0, system.rm_instance_id());
+    status::OK
+}
+
+/// The value [`rm_instance_id`] reports for a load at `seconds` and `microseconds` of wall-clock time: `sysConstruct`'s
+/// `(NvU64)sec * 1000000 + (NvU64)uSec`.
+pub const fn rm_instance_id_at(seconds: u32, microseconds: u32) -> u64 {
+    seconds as u64 * 1_000_000 + microseconds as u64
 }
 
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
@@ -2939,6 +2964,35 @@ pub(crate) mod tests {
                 });
             }
         });
+    }
+
+    /// `cliresCtrlCmdSystemGetRmInstanceId_IMPL` (620.85.02 `client_resource.c:1444`): the 8-byte load-time id,
+    /// `sec * 1000000 + uSec` (`system.c:204`).
+    #[test]
+    fn rm_instance_id_is_the_load_time_in_microseconds() {
+        struct Loaded;
+        impl SystemView for Loaded {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, _: usize) -> Option<AttachedGpu> {
+                None
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn rm_instance_id(&self) -> u64 {
+                rm_instance_id_at(0xffff_ffff, 999_999)
+            }
+        }
+        assert_eq!(rm_instance_id_at(7, 8), 7_000_008);
+        let mut p = [0xa5u8; 8];
+        assert_eq!(rm_instance_id(&Loaded, &mut p), status::OK);
+        assert_eq!(u64::from_le_bytes(p), 0xffff_ffff * 1_000_000 + 999_999);
+        assert_eq!(
+            rm_instance_id(&Loaded, &mut [0u8; 7]),
+            status::INVALID_PARAM_STRUCT
+        );
     }
 
     #[test]

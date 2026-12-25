@@ -33628,6 +33628,34 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     assert_eq!(status[0x20 + 5 * 0xd0 + 0x0f], 2, "link 5 nvlinkVersion");
 }
 
+/// 0x139 `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID` on the client object: the id the module load set
+/// (`OBJSYS::rmInstanceId`), the same for every client.
+#[test]
+fn rm_instance_id_reports_the_load_time_id() {
+    let mut node = Box::new(Node::new());
+    node.gpus.props.rm_instance_id = 0x0006_4b1d_0c3a_5e11;
+    for file in [0u64, 1] {
+        let who = caller(file, false, 0);
+        let client = root(&mut node, &who);
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&0x139u32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&8u32.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 8];
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(word(&top, 28), 0);
+        assert_eq!(params, 0x0006_4b1d_0c3a_5e11u64.to_le_bytes());
+    }
+}
+
 #[test]
 fn v100_partition_count_and_mask_are_fbpa_not_fbp() {
     use super::node::ATTACH_REGISTERS;

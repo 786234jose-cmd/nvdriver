@@ -194,7 +194,9 @@ class TestDevLoopScripts(unittest.TestCase):
                         mutate_between_stage=False, vermagic_map=None,
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
-                        lock_readonly_dir=False, check_lock_mode=False):
+                        lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
+                        selected_bound=False, late_gpu=None):
+        """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -208,6 +210,10 @@ class TestDevLoopScripts(unittest.TestCase):
             tmp_dir.mkdir()
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
+            if other_gpu:
+                (root / "sys/bus/pci/drivers/nvidia_rs" / other_gpu).mkdir(parents=True)
+            if selected_bound:
+                (root / "sys/bus/pci/drivers/nvidia_rs" / bdf).mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)
@@ -311,7 +317,10 @@ class TestDevLoopScripts(unittest.TestCase):
             script = tools / "dev_reload.sh"
             script.write_text(source)
             commands = {
-                "sudo": 'printf "sudo:%s\\n" "$*" >&2\ncase "$1" in\n'
+                "sudo": 'printf "sudo:%s\\n" "$*" >&2\n'
+                'case "$*" in "$TEST_LATE_AT"*) mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_LATE_GPU" ;; esac\n'
+                'case "$1" in\n'
+                'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2; rmdir "${2%/*}/$gpu" ;;\n'
                 'sh) shift; exec /bin/sh "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
@@ -429,7 +438,6 @@ class TestDevLoopScripts(unittest.TestCase):
                 test_path = f"{bin_dir}:{os.defpath}"
             env = dict(os.environ, PATH=test_path, TEST_ROOT=td,
                        TMPDIR=str(tmp_dir),
-                       NV_RS_DEV_RELOAD_LOCK=str(lock_path),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
@@ -446,7 +454,9 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status),
                        TEST_BRIDGE_FAIL=bridge_insmod_fail,
                        TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)),
-                       TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "")
+                       TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "",
+                       TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
+                       TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             try:
                 proc = subprocess.run(
                     ["sh", str(script), "driver.ko", *extra_args],
@@ -890,6 +900,45 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn("is a symlink", proc.stderr)
                 self.assertEqual(calls, "")
+
+    def test_dev_reload_looks_for_other_gpus_under_the_lock(self):
+        # Whoever has the lock can still leave another GPU bound, so before the lock the answer says nothing.
+        for options, said in (({"hold_lock": True}, "another dev_reload.sh is already running"),
+                              ({}, "nvidia_rs is also bound to 0000:02:00.0"),
+                              ({"lock_readonly_dir": True}, "nvidia_rs is also bound to 0000:02:00.0")):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(other_gpu="0000:02:00.0", persisted=True, **options)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn(said, proc.stdout + proc.stderr)
+                for action in ("unbind", "sudo:rmmod", "sudo:insmod"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr)
+                self.assertEqual(calls, "")
+
+    def test_dev_reload_unbinds_the_selected_gpu(self):
+        proc, _ = self.exercise_reload(selected_bound=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([line for line in proc.stderr.splitlines() if line.startswith("tee:")],
+                         ["tee:unbind:0000:01:00.0"])
+
+    def test_dev_reload_stops_at_a_gpu_that_was_bound_meanwhile(self):
+        # Bound by hand after the check under the lock: the reload must neither unbind it nor unload its driver.
+        for late_at, unbound, said in (("rmmod nvidia_rs_uvm_bridge", [], "not attempting unbind, rmmod or insmod"),
+                                       ("tee", ["tee:unbind:0000:01:00.0"], "not attempting rmmod or insmod")):
+            for other in ("0000:02:00.0", "0001:01:00.0"):
+                with self.subTest(late_at=late_at, other=other):
+                    proc, calls = self.exercise_reload(
+                        selected_bound=True, late_gpu=(late_at, other), persisted=True,
+                        bridges=("nvidia_rs_uvm_bridge",), loaded_srcversion="OLD", rebuilt_srcversion="OLD")
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIn(f"nvidia_rs is now also bound to {other}; {said}", proc.stderr)
+                    lines = proc.stderr.splitlines()
+                    self.assertEqual([line for line in lines if line.startswith("tee:")], unbound)
+                    self.assertNotIn("sudo:rmmod nvidia_rs", lines)
+                    self.assertFalse([line for line in lines if "insmod" in line and "driver.ko" in line])
+                    # What was taken away so far comes back.
+                    self.assertTrue([line for line in lines if line.startswith("insmod-payload:nvidia_rs_uvm_bridge")])
+                    self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                    self.assertIn("start nvidia-persistenced", calls)
 
     def test_display_load_failure_names_bridge_that_failed_to_load(self):
         proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), display_status=1,

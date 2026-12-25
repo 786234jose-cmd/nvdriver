@@ -134,7 +134,8 @@ def run(*command, json_report=False, timeout=300):
 
 
 def binding(action):
-    return run(sys.executable, str(BINDING), action, bdf, json_report=True)
+    # A restore can wait 10 minutes for the lock of the host.
+    return run(sys.executable, str(BINDING), action, bdf, json_report=True, timeout=900)
 
 
 def driver():
@@ -256,7 +257,10 @@ finally:
     if loaded:
         report["steps"].append(run("rmmod", "nvidia_rs"))
     if released:
-        step = binding("restore")
+        try:
+            step = binding("restore")
+        except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
+            step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
         report["steps"].append(step)
         if step["exit_code"] != 0 and failure is None:
             failure = "restore failed"

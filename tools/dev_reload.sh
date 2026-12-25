@@ -31,10 +31,6 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
-for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-    [ -e "$d" ] || continue
-    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
-done
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -84,7 +80,8 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-LOCK_FILE=${NV_RS_DEV_RELOAD_LOCK:-/run/nv-rs-dev-reload.lock}
+# tools/dual_gpu_parity.py locks the same file.
+LOCK_FILE=/run/nv-rs-dev-reload.lock
 command -v flock >/dev/null 2>&1 || {
     echo "refusing: flock is needed to serialize reloads; no reload attempted" >&2
     exit 1
@@ -111,7 +108,7 @@ if [ -w "$LOCK_DIR" ]; then
         exit 1
     }
     if ! flock -n 9; then
-        echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+        echo "refusing: another dev_reload.sh is already running, or dual_gpu_parity.py ($LOCK_FILE)" >&2
         exit 2
     fi
 else
@@ -151,7 +148,7 @@ else
     case "$lock_status" in
     ok) ;;
     busy)
-        echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+        echo "refusing: another dev_reload.sh is already running, or dual_gpu_parity.py ($LOCK_FILE)" >&2
         exit 2
         ;;
     symlink)
@@ -168,6 +165,17 @@ else
         ;;
     esac
 fi
+
+# The GPUs on nvidia_rs apart from the selected one, in every PCI domain.
+other_gpus() {
+    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+        [ ! -e "$d" ] || [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || printf ' %s' "${d##*/}"
+    done
+}
+
+# Only now, under the lock: until then dual_gpu_parity.py could still leave another GPU bound.
+OTHERS=$(other_gpus)
+[ -z "$OTHERS" ] || { echo "refusing: nvidia_rs is also bound to$OTHERS; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
 
 bridge_ko() {
     # install.sh copies every module flat into its install directory; a source tree builds
@@ -483,6 +491,18 @@ apply_saved_aliases() (
     sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
 )
 
+# Another GPU can have been bound by hand since the check under the lock, and rmmod would take it too.
+stop_if_shared() {
+    OTHERS=$(other_gpus)
+    [ -n "$OTHERS" ] || return 0
+    echo "refusing: nvidia_rs is now also bound to$OTHERS; not attempting $1." >&2
+    [ "$RELOAD_DRM$RELOAD_MODESET" = 00 ] || echo "the display modules were unloaded; load them again by hand" >&2
+    restore_removed_bridges
+    [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+    restore_persistence || :
+    exit 1
+}
+
 stop_persistence() {
     command -v systemctl >/dev/null 2>&1 || return 0
     load_state=$(systemctl show -p LoadState --value nvidia-persistenced) || return 1
@@ -610,9 +630,9 @@ if [ -e /sys/module/nvidia_rs ]; then
             exit 1
         fi
     fi
-    # Every PCI domain, not only 0000.
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-        [ -e "$d" ] || continue
+    stop_if_shared "unbind, rmmod or insmod"
+    d=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
+    if [ -e "$d" ]; then
         ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
         UNBIND=$!
         i=0
@@ -627,7 +647,8 @@ if [ -e /sys/module/nvidia_rs ]; then
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-    done
+    fi
+    stop_if_shared "rmmod or insmod"
     rmmod_rc=0
     rmmod_wait nvidia_rs || rmmod_rc=$?
     if [ "$rmmod_rc" -ne 0 ]; then

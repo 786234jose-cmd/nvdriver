@@ -187,11 +187,20 @@ pub(crate) fn teardown_device<I: RegisterIo>(io: &mut I, pci: *mut c_void, dev_k
     rc
 }
 
-/// Drops any remaining per-device recovery notes for `dev_key` without touching hardware.
-pub(crate) fn clear_device_notes(dev_key: usize) {
-    SHADOW_PENDING.clear(dev_key);
-    PMU_HELD_BY_PREOS.clear(dev_key);
-    DEVINIT_UNACKED.clear(dev_key);
+/// Final GM200 `maxwell_devinit` cleanup during device teardown while the PCI operation mutex
+/// is held and BAR0 is still mapped.
+/// # Safety
+/// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
+/// before `nv_rs_pci_mark_removed` tears down register access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_cleanup_gm200_devinit(
+    storage: *mut crate::gpu::KernelGpu,
+) -> i32 {
+    unsafe {
+        crate::gpu::with_live_storage_io(storage, |io, pci, id| {
+            teardown_device(io, pci, device_key(id))
+        })
+    }
 }
 
 #[inline(never)]

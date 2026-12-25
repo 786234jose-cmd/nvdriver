@@ -87,6 +87,12 @@ mod kernel_vec;
 mod lsf_image;
 #[cfg(not(nv_rs_edu_guest))]
 mod maxwell_devinit;
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_cleanup_gm200_devinit(_storage: *mut gpu::KernelGpu) -> i32 {
+    0
+}
 #[allow(dead_code)]
 mod mmu_init;
 #[allow(dead_code)]

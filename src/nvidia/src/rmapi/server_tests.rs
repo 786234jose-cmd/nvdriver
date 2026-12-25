@@ -3240,3 +3240,200 @@ fn share_resource_validates_policy_args_before_object_lookup() {
         status::OK
     );
 }
+
+fn client_control(
+    server: &mut Server<4, 64>,
+    who: &Caller,
+    root: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    let control = Control {
+        client: root,
+        object: root,
+        cmd,
+        flags: 0,
+        params_size: params.len() as u32,
+        pointer_nonnull: true,
+    };
+    server.control(
+        who,
+        &control,
+        params,
+        &EMPTY,
+        &mut NoObjects,
+        &mut UserWrites::default(),
+    )
+}
+
+fn handle_info(
+    server: &mut Server<4, 64>,
+    root: u32,
+    object: u32,
+    index: u32,
+) -> (NvStatus, Vec<u8>) {
+    let mut params = std::vec![0xa5u8; 16];
+    params[0..4].copy_from_slice(&object.to_le_bytes());
+    params[4..8].copy_from_slice(&index.to_le_bytes());
+    let st = client_control(server, &CALLER, root, 0xd02, &mut params);
+    (st, params)
+}
+
+/// `cliresCtrlCmdClientGetHandleInfo_IMPL` (620.85.02 `client_resource.c:5620-5649`): the object is looked up in
+/// the calling client; PARENT writes the parent handle (0 for the client) into the low word of `data`, CLASSID the
+/// external class as a u64.
+#[test]
+fn client_get_handle_info_reports_parent_and_class() {
+    let mut server: Server<4, 64> = Server::new();
+    let root = subdevice_tree(&mut server, &mut Reached(0), &CALLER);
+    let word =
+        |params: &[u8], at: usize| u32::from_le_bytes(params[at..at + 4].try_into().unwrap());
+    let (st, params) = handle_info(&mut server, root, 0xa5a5_a5a5, 1);
+    assert_eq!(st, status::OBJECT_NOT_FOUND);
+    assert!(params[8..].iter().all(|byte| *byte == 0xa5));
+    for (object, parent) in [(0x101, 0x100), (0x100, root), (root, 0)] {
+        let (st, params) = handle_info(&mut server, root, object, 1);
+        assert_eq!(st, status::OK, "{object:#x}");
+        assert_eq!(word(&params, 8), parent, "{object:#x}");
+        assert_eq!(
+            word(&params, 12),
+            0xa5a5_a5a5,
+            "{object:#x}: hResult is the low word"
+        );
+    }
+    for (object, class) in [(0x101, 0x2080u64), (0x100, 0x80), (root, 0x41)] {
+        let (st, params) = handle_info(&mut server, root, object, 2);
+        assert_eq!(st, status::OK, "{object:#x}");
+        assert_eq!(u64::from_le_bytes(params[8..16].try_into().unwrap()), class);
+    }
+    for index in [0, 3, 0xa5a5_a5a5] {
+        let (st, params) = handle_info(&mut server, root, 0x101, index);
+        assert_eq!(st, status::INVALID_ARGUMENT, "index {index:#x}");
+        assert!(params[8..].iter().all(|byte| *byte == 0xa5));
+    }
+}
+
+/// `cliresCtrlCmdClientGetChildHandle_IMPL` (620.85.02 `client_resource.c:5757-5780`): the first direct child of
+/// the NVOC class, else OBJECT_NOT_FOUND with `hObject` left alone.
+#[test]
+fn client_get_child_handle_finds_a_direct_child_by_nvoc_class() {
+    let mut server: Server<4, 64> = Server::new();
+    let root = subdevice_tree(&mut server, &mut Reached(0), &CALLER);
+    let internal = |class: u32| resources::lookup(class).unwrap().internal_class;
+    let size = resources::parameter_size(0x2080, true).unwrap() as usize;
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut Reached(0),
+        &CALLER,
+        (root, 0x100, 0x99, 0x2080),
+        &mut std::vec![0u8; size],
+    );
+    assert_eq!(st, status::OK);
+    for (parent, class_id, expected, found) in [
+        (0xa5a5_a5a5, internal(0x80), status::OBJECT_NOT_FOUND, None),
+        (root, internal(0x80), status::OK, Some(0x100u32)),
+        // the lowest handle of the class
+        (0x100, internal(0x2080), status::OK, Some(0x99)),
+        // only direct children
+        (root, internal(0x2080), status::OBJECT_NOT_FOUND, None),
+        // the NVOC class, not the external one
+        (root, 0x80, status::OBJECT_NOT_FOUND, None),
+    ] {
+        let mut params = std::vec![0xa5u8; 12];
+        params[0..4].copy_from_slice(&parent.to_le_bytes());
+        params[4..8].copy_from_slice(&class_id.to_le_bytes());
+        let st = client_control(&mut server, &CALLER, root, 0xd05, &mut params);
+        assert_eq!(st, expected, "{parent:#x} {class_id:#x}");
+        let handle = u32::from_le_bytes(params[8..12].try_into().unwrap());
+        assert_eq!(
+            handle,
+            found.unwrap_or(0xa5a5_a5a5),
+            "{parent:#x} {class_id:#x}"
+        );
+    }
+}
+
+/// A resource the server inserts itself (`alloc_internal_resource`: SEMAPHORE_SURFACE REF_MEMORY's dup of the
+/// semaphore memory, `semsurfCtrlCmdRefMemory_IMPL`, 620.85.02 `sem_surf.c:1005-1030`, a `DupObject` that keeps
+/// the source's NVOC class) carries the NVOC class of its external class, so GET_CHILD_HANDLE (0xd05) finds it by
+/// that id under either interface, and an external class it has no descriptor for is refused.
+#[test]
+fn internal_resource_is_found_by_its_nvoc_class() {
+    use crate::rmapi::abi;
+    for abi in [abi::Abi::R580, abi::Abi::Gmc] {
+        abi::set_thread_override(Some(abi));
+        let mut server: Server<4, 64> = Server::new();
+        let root = subdevice_tree(&mut server, &mut Reached(0), &CALLER);
+        for (index, class) in [0x3eu32, 0x3f, 0x40, 0x50a0, 0x71].into_iter().enumerate() {
+            let nvoc = resources::lookup(class).unwrap().internal_class;
+            let mut handle = 0x5000 + index as u32;
+            assert!(server
+                .alloc_internal_resource(root, 0x100, &mut handle, class)
+                .is_ok());
+            assert_eq!(
+                server.resource_meta(root, handle),
+                Some((class, nvoc, false)),
+                "{abi:?} {class:#x}"
+            );
+            let mut params = std::vec![0xa5u8; 12];
+            params[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+            params[4..8].copy_from_slice(&nvoc.to_le_bytes());
+            let st = client_control(&mut server, &CALLER, root, 0xd05, &mut params);
+            assert_eq!(st, status::OK, "{abi:?} {class:#x}");
+            assert_eq!(
+                u32::from_le_bytes(params[8..12].try_into().unwrap()),
+                handle,
+                "{abi:?} {class:#x}"
+            );
+        }
+        let mut handle = 0x5100;
+        assert_eq!(
+            server
+                .alloc_internal_resource(root, 0x100, &mut handle, 0xdead)
+                .err(),
+            Some(status::INVALID_CLASS)
+        );
+        assert_eq!(server.resource_meta(root, 0x5100), None);
+        abi::set_thread_override(None);
+    }
+}
+
+/// `cliresCtrlCmdSystemGetPrivilegedStatus_IMPL` (620.85.02 `client_resource.c:5116-5146`): PRIV_USER (1) from
+/// administrator up, KERNEL_HANDLE (2) for the kernel, PRIV_HANDLE (4) for an administrator's client that is not
+/// `NV01_ROOT_NON_PRIV`.
+#[test]
+fn privileged_status_follows_the_caller_and_the_client_class() {
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    for (who, class, expected) in [
+        (CALLER, 0x41u32, 0u8),
+        (CALLER, 0x1, 0),
+        (admin, 0x41, 5),
+        (admin, 0x0, 5),
+        (admin, 0x1, 1),
+        (kernel, 0x41, 7),
+        (kernel, 0x1, 3),
+    ] {
+        let mut server: Server<4, 64> = Server::new();
+        let (st, root) = alloc_as(&mut server, &mut NoObjects, &who, (0, 0, 0, class), &mut []);
+        assert_eq!(st, status::OK);
+        let mut flags = [0xa5u8; 1];
+        assert_eq!(
+            client_control(&mut server, &who, root, 0x135, &mut flags),
+            status::OK
+        );
+        assert_eq!(
+            flags,
+            [expected],
+            "class {class:#x} admin {} kernel {}",
+            who.admin,
+            who.is_kernel()
+        );
+    }
+}

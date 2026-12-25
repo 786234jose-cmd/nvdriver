@@ -105,6 +105,8 @@ pub static RULES: [Rule; 24] = [
 pub const ALLOC_THUNK_NVOS21: u32 = 647;
 pub const ALLOC_THUNK_NVOS64: u32 = 646;
 pub const ROOT_CLIENT_CLASS: u32 = 0x41;
+/// `NV01_ROOT_NON_PRIV`: a client that never counts as an administrator's (`rmclientIsAdmin`).
+pub const ROOT_NON_PRIV_CLASS: u32 = 1;
 
 /// One `rm_kernel_rmapi_op` command of `nvidia-modeset.ko`: the user-facing escape whose
 /// parameter block it carries, the block length, and the node kind the user dispatcher

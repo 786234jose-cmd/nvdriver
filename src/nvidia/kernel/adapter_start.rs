@@ -96,6 +96,10 @@ unsafe extern "C" {
     #[cfg(test)]
     fn fixture_mmio_get(offset: u64) -> u32;
     #[cfg(test)]
+    fn fixture_mmio_halt_on_write(offset: u64, mask: u32);
+    #[cfg(test)]
+    fn fixture_gp100_cold_post_set(value: bool);
+    #[cfg(test)]
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
     #[cfg(test)]
     fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
@@ -2172,6 +2176,31 @@ fn run_legacy_acr_hs_falcon(
         }
     }
 
+    // Every range that is uploaded lies in the image, up to the end of its last 4-byte word.
+    // Checked before the first write to the falcon.
+    for (start, len) in [
+        (os_code_off, os_code_sz),
+        (app_code_off, app_code_sz),
+        (os_data_off, os_data_sz),
+    ] {
+        if start + len.next_multiple_of(4) > img_len {
+            return Err(-22);
+        }
+    }
+
+    // `gp100_cold_post` leaves PRE_OS running on the PMU (Nouveau `gm200_devinit_preos`), and this
+    // upload goes to the same falcon: stop it and clear its IMEM/DMEM first, as Nouveau does before
+    // every signed firmware (`nvkm_falcon_fw_boot` -> `gm200_flcn_fw_reset`). Only here, after the
+    // records have unpacked and their ranges are checked, so that a bad firmware file leaves the
+    // PMU alone.
+    // SAFETY: the option is a read-only module parameter; the call has no other effect.
+    #[cfg(not(nv_rs_edu_guest))]
+    if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+        && unsafe { nv_rs_gp100_cold_post() }
+    {
+        crate::gp100_pmu_reset::reset_pmu(guard)?;
+    }
+
     // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
     for _ in 0..10_000 {
         let dma = guard.read(falcon_base + 0x10c)?;
@@ -2184,9 +2213,6 @@ fn run_legacy_acr_hs_falcon(
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
     let mut load_imem =
         |dst_off: usize, src_off: usize, len: usize, sec: bool| -> Result<(), i32> {
-            if src_off + len > img_len {
-                return Err(-22);
-            }
             let sec_bit = if sec { 1u32 << 28 } else { 0 };
             guard.write(
                 falcon_base + 0x180,
@@ -2208,9 +2234,6 @@ fn run_legacy_acr_hs_falcon(
     load_imem(app_code_off, app_code_off, app_code_sz, true)?;
 
     // Upload OS/app data into DMEM (`DMEMC` +0x1c0 auto-inc, `DMEMD` +0x1c4).
-    if os_data_off + os_data_sz > img_len {
-        return Err(-22);
-    }
     guard.write(falcon_base + 0x1c0, 1 << 24)?;
     let mut off = 0usize;
     while off < os_data_sz {
@@ -4145,8 +4168,11 @@ mod pm_verify_tests {
         fixture_gpu_owner_unlock,
         run_first_open_stages, verify_boot0_alive, StageOwner, FIRST_OPEN_INIT_LOAD,
         PRE_INIT_CONTINUED, PRE_INIT_DEVINIT_ENTERED,
+        fixture_gp100_cold_post_set, fixture_mmio_halt_on_write,
+        run_legacy_acr_hs_falcon,
     };
     use crate::gpu::{self, DevinitProgress, ProbeInfo};
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     use core::{ffi::c_void, mem::MaybeUninit};
     use nv_rs_abi::NvStatus;
     use std::sync::atomic::Ordering;
@@ -4450,6 +4476,112 @@ mod pm_verify_tests {
             let marker_reads = unsafe { fixture_mmio_after_reads_seen_count() };
             assert_eq!(marker_reads == 2, callee_entered, "callee entry: {name}");
             assert_eq!(fixture.live_dma(), 0, "missing firmware must not allocate DMA: {name}");
+        }
+    }
+
+    /// A firmware pack with one ACR image for `chip` (4 bytes of code, 4 of data) and its header,
+    /// which says `[code size, data offset, data size]`.
+    fn acr_pack(chip: ChipId, [code, data_at, data]: [u8; 3]) -> Vec<u8> {
+        let bundle = chip.acr_firmware_bundles().unwrap().0;
+        let image = [0x11u8, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22];
+        let mut header = [0u8; 36];
+        // Code at 0, no signed code.
+        for (at, value) in [(4usize, code), (8, data_at), (12, data)] {
+            header[at] = value;
+        }
+        let mut bytes = nv_rs_core::gpu::firmware_pack::MAGIC.to_vec();
+        for word in [nv_rs_core::gpu::firmware_pack::VERSION, 2] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0; 32]);
+        let mut at = 48 + 2 * 64;
+        for (descriptor, tag, stored) in [(1u32, 0x23u32, &image[..]), (2, 0x18, &header[..])] {
+            let len = stored.len() as u32;
+            for word in [descriptor, bundle, tag, len, len, 0, at, 0] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0; 32]);
+            at += len;
+        }
+        bytes.extend_from_slice(&image);
+        bytes.extend_from_slice(&header);
+        bytes
+    }
+
+    const PMU: u64 = 0x0010_a000;
+    const PMC: u64 = 0x200;
+
+    /// Runs the ACR image of `chip` on the PMU, which the fixture halts at its start.
+    fn run_acr_on_pmu(chip: ChipId, cold_post: bool, pmc: u32) -> Result<u32, i32> {
+        run_acr_pack_on_pmu(chip, cold_post, pmc, &acr_pack(chip, [4, 4, 4]))
+    }
+
+    fn run_acr_pack_on_pmu(
+        chip: ChipId,
+        cold_post: bool,
+        pmc: u32,
+        bytes: &[u8],
+    ) -> Result<u32, i32> {
+        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1300_0000);
+        // SAFETY: configure only this fixture's isolated MMIO map and module option.
+        unsafe {
+            fixture_mmio_set(PMC, pmc);
+            fixture_mmio_halt_on_write(PMU + 0x100, 0x10);
+            fixture_gp100_cold_post_set(cold_post);
+        }
+        let pack = nv_rs_core::gpu::firmware_pack::Pack::parse(bytes).unwrap();
+        let lease = fixture.lease();
+        // SAFETY: the fixture holds a live GPU lease and serializes register access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        let result = run_legacy_acr_hs_falcon(&mut guard, &pack, chip, PMU as u32);
+        // SAFETY: back to the default of the module option.
+        unsafe { fixture_gp100_cold_post_set(false) };
+        result
+    }
+
+    /// PMU + 0x084 takes the chip id at the end of the PMU reset, and only there.
+    #[test]
+    fn a_cold_started_gp100_resets_the_pmu_before_the_acr_upload() {
+        let reset_seen = || {
+            // SAFETY: this reads the isolated MMIO map, which stays readable after the run.
+            unsafe { fixture_mmio_get(PMU + 0x084) == 0x1300_00a1 }
+        };
+        assert_eq!(run_acr_on_pmu(ChipId::Gp100, true, 0x4000_2020), Ok(0));
+        assert!(reset_seen());
+        // SAFETY: as above. The PMU is enabled again, and the image was uploaded and started.
+        unsafe {
+            assert_eq!(fixture_mmio_get(PMC), 0x4000_2020);
+            assert_eq!(fixture_mmio_get(PMU + 0x184), 0x1111_1111);
+            assert_eq!(fixture_mmio_get(PMU + 0x100), 0x12);
+        }
+        // Without the option, and on a GM200, nothing changes.
+        assert_eq!(run_acr_on_pmu(ChipId::Gp100, false, 0x4000_2020), Ok(0));
+        assert!(!reset_seen());
+        assert_eq!(run_acr_on_pmu(ChipId::Gm200, true, 0x4000_2020), Ok(0));
+        assert!(!reset_seen());
+    }
+
+    /// The image has 8 bytes. A header that names more, or a last word that ends beyond it, leaves
+    /// the PMU as `gp100_cold_post` left it.
+    #[test]
+    fn an_acr_header_beyond_its_image_leaves_the_pmu_alone() {
+        for sizes in [[12, 4, 4], [4, 4, 8], [4, 12, 0], [4, 7, 1], [4, 5, 3]] {
+            let pack = acr_pack(ChipId::Gp100, sizes);
+            let result = run_acr_pack_on_pmu(ChipId::Gp100, true, 0x4000_2020, &pack);
+            assert_eq!(result, Err(-22), "{sizes:?}");
+            for register in [0x084, 0x180, 0x184, 0x1c0, 0x1c4, 0x100, 0x104] {
+                // SAFETY: this reads the isolated MMIO map.
+                assert_eq!(unsafe { fixture_mmio_get(PMU + register) }, 0, "{register:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_pmu_reset_keeps_the_acr_image_off_the_pmu() {
+        assert_eq!(run_acr_on_pmu(ChipId::Gp100, true, 0xbadf_1100), Err(-5));
+        for register in [0x180, 0x184, 0x1c0, 0x1c4, 0x100, 0x104] {
+            // SAFETY: this reads the isolated MMIO map.
+            assert_eq!(unsafe { fixture_mmio_get(PMU + register) }, 0, "{register:#x}");
         }
     }
 

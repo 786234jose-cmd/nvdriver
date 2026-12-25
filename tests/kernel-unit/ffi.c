@@ -1477,7 +1477,9 @@ void nv_rs_hmm_unlock(void) {}
 /* Services of the Maxwell/Pascal start. The fixture has no options set and no firmware file. */
 bool nv_rs_ri_inforom(void) { return false; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
-bool nv_rs_gp100_cold_post(void) { return false; }
+static bool fixture_gp100_cold_post;
+void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }
+bool nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }

@@ -191,7 +191,7 @@ impl ClockPlan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     extern crate std;
 
     use super::super::gp100_clock_tables::{tests as clock_fixture, MASTER_TABLE};
@@ -294,6 +294,11 @@ mod tests {
         let rom = Gp100Rom::new(&image.rom).unwrap();
         let tables = ClockTables::from_rom(&rom).unwrap();
         ClockPlan::from_tables(&tables, &Pstates::from_rom(&rom).unwrap())
+    }
+
+    /// The plan of a P100.
+    pub fn p100_plan() -> ClockPlan {
+        plan(&p100()).unwrap()
     }
 
     #[test]

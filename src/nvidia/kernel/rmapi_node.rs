@@ -28,7 +28,9 @@ use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
-use nv_rs_core::rmapi::gpu::{self, GpuFacts, PciBars};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::rmapi::gpu;
+use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::memory::{os_desc_prepin, OsDescPin};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
@@ -10576,13 +10578,11 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         let node = live_rmapi_node_mut()?;
         let facts = node.gpus.facts_mut(gpu_id)?;
         let boot0 = facts.boot0;
-        let mut opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(gpu_id) {
-            if g.display_fused_off() {
-                opt_display_fuse |= 1;
-            }
-        }
+        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse)
+            | crate::ga10x::get(gpu_id).map_or(0, |g| u32::from(g.display_fused_off()));
+        #[cfg(nv_rs_edu_guest)]
+        let opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
         let (bar0, bar0_size, bar1, bar1_size) = match facts.bars {
             Some(b) => (b.bar0, b.bar0_size, b.bar1, b.bar1_size),
             None => (0, 0, 0, 0),

@@ -1101,6 +1101,62 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertTrue(vfio.suites_passed([{"passed": True}, {"passed": True}]))
         self.assertFalse(vfio.suites_passed([{"passed": None}]))
 
+    def test_suite_summaries_fail_closed_on_deeply_nested_malformed_and_nan_json(self) -> None:
+        bad_lines = [
+            ("ValueError", '{"passed": false, "elapsed_ms": NaN}'),
+            ("ValueError", '{"pa\\u0073sed": false, "elapsed_ms": NaN}'),
+            ("ValueError", '{"passed": false, "pa\\u0073sed": true}'),
+            ("ValueError", '{"data": [{"passed": true}], "passed": false, "x": NaN}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": NaN}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": Infinity}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": -Infinity}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": 1e400}'),
+            ("ValueError", '{"passed": true, "elapsed_ms": -1e400}'),
+            ("JSONDecodeError", '{"passed": false, broken}'),
+            ("JSONDecodeError", '{"pa\\u0073sed": false, broken}'),
+            ("truncated", '{"passed": false, "elapsed_ms": 1.0'),
+            ("truncated", '{"pa\\u0073sed": false, "elapsed_ms": 1.0'),
+        ]
+        for expected_err, bad_line in bad_lines:
+            with self.subTest(bad_line=bad_line[:60]):
+                text = bad_line + '\n{"passed": true, "elapsed_ms": 12.5}\n'
+                got = vfio.parse_suite_summaries(text)
+                self.assertEqual(len(got), 2)
+                self.assertFalse(got[0]["passed"])
+                self.assertIn(expected_err, got[0]["parse_error"])
+                self.assertEqual(got[1], {"passed": True, "elapsed_ms": 12.5})
+                self.assertFalse(vfio.suites_passed(got))
+        # RecursionError from pathological nesting fails closed regardless of Python's C json depth limit.
+        with mock.patch.object(
+            vfio, "strict_json_loads", side_effect=[RecursionError("max depth"), {"passed": True}]
+        ):
+            got_rec = vfio.parse_suite_summaries('{"passed": true, "a": []}\n{"passed": true}\n')
+        self.assertEqual(len(got_rec), 2)
+        self.assertFalse(got_rec[0]["passed"])
+        self.assertIn("RecursionError", got_rec[0]["parse_error"])
+        self.assertFalse(vfio.suites_passed(got_rec))
+        # Non-suite malformed `{...}` noise is still ignored cleanly, including long unterminated
+        # strings full of escaped quotes (verifies linear-time scanning with no regex backtracking).
+        clean = (
+            '{not json}\n{"other": NaN}\n'
+            '{"diagnostics":{"passed":true},"value":NaN}\n'
+            '{"log":["}]",{"pa\\u0073sed":false}], "value":\n'
+            + '{"noise":"' + '\\"' * 20000 + '\n'
+            + '{"passed": true, "elapsed_ms": 12.5}\n'
+        )
+        got_clean = vfio.parse_suite_summaries(clean)
+        self.assertEqual(got_clean, [{"passed": True, "elapsed_ms": 12.5}])
+        self.assertTrue(vfio.suites_passed(got_clean))
+
+    def test_publish_json_rejects_nan_and_infinity_without_leaving_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            out = p / "report.json"
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    vfio.publish_json(out, {"val": bad})
+            self.assertEqual(list(p.iterdir()), [])
+
 
 # ---- decoding and executing the emitted AML -----------------------------------------------------
 #
@@ -2968,6 +3024,18 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-pidfile") + 1], "/run/x/qemu.pid")
         self.assertNotIn("-pidfile", vfio.build_qemu_cmd(["0000:01:00.0"], ram_mb=4096, hole64_gb=64, root=Path("/r"),
                                                          extra_args=[], vmlinuz=Path("/k"), initramfs=Path("/i"), cpu="host"))
+
+    def test_later_success_does_not_hide_a_rejected_suite_in_the_report(self) -> None:
+        stub = (
+            "print('NV_RS_VFIO_BOOT_OK')\n"
+            "print('{\"passed\":true,\"n\":0,\"n\":1}')\n"
+            "print('{\"passed\":true}')\n"
+            "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
+        )
+        rc, report, *_ = self._run(stub=stub)
+        self.assertEqual((rc, report["state"], report["passed"]), (1, "failed", False))
+        self.assertEqual(report["suite_result"], {"passed": True})
+        self.assertEqual(report["rejected_suites"], [0])
 
     def test_qemu_and_guest_exit_codes_decide_failed(self) -> None:
         for tail in ("print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK'); sys.exit(3)",

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import signal
@@ -172,11 +173,12 @@ def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
 def parse_workload_summary(log_text: str) -> dict[str, Any]:
     """Extract JSON suite results and PASS/FAIL/SKIP status lines from a guest serial log."""
     rvg = _rvg()
-    suite_jsons = rvg.parse_suite_summaries(log_text)
+    rejected: list[int] = []
+    suite_jsons = rvg.parse_suite_summaries(log_text, rejected=rejected)
     suite_json = suite_jsons[-1] if suite_jsons else None
     checks: dict[str, dict[str, str]] = {}
     occurrences: dict[str, int] = {}
-    for raw_line in log_text.splitlines():
+    for raw_line in rvg.serial_lines(log_text):
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
         sm = None if m else SMOKE_LINE_RE.match(s)
@@ -204,6 +206,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     return {
         "suite_json": suite_json,
         "suite_jsons": suite_jsons,
+        "rejected_suites": rejected,
         # Any retained summary with passed=false fails parity (a later suite must not hide it).
         "suite_failed": not rvg.suites_passed(suite_jsons),
         "checks": checks,
@@ -243,7 +246,13 @@ def _parse_num_unit(val: Any, family: str = "mib") -> float | None:
     if not m:
         return None
     scale = 1.0 if not m.group(2) else _UNIT_FAMILIES[family].get(m.group(2).lower())
-    return round(float(m.group(1)) * scale, 6) if scale is not None else None
+    if scale is None:
+        return None
+    value = float(m.group(1)) * scale
+    if not math.isfinite(value):
+        return None
+    rounded = round(value, 6)
+    return rounded if math.isfinite(rounded) else None
 
 
 POWER_KEYS = ("power_draw", "average_power_draw", "instant_power_draw")
@@ -254,7 +263,10 @@ def _power_fields(pwr: dict[str, Any]) -> dict[str, float]:
 
 def _power_diff(a: dict[str, float], b: dict[str, float]) -> float | None:
     """Delta of the first field both arms report; None when they share none (never average minus instantaneous)."""
-    return next((round(b[k] - a[k], 2) for k in POWER_KEYS if k in a and k in b), None)
+    for k in POWER_KEYS:
+        if k in a and k in b:
+            return _diff(a[k], b[k], 2)
+    return None
 
 def _power_w(pwr: dict[str, Any]) -> float | None:
     """First power reading in watts; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
@@ -285,8 +297,17 @@ def _gpu_metrics(gpu: Any) -> dict[str, Any]:
 
 def _diff(a: Any, b: Any, digits: int) -> float | None:
     def num(x: Any) -> bool:
-        return isinstance(x, (int, float)) and not isinstance(x, bool)
-    return round(b - a, digits) if num(a) and num(b) else None
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    try:
+        if not (num(a) and num(b)):
+            return None
+        diff = b - a
+        if not math.isfinite(diff):
+            return None
+        delta = round(diff, digits)
+        return delta if math.isfinite(delta) else None
+    except OverflowError:
+        return None
 
 
 def extract_telemetry_metrics(
@@ -424,6 +445,8 @@ def verdict_problem(report: Any) -> str | None:
         return f"report state is {state!r}, not a final verdict (passed/failed): {report.get('error') or 'run not finished'}"
     if report.get("live_children"):
         return "report lists live children: the run did not end cleanly"
+    if report.get("teardown_unconfirmed"):
+        return "report marks teardown_unconfirmed: a child may still be running"
     if type(passed) is not bool:
         return f"report `passed` is {passed!r}, not a boolean"
     if passed != (state == "passed"):
@@ -629,6 +652,28 @@ def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
         "so the rust arm was not compared against a stock baseline that could serve UVM: not a pass")}
 
 
+def _suite_skips(summaries: list[dict[str, Any]]) -> set[str]:
+    """Collect `suite.<path>` names for truthy `*_skipped` / `*_unsupported` keys."""
+    found: set[str] = set()
+
+    def walk(obj: Any, prefix: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                path = f"{prefix}.{k}" if prefix else str(k)
+                if isinstance(k, str) and (k.endswith("_skipped") or k.endswith("_unsupported")):
+                    if bool(v):
+                        found.add(f"suite.{path}")
+                if isinstance(v, (dict, list)):
+                    walk(v, path)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item, prefix)
+
+    for summary in summaries:
+        walk(summary, "")
+    return found
+
+
 def _detail_signature(detail: str) -> str:
     """The detail with each volatile number replaced by a marker that keeps its key or unit (`5 ms` != `5 us`)."""
     return _VOLATILE_DETAIL.sub(lambda m: f"<volatile:{m.group('key') or m.group('unit')}>", detail)
@@ -736,6 +781,9 @@ def compare_artifacts(
         elif s_d != r_d:
             volatile_details.append({"check": chk, "stock_detail": s_d, "rust_detail": r_d})
 
+    skipped = _suite_skips(stock_wl["suite_jsons"]) | _suite_skips(rust_wl["suite_jsons"])
+    not_exercised.extend(sorted(skipped.difference(not_exercised)))
+
     # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
     # empty output proves nothing, so the comparison fails rather than passing on nothing.
     def _exercised(wl: dict[str, Any]) -> bool:
@@ -748,6 +796,10 @@ def compare_artifacts(
         for arm, wl in (("stock", stock_wl), ("rust", rust_wl))
         if not _exercised(wl)
     ]
+    for arm, wl in (("stock", stock_wl), ("rust", rust_wl)):
+        for index in wl["rejected_suites"]:
+            evidence_strict.append({"field": f"workload_evidence.{arm}.suite_jsons[{index}]",
+                                    "problem": "invalid suite JSON"})
 
     stock_gpu_hw, rust_gpu_hw = _gpu_hwmon(stock_hwmon), _gpu_hwmon(rust_hwmon)
     if stock_gpu_hw and rust_gpu_hw:
@@ -872,10 +924,10 @@ def _read_report(path: Path) -> dict[str, Any] | None:
     try:
         dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            rep = json.loads(_read_in(dfd, path.name))
+            rep = _rvg().strict_json_loads(_read_in(dfd, path.name))
         finally:
             os.close(dfd)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return rep if isinstance(rep, dict) else None
 
@@ -1139,8 +1191,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         for d in (s_dir, r_dir):
             try:
                 rb, lb = read_run_dir(d)
-                loaded.append((json.loads(rb), lb))
-            except (OSError, ValueError) as exc:
+                loaded.append((_rvg().strict_json_loads(rb), lb))
+            except (OSError, ValueError, RecursionError) as exc:
                 ap.error(f"{d}: cannot read report.json and serial.log ({exc})")
         (s_rep, s_logb), (r_rep, r_logb) = loaded
         for rep_, drv_ in ((s_rep, "stock"), (r_rep, "rust")):
@@ -1208,7 +1260,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     diff_report = _rvg().run_lifecycle(
         out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
         flag=flag, phase=phase, tool="vfio_parity_diff", phase_name=phase_name)
-    print(json.dumps(diff_report, indent=2))
+    print(json.dumps(diff_report, indent=2, allow_nan=False))
     return 0 if diff_report["passed"] else 1
 
 if __name__ == "__main__":

@@ -200,6 +200,7 @@ class ArchiveBuildTests(unittest.TestCase):
                 self.assertEqual(self.kernel_output.read_bytes(), kernel)
 
     def test_clean_alternate_build_seeds_the_shared_kernel_from_a_running_release_image(self):
+        self.stub("cpio", 'cat >/dev/null\nprintf archive')
         self.stub("uname", "echo nv-rs-host-fixture")
         host = self.root / "host"
         env = dict(KERNEL_UNAME="nv-rs-guest-fixture", NV_RS_INITRAMFS_HOST_ROOT=str(host))
@@ -264,12 +265,21 @@ class ArchiveBuildTests(unittest.TestCase):
     def test_archive_build_without_a_staged_console_needs_no_privileged_helper(self):
         (self.root / "target/vm/root/dev/console").unlink()
         self.stub("ldd", 'echo "statically linked"')
+        cpio = shutil.which("cpio", path="/usr/bin:/bin")
+        if not cpio:
+            # Keep checking the exact member list the builder sends to cpio.
+            self.stub("cpio", "cat")
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
         with gzip.open(self.output) as archive:
-            members = subprocess.run(["cpio", "-it"], input=archive.read(), capture_output=True, check=True)
-        self.assertIn(b"init", members.stdout.splitlines())
-        self.assertNotIn(b"dev/console", members.stdout.splitlines())
+            if cpio:
+                listing = subprocess.run([cpio, "-it"], input=archive.read(), capture_output=True, check=True)
+                members = listing.stdout.splitlines()
+            else:
+                members = archive.read().split(b"\0")
+        names = [name.removeprefix(b"./") for name in members]
+        self.assertIn(b"init", names)
+        self.assertNotIn(b"dev/console", names)
 
     def test_dynamic_busybox_and_guest_elf_stage_loader_and_libraries(self):
         cc = shutil.which("cc")

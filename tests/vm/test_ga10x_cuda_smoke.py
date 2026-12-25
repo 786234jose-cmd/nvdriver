@@ -3,8 +3,14 @@
 import contextlib
 import ctypes
 import io
+from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from tools.vm import ga10x_cuda_smoke as smoke
 
@@ -113,3 +119,7 @@ class SmokeTraceTests(unittest.TestCase):
                 smoke.load_cuda().cuCtxDestroy_v2(None)
             write.assert_called_once()
             self.assertTrue(write.call_args.args[1].endswith(b" enter cuCtxDestroy_v2\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()

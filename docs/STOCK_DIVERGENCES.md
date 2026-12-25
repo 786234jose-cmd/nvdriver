@@ -2473,6 +2473,26 @@ a new entry starts at SD-26.
 
 - **Status:** open.
 
+### SD-165: without GSP-RM, `0x800294` follows the Tesla fuse alone, and an unreadable fuse word gives no brand
+
+- **Stock:** 580.178.04 `_nv030821rm` leaves a board with the Tesla fuse (`0x21510` bit 0) without the Quadro and NVS
+  bits only if bit 1 of OBJVBIOS+0x534 is also set (`_nv037435rm`: BIT `'i'` data byte 0x25). Without that bit it goes on
+  as for a Quadro. The boards of `_nv038618rm` (most Tesla V100, the Tesla M10) skip this step. A word that could not be
+  read is used as it is. `_nv022200rm` also clears both bits for a virtual workstation licence (`_nv030593rm` = 3) and
+  when `_nv030607rm` is true (meaning not established).
+- **nvdriver:** the fuse alone decides, with the same list of boards. A word that could not be read gives no brand: an
+  unreadable `0x214f8` gives neither NVS nor Quadro, `0x22400` no Quadro, `0x21ed4` no Titan, and `0x21510` neither NVS
+  nor Quadro on a board that is not in the list. There is no licence state.
+- **Why:** the attach reads registers, not the VBIOS. The bit is set in the VBIOS files of the Tesla P4, P40, P100 and
+  V100 that we have (8 files), and clear in the 693 other files of Maxwell, Pascal and GV100 that have the byte. An
+  unreadable word says nothing about the board.
+- **Stock's likely reason:** guess: a board with the fuse can also be sold with a VBIOS for workstations.
+- **Suspect it when:** a program that asks for the brand itself gets 0 where stock gives 1, on a Tesla that is not in the
+  list and whose VBIOS does not have the bit. A Tesla M4, M6, M40 or M60 is perhaps such a board: we have no VBIOS of
+  them. `nvidia-smi` shows `Tesla` on both.
+- **Code:** `src/nvidia/src/rmapi/brand_caps.rs` (`from_attach`), comment `stock divergence SD-165`.
+- **Status:** open.
+
 ### SD-136: the clock event reasons come from nvdriver's own clock governor, without times
 - **Stock:** `0x2080a081` (`_nv058499rm`) asks a policy object of `Perf` (`+0x881b0`). The reply has the active reasons
   at `+0x4c`, and times from `+0x1c` on. Which limit sets a reason, and when, was not established. A recording of a

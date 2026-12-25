@@ -13,7 +13,8 @@ use nv_rs_abi::NvStatus;
 
 /// `_nv022217rm` (4 B): GV100 REA-verified [T1_UNICORN] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_GPU_028D: u32 = 0x0080_028d;
-/// `_nv022199rm` -> `_nv022200rm` (4 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x0`, `stA=0x0`).
+/// `_nv022199rm` -> `_nv022200rm` (4 B): `NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS`. A Maxwell, a Pascal or a GV100 answers
+/// `GpuFacts::brand_caps` before the control comes here.
 pub const CMD_DEV_GPU_0294: u32 = 0x0080_0294;
 /// `_nv022218rm` (8 B): GV100 REA-verified [T5_GV100_UNSUP] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_GPU_0297: u32 = 0x0080_0297;

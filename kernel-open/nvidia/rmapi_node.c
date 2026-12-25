@@ -11472,15 +11472,15 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node,
         bool optional = false;
         u32 offset = nv_rs_rmapi_attach_register(nv_rs_rmapi_state, gpu, index, &optional);
         if (offset == U32_MAX) {
-            /* This attach fact does not apply to this GPU (e.g. the Maxwell/Pascal
-             * VGX fuse on a GV100/GSP GPU). Publish no reading for the slot. */
+            /* This attach fact does not apply to this GPU (e.g. the Titan fuse of
+             * GV100 on a Maxwell). Publish no reading for the slot. */
             values[index] = U32_MAX;
             continue;
         }
         if (node->read32(node->cookie, offset, &values[index])) {
             if (!optional)
                 return;
-            /* The temperature: no reading; the other words still publish. */
+            /* Optional (temperature, branding): no reading; the other words still publish. */
             values[index] = U32_MAX;
         }
     }

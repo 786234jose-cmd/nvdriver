@@ -14,6 +14,7 @@
 //! the parameter block in and out.
 pub mod abi;
 pub mod alloc_registry;
+pub mod brand_caps;
 pub mod build_versions;
 pub mod cache;
 pub mod channel;

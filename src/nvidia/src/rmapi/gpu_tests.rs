@@ -3027,7 +3027,8 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
             .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
-            if index == super::node::ATTACH_VGX_FUSE && boot == 0x1400_00a1 {
+            // Only GV100 has the Titan fuse.
+            if index == ATTACH_REGISTERS.len() - 1 && boot != 0x1400_00a1 {
                 assert_eq!(register, None);
                 continue;
             }
@@ -3071,11 +3072,11 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
     assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
     assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
     assert_eq!(attach(0x1400_00a1, 0), 0);
-    // Only a failed temperature read leaves the rest of the snapshot publishable.
+    // Only a failed read of the temperature or of a branding register leaves the rest of the snapshot publishable.
     for index in 0..ATTACH_REGISTERS.len() {
         assert_eq!(
             attach_register_optional(index),
-            index == ATTACH_TEMPERATURE || index == super::node::ATTACH_VGX_FUSE
+            index == ATTACH_TEMPERATURE || index >= super::node::ATTACH_VGX_FUSE
         );
     }
     assert_eq!(ATTACH_REGISTERS[ATTACH_TEMPERATURE], I2CS_SENSOR);
@@ -31294,6 +31295,104 @@ fn gp106_graphics_caps_match_stock_in_all_three_layouts() {
             assert_eq!(populated[0x28], 1);
         }
     }
+}
+
+/// `NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS` (0x00800294). The answers of the first table come from 580.178.04 (`_nv030821rm`,
+/// then the control), run offline in worlds of a GM107, a GP102 and a GV100 with these ids and register words. The words of
+/// the GTX 750 Ti (without 0x22400 and 0x214f8, which stock does not read there) and of the V100 1db5 are recorded; the
+/// others are set. The GM200 row was not run: its answer follows from reading `_nv031104rm`.
+#[test]
+fn brand_caps_follow_the_device_id_and_the_branding_registers() {
+    use super::node::ATTACH_REGISTERS;
+    const GM107: u32 = 0x1170_00a2;
+    const GM200: u32 = 0x1200_00a1;
+    const GP102: u32 = 0x1320_00a1;
+    const GV100: u32 = 0x1400_00a1;
+    const Q: u32 = 0x1_0000;
+    let ask = |boot: u32, device: u32, subsystem: u32, words: [u32; 4]| {
+        let (mut node, call, owner, handle, _) = pre_gsp_caps_node(boot, device << 16 | 0x10de);
+        let facts = node.gpus.facts_mut(0xb300).unwrap();
+        facts.pci_subsystem_id = subsystem << 16 | 0x10de;
+        // By address, so that a register which the attach does not read gives no value.
+        let values = ATTACH_REGISTERS.map(|register| match register {
+            0x2_1510 => words[0],
+            0x2_14f8 => words[1],
+            0x2_2400 => words[2],
+            0x2_1ed4 => words[3],
+            _ => 0,
+        });
+        node.gpu_attach_registers(0, &values).unwrap();
+        let mut params = [0xcc; 4];
+        let mut engine = super::channel::NoEngine;
+        let handles = [owner, handle];
+        let status = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            handles,
+            0x80_0294,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(status, status::OK.0);
+        word(&params, 0)
+    };
+    // Chip, device id, subsystem id, the words of 0x21510, 0x214f8, 0x22400 and 0x21ed4, and the answer.
+    for (name, boot, device, subsystem, words, expected) in [
+        ("GTX 750 Ti", GM107, 0x1380, 0x3751, [0, 0, 0, 0], 0),
+        (
+            "GeForce id, bits set",
+            GM107,
+            0x1380,
+            0x3751,
+            [0, 1, Q, 0],
+            0,
+        ),
+        ("Quadro K2200", GM107, 0x13ba, 0x1097, [0, 0, Q, 0], 1),
+        (
+            "Quadro id, bit clear",
+            GM107,
+            0x13ba,
+            0x1097,
+            [0, 0, 0, 0],
+            0,
+        ),
+        ("NVS 810", GM107, 0x13b9, 0x110b, [0, 1, Q, 0], 2),
+        ("Tesla M10", GM107, 0x13bd, 0x1160, [1, 0, Q, 0], 1),
+        ("GTX TITAN X", GM200, 0x17c2, 0x1132, [0, 0, 0, 0], 0),
+        ("GTX 1080 Ti", GP102, 0x1b06, 0x120f, [0, 0, 0, 0], 0),
+        ("TITAN X", GP102, 0x1b00, 0x119a, [0, 0, 0, 0], 4),
+        ("TITAN Xp", GP102, 0x1b02, 0x11df, [0, 0, 0, 0], 4),
+        ("Quadro P6000", GP102, 0x1b30, 0x11a0, [0, 0, Q, 0], 1),
+        ("Tesla P40", GP102, 0x1b38, 0x11d9, [1, 0, Q, 0], 0),
+        ("TITAN V", GV100, 0x1d81, 0x1218, [0, 0, 0, 1], 4),
+        ("Quadro GV100", GV100, 0x1dba, 0x121a, [0, 0, Q, 0], 1),
+        ("Tesla V100", GV100, 0x1db5, 0x1249, [1, 0, Q, 0], 1),
+        (
+            "Tesla V100, bit clear",
+            GV100,
+            0x1db5,
+            0x1249,
+            [1, 0, 0, 0],
+            0,
+        ),
+        ("Tesla V100S", GV100, 0x1df6, 0x13d6, [1, 0, Q, 0], 1),
+    ] {
+        assert_eq!(ask(boot, device, subsystem, words), expected, "{name}");
+    }
+    // Not from stock: a word that could not be read gives no bit (stock divergence SD-165). A Pascal Titan needs no word.
+    for bad in [u32::MAX, 0xbadf_5040] {
+        assert_eq!(ask(GM107, 0x13ba, 0x1097, [bad, 0, Q, 0]), 0);
+        assert_eq!(ask(GM107, 0x13ba, 0x1097, [0, bad, Q, 0]), 0);
+        assert_eq!(ask(GM107, 0x13ba, 0x1097, [0, 0, bad, 0]), 0);
+        assert_eq!(ask(GV100, 0x1d81, 0x1218, [0, 0, 0, bad]), 0);
+        assert_eq!(ask(GP102, 0x1b02, 0x11df, [bad; 4]), 4);
+        // A listed Tesla does not need the word of 0x21510.
+        assert_eq!(ask(GV100, 0x1db5, 0x1249, [bad, 0, Q, 0]), 1);
+    }
+    // A Kepler (Quadro K5000) and a GPU with GSP-RM (Quadro RTX 6000) get no bit from these words.
+    assert_eq!(ask(0x0e40_40a2, 0x11ba, 0x0965, [0, 0, Q, 0]), 0);
+    assert_eq!(ask(0x1620_00a1, 0x1e30, 0x129e, [0, 0, Q, 0]), 0);
 }
 
 /// Byte 18 bit 7 is bIsVgx in 580.178.04 `_nv032908rm`, populated from BAR0 0x21510 bit 0

@@ -2699,6 +2699,8 @@ pub struct GpuFacts {
     /// BAR0 0x21510 bit 0, the pre-GSP Maxwell/Pascal VGX branding fuse
     /// (`_nv030821rm` → `_nv032908rm`, fuse id `0xff000021`). Unknown or unreadable is false.
     pub is_vgx: bool,
+    /// The answer of `0x00800294`, from the branding registers (`brand_caps::from_attach`).
+    pub brand_caps: u32,
     /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
     /// PCI probe saw it. 0 until the probe supplies it.
     pub pci_class: u32,
@@ -3136,6 +3138,7 @@ impl GpuFacts {
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
             is_vgx: false,
+            brand_caps: 0,
             pci_class: 0,
             display_fuse: None,
             swept: false,
@@ -16128,6 +16131,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     return NvStatus(0x3a);
                 }
                 params[0] = 0;
+                status::OK
+            }
+            // `_nv022199rm` -> `_nv022200rm` (4 bytes): `NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS`.
+            ctrl_ext5::CMD_DEV_GPU_0294 if params.len() >= 4 => {
+                put(params, 0, gpu.brand_caps);
                 status::OK
             }
             // `_nv022208rm` -> `_nv030737rm` (`0x0080028c`, 12 bytes):

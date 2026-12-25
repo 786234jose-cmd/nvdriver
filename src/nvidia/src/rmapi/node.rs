@@ -60,10 +60,10 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), the 11 pre-GSP FB/L2/bus-width geometry registers
-/// (`FbGeometry::REGISTERS`), and the optional Maxwell/Pascal VGX branding fuse (BAR0 0x21510).
+/// (`FbGeometry::REGISTERS`), and the four optional branding registers (`brand_caps::from_attach`).
 /// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
 /// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
-pub const ATTACH_REGISTERS: [u32; 42] = [
+pub const ATTACH_REGISTERS: [u32; 45] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -105,20 +105,24 @@ pub const ATTACH_REGISTERS: [u32; 42] = [
     super::gpu::FbGeometry::REGISTERS[8],
     super::gpu::FbGeometry::REGISTERS[9],
     super::gpu::FbGeometry::REGISTERS[10],
-    0x2_1510, // fuse id 0xff000021 (`bIsVgx`) on Maxwell/Pascal
+    0x2_1510, // fuse id 0xff000021 (`bIsVgx`)
+    0x2_14f8, // fuse id 0xff00001e (NVS)
+    0x2_2400, // bit 16: Quadro (`_nv031116rm`)
+    0x2_1ed4, // Titan fuse of GV100 (`_nv031107rm`)
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
-/// Optional VGX branding fuse read; ignored on non-Maxwell/Pascal GPUs.
+/// Optional VGX branding fuse, the first of the four branding registers. Only Maxwell, Pascal and GV100 read them, and
+/// only GV100 the last one.
 pub const ATTACH_VGX_FUSE: usize = 41;
 
 /// Whether a failed read of attach register `index` leaves the snapshot publishable with the
-/// word passed on as all ones. This applies to temperature and the VGX fuse; other failed reads
-/// publish nothing.
+/// word passed on as all ones. This applies to temperature and the branding registers; other
+/// failed reads publish nothing.
 pub const fn attach_register_optional(index: usize) -> bool {
-    index == ATTACH_TEMPERATURE || index == ATTACH_VGX_FUSE
+    index == ATTACH_TEMPERATURE || index >= ATTACH_VGX_FUSE
 }
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
@@ -7045,6 +7049,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
             && !crate::gpu::bar0_poll::is_pri_fault_word(vgx_fuse)
             && vgx_fuse & 1 != 0;
+        facts.brand_caps = if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
+            super::brand_caps::from_attach(
+                facts.is_gv100(),
+                facts.pci_device_id,
+                facts.pci_subsystem_id,
+                [vgx_fuse, values[42], values[43], values[44]],
+            )
+        } else {
+            0
+        };
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
         let mut fs_words = [0u32; 9];
@@ -7104,7 +7118,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
         let register = *ATTACH_REGISTERS.get(index)?;
-        if index == ATTACH_VGX_FUSE && facts.maxwell_pascal_chip().is_none() {
+        let last = ATTACH_REGISTERS.len() - 1;
+        if index == last && !facts.is_gv100()
+            || index >= ATTACH_VGX_FUSE
+                && facts.maxwell_pascal_chip().is_none()
+                && !facts.is_gv100()
+        {
             return None;
         }
         Some(if index == ATTACH_TEMPERATURE {

@@ -26,7 +26,7 @@ const VGPU_SCALE: u32 = 1;
 const MIN_GAP_NS: u64 = 10_000_000_000_u64.div_ceil(SAMPLES as u64 - 1);
 
 /// A ring of the last utilisation readings of one GPU. The live telemetry fills it with the values that
-/// `0x2080a097` answers (stock divergence SD-248).
+/// `0x2080a097` answers (stock divergence SD-254).
 pub struct UtilLog {
     /// PTIMER times. PTIMER runs on wall time, like the times of stock.
     times_ns: [u64; SAMPLES],

@@ -2593,7 +2593,7 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
 
-### SD-248: the utilisation samples of Maxwell and Pascal are the driver's own readings, about five per second
+### SD-254: the utilisation samples of Maxwell and Pascal are the driver's own readings, about five per second
 
 - **Stock:** `0x20802096` returns a ring of 72 samples. A sample has a time in ns and, for each of FB, GR, NVENC, NVDEC,
   NVJPG and NVOFA, the share of time that the engine was busy, the scale of a vGPU and the process on it
@@ -2610,7 +2610,7 @@ a new entry starts at SD-26.
 - **Why:** the readings exist, and the tools that ask for samples get the numbers of the plain query.
 - **Stock's likely reason:** guess: a sample per process needs the PMU's own sampling.
 - **Suspect it when:** the samples of one GPU show no process, no video engine, or a memory share of 0 under load.
-- **Code:** `src/nvidia/src/rmapi/util_log.rs` (`UtilLog`, comment `stock divergence SD-248`),
+- **Code:** `src/nvidia/src/rmapi/util_log.rs` (`UtilLog`, comment `stock divergence SD-254`),
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
 

@@ -11,6 +11,14 @@ mod devinit_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "../../src/nvidia/kernel/gp104_pmu_i2c.rs"]
 mod gp104_pmu_i2c;
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "../../src/nvidia/kernel/maxwell_devinit.rs"]
+mod maxwell_devinit;
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_cleanup_gm200_devinit(_storage: *mut gpu::KernelGpu) -> i32 {
+    0
+}
 #[path = "../../src/nvidia/kernel/bar1_bringup.rs"]
 mod bar1_bringup;
 #[path = "../../src/nvidia/kernel/bar2_io.rs"]

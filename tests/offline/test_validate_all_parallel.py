@@ -57,7 +57,7 @@ class ParallelTests(unittest.TestCase):
         found = {}
         for event in self.events.read_text().splitlines():
             kind, when, line = event.split(" ", 2)
-            found.setdefault(line, {})[kind] = float(when)
+            found.setdefault(line, {})[kind] = float(when.replace(",", "."))
         return {line: (at["start"], at.get("end", float("inf"))) for line, at in found.items()}
 
     def span(self, pattern):

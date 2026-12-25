@@ -1,4 +1,5 @@
-//! Kepler GK10x LTC color-block (CBC) and ZBC clear encoders: pure value encoders.
+//! Kepler GK10x LTC color-block (CBC) and ZBC clear, LTC invalidate, and LTS
+//! clear-wait value encoders: pure value encoders.
 //!
 //! Maxwell LTC uses different registers (`0x17e26c`/`0x17e270`/`0x17e274` for CBC and
 //! `0x17e338`/`0x17e33c..`/`0x17e34c` for ZBC in nouveau `gm107.c`), so the Maxwell
@@ -69,12 +70,132 @@
 //! - `start`/`limit` beyond 17 bits are truncated with `0x1ffff` exactly like
 //!   470 (not rejected), and `start > limit` is not refused (470 has no such check).
 //!
+//! Follow-up functions from the same `_nv003073rm` Kepler `0xfb8000` branch
+//! (`[A]`, verified with `objdump -dr -M intel` symbol relocations; CRAFT native
+//! `function_study` lifter stops at zero-displacement relocatable calls in this
+//! `.o`, so branch/call edges below come from relocation-annotated disassembly):
+//! - Slot `+0x0f60` = `_nv030705rm` (`st_value = 0x34a360`, 598 B; store at
+//!   `0x88a581`, `R_X86_64_32S _nv030705rm` at `0x88a589`, reached from the
+//!   `t10 == 0` path at `0x889326: je 88a570` then `0x88a579: test edx,0xfb8000`).
+//!   - Runtime early-return guard (excluded from the pure encoders; a live caller
+//!     owns it): after `_nv039880rm` timer setup (`0x34a388`), byte `[obj+0xad1]`
+//!     != 0 (`0x34a38d`), qword `[obj+0xad0]` & `0xffff000000` != 0 (`0x34a39a`/
+//!     `0x34a3a4`), byte `[obj+0xad5]` != 0 (`0x34a3b1`), or byte `[obj+0xafe]`
+//!     != 0 (`0x34a3be`) jumps to `0x34a4f0` (`xor r12d,r12d`) and returns `0`
+//!     with no MMIO.
+//!   - `ltc_nr` = vtable `+0xcb8` callback result in `r15d` (`0x34a3d5`).
+//!   - Control word `word` (`flags` in `edx`/`r12d`):
+//!     `flags & 1` -> `and eax,1; cmp eax,1; sbb eax,eax; and eax,0x90000000;
+//!     add eax,0x70000001` (`0x34a3e4..0x34a3f4`) gives `0x70000001` when set and
+//!     `0x90000000 + 0x70000001 = 1` (32-bit wrap) when clear. Then conditional
+//!     `or 0x10000000` (`flags & 4`, `cmovne` at `0x34a405`), `or 0x20000000`
+//!     (`flags & 8`, `0x34a414`), `or 0x40000000` (`flags & 2`, `0x34a423`), and
+//!     `or ah, 3` (`0x34a430`, i.e. `| 0x0300`). Bits >= 5 of `flags` are never
+//!     read (`and r12d, 0x10` at `0x34a433` destroys higher bits for the branch).
+//!   - `flags & 0x10 != 0` (`0x34a43d`): writes `0x17e914 = word` via
+//!     `_nv035993rm` (`0x34a44f`) even when `ltc_nr == 0`; for `c` in `0..ltc_nr`
+//!     polls `0x140914 + (c << 13)` (`shl r14d, 0xd` at `0x34a467`, base add at
+//!     `0x34a46b`) with `test al, 1` (`0x34a4a8`) until bit 0 is 0. When all
+//!     slices finish (or immediately when `ltc_nr == 0`), writes
+//!     `0x17e910 = word` (`0x34a4cb` or `0x34a4e5`).
+//!   - `flags & 0x10 == 0`: writes `0x17e910 = word` once (`0x34a518`) and skips
+//!     `0x17e914`/`0x140914` completely.
+//!   - Main poll loop polls `0x140910 + (c << 13)` (`0x34a534`) with
+//!     `test al, 1` (`0x34a56c`) for `c` in `0..ltc_nr` (`jb` at `0x34a57a`).
+//!   - Timeout: on busy reads it calls `_nv039876rm` (`0x34a48e` / `0x34a552`)
+//!     and yields via `_nv033319rm`; it compares the saved status against
+//!     **exactly `0x65`** (`cmp r12d, 0x65` at `0x34a478` and `0x34a540`, `0x65` =
+//!     `NV_ERR_TIMEOUT`), not against any nonzero status. On `0x65` in `Pre` it
+//!     logs via `_nv032177rm` (`0x34a5ac`, `esi = 0x16900000`) and jumps to
+//!     `0x34a4f3` returning `r12d` = `0x65` — so `Main` is **not** written or
+//!     polled. On `0x65` in `Main` it logs (`0x34a594`, `esi = 0x16ba0000`) and
+//!     jumps to `0x34a4f3` returning `0x65`, aborting remaining slices (neither
+//!     skip-current-slice). Full success reaches `0x34a4f0` (`xor r12d,r12d`)
+//!     and returns `0`. `_nv039876rm` (`0x446840`, 355 B) itself can return `0`,
+//!     `0x65` (also on byte `[obj+0xafe] != 0`), or a non-`0x65` status from
+//!     `_nv039842rm`; non-`0x65` nonzero statuses do not exit these loops.
+//! - Slot `+0x1060` = `_nv031119rm` (`st_value = 0x34ad20`, 276 B; store at
+//!   `0x88a28e`, `R_X86_64_32S _nv031119rm` at `0x88a296`, reached from
+//!   `0x8893f9: test di, di; je 88a280` then `test esi, 0xfb8000` at `0x88a284`).
+//!   - Calls vtable `+0x1008` (`0x34ad48`), reads LTS count from `[ctx+0x1464]`
+//!     (`0x34ad4d` into `[rbp+4]`), gets LTC count from vtable `+0xcb8`
+//!     (`0x34ad80` into `[rbp+0xc]`).
+//!   - Double loop (`c` in `0..ltc_nr` at `[rbp+8]`, `s` in `0..lts_nr` in
+//!     `r15d`): address `0x1410c8 + (c << 13) + s * 0x400` (`shl r12d, 0xd` at
+//!     `0x34ada6`, `add r12d, 0x1410c8` at `0x34adaa`, `add r12d, 0x400` at
+//!     `0x34adeb`, all 32-bit register ops that wrap on overflow).
+//!   - Tests `al & 4` (`test al, 0x4` at `0x34ade3`); bit 2 == 0 advances `s`.
+//!     When bit 2 is 1, calls `_nv039876rm` (`0x34adbf`); only `eax == 0x65`
+//!     (`0x34adc4`) exits the inner poll, logging via `_nv032177rm` (`0x34ae2d`,
+//!     `esi = 0x18821110`) and jumping to `0x34ade7` to advance to the next `s`.
+//!     Other statuses increment the retry counter `ebx` (`0x34adc9`), yield
+//!     `_nv033319rm` and re-read. Function returns `void` (`0x34ae04` epilogue).
+//! - Slot `+0x1088` = `_nv029994rm` (`st_value = 0x34b670`, 347 B; store at
+//!   `0x886a30`, `R_X86_64_32S _nv029994rm` at `0x886a38`, after `si = w10 >> 5`
+//!   zero check at `0x886a0e..0x886a15` and `test edx, 0xfb8000` at `0x886a24`).
+//!   - Calls vtable `+0xcb8` (`ltc_nr` at `0x34b694`) and `+0xcc8` (inner count at
+//!     `0x34b6ae`) **before** checking `mode` in `edx`/`r13d` (no MMIO in either).
+//!   - `mode == 0` (`0x34b6b9: je 34b7c0`): sets `r13d = 1`; `mode == 1`:
+//!     `r13d = 2` (`0x34b6c9`); writes `r13d` to `0x17e8c8` via `_nv035993rm`
+//!     (`0x34b6e8`). Other `mode` values log via `_nv032177rm`/`_nv031507rm`
+//!     (`0x34b79c`/`0x34b7a1`), set `ecx = 0x1f` (`NV_ERR_INVALID_ARGUMENT`) at
+//!     `0x34b7a6` and return at `0x34b7ab` **without any register write**.
+//!   - Per `(c, s)` address `0x1410c8 + (c << 13) + (s * 0x400)` (`shl r9d, 0xd`
+//!     at `0x34b70f`, `lea r14d, [r9+0x1410c8]` at `0x34b716`, `add r14d, 0x400`
+//!     at `0x34b72c`), calls `_nv035989rm` (`0x34b746`) with `ecx = r13d` (mask
+//!     `1` or `2`) and `r8d = 0` (expected). `_nv035989rm` (`0x440f70`, 196 B) in
+//!     its default path polls `(read32(reg) & mask) == expected`
+//!     (`and eax, r13d; cmp eax, r14d` at `0x440ff0`/`0x440ff3`), returning `0`
+//!     on match or `0x65` on `_nv039876rm` timeout (`0x440fd9`); its alternate
+//!     path (`[ [ [rbx+0x1f88] ] + 0x578 ] != 0`, `0x441010`) calls `_nv037778rm`
+//!     with `r8d = 0x3e8` (1000 ms) and returns `0` unconditionally.
+//!   - Exact return/loop behavior of `_nv029994rm`: `ecx` starts at `0`
+//!     (`0x34b6f0`). After each `_nv035989rm` call `ecx = eax` (`0x34b74e`).
+//!     Non-`0x65` results continue to `s + 1` (`jne 0x34b728`); **`0x65` logs via
+//!     `_nv032177rm` (`0x34b764`, `esi = 0x1ab31000`) and falls through to the
+//!     outer increment at `0x34b76c`**, skipping the rest of the inner loop for
+//!     that `c` (it does not continue inner `s`). The function returns `ecx` in
+//!     `eax` (`0x34b779`): the status of the **last executed inner poll** (or `0`
+//!     if none ran after init, or a prior `0x65` preserved across empty inner
+//!     loops until another poll overwrites `ecx`). It is not "first failure
+//!     returns `0x65`" and not "always the final outer iteration's failure".
+//!
+//! `[S]` nouveau `drivers/gpu/drm/nouveau/nvkm/subdev/ltc/` (Linux master):
+//! - `gf100.c` `gf100_ltc_cbc_wait`: loops `ltc->ltc_nr` x `ltc->lts_nr` at
+//!   `0x1410c8 + c*0x2000 + s*0x400` and waits up to 2000 ms for the **whole word**
+//!   to be zero (`if (!nvkm_rd32(device, addr)) break;`). 470 `_nv031119rm` tests
+//!   only bit 2 (`0x4`), and on timeout logs and advances to the next `(c, s)`
+//!   with a `void` return, whereas nouveau's timeout breaks out of the inner
+//!   loop. `gk104.c` `gk104_ltc` sets `.cbc_wait = gf100_ltc_cbc_wait`, `.cbc_clear
+//!   = gf100_ltc_cbc_clear`, `.invalidate = gf100_ltc_invalidate` and `.flush =
+//!   gf100_ltc_flush`, confirming GK104 uses these same LTS/CBC addresses.
+//! - `gf100.c` `gf100_ltc_invalidate` writes `1` to **`0x70004`** and waits for
+//!   `(val & 3) == 0` at `0x70004`; `gf100_ltc_flush` writes `1` to **`0x70010`**
+//!   and waits for `(val & 3) == 0` at `0x70010`. 470 `_nv030705rm` uses a
+//!   different register family: LTC-local `0x17e914`/`0x17e910` command writes
+//!   and per-slice `0x140914`/`0x140910` polls for **bit 0** (`mask = 1`), not
+//!   `0x70004`/`0x70010`.
+//! - `0x17e8c8` command writes in `_nv029994rm` (`1` for mode 0, `2` for mode 1,
+//!   polling with mask `1` or `2` at `0x1410c8...`) differ from `cbc_clear`'s
+//!   `ctrl | 4` RMW and from nouveau's `0x17e8c8 = 4`.
+//!
+//! Pure-encoder boundary choices vs 470 (no MMIO, no logs, no yield):
+//! - `_nv030705rm`'s GPU lifecycle early-return guard is left to the future
+//!   runtime caller. Out-of-bounds `slice` (`slice >= slice_count`) and 32-bit
+//!   address overflow return `None` (470 shifts/adds in 32-bit registers without
+//!   overflow checks and relies on `ltc_nr`).
+//! - `_nv031119rm` out-of-bounds `ltc_idx >= ltc_count`, `lts_idx >= lts_count`,
+//!   or 32-bit address overflow return `None`; callers apply 470's timeout
+//!   policy (log and advance to the next unit) using `ltc_poll_timed_out`.
+//! - `_nv029994rm` `mode > 1` corresponds to `None` from `ltc_clear_*` (470 logs
+//!   and returns `0x1f` = `NvStatus::INVALID_ARGUMENT` with zero MMIO).
+//!
 //! `[O]` No measured register words from these encoders; this code has not run
-//! on hardware. Not covered: `cbc_wait` (polling `0x1410c8 + c*0x2000 + s*0x400`
-//! for bit 2 to clear), LTC flush/invalidate (`0x70004`/`0x70010`), runtime
-//! callers, LTC-slice/LTS distribution, compression formats, interrupts and
-//! multi-channel concurrency.
+//! on hardware. Not covered: real-card GK104/GK106 invalidate/flush and CBC/ZBC
+//! wait timings, post-clear VRAM contents, multi-slice concurrency, interrupt
+//! and lock interactions, and runtime callers.
 use crate::gpu::legacy_hal::{readable_u32, MmioOp};
+use crate::mmu::kepler_tlb::NV_ERR_TIMEOUT;
 
 pub const LTC_CBC_CTRL: u32 = 0x17_e8c8;
 pub const LTC_CBC_START: u32 = 0x17_e8cc;
@@ -92,8 +213,265 @@ pub const ZBC_INDEX_LIMIT: u32 = 16;
 /// Maximum color words per 470 `zbc_clear_color` call (`cmp r13b, 4`).
 pub const ZBC_COLOR_MAX_COUNT: u32 = 4;
 
+/// LTS status window base shared by `_nv031119rm` and `_nv029994rm`
+/// (`0x1410c8 + c*0x2000 + s*0x400`).
+pub const LTS_STATUS_BASE: u32 = 0x14_10c8;
+/// Per-LTC outer register window stride (`shl ..., 0xd`).
+pub const LTC_SLICE_STRIDE: u32 = 0x2000;
+/// Per-LTS inner register stride (`add ..., 0x400`).
+pub const LTS_STRIDE: u32 = 0x400;
+
+/// `_nv030705rm` main command register (`0x17e910`).
+pub const LTC_INV_CTRL: u32 = 0x17_e910;
+/// `_nv030705rm` extra pre-stage command register (`0x17e914`).
+pub const LTC_INV_PRE_CTRL: u32 = 0x17_e914;
+/// `_nv030705rm` main per-slice poll base (`0x140910`).
+pub const LTC_INV_POLL_BASE: u32 = 0x14_0910;
+/// `_nv030705rm` extra pre-stage per-slice poll base (`0x140914`).
+pub const LTC_INV_PRE_POLL_BASE: u32 = 0x14_0914;
+/// `_nv030705rm` `flags` bit 4: run the `0x17e914`/`0x140914` stage before Main.
+pub const LTC_INV_TWO_STAGE_FLAG: u32 = 1 << 4;
+/// `_nv030705rm` busy mask: bit 0 (`test al, 1`), cleared when complete.
+pub const LTC_INV_BUSY_MASK: u32 = 1;
+
 const fn write(reg: u32, val: u32) -> MmioOp {
     MmioOp::Write32 { reg, val }
+}
+
+/// `Poll32` with `expect = 0` (`MmioOp` matches `value & mask == expect`), the
+/// exact poll condition for all three completion loops in this file.
+const fn poll_zero(reg: u32, mask: u32) -> MmioOp {
+    MmioOp::Poll32 {
+        reg,
+        mask,
+        expect: 0,
+    }
+}
+
+/// Shared pure predicate for `MmioOp::Poll32 { mask, expect: 0 }` on a supplied
+/// register readback (`(value & mask) == 0`), so callers do not re-open-code
+/// the mask test. Note `MmioOp` execution may also treat `0xffff_ffff` as bus
+/// lost; stock's bit tests themselves do not check `readable_u32`.
+pub const fn poll_bits_clear(value: u32, mask: u32) -> bool {
+    value & mask == 0
+}
+
+/// Shared `status == 0x65` (`NV_ERR_TIMEOUT`) test used by all three loops.
+/// Stock compares against `0x65` specifically rather than `status != 0`:
+/// other nonzero statuses from `_nv039876rm` keep the loops polling.
+pub const fn ltc_poll_timed_out(status: u32) -> bool {
+    status == NV_ERR_TIMEOUT
+}
+
+/// Checked 32-bit register address `0x1410c8 + ltc_idx*0x2000 + lts_idx*0x400`.
+/// Returns `None` for out-of-range indices or when a 32-bit shift/add would
+/// wrap (470 uses wrapping 32-bit `shl`/`add` over runtime bounds instead).
+const fn lts_status_addr(
+    ltc_idx: u32,
+    lts_idx: u32,
+    ltc_count: u32,
+    lts_count: u32,
+) -> Option<u32> {
+    if ltc_idx >= ltc_count || lts_idx >= lts_count {
+        return None;
+    }
+    let c_off = match ltc_idx.checked_mul(LTC_SLICE_STRIDE) {
+        Some(v) => v,
+        None => return None,
+    };
+    let s_off = match lts_idx.checked_mul(LTS_STRIDE) {
+        Some(v) => v,
+        None => return None,
+    };
+    match c_off.checked_add(LTS_STATUS_BASE) {
+        Some(base) => base.checked_add(s_off),
+        None => None,
+    }
+}
+
+/// Stages of `_nv030705rm` (HAL slot `+0xf60`). Execute `Pre` first and `Main`
+/// second; `Pre` only runs when `flags & LTC_INV_TWO_STAGE_FLAG != 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LtcInvalidateStage {
+    /// Extra two-stage prefix (`0x17e914` write, `0x140914 + c*0x2000` polls).
+    Pre,
+    /// Main stage always present (`0x17e910` write, `0x140910 + c*0x2000` polls).
+    Main,
+}
+
+impl LtcInvalidateStage {
+    const fn ctrl_reg(self) -> u32 {
+        match self {
+            LtcInvalidateStage::Pre => LTC_INV_PRE_CTRL,
+            LtcInvalidateStage::Main => LTC_INV_CTRL,
+        }
+    }
+
+    const fn poll_base(self) -> u32 {
+        match self {
+            LtcInvalidateStage::Pre => LTC_INV_PRE_POLL_BASE,
+            LtcInvalidateStage::Main => LTC_INV_POLL_BASE,
+        }
+    }
+
+    const fn enabled(self, flags: u32) -> bool {
+        match self {
+            LtcInvalidateStage::Pre => flags & LTC_INV_TWO_STAGE_FLAG != 0,
+            LtcInvalidateStage::Main => true,
+        }
+    }
+}
+
+/// `_nv030705rm` LTC invalidate/flush control word from `flags` (slot `+0xf60`).
+///
+/// - `flags & 1 != 0` -> `0x7000_0001` base; `flags & 1 == 0` -> `0x0000_0001`
+///   (exact result of the `sbb`/`and 0x90000000`/`add 0x70000001` wrap).
+/// - `flags & 4` sets bit 28 (`0x1000_0000`), `flags & 8` sets bit 29
+///   (`0x2000_0000`), `flags & 2` sets bit 30 (`0x4000_0000`).
+/// - Always ORs `0x0300` (`or ah, 3`).
+///
+/// Bits 5 and above of `flags` are ignored, matching 470.
+pub const fn ltc_invalidate_word(flags: u32) -> u32 {
+    let mut word = if flags & 1 != 0 { 0x7000_0001 } else { 1 };
+    if flags & 4 != 0 {
+        word |= 0x1000_0000;
+    }
+    if flags & 8 != 0 {
+        word |= 0x2000_0000;
+    }
+    if flags & 2 != 0 {
+        word |= 0x4000_0000;
+    }
+    word | 0x0300
+}
+
+/// Command `Write32` for one stage of `_nv030705rm`: writes `0x17e914` (`Pre`)
+/// or `0x17e910` (`Main`) with [`ltc_invalidate_word`]. Returns `None` for
+/// `Pre` when `flags & 0x10 == 0`.
+///
+/// Like 470, these control writes do not depend on `ltc_nr`: when `ltc_nr == 0`,
+/// 470 still performs the enabled stage write(s) and skips only their polls.
+/// On `0x65` timeout in `Pre` (`ltc_poll_timed_out`), 470 logs and returns
+/// `0x65` without issuing the `Main` write.
+pub const fn ltc_invalidate_write(flags: u32, stage: LtcInvalidateStage) -> Option<MmioOp> {
+    if !stage.enabled(flags) {
+        return None;
+    }
+    Some(write(stage.ctrl_reg(), ltc_invalidate_word(flags)))
+}
+
+/// Per-slice completion `Poll32` for `_nv030705rm`: `0x140914 + slice*0x2000`
+/// (`Pre`) or `0x140910 + slice*0x2000` (`Main`), `mask = 1`, `expect = 0`.
+///
+/// Returns `None` when the stage is disabled (`Pre` without `flags & 0x10`),
+/// `slice >= slice_count`, or the 32-bit address computation would overflow
+/// (470 relies on the runtime `ltc_nr` bound and wraps 32-bit arithmetic).
+/// On `0x65` timeout 470 aborts the whole function with `0x65` (remaining
+/// slices of this stage, and `Main` after a `Pre` timeout, are not run).
+pub const fn ltc_invalidate_poll(
+    flags: u32,
+    stage: LtcInvalidateStage,
+    slice: u32,
+    slice_count: u32,
+) -> Option<MmioOp> {
+    if !stage.enabled(flags) || slice >= slice_count {
+        return None;
+    }
+    match slice.checked_mul(LTC_SLICE_STRIDE) {
+        Some(off) => match off.checked_add(stage.poll_base()) {
+            Some(reg) => Some(poll_zero(reg, LTC_INV_BUSY_MASK)),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// `_nv031119rm` CBC wait per-unit poll (`+0x1060`): polls
+/// `0x1410c8 + ltc_idx*0x2000 + lts_idx*0x400` for bit 2 (`LTC_CBC_CLEAR_BIT` =
+/// `4`) to clear (`test al, 0x4`, `mask = 4`, `expect = 0`).
+///
+/// Returns `None` when `ltc_idx >= ltc_count`, `lts_idx >= lts_count`, or the
+/// 32-bit address arithmetic overflows (470 wraps 32-bit addresses and loops
+/// over runtime `ltc_nr` and `[ctx+0x1464]`). Timeout policy difference vs
+/// nouveau: 470 logs on `ltc_poll_timed_out(status)` and skips to the next
+/// `(c, s)` unit, and the function returns `void` (nouveau waits for the whole
+/// word to be zero and breaks the inner loop on timeout).
+pub const fn cbc_wait_poll(
+    ltc_idx: u32,
+    lts_idx: u32,
+    ltc_count: u32,
+    lts_count: u32,
+) -> Option<MmioOp> {
+    match lts_status_addr(ltc_idx, lts_idx, ltc_count, lts_count) {
+        Some(reg) => Some(poll_zero(reg, LTC_CBC_CLEAR_BIT)),
+        None => None,
+    }
+}
+
+/// `_nv029994rm` mode word (`+0x1088`): `Some(1)` for `mode == 0`, `Some(2)` for
+/// `mode == 1`, `None` otherwise. In 470 `r13d` holds this single value for
+/// both the `0x17e8c8` write data (`r8d`) and the poll mask (`ecx`).
+///
+/// `None` corresponds to 470's unsigned `mode > 1` path (any `mode` other than
+/// 0 or 1, including values with the top bit set), which logs via
+/// `_nv032177rm`/`_nv031507rm` and returns `0x1f` (`NV_ERR_INVALID_ARGUMENT`,
+/// `NvStatus::INVALID_ARGUMENT.0`) with **no** register writes.
+pub const fn ltc_clear_mode_word(mode: u32) -> Option<u32> {
+    match mode {
+        0 => Some(1),
+        1 => Some(2),
+        _ => None,
+    }
+}
+
+/// `_nv029994rm` command write to `LTC_CBC_CTRL` (`0x17e8c8`) of `1` (mode 0) or
+/// `2` (mode 1); `None` (no write) for any other `mode`.
+pub const fn ltc_clear_write(mode: u32) -> Option<MmioOp> {
+    match ltc_clear_mode_word(mode) {
+        Some(word) => Some(write(LTC_CBC_CTRL, word)),
+        None => None,
+    }
+}
+
+/// `_nv029994rm` per-unit masked poll via `_nv035989rm` (`expected = 0`):
+/// `0x1410c8 + ltc_idx*0x2000 + lts_idx*0x400`, `mask = 1` (mode 0) or `2`
+/// (mode 1), `expect = 0`.
+///
+/// Returns `None` when `mode` is not 0/1, indices are out of range
+/// (`ltc_idx >= ltc_count` or `lts_idx >= lts_count`), or the address would
+/// overflow u32. `ltc_clear_write` still returns `Some` for a valid mode even
+/// when `ltc_count == 0` or `lts_count == 0` (470 writes `0x17e8c8` before its
+/// loops), while `ltc_clear_poll` returns `None` when either count is zero
+/// because no unit poll runs.
+pub const fn ltc_clear_poll(
+    mode: u32,
+    ltc_idx: u32,
+    lts_idx: u32,
+    ltc_count: u32,
+    lts_count: u32,
+) -> Option<MmioOp> {
+    let mask = match ltc_clear_mode_word(mode) {
+        Some(word) => word,
+        None => return None,
+    };
+    match lts_status_addr(ltc_idx, lts_idx, ltc_count, lts_count) {
+        Some(reg) => Some(poll_zero(reg, mask)),
+        None => None,
+    }
+}
+
+/// Whether `_nv029994rm` continues the inner `s` loop after a `_nv035989rm`
+/// return status (`true` -> `s + 1`, `false` -> advance outer `c`).
+///
+/// Only `poll_status == 0x65` (`ltc_poll_timed_out`) breaks the inner loop; in
+/// 470 that branch logs `_nv032177rm` and falls through to `0x34b76c` (outer
+/// `c` increment), **skipping the remaining inner `s` of the current `c`**.
+/// The function's `ecx` accumulator is set to `poll_status` on every executed
+/// inner poll and initialized to `0`, so its return value is the status of the
+/// last executed inner poll (`0` if none ran, or a prior `0x65` carried across
+/// outer iterations whose inner loops execute no polls).
+pub const fn ltc_clear_inner_continues(poll_status: u32) -> bool {
+    !ltc_poll_timed_out(poll_status)
 }
 
 /// Shared `0x17ea44` RMW value and input check for the two ZBC clear encoders.
@@ -311,5 +689,246 @@ mod tests {
         const DEPTH: Option<[MmioOp; 2]> = zbc_clear_depth(0, 1, 2);
         assert!(CBC.is_some());
         assert!(DEPTH.is_some());
+    }
+
+    fn poll(reg: u32, mask: u32) -> MmioOp {
+        MmioOp::Poll32 {
+            reg,
+            mask,
+            expect: 0,
+        }
+    }
+
+    #[test]
+    fn ltc_invalidate_word_matches_asm_sbb_formula() {
+        // Literal sequence from _nv030705rm 0x34a3e4..0x34a433:
+        // and eax,1; cmp eax,1; sbb eax,eax; and eax,0x90000000;
+        // add eax,0x70000001 (wrapping); cmovne or bits 28/29/30; or ah, 3.
+        let asm_word = |flags: u32| {
+            let bit0 = flags & 1;
+            let sbb = if bit0 < 1 { u32::MAX } else { 0 };
+            let mut eax = (sbb & 0x9000_0000).wrapping_add(0x7000_0001);
+            if flags & 4 != 0 {
+                eax |= 0x1000_0000;
+            }
+            if flags & 8 != 0 {
+                eax |= 0x2000_0000;
+            }
+            if flags & 2 != 0 {
+                eax |= 0x4000_0000;
+            }
+            eax | 0x0300
+        };
+        for low in 0u32..32 {
+            for flags in [low, low | 0x20, low | 0x8000_0000, low | 0xffff_ffe0] {
+                assert_eq!(ltc_invalidate_word(flags), asm_word(flags));
+            }
+        }
+
+        assert_eq!(ltc_invalidate_word(0), 0x0000_0301);
+        assert_eq!(ltc_invalidate_word(1), 0x7000_0301);
+        assert_eq!(ltc_invalidate_word(2), 0x4000_0301);
+        assert_eq!(ltc_invalidate_word(4), 0x1000_0301);
+        assert_eq!(ltc_invalidate_word(8), 0x2000_0301);
+        // 0x7000_0001 already has bits 28..30 set, so flags bits 1..3 add nothing.
+        assert_eq!(ltc_invalidate_word(0x0f), 0x7000_0301);
+        assert_eq!(ltc_invalidate_word(0x1e), 0x7000_0301);
+        // Bit 4 selects stages, not word bits; bits >= 5 are ignored.
+        assert_eq!(ltc_invalidate_word(0x10), 0x0301);
+        assert_eq!(ltc_invalidate_word(u32::MAX), ltc_invalidate_word(0x1f));
+    }
+
+    #[test]
+    fn ltc_invalidate_stage_writes_and_polls_match_470() {
+        let flags = LTC_INV_TWO_STAGE_FLAG | 1;
+        let word = 0x7000_0301;
+        assert_eq!(
+            ltc_invalidate_write(flags, LtcInvalidateStage::Pre),
+            Some(write(0x17_e914, word))
+        );
+        assert_eq!(
+            ltc_invalidate_write(flags, LtcInvalidateStage::Main),
+            Some(write(0x17_e910, word))
+        );
+        assert_eq!(
+            ltc_invalidate_poll(flags, LtcInvalidateStage::Pre, 0, 3),
+            Some(poll(0x14_0914, 1))
+        );
+        assert_eq!(
+            ltc_invalidate_poll(flags, LtcInvalidateStage::Pre, 1, 3),
+            Some(poll(0x14_2914, 1))
+        );
+        assert_eq!(
+            ltc_invalidate_poll(flags, LtcInvalidateStage::Pre, 2, 3),
+            Some(poll(0x14_4914, 1))
+        );
+        assert_eq!(
+            ltc_invalidate_poll(flags, LtcInvalidateStage::Main, 0, 3),
+            Some(poll(0x14_0910, 1))
+        );
+        assert_eq!(
+            ltc_invalidate_poll(flags, LtcInvalidateStage::Main, 2, 3),
+            Some(poll(0x14_4910, 1))
+        );
+
+        // flags & 0x10 == 0 skips Pre entirely and only writes/polls Main.
+        let single = 0x0f;
+        assert_eq!(ltc_invalidate_write(single, LtcInvalidateStage::Pre), None);
+        assert_eq!(
+            ltc_invalidate_poll(single, LtcInvalidateStage::Pre, 0, 4),
+            None
+        );
+        assert_eq!(
+            ltc_invalidate_write(single, LtcInvalidateStage::Main),
+            Some(write(0x17_e910, 0x7000_0301))
+        );
+
+        // ltc_nr == 0 still performs stage control write(s), zero polls.
+        assert!(ltc_invalidate_write(flags, LtcInvalidateStage::Pre).is_some());
+        assert_eq!(
+            ltc_invalidate_poll(flags, LtcInvalidateStage::Pre, 0, 0),
+            None
+        );
+        assert_eq!(
+            ltc_invalidate_poll(flags, LtcInvalidateStage::Main, 3, 3),
+            None
+        );
+
+        // 32-bit address wrap refused (0x7ff5f is the last fitting slice).
+        assert_eq!(
+            ltc_invalidate_poll(u32::MAX, LtcInvalidateStage::Pre, 0x7ff5f, u32::MAX),
+            Some(poll(0xffff_e914, 1))
+        );
+        assert_eq!(
+            ltc_invalidate_poll(u32::MAX, LtcInvalidateStage::Pre, 0x7ff60, u32::MAX),
+            None
+        );
+        assert_eq!(
+            ltc_invalidate_poll(0, LtcInvalidateStage::Main, u32::MAX, u32::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn poll_bits_clear_and_timeout_status_are_exact() {
+        assert!(poll_bits_clear(0, LTC_INV_BUSY_MASK));
+        assert!(!poll_bits_clear(1, LTC_INV_BUSY_MASK));
+        assert!(poll_bits_clear(2, LTC_INV_BUSY_MASK));
+        // Only masked bits matter, not the whole word.
+        assert!(poll_bits_clear(u32::MAX ^ 4, LTC_CBC_CLEAR_BIT));
+        assert!(!poll_bits_clear(4, LTC_CBC_CLEAR_BIT));
+        assert!(poll_bits_clear(0xffff_fffb, 4));
+
+        // Stock compares against 0x65 specifically, not generic nonzero.
+        assert!(ltc_poll_timed_out(NV_ERR_TIMEOUT));
+        assert!(ltc_poll_timed_out(0x65));
+        assert!(!ltc_poll_timed_out(0));
+        assert!(!ltc_poll_timed_out(0x10));
+        assert!(!ltc_poll_timed_out(0x0f));
+    }
+
+    #[test]
+    fn cbc_wait_poll_tests_bit2_with_lts_strides_and_bounds() {
+        assert_eq!(
+            cbc_wait_poll(0, 0, 1, 1),
+            Some(poll(0x14_10c8, LTC_CBC_CLEAR_BIT))
+        );
+        assert_eq!(
+            cbc_wait_poll(1, 2, 2, 4),
+            Some(poll(0x14_38c8, 4)) // 0x1410c8 + 0x2000 + 2*0x400
+        );
+        // Bit 2 clear completes even when other bits (e.g. bit 0) are set;
+        // nouveau's gf100_ltc_cbc_wait instead requires the whole word == 0.
+        assert!(poll_bits_clear(1, LTC_CBC_CLEAR_BIT));
+        assert!(!poll_bits_clear(5, LTC_CBC_CLEAR_BIT));
+        assert!(!poll_bits_clear(4, LTC_CBC_CLEAR_BIT));
+
+        assert_eq!(cbc_wait_poll(1, 0, 1, 1), None);
+        assert_eq!(cbc_wait_poll(0, 1, 1, 1), None);
+        assert_eq!(cbc_wait_poll(0, 0, 0, 1), None);
+        assert_eq!(cbc_wait_poll(0, 0, 1, 0), None);
+
+        // 32-bit overflow guards: c<<13 and base + c*0x2000 + s*0x400.
+        assert_eq!(cbc_wait_poll(0x80000, 0, u32::MAX, 1), None);
+        assert_eq!(
+            cbc_wait_poll(0, 0x3ffafb, 1, u32::MAX),
+            Some(poll(0xffff_fcc8, 4))
+        );
+        assert_eq!(cbc_wait_poll(0, 0x3ffafc, 1, u32::MAX), None);
+        assert_eq!(cbc_wait_poll(u32::MAX, 0, u32::MAX, 1), None);
+    }
+
+    #[test]
+    fn ltc_clear_mode_command_and_masked_polls_match_470() {
+        assert_eq!(ltc_clear_mode_word(0), Some(1));
+        assert_eq!(ltc_clear_mode_word(1), Some(2));
+        assert_eq!(ltc_clear_mode_word(2), None);
+        assert_eq!(ltc_clear_mode_word(u32::MAX), None);
+
+        assert_eq!(ltc_clear_write(0), Some(write(0x17_e8c8, 1)));
+        assert_eq!(ltc_clear_write(1), Some(write(0x17_e8c8, 2)));
+        assert_eq!(ltc_clear_write(2), None);
+        assert_eq!(ltc_clear_write(0x8000_0000), None);
+
+        assert_eq!(ltc_clear_poll(0, 0, 0, 1, 1), Some(poll(0x14_10c8, 1)));
+        assert_eq!(ltc_clear_poll(1, 0, 0, 1, 1), Some(poll(0x14_10c8, 2)));
+        assert_eq!(
+            ltc_clear_poll(1, 1, 1, 2, 2),
+            Some(poll(0x14_34c8, 2)) // 0x1410c8 + 0x2000 + 0x400
+        );
+        assert_eq!(
+            ltc_clear_poll(0, 2, 3, 3, 4),
+            Some(poll(0x14_5cc8, 1)) // 0x1410c8 + 2*0x2000 + 3*0x400
+        );
+        assert!(poll_bits_clear(0, 1));
+        assert!(poll_bits_clear(2, 1)); // mask 1 ignores bit 1
+        assert!(!poll_bits_clear(2, 2)); // mask 2 tests bit 1
+
+        // Invalid mode refuses both command write and unit poll.
+        assert_eq!(ltc_clear_poll(2, 0, 0, 4, 4), None);
+        // Valid mode still writes 0x17e8c8 before seeing zero LTC/LTS counts.
+        assert!(ltc_clear_write(1).is_some());
+        assert_eq!(ltc_clear_poll(1, 0, 0, 0, 4), None);
+        assert_eq!(ltc_clear_poll(1, 0, 0, 4, 0), None);
+        assert_eq!(ltc_clear_poll(1, 0, 4, 4, 4), None);
+        assert_eq!(ltc_clear_poll(1, 0, 0x3ffafc, 1, u32::MAX), None);
+    }
+
+    #[test]
+    fn ltc_clear_timeout_breaks_inner_and_keeps_last_poll_status() {
+        assert!(ltc_clear_inner_continues(0));
+        assert!(ltc_clear_inner_continues(0x10)); // only 0x65 breaks inner loop
+        assert!(!ltc_clear_inner_continues(NV_ERR_TIMEOUT));
+
+        // Model 470's ecx accumulator (init 0) and inner break to outer c.
+        let run = |units: &[&[u32]]| {
+            let mut ecx = 0u32;
+            for inner in units {
+                for &status in *inner {
+                    ecx = status; // mov ecx, eax at 0x34b74e
+                    if !ltc_clear_inner_continues(status) {
+                        break; // 0x34b769 -> 0x34b76c outer increment
+                    }
+                }
+            }
+            ecx
+        };
+        // Earlier timeout is overwritten by a later outer slice's polls.
+        assert_eq!(run(&[&[0x65], &[0, 0]]), 0);
+        // Trailing timeout is returned as 0x65.
+        assert_eq!(run(&[&[0, 0], &[0x65, 0]]), 0x65);
+        // Empty inner slices do not execute a poll, so a prior 0x65 survives.
+        assert_eq!(run(&[&[0x65], &[], &[]]), 0x65);
+        assert_eq!(run(&[]), 0);
+    }
+
+    #[test]
+    fn invalidate_stage_helpers_are_const_evaluable() {
+        const W: u32 = ltc_invalidate_word(1);
+        const P: Option<MmioOp> = ltc_invalidate_poll(0x11, LtcInvalidateStage::Pre, 1, 2);
+        const C: Option<MmioOp> = cbc_wait_poll(0, 0, 1, 1);
+        assert_eq!(W, 0x7000_0301);
+        assert!(P.is_some());
+        assert!(C.is_some());
     }
 }

@@ -717,6 +717,7 @@ mod tests {
 }
 
 pub mod bringup;
+pub mod kepler_clk_137da4;
 
 pub mod register_aperture;
 pub mod registers;

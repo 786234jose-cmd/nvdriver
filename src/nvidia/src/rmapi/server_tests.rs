@@ -4,6 +4,7 @@ use super::client::UserWrites;
 use super::client::{ACCESS_DEBUG, ACCESS_DUP_OBJECT};
 use super::control_table::ControlMethod;
 use super::server::*;
+use super::slab::RmAlloc;
 use super::status;
 use crate::resources::{self, ResourceDescriptor};
 use nv_rs_abi::NvStatus;
@@ -46,8 +47,8 @@ const EMPTY: Table = Table {
     imex: 0,
 };
 
-fn client<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn client<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut impl Objects,
 ) -> u32 {
     let mut request = Alloc {
@@ -64,8 +65,8 @@ fn client<const C: usize, const R: usize>(
     request.new
 }
 
-fn child<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn child<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut impl Objects,
     root: u32,
     parent: u32,
@@ -86,7 +87,7 @@ fn child<const C: usize, const R: usize>(
 
 /// The tree of the workload's context: device, subdevice, a VA space, a channel group with
 /// a context share and two channels carrying engine objects, and memory.
-fn workload_tree(server: &mut Server<4, 64>, objects: &mut AnyClass) -> (u32, Vec<Node>) {
+fn workload_tree(server: &mut Server<4, 64>, objects: &mut impl Objects) -> (u32, Vec<Node>) {
     let root = client(server, objects);
     let nodes: Vec<Node> = [
         (root, 0x100, 0x80),
@@ -112,13 +113,7 @@ fn workload_tree(server: &mut Server<4, 64>, objects: &mut AnyClass) -> (u32, Ve
             status::OK,
             "{handle:#x}"
         );
-        let descriptor = resources::lookup(class).unwrap();
-        Node {
-            parent,
-            handle,
-            key: (descriptor.internal_class, handle),
-            high: descriptor.free_priority != 0,
-        }
+        Node::new(parent, handle, class)
     })
     .collect();
     (root, nodes)
@@ -131,30 +126,62 @@ struct Node {
     key: (u32, u32),
     high: bool,
 }
+impl Node {
+    fn new(parent: u32, handle: u32, class: u32) -> Self {
+        let descriptor = resources::lookup(class).unwrap();
+        Self {
+            parent,
+            handle,
+            key: (descriptor.internal_class, handle),
+            high: descriptor.free_priority != 0,
+        }
+    }
+}
 
 /// The public algorithm written out directly: clientUpdatePendingFreeList (prepend the
-/// target, then recurse into its children in child-map order with bMove) and
+/// target, then recurse into its children in child-map order and its dependants, those
+/// for which `depends(dependant, object)`, in dependant-map order, with bMove) and
 /// rmclientPostProcessPendingFreeList (each high-priority entry, in list order up to the
 /// freed target, is updated again).
-fn reference_order(nodes: &[Node], target: u32, target_is_client: bool) -> Vec<u32> {
-    fn update(nodes: &[Node], list: &mut Vec<u32>, handle: u32) {
+fn reference_order(
+    nodes: &[Node],
+    depends: &dyn Fn(u32, u32) -> bool,
+    target: u32,
+    target_is_client: bool,
+) -> Vec<u32> {
+    fn update(
+        nodes: &[Node],
+        depends: &dyn Fn(u32, u32) -> bool,
+        list: &mut Vec<u32>,
+        handle: u32,
+    ) {
         list.retain(|entry| *entry != handle);
         list.insert(0, handle);
-        let mut children: Vec<&Node> = nodes.iter().filter(|node| node.parent == handle).collect();
-        children.sort_by_key(|node| node.key);
-        for node in children {
-            update(nodes, list, node.handle);
+        let mut related: Vec<(bool, &Node)> = nodes
+            .iter()
+            .filter(|node| node.parent == handle)
+            .map(|node| (false, node))
+            .collect();
+        related.extend(
+            nodes
+                .iter()
+                .filter(|node| depends(node.handle, handle))
+                .map(|node| (true, node)),
+        );
+        related.sort_by_key(|(dependant, node)| (*dependant, node.key));
+        for (_, node) in related {
+            update(nodes, depends, list, node.handle);
         }
     }
     let mut list = Vec::new();
-    update(nodes, &mut list, target);
+    update(nodes, depends, &mut list, target);
     let snapshot = list.clone();
     for handle in snapshot {
         if handle == target {
             break;
         }
         if nodes.iter().any(|node| node.handle == handle && node.high) {
-            update(nodes, &mut list, handle);
+            update(nodes, depends, &mut list, handle);
         }
     }
     if target_is_client {
@@ -179,7 +206,7 @@ fn destruction_order_follows_the_pending_free_list() {
         let freed = server.free(&CALLER, root, handle, &mut objects);
         assert_eq!(freed.status, status::OK);
         assert_eq!(freed.client, whole_client);
-        let mut expected = reference_order(&nodes, handle, whole_client);
+        let mut expected = reference_order(&nodes, &|_, _| false, handle, whole_client);
         if whole_client {
             expected.push(root);
         }
@@ -190,6 +217,211 @@ fn destruction_order_follows_the_pending_free_list() {
             assert!(server.object(root, handle).is_none());
             assert_eq!(server.resource_count(), nodes.len() - expected.len());
         }
+    }
+}
+
+/// Constructs every class and takes the dependencies from `depends(dependant, object)` (handles), of the objects of
+/// class `owner` only when that is not 0. Records the destruction order and counts the questions asked.
+struct Edges<F> {
+    depends: F,
+    owner: u32,
+    asked: core::cell::Cell<usize>,
+    destroyed: Vec<u32>,
+}
+impl<F: Fn(u32, u32) -> bool> Edges<F> {
+    fn new(owner: u32, depends: F) -> Self {
+        Self {
+            depends,
+            owner,
+            asked: core::cell::Cell::new(0),
+            destroyed: Vec::new(),
+        }
+    }
+}
+impl<F: Fn(u32, u32) -> bool> Objects for Edges<F> {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, object: &ObjectRef) {
+        self.destroyed.push(object.handle);
+    }
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        (self.depends)(candidate.handle, object.handle)
+    }
+    fn may_have_dependants(&self, object: &ObjectRef) -> bool {
+        self.owner == 0 || object.class == self.owner
+    }
+}
+
+/// The workload's tree with dependencies thrown in at random (an object only depends on one allocated before it, so
+/// there is no cycle): whatever is freed, the list has the public algorithm's order, entries that are moved several
+/// times and dependants outside the freed subtree included.
+#[test]
+fn destruction_order_follows_the_pending_free_list_with_dependants() {
+    for seed in 0..64u32 {
+        let depends = |candidate: u32, object: u32| {
+            let mix = (candidate.wrapping_mul(0x9e37_79b1) ^ object.wrapping_mul(0x85eb_ca77))
+                .wrapping_add(seed)
+                .wrapping_mul(0xc2b2_ae35);
+            (0x100..candidate).contains(&object) && (mix >> 16) % 6 == 0
+        };
+        let mut targets = std::vec![0u32];
+        while let Some(target) = targets.pop() {
+            let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+            let mut objects = Edges::new(0, depends);
+            let (root, nodes) = workload_tree(&mut server, &mut objects);
+            let (handle, whole_client) = if target == 0 {
+                targets.extend(nodes.iter().map(|node| node.handle));
+                (root, true)
+            } else {
+                (target, false)
+            };
+            let freed = server.free(&CALLER, root, handle, &mut objects);
+            assert_eq!(freed.status, status::OK);
+            let mut expected = reference_order(&nodes, &depends, handle, whole_client);
+            if whole_client {
+                expected.push(root);
+            }
+            assert_eq!(
+                objects.destroyed, expected,
+                "seed {seed} target {target:#x}"
+            );
+        }
+    }
+}
+
+/// A client with one VA space and `count` memory objects that depend on it, allocated from the highest handle down.
+fn memory_client<A: RmAlloc>(
+    server: &mut Server<4, 0, A>,
+    objects: &mut impl Objects,
+    count: u32,
+) -> (u32, Vec<Node>) {
+    let root = client(server, objects);
+    let nodes: Vec<Node> = [(root, 0x100, 0x80), (0x100, 0x110, 0x90f1)]
+        .into_iter()
+        .chain((0..count).rev().map(|n| (0x100, 0x1_0000 + n * 0x11, 0x40)))
+        .map(|(parent, handle, class)| {
+            assert_eq!(
+                child(server, objects, root, parent, handle, class),
+                status::OK,
+                "{handle:#x}"
+            );
+            Node::new(parent, handle, class)
+        })
+        .collect();
+    (root, nodes)
+}
+
+/// Freeing a VA space that a thousand objects depend on asks each object a few times whether it does, not once for
+/// every dependant found: the walk collects the dependants of an object in passes over the table that each find many.
+#[test]
+fn the_dependants_of_one_object_are_collected_in_a_few_passes() {
+    const COUNT: u32 = 1000;
+    let mut server = std::boxed::Box::new(Server::<4, 0>::new());
+    let mut objects = Edges::new(0x90f1, |candidate, object| {
+        object == 0x110 && candidate >= 0x1_0000
+    });
+    let (root, _) = memory_client(&mut server, &mut objects, COUNT);
+    let live = server.resource_count();
+    let freed = server.free(&CALLER, root, 0x110, &mut objects);
+    assert_eq!(freed.status, status::OK);
+    assert_eq!(objects.destroyed.len(), COUNT as usize + 1);
+    let asked = objects.asked.get();
+    assert!(asked <= 4 * live, "{asked} questions for {live} objects");
+}
+
+/// A client with far more children and dependants of one object than one pass of the walk takes along is freed in the
+/// public algorithm's order, and nothing is allocated for it.
+#[test]
+fn a_large_client_is_freed_in_order_without_allocating() {
+    let depends = |candidate: u32, object: u32| object == 0x110 && candidate >= 0x1_0000;
+    for target in [0u32, 0x100, 0x110] {
+        VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+        let mut server = std::boxed::Box::new(Server::<4, 0, LimitedAlloc>::new());
+        let mut objects = Edges::new(0x90f1, depends);
+        let (root, nodes) = memory_client(&mut server, &mut objects, 600);
+        let (handle, whole_client) = if target == 0 {
+            (root, true)
+        } else {
+            (target, false)
+        };
+        VEC_LIMIT.with(|limit| limit.set(0));
+        let freed = server.free(&CALLER, root, handle, &mut objects);
+        VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+        assert_eq!((freed.status, freed.client), (status::OK, whole_client));
+        let mut expected = reference_order(&nodes, &depends, handle, whole_client);
+        if whole_client {
+            expected.push(root);
+        }
+        assert!(objects.destroyed == expected, "target {target:#x}");
+    }
+}
+
+/// A chain of dependants that is longer than the walk is deep: the walk lists the freed object and what
+/// depends on it, `MAX_WALK_DEPTH` objects in all, and nothing below them.
+#[test]
+fn the_walk_lists_nothing_below_its_last_level() {
+    let handle = |n: u32| 0x1_0000 + n * 0x11;
+    let mut server = std::boxed::Box::new(Server::<4, 0>::new());
+    let mut objects = Edges::new(0, |candidate, object| {
+        object >= handle(0) && candidate == object + 0x11
+    });
+    let (root, _) = memory_client(&mut server, &mut objects, 20);
+    let freed = server.free(&CALLER, root, handle(0), &mut objects);
+    assert_eq!(freed.status, status::OK);
+    let expected: Vec<u32> = (0..u32::from(MAX_WALK_DEPTH)).rev().map(handle).collect();
+    assert_eq!(objects.destroyed, expected);
+}
+
+/// What the free of a client costs by its size: `memory` has one VA space with memory objects that depend on it,
+/// `channels` a third of its objects each as channels, their engine objects and memory. Timing, so not run by default:
+/// `cargo test --release -p nv-rs-core client_free_cost_by_size -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn client_free_cost_by_size() {
+    for size in [1000u32, 2000, 4000, 8000, 16000] {
+        let depends = |candidate: u32, object: u32| object == 0x110 && candidate >= 0x1_0000;
+        let time = |channels: bool| {
+            let mut server = std::boxed::Box::new(Server::<4, 0>::new());
+            let mut objects = Edges::new(0x90f1, depends);
+            let (memory, channels) = if channels {
+                (size / 3, size / 3)
+            } else {
+                (size, 0)
+            };
+            let (root, _) = memory_client(&mut server, &mut objects, memory);
+            for n in 0..channels {
+                for (parent, handle, class) in [
+                    (0x100, 0x100_0000 + n, 0xc36f),
+                    (0x100_0000 + n, 0x200_0000 + n, 0xc3b5),
+                ] {
+                    assert_eq!(
+                        child(&mut server, &mut objects, root, parent, handle, class),
+                        status::OK
+                    );
+                }
+            }
+            let start = std::time::Instant::now();
+            let freed = server.free(&CALLER, root, root, &mut objects);
+            let spent = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!((freed.status, server.resource_count()), (status::OK, 0));
+            spent
+        };
+        std::println!(
+            "{size:>6} objects: memory {:9.2} ms, channels {:9.2} ms",
+            time(false),
+            time(true)
+        );
     }
 }
 
@@ -2217,12 +2449,13 @@ impl Objects for WithChildren {
 
 /// Every internal child a constructor is granted is in the table once the allocation succeeds: room for it (a table
 /// slot and its pending-free-list entry) is held before the constructor runs, and without that room the constructor is
-/// refused the child, so the allocation fails and leaves nothing. Checked for every growth limit of the list.
+/// refused the child, so the allocation fails and leaves nothing. Checked for every growth limit of the list, past the
+/// entries it holds for the walk besides one for each table slot.
 #[test]
 fn granted_internal_children_are_always_inserted() {
     type LimitedServer = Server<4, 64, LimitedAlloc>;
     let (mut succeeded, mut refused) = (0, 0);
-    for room in 0..32 {
+    for room in 0..64 {
         let mut server = std::boxed::Box::new(LimitedServer::new());
         let mut objects = WithChildren {
             children: 3,

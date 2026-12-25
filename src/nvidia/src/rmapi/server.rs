@@ -19,6 +19,7 @@ use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::ctrl_ext10;
 use crate::rmapi::ctrl_ext3;
 use crate::rmapi::ctrl_ext4;
+use crate::rmapi::memory::heapsort_by_key;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
@@ -180,7 +181,7 @@ pub trait Objects {
     fn depends_on(&self, _candidate: &ObjectRef, _object: &ObjectRef) -> bool {
         false
     }
-    /// Fast pre-check before scanning every client resource in `next_dependant`.
+    /// Fast pre-check before asking every resource of the client in `next_related`.
     /// Returning `false` promises `depends_on(candidate, object)` is `false` for all
     /// live candidates.
     fn may_have_dependants(&self, _object: &ObjectRef) -> bool {
@@ -402,7 +403,34 @@ impl Resource {
             child_count: 0,
         }
     }
+    /// The place in the child map and in `depRefMap`: NVOC class id, then handle.
+    const fn key(&self) -> (u32, u32) {
+        (self.internal_class, self.handle)
+    }
 }
+
+/// The neighbours of a resource in the pending-free list being built, as indices of [`Server::links`]: entry 0 is the
+/// end of the list on both sides, entry `slot + 1` is a resource's. One that is not listed links to itself.
+#[derive(Clone, Copy)]
+struct FreeLink {
+    prev: u32,
+    next: u32,
+}
+
+/// What the walk that builds the pending-free list visits: the client whose resources are all freed (its handle), or a
+/// resource (its slot).
+#[derive(Clone, Copy)]
+enum WalkTarget {
+    Client(u32),
+    Resource(u32),
+}
+
+/// Entries of `Server::order` that every level of the walk may use, however many the levels above it hold.
+const WALK_LEVEL_ROOM: usize = 2;
+/// Levels of the walk: the client and [`MAX_WALK_DEPTH`] resources below each other.
+const WALK_LEVELS: u8 = MAX_WALK_DEPTH + 1;
+/// Room in `Server::order` beyond one entry for every resource slot.
+const WALK_ROOM: usize = WALK_LEVEL_ROOM * WALK_LEVELS as usize;
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     clients: Slab<Client, C, A>,
@@ -414,8 +442,11 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     /// RsServer `clientCurrentHandleIndex`.
     client_index: u32,
     next_instance_id: u64,
-    /// Pending-free list of the request being served (slot numbers).
+    /// Pending-free list of the request being served (slot numbers). While the list is built it holds what each level
+    /// of the walk still has to visit ([`Self::collect_related`]), and the list is in `links`.
     order: DynVec<usize, A>,
+    /// The pending-free list being built. Outside of [`Self::build_free_order`] every entry links to itself.
+    links: DynVec<FreeLink, A>,
     /// The early-free selection [`Self::high_priority_free_roots`] hands out (handles), held with the same room as
     /// `order`: it lists a subset of one pending-free list, so it never needs more.
     free_roots: DynVec<u32, A>,
@@ -938,6 +969,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client_index: 0,
             next_instance_id: 1,
             order: DynVec::new(),
+            links: DynVec::new(),
             free_roots: DynVec::new(),
             deferred_nested: DynVec::new(),
         }
@@ -2509,186 +2541,211 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.resources.alloc_slot_in_place()
     }
 
-    /// Room for `total` entries in the pending-free list and in the early-free selection, which lists a subset of
-    /// one pending-free list. Both or the allocation is refused, so neither a free nor the GSP-RM pre-free step before
-    /// it can find a list shorter than the table.
+    /// Room for `total` entries in the pending-free list, for the walk that builds it, and in the early-free
+    /// selection, which lists a subset of one pending-free list. All of it or the allocation is refused, so neither a
+    /// free nor the GSP-RM pre-free step before it can find a list shorter than the table.
     fn reserve_free_lists(&mut self, total: usize) -> bool {
-        self.order.reserve_total(total)
+        self.order.reserve_total(total + WALK_ROOM)
+            && self.links.reserve_total(total + 1)
             && self.free_roots.reserve_total(total)
             && self.deferred_nested.reserve_total(total)
     }
 
-    fn list_len(&self) -> usize {
-        self.order.len()
-    }
-    /// listRemove + listPrependExisting on the pending-free list.
+    /// listRemove + listPrependExisting on the pending-free list being built.
     fn move_to_front(&mut self, slot: usize) {
-        let end = match self
-            .order
-            .as_slice()
-            .iter()
-            .position(|entry| *entry == slot)
-        {
-            Some(position) => position,
-            None => {
-                if !self.order.try_push(slot) {
+        let entry = slot + 1;
+        // Taking out an entry that is not listed only touches the entry itself.
+        let FreeLink { prev, next } = self.links[entry];
+        self.links[prev as usize].next = next;
+        self.links[next as usize].prev = prev;
+        let first = self.links[0].next;
+        self.links[entry] = FreeLink {
+            prev: 0,
+            next: first,
+        };
+        self.links[first as usize].prev = entry as u32;
+        self.links[0].next = entry as u32;
+    }
+
+    /// Appends to `order` the resources of `client` that `related` picks, in the order of the child map and of
+    /// `depRefMap` (NVOC class id, then handle), in one pass over the table. At most `limit` (2 or more): with more of
+    /// them it appends the first ones and returns the key to continue `after`.
+    fn next_related<F: Fn(&Resource) -> bool>(
+        &mut self,
+        client: u32,
+        after: Option<(u32, u32)>,
+        limit: usize,
+        related: &F,
+    ) -> Option<(u32, u32)> {
+        let start = self.order.len();
+        let resources = &self.resources;
+        let key_of = |slot: &usize| resources[*slot].map_or((0, 0), |resource| resource.key());
+        // the last key still taken, once there were more than `limit`
+        let mut last = None;
+        for (slot, entry) in resources.iter().enumerate() {
+            let Some(resource) = entry else { continue };
+            let key = resource.key();
+            if resource.client != client
+                || after.is_some_and(|after| key <= after)
+                || last.is_some_and(|last| key >= last)
+                || !related(resource)
+            {
+                continue;
+            }
+            if self.order.len() - start == limit {
+                // Keep the first half. Sorting only when the room is used up again keeps this at a few sorts.
+                heapsort_by_key(&mut self.order.as_mut_slice()[start..], key_of);
+                while self.order.len() - start > limit / 2 {
+                    self.order.pop();
+                }
+                last = self.order.as_slice().last().map(key_of);
+                if last.is_some_and(|last| key > last) {
+                    continue;
+                }
+            }
+            // the room was reserved with the table's (`reserve_free_lists`), so the push cannot fail
+            let pushed = self.order.try_push(slot);
+            debug_assert!(pushed);
+        }
+        heapsort_by_key(&mut self.order.as_mut_slice()[start..], key_of);
+        last
+    }
+
+    /// Appends to `order` the children of `target` or its live dependants, in `(internal_class, handle)` order, and
+    /// returns the key to continue `after` when they are too many to hold.
+    ///
+    /// `order` holds them behind what the levels above still have to visit. That needs no allocation however large the
+    /// client is: each level below is sure of [`WALK_LEVEL_ROOM`] entries, this one takes at most half of the rest.
+    ///
+    /// Not inlined: its frame would be part of every level of the recursion.
+    #[inline(never)]
+    fn collect_related<O: Objects>(
+        &mut self,
+        target: WalkTarget,
+        dependants: bool,
+        after: Option<(u32, u32)>,
+        depth: u8,
+        objects: &O,
+    ) -> Option<(u32, u32)> {
+        let room = self.resources.len() + WALK_ROOM - self.order.len();
+        let held = WALK_LEVEL_ROOM * usize::from(WALK_LEVELS - depth);
+        let limit = WALK_LEVEL_ROOM + room.saturating_sub(held) / 2;
+        if dependants {
+            let WalkTarget::Resource(slot) = target else {
+                return None;
+            };
+            let object = self.resources[slot as usize]?.object();
+            if !objects.may_have_dependants(&object) {
+                return None;
+            }
+            let dependant = |resource: &Resource| {
+                !resource.invalidated && objects.depends_on(&resource.object(), &object)
+            };
+            return self.next_related(object.client, after, limit, &dependant);
+        }
+        let (client, parent) = match target {
+            WalkTarget::Client(client) => (client, client),
+            WalkTarget::Resource(slot) => {
+                let current = self.resources[slot as usize]?;
+                if current.child_count == 0 {
+                    return None;
+                }
+                (current.client, current.handle)
+            }
+        };
+        let child = |resource: &Resource| resource.parent == parent;
+        self.next_related(client, after, limit, &child)
+    }
+
+    /// `clientUpdatePendingFreeList(target, bMove = NV_TRUE)`: puts `target` at the front of the list, then recurses on
+    /// its children in `(internal_class, handle)` order and its live dependants in `(internal_class, handle)` order.
+    /// The one call without `bMove`, for the freed resource itself, finds an empty list, where it makes no difference.
+    ///
+    /// `depth` is 0 for the client itself and 1 for a resource the walk starts with, so a path has room for
+    /// [`MAX_WALK_DEPTH`] resources in both cases. This recurses on the kernel's stack, so it keeps no more than its
+    /// place in the list; the passes over the table are in [`Self::collect_related`].
+    fn update_pending<O: Objects>(&mut self, target: WalkTarget, objects: &O, depth: u8) {
+        if depth >= WALK_LEVELS {
+            return;
+        }
+        if let WalkTarget::Resource(slot) = target {
+            self.move_to_front(slot as usize);
+        }
+        let start = self.order.len();
+        let mut dependants = false;
+        let mut after = None;
+        loop {
+            after = self.collect_related(target, dependants, after, depth, objects);
+            let mut index = start;
+            while index < self.order.len() {
+                let related = WalkTarget::Resource(self.order[index] as u32);
+                self.update_pending(related, objects, depth + 1);
+                index += 1;
+            }
+            while self.order.len() > start {
+                self.order.pop();
+            }
+            if after.is_none() {
+                if dependants {
                     return;
                 }
-                self.order.len() - 1
-            }
-        };
-        // black_box: a plain shift loop is lowered to memmove, which the kernel build of
-        // this crate cannot link.
-        let mut index = end;
-        while index > 0 {
-            self.order[index] = core::hint::black_box(self.order[index - 1]);
-            index -= 1;
-        }
-        self.order[0] = slot;
-    }
-    /// The next child of `parent` after `after` in the child map's order: NVOC class id,
-    /// then handle.
-    fn next_child(&self, client: u32, parent: u32, after: Option<(u32, u32)>) -> Option<usize> {
-        let mut best: Option<(usize, (u32, u32))> = None;
-        for (slot, entry) in self.resources.iter().enumerate() {
-            let Some(resource) = entry else { continue };
-            if resource.client != client || resource.parent != parent {
-                continue;
-            }
-            let key = (resource.internal_class, resource.handle);
-            if after.is_some_and(|after| key <= after) {
-                continue;
-            }
-            if best.is_none_or(|(_, best_key)| key < best_key) {
-                best = Some((slot, key));
-            }
-        }
-        best.map(|(slot, _)| slot)
-    }
-    /// The next live (non-invalidated) dependant of `object` after `after` in
-    /// `(internal_class, handle)` order (`depRefMap`).
-    fn next_dependant<O: Objects>(
-        &self,
-        object: &ObjectRef,
-        after: Option<(u32, u32)>,
-        objects: &O,
-    ) -> Option<usize> {
-        let mut entries = self.resources.iter().enumerate();
-        // Avoid ordering work until the first matching dependant is found.
-        let (first_slot, first) = if let Some(after) = after {
-            entries.find_map(|(slot, entry)| {
-                let resource = entry.as_ref()?;
-                (resource.client == object.client
-                    && !resource.invalidated
-                    && (resource.internal_class, resource.handle) > after
-                    && objects.depends_on(&resource.object(), object))
-                .then_some((slot, resource))
-            })?
-        } else {
-            entries.find_map(|(slot, entry)| {
-                let resource = entry.as_ref()?;
-                (resource.client == object.client
-                    && !resource.invalidated
-                    && objects.depends_on(&resource.object(), object))
-                .then_some((slot, resource))
-            })?
-        };
-        let mut best = (first_slot, (first.internal_class, first.handle));
-        for (slot, entry) in entries {
-            let Some(resource) = entry else { continue };
-            if resource.client != object.client || resource.invalidated {
-                continue;
-            }
-            let key = (resource.internal_class, resource.handle);
-            if key < best.1
-                && after.is_none_or(|after| key > after)
-                && objects.depends_on(&resource.object(), object)
-            {
-                best = (slot, key);
-            }
-        }
-        Some(best.0)
-    }
-    /// `clientUpdatePendingFreeList(target, move)`: prepends `slot` (or moves it to the
-    /// front when `move_to_front`), then recurses on its children in `(internal_class,
-    /// handle)` order and its live dependants in `(internal_class, handle)` order.
-    fn update_pending<O: Objects>(
-        &mut self,
-        slot: usize,
-        move_to_front: bool,
-        objects: &O,
-        depth: u8,
-    ) {
-        if depth >= MAX_WALK_DEPTH {
-            return;
-        }
-        let Some(current) = self.resources[slot] else {
-            return;
-        };
-        let present = self.order.as_slice().contains(&slot);
-        if !present || move_to_front {
-            self.move_to_front(slot);
-        }
-        let object = current.object();
-        if current.child_count > 0 {
-            let mut after = None;
-            while let Some(child) = self.next_child(current.client, current.handle, after) {
-                let child_res = self.resources[child].expect("slot is live");
-                after = Some((child_res.internal_class, child_res.handle));
-                self.update_pending(child, true, objects, depth + 1);
-            }
-        }
-        if objects.may_have_dependants(&object) {
-            let mut after = None;
-            while let Some(dep) = self.next_dependant(&object, after, objects) {
-                let dep_res = self.resources[dep].expect("slot is live");
-                after = Some((dep_res.internal_class, dep_res.handle));
-                self.update_pending(dep, true, objects, depth + 1);
+                dependants = true;
             }
         }
     }
+
     /// Builds the pending-free list for `target` (a resource slot) or, with `None`, for
     /// every resource of `client`: serverFreeResourceTree's clientUpdatePendingFreeList and
     /// the RmClient post-processing `rmclientPostProcessPendingFreeList`, which moves each
     /// high-priority resource (class record `freePriority` 1) and its subtree to the front.
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
         self.order.clear();
-        match target {
-            Some(slot) => self.update_pending(slot, false, objects, 0),
-            None => {
-                let mut after = None;
-                while let Some(child) = self.next_child(client, client, after) {
-                    let resource = self.resources[child].expect("slot is live");
-                    after = Some((resource.internal_class, resource.handle));
-                    self.update_pending(child, true, objects, 0);
-                }
+        if self.resources.is_empty() {
+            return; // no resource was ever allocated, so no room was reserved either
+        }
+        while self.links.len() <= self.resources.len() {
+            // the room was reserved with the table's (`reserve_free_lists`), so the push cannot fail
+            let own = self.links.len() as u32;
+            let pushed = self.links.try_push(FreeLink {
+                prev: own,
+                next: own,
+            });
+            debug_assert!(pushed);
+            if !pushed {
+                return;
             }
         }
+        match target {
+            Some(slot) => self.update_pending(WalkTarget::Resource(slot as u32), objects, 1),
+            None => self.update_pending(WalkTarget::Client(client), objects, 0),
+        }
         // The walk visits the list as it stood before each move; a moved entry lands in
-        // front of the walk, so visiting by handle of the remembered successor is exact.
-        let mut position = 0;
-        while position < self.list_len() {
-            let slot = self.order[position];
-            let next = if position + 1 < self.list_len() {
-                Some(self.order[position + 1])
-            } else {
-                None
-            };
-            if target.is_some_and(|target| target == slot) {
+        // front of the walk, so going on with the remembered successor is exact.
+        let mut entry = self.links[0].next as usize;
+        while entry != 0 {
+            let slot = entry - 1;
+            if target == Some(slot) {
                 break;
             }
+            entry = self.links[entry].next as usize;
             if self.resources[slot].is_some_and(|resource| resource.high_priority) {
-                self.update_pending(slot, true, objects, 0);
+                self.update_pending(WalkTarget::Resource(slot as u32), objects, 1);
             }
-            let Some(next_slot) = next else {
-                break;
+        }
+        // Hand the list over as slots and leave no entry linked.
+        let mut entry = 0;
+        loop {
+            let next = self.links[entry].next as usize;
+            self.links[entry] = FreeLink {
+                prev: entry as u32,
+                next: entry as u32,
             };
-            position = self
-                .order
-                .as_slice()
-                .iter()
-                .position(|entry| *entry == next_slot)
-                .unwrap_or(self.order.len());
+            if next == 0 {
+                return;
+            }
+            let pushed = self.order.try_push(next - 1);
+            debug_assert!(pushed);
+            entry = next;
         }
     }
 
@@ -3402,7 +3459,7 @@ mod dependant_order_tests {
     }
 
     #[test]
-    fn dependant_selection_preserves_order_and_skips_ineligible_queries() {
+    fn related_selection_preserves_order_and_skips_ineligible_queries() {
         let mut server = Server::<4, 0>::new();
         let mut expected = Vec::new();
         let mut handles = Vec::new();
@@ -3449,18 +3506,33 @@ mod dependant_order_tests {
             .flatten()
             .filter(|r| r.client == 1 && !r.invalidated)
             .count();
-        let mut after = None;
-        for &(key, slot) in &expected {
-            assert_eq!(server.next_dependant(&object, after, &probe), Some(slot));
-            after = Some(key);
+        let related = |resource: &Resource| {
+            !resource.invalidated && probe.depends_on(&resource.object(), &object)
+        };
+        // Whatever the limit, the batches put together are all of them in order.
+        for limit in [2, 3, 7, expected.len() - 1, expected.len(), 1000] {
+            let mut found = Vec::new();
+            let mut after = None;
+            probe.calls.set(0);
+            loop {
+                after = server.next_related(1, after, limit, &related);
+                let batch = server.order.as_slice();
+                assert!((1..=limit).contains(&batch.len()), "limit {limit}");
+                found.extend_from_slice(batch);
+                server.order.clear();
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert!(found.iter().eq(expected.iter().map(|(_, slot)| slot)));
+            if limit >= expected.len() {
+                assert_eq!(probe.calls.get(), live);
+            }
         }
-        assert_eq!(server.next_dependant(&object, after, &probe), None);
-        assert!(probe.calls.get() < live * (expected.len() + 1));
         probe.calls.set(0);
-        assert_eq!(
-            server.next_dependant(&object, Some((u32::MAX, u32::MAX)), &probe),
-            None
-        );
+        let end = Some((u32::MAX, u32::MAX));
+        assert_eq!(server.next_related(1, end, 8, &related), None);
+        assert!(server.order.is_empty());
         assert_eq!(probe.calls.get(), 0);
     }
 }

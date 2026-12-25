@@ -8,7 +8,8 @@ Verifies:
 2. nv_rs_drm_cb_gpu_remove() clears the DRM master record before unplugging.
 3. nv_rs_drm_atomic_commit() refuses to record a DRM master while removing == true.
 4. nv_rs_drm_master_drop() clears the DRM master record and is wired on nv_rs_drm_driver.
-5. nv_rs_drm_atomic_commit() makes later commits wait for the flip of a legacy cursor update that takes a full commit.
+5. nv_rs_drm_master_drop() then turns the outputs off, unless there is a console framebuffer or the device is gone.
+6. nv_rs_drm_atomic_commit() makes later commits wait for the flip of a legacy cursor update that takes a full commit.
 """
 
 from pathlib import Path
@@ -79,8 +80,8 @@ struct mutex { int dummy; };
 #define pr_warn(...) do { if (0) printf(__VA_ARGS__); } while (0)
 
 static inline void mutex_init(struct mutex *m) { m->dummy = 0; }
-static inline void mutex_lock(struct mutex *m) { (void)m; }
-static inline void mutex_unlock(struct mutex *m) { (void)m; }
+static inline void mutex_lock(struct mutex *m) { assert(!m->dummy); m->dummy = 1; }
+static inline void mutex_unlock(struct mutex *m) { m->dummy = 0; }
 static inline int atomic_read(const atomic_t *a) { return a->v; }
 static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 static inline int atomic_xchg(atomic_t *a, int v) { int old = a->v; a->v = v; return old; }
@@ -314,7 +315,13 @@ static void drm_dev_unplug(struct drm_device *d) {
     assert(g_event_count < 64);
     g_events[g_event_count++] = (struct ev){ .kind = EV_UNPLUG, .dev = d };
 }
-static void drm_atomic_helper_shutdown(struct drm_device *d) { (void)d; }
+static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = 0; return !d->unplugged; }
+static void drm_dev_exit(int idx) { (void)idx; }
+static u32 g_shutdowns;
+static void drm_atomic_helper_shutdown(struct drm_device *d) {
+    assert(!to_nv_drm_dev(d)->master_lock.dummy); /* its commit takes the lock */
+    g_shutdowns++;
+}
 static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
 }
@@ -426,6 +433,28 @@ static void test_firmware_framebuffer_stays_without_connectors(void) {
     modeset = false;
 }
 
+/* The outputs of a dropped master go off, after its record was cleared. */
+static void test_master_drop_turns_outputs_off(void) {
+    const u32 GPU_ID = 0x10de0004;
+    struct drm_file fp = { 0 };
+    struct nv_rs_drm_device *live;
+
+    g_next_open_is_live = true;
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+    live = find_device(GPU_ID);
+    for (int i = 0; i < 4; i++) {
+        modeset = i != 1;
+        fbdev = i == 2;
+        live->dev->unplugged = i == 3;
+        nv_rs_drm_master_set(live->dev, &fp, false);
+        g_shutdowns = 0;
+        nv_rs_drm_master_drop(live->dev, &fp);
+        assert(live->active_master_file == NULL && g_shutdowns == (i == 0));
+    }
+    live->dev->unplugged = modeset = fbdev = false;
+    nv_rs_drm_cb_gpu_remove(GPU_ID);
+}
+
 static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
     const u32 GPU_ID = 0x10de0002;
     struct file filp = { .fd_id = 20 };
@@ -468,6 +497,7 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
 int main(void) {
     test_placeholder_replacement_clears_master();
     test_removing_blocks_commit_master_and_master_drop_clears();
+    test_master_drop_turns_outputs_off();
     test_firmware_framebuffer_stays_without_connectors();
     return 0;
 }

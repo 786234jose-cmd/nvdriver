@@ -5301,6 +5301,7 @@ static void nv_rs_drm_master_drop(struct drm_device *dev,
 				  struct drm_file *file_priv)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	int idx;
 
 	if (!nv_dev)
 		return;
@@ -5312,6 +5313,14 @@ static void nv_rs_drm_master_drop(struct drm_device *dev,
 		nv_rs_drm_clear_master_locked(nv_dev);
 	}
 	mutex_unlock(&nv_dev->master_lock);
+
+	/* Without a console framebuffer nothing takes the outputs over, and they would show the last frame of the old
+	 * master until the next one comes. Turn them off as stock does (nv_drm_master_drop). The commit takes
+	 * master_lock, and must find no master to record. An unplug turns them off itself. */
+	if (modeset && !fbdev && drm_dev_enter(dev, &idx)) {
+		drm_atomic_helper_shutdown(dev);
+		drm_dev_exit(idx);
+	}
 }
 
 static void nv_rs_drm_release(struct drm_device *dev)

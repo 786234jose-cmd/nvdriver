@@ -740,7 +740,17 @@ impl SystemView for GpuTable {
                 .gpus
                 .iter()
                 .flatten()
-                .filter_map(|gpu| gpu.attached)
+                .filter_map(|gpu| {
+                    // `gpuFlags` bit 4 is the Quadro brand (`_nv031410rm`). It is read here because
+                    // the branding registers arrive after the first open (`gpu_attach_registers`).
+                    let quadro = gpu
+                        .facts
+                        .as_ref()
+                        .is_some_and(|f| f.brand_caps & super::brand_caps::QUADRO != 0);
+                    let mut attached = gpu.attached?;
+                    attached.flags.bit4 = quadro;
+                    Some(attached)
+                })
                 .filter(|gpu| floor.is_none_or(|floor| gpu.gpu_instance > floor))
                 .min_by_key(|gpu| gpu.gpu_instance);
             floor = Some(found?.gpu_instance);
@@ -1103,6 +1113,47 @@ mod tests {
         assert_eq!(sli(0x1300_00a1, 0x15f8_10de), (0x40, 0x40));
         assert_eq!(sli(0x1400_00a1, 0x1db5_10de), (0, 0));
         assert_eq!(sli(0x1320_00a1, 0x1b06_10de), (0, 0));
+    }
+
+    /// Stock 580.178.04 `_nv031410rm` sets `gpuFlags` bit 4 (0x10) of 0x205 and 0x202 for a Quadro that is not an
+    /// NVS. A public recording of eight Tesla V100 has 0x10, and 0x11 with IN_USE (bit 0).
+    #[test]
+    fn id_info_flags_bit4_follows_the_quadro_brand() {
+        use crate::rmapi::brand_caps::{NVS, QUADRO, TITAN};
+        use crate::rmapi::client::{id_info, id_info_v2};
+        use crate::rmapi::status;
+        let flags = |brand: u32, in_use: bool| {
+            let mut table = GpuTable::new();
+            let gpu = Gpu {
+                card: card(0xb3, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(0));
+            assert_eq!(table.open(0), Ok(()));
+            // The order of the kernel: the brand arrives after the open.
+            table.facts_mut(0xb300).unwrap().brand_caps = brand;
+            table.set_in_use(0xb300, in_use);
+            let mut v2 = [0u8; 32];
+            v2[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+            assert_eq!(id_info_v2(&table, &mut v2), status::OK);
+            let mut v1 = [0u8; 40];
+            v1[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+            assert_eq!(id_info(&table, &mut v1), status::OK);
+            let word = |b: &[u8]| u32::from_le_bytes(b[4..8].try_into().unwrap());
+            assert_eq!(word(&v1), word(&v2));
+            word(&v2)
+        };
+        for (in_use, other) in [(false, 0), (true, 1)] {
+            assert_eq!(flags(QUADRO, in_use), 0x10 | other);
+            assert_eq!(flags(QUADRO | TITAN, in_use), 0x10 | other);
+            for brand in [0, NVS, TITAN] {
+                assert_eq!(flags(brand, in_use), other, "brand {brand}");
+            }
+        }
     }
 
     #[test]

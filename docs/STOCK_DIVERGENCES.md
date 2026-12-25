@@ -3065,6 +3065,8 @@ a new entry starts at SD-26.
   as for a Quadro. The boards of `_nv038618rm` (most Tesla V100, the Tesla M10) skip this step. A word that could not be
   read is used as it is. `_nv022200rm` also clears both bits for a virtual workstation licence (`_nv030593rm` = 3) and
   when `_nv030607rm` is true (meaning not established).
+  `gpuFlags` bit 4 of `0x202` and `0x205` (`_nv031410rm`) is set for the same Quadro bit, unless the board is an NVS;
+  the licence state and `_nv030607rm` do not clear it.
 - **nvdriver:** the fuse alone decides, with the same list of boards. A word that could not be read gives no brand: an
   unreadable `0x214f8` gives neither NVS nor Quadro, `0x22400` no Quadro, `0x21ed4` no Titan, and `0x21510` neither NVS
   nor Quadro on a board that is not in the list. There is no licence state.
@@ -3075,7 +3077,8 @@ a new entry starts at SD-26.
 - **Suspect it when:** a program that asks for the brand itself gets 0 where stock gives 1, on a Tesla that is not in the
   list and whose VBIOS does not have the bit. A Tesla M4, M6, M40 or M60 is perhaps such a board: we have no VBIOS of
   them. `nvidia-smi` shows `Tesla` on both.
-- **Code:** `src/nvidia/src/rmapi/brand_caps.rs` (`from_attach`), comment `stock divergence SD-165`.
+- **Code:** `src/nvidia/src/rmapi/brand_caps.rs` (`from_attach`), comment `stock divergence SD-165`; `gpuFlags` bit 4 in
+  `rmapi/system.rs` (`GpuTable::attached`).
 - **Status:** open.
 
 ### SD-136: the clock event reasons come from nvdriver's own clock governor, without times

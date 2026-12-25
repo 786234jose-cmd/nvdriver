@@ -129,10 +129,7 @@ fn capture_machine(node: &mut ControlNode<16, 512>) {
                     board_id: gpu_id,
                     numa_id: client::INVALID_ID,
                     sli_status: 0x2000_0000,
-                    flags: IdFlags {
-                        bit4: true,
-                        ..IdFlags::default()
-                    },
+                    flags: IdFlags::default(),
                 }),
                 // PMC_BOOT_0 of a V100 and the PCI identity of the capture machine's
                 // GPUs (sysfs: device 0x1db5, subsystem 10de:1249, revision 0xa1).
@@ -152,6 +149,8 @@ fn v100_facts() -> GpuFacts {
     let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
     facts.swept = true;
+    // `gpuFlags` bit 4 of the captured replies comes from this brand.
+    facts.brand_caps = super::brand_caps::QUADRO;
     // The range the original's physical memory allocator manages on this board model: the
     // first framebuffer region of the memory oracle's world (the registers of
     // `0000:b3:00.0`; the eight boards are the same model with 32 GiB).

@@ -661,8 +661,9 @@ pub struct IdFlags {
     pub mobile: bool,
     /// GPU+0x90f: bit 3 (BOOT_MASTER).
     pub primary: bool,
-    /// `_nv030277rm(gpu)` is 1 or 2: bit 4. The bit has no public name; the original set
-    /// it for every V100 of the capture.
+    /// `_nv030277rm(gpu)` is 1 or 2 (a Quadro that is not an NVS): bit 4. The bit has no public
+    /// name; the original set it for every V100 of the capture. `GpuTable::attached` sets it
+    /// from [`super::brand_caps::QUADRO`].
     pub bit4: bool,
     /// GPU+0xc98 or GPU+0x92b: bit 5 (SOC).
     pub soc: bool,

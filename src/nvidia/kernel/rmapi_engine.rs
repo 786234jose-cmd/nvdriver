@@ -1421,6 +1421,12 @@ pub enum EngineArchMode {
 }
 
 impl EngineArchMode {
+    /// GP100 has an HSHUB, as GV100 has: NVIDIA flushes it with two membars after a TLB invalidate.
+    /// GP10x has none (`uvm_pascal.c:76-84`, bug 1975028, 580.178.04).
+    const fn is_pascal_with_hshub(self) -> bool {
+        matches!(self, Self::Pascal(ChipId::Gp100))
+    }
+
     const fn fixed_pbdma_count(self) -> Option<u32> {
         match self {
             Self::Maxwell(chip) => nv_rs_core::fifo::init::fixed_pbdma_count(chip),
@@ -8227,7 +8233,8 @@ impl LiveEngine {
 
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
     /// - Maxwell (`GM107`–`GM206`): `_nv040940rm` + `_nv040663rm` (`0x100cb8` only, never `0x100cec`).
-    /// - Pascal (`GP100`–`GP108`): `_nv040941rm` + `_nv040663rm` (`0x100cb8` + `0x100cec`).
+    /// - Pascal (`GP100`–`GP108`): `_nv040941rm` + `_nv040663rm` (`0x100cb8` + `0x100cec`), on GP100
+    ///   with a second flush for its HSHUB.
     /// - Volta (`GV100`): existing exact GV100 sequence (unchanged).
     /// Invalidates the hardware MMU TLB for `pdb_phys`, propagating any PCI read/write,
     /// bus-flush, or hardware acknowledgement timeout error.
@@ -8284,6 +8291,9 @@ impl LiveEngine {
                 }
                 self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
                 self.flush_bus_checked()?;
+                if self.arch_mode.is_pascal_with_hshub() {
+                    self.flush_bus_checked()?;
+                }
                 return Ok(());
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
@@ -8583,13 +8593,14 @@ impl LiveEngine {
             if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
                 val |= 1 << 2; // HUB_ONLY (BAR address space)
             }
-            let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(reg), val) };
-            if rc != 0 {
-                return Err(rc);
-            }
+            self.write_pascal_register(u64::from(reg), val)?;
         }
         self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_EMPTY)?;
-        self.flush_pascal_bar1()
+        self.flush_pascal_bar1()?;
+        if self.arch_mode.is_pascal_with_hshub() {
+            self.flush_pascal_bar1()?;
+        }
+        Ok(())
     }
 
     /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
@@ -20719,7 +20730,40 @@ mod tests {
 
         mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
         assert_eq!(eng.flush_tlb_checked(pdb), Ok(()));
-        assert_eq!(mock.with(|m| (m.tlb_flushes, m.bus_flushes)), (3, 2));
+        assert_eq!(mock.with(|m| (m.tlb_flushes, m.bus_flushes)), (3, 3));
+    }
+
+    /// The chips with an HSHUB get two bus flushes after a TLB invalidate; when the second one fails,
+    /// the invalidate has failed.
+    #[test]
+    fn a_tlb_invalidate_flushes_the_hshub_of_gp100_and_gv100() {
+        type Invalidate = fn(&mut LiveEngine) -> bool;
+        let run = |mode: EngineArchMode, fail_after: Option<usize>, invalidate: Invalidate| {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 24;
+            eng.pci = mock.pci();
+            eng.arch_mode = mode;
+            mock.with(|m| m.fail_bus_flush_after = fail_after);
+            let ok = invalidate(&mut eng);
+            let flushes = mock.with(|m| (m.tlb_flushes, m.bus_flushes));
+            eng.clear_and_free();
+            assert_eq!(flushes.0, 1, "{mode:?}");
+            (ok, flushes.1)
+        };
+        let root: Invalidate = |eng| eng.flush_tlb_checked(0x1000).is_ok();
+        let bar1: Invalidate = |eng| eng.invalidate_pascal_bar1(0x1000).is_ok();
+        let gp100 = EngineArchMode::Pascal(ChipId::Gp100);
+        for (mode, invalidate) in [(gp100, root), (gp100, bar1), (EngineArchMode::VoltaGv100, root)] {
+            assert_eq!(run(mode, None, invalidate), (true, 2), "{mode:?}");
+            assert_eq!(run(mode, Some(1), invalidate), (false, 1), "{mode:?}");
+        }
+        for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106, ChipId::Gp107, ChipId::Gp108] {
+            assert_eq!(run(EngineArchMode::Pascal(chip), None, root), (true, 1), "{chip:?}");
+            assert_eq!(run(EngineArchMode::Pascal(chip), None, bar1), (true, 1), "{chip:?}");
+        }
+        assert_eq!(run(EngineArchMode::Maxwell(ChipId::Gm107), None, root), (true, 1));
     }
 
     #[test]

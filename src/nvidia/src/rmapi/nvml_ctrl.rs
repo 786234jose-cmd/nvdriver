@@ -1118,12 +1118,23 @@ fn prom_factory_oc(mut rd32: impl FnMut(u64) -> u32) -> Option<Option<VbiosFacto
 }
 
 /// The P0 graphics maximum of a GP10x board with its factory delta, as stock makes it
-/// (`_nv012441rm`): the sum in GPC2CLK MHz goes down to a step of 25.3125 MHz.
+/// (`_nv012441rm`): the sum in GPC2CLK MHz goes down to a step of 25.3125 MHz. Stock cuts the delta to
+/// whole MHz before it adds it (`_nv020183rm`).
 fn gp10x_gpc_max_with_delta(max_khz: u32, gpc2_delta_khz: i32) -> u32 {
-    let gpc2_mhz = (i64::from(max_khz) * 2 + i64::from(gpc2_delta_khz)) / 1000;
-    // A step is 405/16 MHz. `+ 1` finds the step whose value, cut to whole MHz, equals the sum.
-    let steps = ((gpc2_mhz + 1) * 16 - 1) / 405;
-    u32::try_from(steps * 405 / 16 * 500).unwrap_or(0)
+    let gpc2_mhz = i64::from(max_khz) * 2 / 1000 + i64::from(gpc2_delta_khz / 1000);
+    u32::try_from(gp10x_clock_step(gpc2_mhz, false) * 500).unwrap_or(0)
+}
+
+/// The next clock step of a GP10x 2x clock at or below `mhz`, or at or above it with `up`. A step is
+/// 405/16 MHz, and its value is cut to whole MHz.
+fn gp10x_clock_step(mhz: i64, up: bool) -> i64 {
+    let below = ((mhz + 1) * 16 - 1) / 405;
+    let value = below * 405 / 16;
+    if up && value < mhz {
+        (below + 1) * 405 / 16
+    } else {
+        value
+    }
 }
 
 /// Applies validated `BIT 'P'` `+0x98` Factory OC overrides onto decoded P0/VPSTATE clocks;
@@ -5507,14 +5518,14 @@ pub fn with_vpstate_v10_from_acpi_or_bar0(
     with_vpstate_v10_khz(clocks, clock, khz)
 }
 
-/// Highest P0 clocks (kHz) of a GM107 board, read from its VBIOS.
+/// Highest P0 clocks (kHz) of a GM107 or GP10x board, read from its VBIOS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxClocks {
     pub gpc_khz: u32,
     pub video_khz: u32,
 }
 
-/// Architecture and implementation of GM107, the only chip whose [`MaxClocks`] are read.
+/// Architecture and implementation of GM107.
 const GM107: [u32; 2] = [0x110, 7];
 
 /// Reads [`MaxClocks`] the way stock 580.178.04 finds them for `0x2080a06b` on a GTX 750 Ti [E]:
@@ -5525,20 +5536,26 @@ const GM107: [u32; 2] = [0x110, 7];
 /// Stock can also raise the SYS limits to the SYS clock of the P-state table; that is not done here
 /// (stock divergence SD-157).
 ///
+/// GP102 to GP108 have other tables, see `prom_max_clocks_gp10x`.
+///
 /// `chip` is `[architecture, implementation]`. `None` for another chip, when a read failed, and
-/// for tables that do not have the form of the GM107 images looked at. The two clocks come together
+/// for tables that do not have the form of the images looked at. The two clocks come together
 /// or not at all.
 #[inline(never)]
 pub fn read_prom_max_clocks(
     chip: [u32; 2],
     prom: impl FnMut(u64) -> Option<u32>,
 ) -> Option<MaxClocks> {
-    if chip != GM107 {
+    if !matches!(chip, GM107 | [0x130, 2 | 4 | 6..=8]) {
         return None;
     }
     let mut status = PromReadStatus::default();
     let mut rd32 = status.reader(prom);
-    let clocks = prom_max_clocks(&mut rd32);
+    let clocks = if chip == GM107 {
+        prom_max_clocks(&mut rd32)
+    } else {
+        prom_max_clocks_gp10x(&mut rd32, chip[1] == 2)
+    };
     drop(rd32);
     status.finish(clocks)
 }
@@ -5613,6 +5630,124 @@ fn prom_max_clocks(rd32: &mut impl FnMut(u64) -> u32) -> Option<MaxClocks> {
             .iter()
             .all(|khz| VBIOS_GPC_KHZ_RANGE.contains(khz));
     valid.then_some(MaxClocks { gpc_khz, video_khz })
+}
+
+/// [`MaxClocks`] of a GP10x board, as stock 580.178.04 makes the P0 maxima of `0x2080a0a8`
+/// (`_nv050866rm`) [E]. NVML shows SYS2CLK as the video clock. All clocks are 2x MHz.
+///
+/// Without a factory delta for GPC2CLK, the video maximum is that of the P-state table, not above
+/// the end of the SYS2CLK clock program. With a delta (`_nv012460rm`), stock finds the GPC2CLK that
+/// belongs to it by the ratio in the GPC2CLK program, not above the end of that program, adds the
+/// delta, and takes the ratio of the sum. The results go to a clock step each time.
+///
+/// Stock also cuts both maxima at the end of the voltage curve, which the PMU calculates; that is
+/// not done here (stock divergence SD-157).
+fn prom_max_clocks_gp10x(rd32: &mut impl FnMut(u64) -> u32, gp102: bool) -> Option<MaxClocks> {
+    const SYS2CLK: u32 = 3;
+    // A table of deltas that this decoder can't use gives no value.
+    let overlay = prom_factory_oc(&mut *rd32)?;
+    let gpc_khz = with_factory_oc(read_prom_vbios_p0_clocks(&mut *rd32), overlay)?.p0_gpc_max_khz;
+
+    let tables = prom_perf_tables(rd32, 4)?;
+    let header = prom_bit_scan(rd32, true)?;
+    let (clock_token, _) = prom_token_in_header(rd32, header, (BitTokenId::Clock, 2), 16)?;
+    let programs_raw = prom_u32(rd32, clock_token + 12);
+    let mut table = |raw: u32, size: u32| {
+        let ptr = adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)?;
+        (ptr <= PROM_BYTES - size).then(|| {
+            (
+                ptr,
+                [0, 1, 2, 3, 4, 5, 6, 7].map(|i| prom_u8(rd32, ptr + i)),
+            )
+        })
+    };
+    // Header size and row sizes must be the known ones. The counts are bytes, so no sum below can
+    // overflow.
+    let (domains, [0x10, 7, 9, 9, 2, ..]) = table(tables.clocks_table_raw, 7 + 9 * 9)? else {
+        return None;
+    };
+    let (pstates, [0x50, 10, 3, levels, 6, 9, ..]) = table(tables.perf_table_raw, 10)? else {
+        return None;
+    };
+    let (programs, [0x10, 8, base @ (5 | 13), count, 3, 4, 2, curves @ (1 | 2)]) =
+        table(programs_raw, 8)?
+    else {
+        return None;
+    };
+
+    let (base, levels) = (u32::from(base), u32::from(levels));
+    let program_size = base + 12 + 2 * u32::from(curves);
+    if pstates + 10 + 57 * levels > PROM_BYTES
+        || programs + 8 + u32::from(count) * program_size > PROM_BYTES
+    {
+        return None;
+    }
+
+    // Each of the two domains has one program: type and maximum in MHz.
+    let mut program = |domain: u32, usage: u8, kind: u8| {
+        let at = domains + 7 + 9 * domain;
+        let [is, first, last] = [0, 1, 2].map(|i| prom_u8(rd32, at + i));
+        let row = programs + 8 + u32::from(first) * program_size;
+        let known = is == usage && first == last && first < count;
+        (known && prom_u8(rd32, row) == kind).then(|| (row, i64::from(prom_u16(rd32, row + 1))))
+    };
+    let (gpc_program, gpc_end) = program(0, 1, 0xa0)?;
+    let (_, mut sys_end) = program(SYS2CLK, 2, 0x22)?;
+    let mut percent = (0..4)
+        .map(|i| gpc_program + base + 3 * i)
+        .find(|&at| prom_u8(rd32, at) == SYS2CLK as u8)
+        .map(|at| i64::from(prom_u16(rd32, at + 1)))?;
+    if gp102 && (percent, sys_end) == (90, 3417) && prom_gp102_low_sys_board(rd32)? {
+        (percent, sys_end) = (85, 3240);
+    }
+
+    let p0 = (0..levels)
+        .map(|i| pstates + 10 + 57 * i)
+        .find(|&row| prom_u8(rd32, row) == 0x0f)?;
+    let sys_row = p0 + 3 + 6 * SYS2CLK;
+    let sys_max = i64::from((prom_u32(rd32, sys_row + 2) >> 14) & 0x3fff).min(sys_end);
+    if gpc_khz == 0 || sys_max == 0 || !(1..=100).contains(&percent) {
+        return None;
+    }
+    let video_mhz = match overlay.map_or(0, |oc| oc.gpc2_delta_khz / 1000) {
+        0 => sys_max,
+        delta => {
+            let gpc = gp10x_clock_step((sys_max * 100 + percent - 1) / percent, true)
+                .min(gp10x_clock_step(gpc_end, false));
+            let gpc = gp10x_clock_step(gpc + i64::from(delta), false);
+            gp10x_clock_step(gpc * percent / 100, false)
+        }
+    };
+    let video_khz = u32::try_from(video_mhz * 500).ok()?;
+    VBIOS_GPC_KHZ_RANGE
+        .contains(&video_khz)
+        .then_some(MaxClocks { gpc_khz, video_khz })
+}
+
+/// Whether stock lowers the SYS2CLK program of this GP102 board from 3417 to 3240 MHz and its ratio
+/// from 90 to 85 percent (`_nv019999rm`, list at `0xfb8980`): project, board SKU and chip SKU in BIT
+/// `'i'`, and a VBIOS build number below the one listed. Among them is the GTX 1080 Ti.
+fn prom_gp102_low_sys_board(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+    const BOARDS: [(&[u8; 11], u32); 5] = [
+        (b"G6110000400", 0x015d_87df),
+        (b"G6110030450", 0x015d_87df),
+        (b"G6110050350", 0x015d_87df),
+        (b"G6110031450", 0x015d_adb3),
+        (b"G6110032450", 0x015d_adb3),
+    ];
+    let (size, info) = prom_last_bit_info(rd32)?;
+    if size < 0x3c || info == 0 || info > PROM_BYTES - 0x3c {
+        return None;
+    }
+    let build = prom_u32(rd32, info + 7);
+    let mut same = |name: &[u8], at: u32| {
+        name.iter()
+            .zip(at..)
+            .all(|(&byte, at)| prom_u8(rd32, info + at) == byte)
+    };
+    Some(BOARDS.iter().any(|&(name, too_new)| {
+        build < too_new && same(&name[..8], 0x34) && same(&name[8..], 0x30)
+    }))
 }
 
 /// The only one of `count` BOOST or CSTEP rows for the graphics clock (domain 0) in P0 (`0xf`).
@@ -8849,6 +8984,181 @@ mod tests {
         );
         assert_eq!(read_prom_max_clocks([0x120, 0], |_| panic!()), None);
         assert_eq!(read_prom_max_clocks(GM107, |_| None), None);
+    }
+
+    /// The PROM of a GP10x board for `read_prom_max_clocks`: P0 maxima `(GPC2CLK, SYS2CLK)`, the
+    /// factory delta for GPC2CLK in kHz, and `(project and board SKU, chip SKU, build)`. The other
+    /// numbers are those of a GTX 1070 (GPC2CLK program 12, SYS2CLK program 26).
+    fn gp10x_prom(p0: (u16, u16), delta_khz: i32, board: (&[u8; 8], &[u8; 3], u32)) -> [u8; 0x900] {
+        let mut prom = [0u8; 0x900];
+        prom[..0x600].copy_from_slice(&prom_with_tokens(
+            8,
+            &[
+                (0x43, 2, 16, 0x280),
+                (0x50, 2, 0x9c, 0x300),
+                (0x69, 2, 0x46, 0x3b0),
+            ],
+        ));
+        bit_header_at(&mut prom, 0x1b0, 12, 8, 3, true);
+        for (at, ptr) in [
+            (0x288, 0x400u32),
+            (0x28c, 0x600),
+            (0x300, 0x480),
+            (0x398, 0x5a0),
+        ] {
+            prom[at..at + 4].copy_from_slice(&ptr.to_le_bytes());
+        }
+        prom[0x400..0x5e0].fill(0);
+        // Clock domains: GPC2CLK, XBAR2CLK, MCLK, SYS2CLK: usage, programs, limits of the delta.
+        prom[0x400..0x405].copy_from_slice(&[0x10, 7, 9, 9, 2]);
+        for (i, usage, program, limits) in [
+            (0, 1, 12, [-400i16, 2400]),
+            (1, 2, 25, [0; 2]),
+            (2, 1, 7, [-1000, 1000]),
+            (3, 2, 26, [0; 2]),
+        ] {
+            let at = 0x407 + 9 * i;
+            prom[at..at + 3].copy_from_slice(&[usage, program, program]);
+            prom[at + 3..at + 5].copy_from_slice(&limits[0].to_le_bytes());
+            prom[at + 5..at + 7].copy_from_slice(&limits[1].to_le_bytes());
+        }
+        // P-states: P8, then P0 with nominal, minimum and maximum of nine clocks.
+        prom[0x480..0x486].copy_from_slice(&[0x50, 10, 3, 2, 6, 9]);
+        (prom[0x48a], prom[0x48a + 57]) = (7, 15);
+        for (i, max) in [(0, p0.0), (2, 4004), (3, p0.1)] {
+            let at = 0x48a + 57 + 3 + 6 * i;
+            prom[at..at + 2].copy_from_slice(&1139u16.to_le_bytes());
+            prom[at + 2..at + 6].copy_from_slice(&(1139 | u32::from(max) << 14).to_le_bytes());
+        }
+        // Clock programs: type and end, then the ratios of XBAR2CLK (1) and SYS2CLK (3).
+        prom[0x600..0x608].copy_from_slice(&[0x10, 8, 5, 30, 3, 4, 2, 1]);
+        prom[0x608 + 12 * 19..][..14]
+            .copy_from_slice(&[0xa0, 0xee, 0x0e, 0, 0, 1, 97, 0, 3, 90, 0, 0xff, 0, 0]);
+        prom[0x608 + 26 * 19..][..3].copy_from_slice(&[0x22, 0x59, 0x0d]);
+        // Factory deltas: GPC2CLK, MCLK.
+        prom[0x5a0..0x5a7].copy_from_slice(&[0x10, 6, 5, 2, 5, 0, 1]);
+        prom[0x5a7..0x5ab].copy_from_slice(&delta_khz.to_le_bytes());
+        prom[0x3b7..0x3bb].copy_from_slice(&board.2.to_le_bytes());
+        prom[0x3e0..0x3e3].copy_from_slice(board.1);
+        prom[0x3e4..0x3ec].copy_from_slice(board.0);
+        prom
+    }
+
+    /// GTX 1070, and GTX 1080 Ti (VBIOS build of an Asus board).
+    const GP104: ([u32; 2], (&[u8; 8], &[u8; 3], u32)) =
+        ([0x130, 4], (b"G4110010", b"200", 0x0149_5fdb));
+    const GP102_TI: ([u32; 2], (&[u8; 8], &[u8; 3], u32)) =
+        ([0x130, 2], (b"G6110050", b"350", 0x0149_5fdb));
+
+    fn gp10x_max_mhz(chip: [u32; 2], prom: &[u8]) -> Option<(u32, u32)> {
+        let mut rd = prom_reader(prom);
+        let clocks = read_prom_max_clocks(chip, |at| Some(rd(at)));
+        clocks.map(|c| (c.gpc_khz / 500, c.video_khz / 500))
+    }
+
+    /// Expected values: the 2x clocks from stock 580.178.04, run offline [E] with the VBIOS of a GTX
+    /// 1070 and of a GTX 1080 Ti, for these P0 maxima and deltas. 3974 and 3569 are also what a GTX
+    /// 1060 3GB gave (`0x2080a0a8`; `nvidia-smi`: 1987 and 1784 MHz).
+    #[test]
+    fn gp10x_max_clocks_are_those_of_stock() {
+        for (board, p0, delta_mhz, expected) in [
+            (GP104, (3822, 3417), 0, (3822, 3417)),
+            (GP104, (3822, 3417), 26, (3847, 3442)),
+            (GP104, (3823, 3417), 127, (3948, 3543)),
+            (GP104, (3822, 3417), 152, (3974, 3569)),
+            (GP104, (3822, 3417), 203, (4024, 3619)),
+            (GP104, (3315, 2986), 152, (3467, 3138)),
+            (GP104, (3467, 3138), 355, (3822, 3442)),
+            (GP104, (3037, 2733), 51, (3088, 2759)),
+            (GP102_TI, (3822, 3417), 0, (3822, 3240)),
+            (GP102_TI, (3822, 3417), 26, (3847, 3265)),
+            (GP102_TI, (3823, 3417), 127, (3948, 3341)),
+            (GP102_TI, (3822, 3417), 152, (3974, 3366)),
+            (GP102_TI, (3822, 3417), 203, (4024, 3417)),
+            (GP102_TI, (3315, 2986), 152, (3467, 3113)),
+            (GP102_TI, (3037, 2733), 51, (3088, 2784)),
+        ] {
+            let prom = gp10x_prom(p0, delta_mhz * 1000, board.1);
+            let clocks = gp10x_max_mhz(board.0, &prom);
+            assert_eq!(clocks, Some(expected), "{board:?} {p0:?} {delta_mhz}");
+        }
+        // Stock's `delta / 1000` in `_nv020183rm` goes towards zero.
+        for (delta_khz, expected) in [(-500, (3822, 3417)), (152_999, (3974, 3569))] {
+            let prom = gp10x_prom((3822, 3417), delta_khz, GP104.1);
+            let clocks = gp10x_max_mhz(GP104.0, &prom);
+            assert_eq!(clocks, Some(expected), "{delta_khz} kHz");
+        }
+        // The lower SYS2CLK limit is only for GP102 boards in stock's list, up to a build number.
+        for (chip, board, video) in [
+            (6, (b"G6110050", b"350", 0x0149_5fdb), 3569),
+            (2, (b"G6110050", b"350", 0x015d_87df), 3569),
+            (2, (b"G6110050", b"400", 0x0149_5fdb), 3569),
+            (2, (b"G6110010", b"350", 0x0149_5fdb), 3569),
+            (2, (b"G6110032", b"450", 0x015d_adb2), 3366),
+        ] {
+            let prom = gp10x_prom((3822, 3417), 152_000, board);
+            let clocks = gp10x_max_mhz([0x130, chip], &prom);
+            assert_eq!(clocks, Some((3974, video)), "{chip} {board:?}");
+        }
+    }
+
+    /// Tables that are not in the known form give neither clock, so the replies stay as they were.
+    #[test]
+    fn gp10x_max_clocks_refuse_other_tables() {
+        let good = gp10x_prom((3822, 3417), 152_000, GP104.1);
+        for (what, at, byte) in [
+            ("no clock domains", 0x289, 0),
+            ("no clock programs", 0x28d, 0),
+            ("clock programs outside the VBIOS", 0x28e, 0x10),
+            ("another clocks HAL", 0x404, 3),
+            ("another P-state table", 0x480, 0x40),
+            ("no P0", 0x48a + 57, 10),
+            ("another clock program table", 0x600, 0x11),
+            ("another row size of the programs", 0x602, 6),
+            ("SYS2CLK program past the end", 0x603, 26),
+            ("SYS2CLK with two programs", 0x407 + 27 + 2, 27),
+            ("SYS2CLK is not a slave", 0x407 + 27, 1),
+            ("another type of GPC2CLK program", 0x608 + 12 * 19, 0xa1),
+            ("another type of SYS2CLK program", 0x608 + 26 * 19, 0x21),
+            ("no ratio for SYS2CLK", 0x608 + 12 * 19 + 8, 4),
+            ("ratio 0", 0x608 + 12 * 19 + 9, 0),
+            ("ratio 101", 0x608 + 12 * 19 + 9, 101),
+            ("another table of factory deltas", 0x5a0, 0x20),
+        ] {
+            let mut prom = good;
+            prom[at] = byte;
+            assert_eq!(gp10x_max_mhz([0x130, 4], &prom), None, "{what}");
+        }
+        // All rows of a table must be inside the VBIOS, also those that are not used: the P-state
+        // table and the clock programs at the end of it, then with one row more in the count.
+        let end = PROM_BYTES as usize;
+        for (ptr, from, size) in [(0x300, 0x480, 10 + 2 * 57), (0x28c, 0x600, 8 + 30 * 19)] {
+            let at = end - size;
+            let mut prom = std::vec![0; end];
+            prom[..0x900].copy_from_slice(&good);
+            prom[at..].copy_from_slice(&good[from..from + size]);
+            prom[ptr..ptr + 4].copy_from_slice(&(at as u32).to_le_bytes());
+            let clocks = gp10x_max_mhz([0x130, 4], &prom);
+            assert_eq!(clocks, Some((3974, 3569)), "{at:#x}");
+            prom[at + 3] += 1;
+            assert_eq!(gp10x_max_mhz([0x130, 4], &prom), None, "{at:#x}");
+        }
+        for chip in [[0x130, 0], [0x130, 5], [0x130, 9], [0x140, 0]] {
+            assert_eq!(read_prom_max_clocks(chip, |_| panic!()), None);
+        }
+        // Any one failed read gives no value.
+        let read = |fail: u32| {
+            let (mut rd, mut reads) = (prom_reader(&good), 0);
+            let clocks = read_prom_max_clocks([0x130, 4], |at| {
+                reads += 1;
+                (reads != fail).then(|| rd(at))
+            });
+            (clocks.is_some(), reads)
+        };
+        let (true, reads) = read(0) else { panic!() };
+        for fail in 1..=reads {
+            assert!(!read(fail).0, "read {fail} of {reads}");
+        }
     }
 
     /// Header byte 23 of the Virtual P-state Table 1.0 names the row of "Max Customer Boost". Whether

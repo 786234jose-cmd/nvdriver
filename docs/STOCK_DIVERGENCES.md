@@ -2017,7 +2017,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: Guess: stock trusts register reads after devinit, and one parser serves all boards.
 - **Suspect it when**: A GV100 board with a fan gets no class 0x16 row although stock drives its fan.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::write_gv100_fan_cooler_set_row`), `src/nvidia/src/gpu/fan_cooler.rs` (`read_max_fan_event_mask`).
-- **Status**: Open. In the module only the fan session code of `pmu_bringup.rs` uses the group writer, and nothing starts a fan session yet.
+- **Status**: Open. In the module only the fan session code of `pmu_bringup.rs` uses the group writer. A refused board starts without fan control (SD-185).
 
 ### SD-144: a GV100 fan table with a row we cannot use is unknown, not passive
 
@@ -2027,7 +2027,46 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: Guess: skipping unknown types lets one parser read tables with newer row types.
 - **Suspect it when**: A GV100 board is reported with an unknown cooling class although stock runs it without the PMU fan loop.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_table_summary`, `RomRows::fan_slots`).
-- **Status**: Open. Its caller `pmu_fan_session_open` is not called yet.
+- **Status**: Open. SD-185 says what an open does with an unknown board.
+
+### SD-185: what a GV100 open does when its fan cannot be turned on
+
+- **Stock:** 580.178.04 `_nv027073rm` sends the cooler SET (`0x45d999`), the policy SET (`0x45d9f6`) and FAN_LOAD(1)
+  (`0x45da3c`) and stops at the first error. The engine loop accepts 0 and 0x56 (`0x5dc4d8`); any other status fails the
+  first open. The THERM client comes first: the fan client needs its bit 0x23 (`_nv016254rm` `0xa68a94`), which follows
+  THERM's own SETs (`0xa68b7f`, `0xa68bbe`). After a failed THERM SET the bit stays clear, so no fan command is sent.
+  One caller drops that status (`_nv059144rm` `0xa68dfe`); whether something else then ends the open is not established.
+  A third fan group (`0x45dac7`) is never filled on a GV100: that needs `PMU+0x91b` (`0x46de38`).
+  FAN_LOAD needs `PMU+0x919`, else the status is 0x40 (`0x45da27`).
+- **nvdriver:** `runtime_pmu_fan_start` sends THERM classes 0x22 and 0x23 (unless the voltage load did), then stock's
+  three commands, with stock's rule for the status. The differences:
+  - A reply that is not clean fails the open whatever its status (SD-28). So does a 0x56 for a command never sent.
+    After a failed first open our teardown runs: fan close (SD-135), confirmed PMU stop, hand-back (SD-141).
+  - A failed THERM group fails the open too: without it the fan cannot be controlled.
+  - THERM's other commands are not sent. Two cards followed their ROM curve without them in a reference run.
+  - An unknown board (SD-144) goes on without fan control. So does any board with `v100_fan_control=0`.
+  - Without a ROM image the open fails if bit 27 of `0x118f10` is set, or cannot be read. If it is clear, the open
+    goes on. The image is missing if the PROM read failed, or if the PMU still ran at that point: the ROM's image was
+    asked to stop and did not halt within 10 ms (bring-up note `4143002c`).
+  - Each of these cases logs one line. A board that its ROM calls passive logs nothing.
+  - It comes after our voltage step, which may fail without failing the open. If that step stops the PMU, the fan
+    commands fail too, and the open of a board with a fan now fails. Before, it went on at 1290 MHz.
+- **Why:** a card under load whose fan stands at one speed can overheat. Devinit sets bit 27 on cards with a fan: read as
+  1 on two Quadro GV100 and as 0 on a passive Tesla V100.
+- **Without control for a moment:** from the stop of the ROM's image, in the ACR load, to FAN_LOAD(1), the fan keeps its
+  last duty. On one card that was about 1 s, 25 ms of it after the PMU answered. Stock stops the image at the same place
+  and sends THERM's SETs before its fan SETs; how long that takes is not measured.
+- **Each start is a new one:** the first open after a bind, a resume and a runtime resume all run the whole start, with a
+  new session and a new FAN_LOAD(1). If the fan start fails at a resume, the resume fails and there is no hand-back
+  (SD-141): the fan keeps its speed until a later resume works.
+- **At the end:** the voltage restore comes before the fan close. Stock's order there is not established.
+- **Stock's likely reason:** guess: one rule for the whole engine loop.
+- **Suspect it when:** a first open or a resume fails with -5 and the log has `GV100 fan ... so the open fails`.
+  `v100_fan_control=0` lets it go on without fan control. Status 0xc0: the PMU had stopped or its queue had failed
+  before the named step, which was not sent. The voltage line above it has the cause.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_fan_start`, `pmu_fan_start_commands`), comment `stock
+  divergence SD-185`. **Status:** open. This starts a fan session, so SD-135's "Nothing starts a fan session yet" is out
+  of date.
 
 ## VBIOS thermal channel admission
 

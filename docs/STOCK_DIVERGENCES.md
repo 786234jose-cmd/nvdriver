@@ -27,7 +27,7 @@ a new entry starts at SD-26.
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.
-- **nvdriver**: Generic `Transport::execute*` preserves stock return statuses (with `Transport::receive` leaving `MSGQ_TAIL` unchanged and returning `Ok(())` on those queue-rejected frames), keeps raw `ReplyCopy` separate, and tracks `irregular_messages` and `rejected_messages` separately (both saturating at `u32::MAX`). `classify_pmu_fan_load_reply` requires a published command on a healthy transport with `ReplyCopy::CallerFull` (`flags & 2 == 0` and full `surface_read` into the caller buffer) and zero newly irregular or queue-rejected MSGQ frames (`ExecuteOutcome::irregular == false`) during the execution call (including pre-publication waits) before returning `PmuFanLoadReply::AckOk` or trusting an explicit firmware rejection (`Rejected`); published short/uncopied replies, newly irregular or queue-rejected frames, timeouts (`0x65`), failed transports, or post-publication errors return `PmuFanLoadReply::Uncertain(0x8000_0000 | status)`.
+- **nvdriver**: Generic `Transport::execute*` preserves stock return statuses (with `Transport::receive` leaving `MSGQ_TAIL` unchanged and returning `Ok(())` on those queue-rejected frames), keeps raw `ReplyCopy` separate, and tracks `irregular_messages` and `rejected_messages` separately (both saturating at `u32::MAX`). `classify_pmu_fan_load_reply` requires a published command on a healthy transport with `ReplyCopy::CallerFull` (`flags & 2 == 0` and full `surface_read` into the caller buffer) and zero newly irregular or queue-rejected MSGQ frames (`ExecuteOutcome::irregular == false`) during the execution call (including pre-publication waits) before returning `PmuFanLoadReply::AckOk` or trusting an explicit firmware rejection (`Rejected`); published short/uncopied replies, newly irregular or queue-rejected frames, timeouts (`0x65`), failed transports, or post-publication errors return `PmuFanLoadReply::Uncertain(0x8000_0000 | status)`. A GV100 power copy-out with status OK counts only by the same rule; else its record is not read (`pmu_send_built`, SD-186). Stock reads the record after status OK of any matched reply (`_nv012207rm` `0x941d5d`..`0x941db5`).
 - **Why**: Fail closed for autonomous PMU fan ownership so an uncopied short reply (leaving outbound zero at `+5`), an irregular MSGQ frame, or a stuck queue-rejected MSGQ frame during a published `FAN_LOAD` cannot falsely confirm active cooling or release PMU fan ownership.
 - **Stock's likely reason**: Guess: stock treats `_nv052433rm`'s short-copy flag and `_nv013403rm`/`_nv028644rm`'s framing and rejection diagnostics as non-fatal across all synchronous PMU RPCs and relies on higher-level RM dependency state rather than per-RPC copy/framing gates.
 - **Suspect it when**: A `FAN_LOAD` load or unload classifies as `PmuFanLoadReply::Uncertain` even though `Transport::execute*` returned `Ok(NvStatus::OK)` (for example, firmware set `flags & 2`, or an irregular or queue-rejected MSGQ frame occurred during the same execution call).
@@ -82,7 +82,7 @@ a new entry starts at SD-26.
 - **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
   - **Strict replies:** a live voltage SET (`0x0e/0x02`) or reading (`0x0e/0x04`) counts only from a published reply that was copied to the caller in full and had a regular message frame (`pmu_exec_volt_rpc_strict`). Stock takes the status byte of any matched reply (`_nv052461rm` `0xa065ab`): a short reply leaves that byte as sent (`_nv052433rm` `0xa07828..0xa07858`), and a wrong frame number or checksum is only logged (`_nv013403rm` `0x573608..0x5736e1`, `0x5737b0..0x573818`). Symptom: the PMU VOLT log line shows `get=0x40` or `set=0x40`.
   - **Unretired SET:** while a voltage SET has no matched reply, runtime scaling uses no cached voltage and sends no second SET, and a loaded restore stays pending (`pmu_volt_transport_state`, `pmu_volt_cached_uv_eligible`). One nonblocking service pass may retire it when a late clean reply is there. A reply with a wrong frame number or checksum never retires it (SD-36), so this then lasts for the session. Symptom: clocks stay at the PWM fallback, the unload note `504d007b` appears, and the rail stays raised after unload.
-  - **A start that did not raise the rail:** if a voltage went out at this start and no raise was measured, the 1 Hz tick tries again while the GPU is active and the target clock needs more than the boot rail (`retry_startup_volt`). A restore record of an earlier open is no reason to try. After a failed try it waits 1, 2, 4, 8, 16 and then 32 s, also when the PMU refuses, and after 8 tries it stops until the next load. After such a start each tick has one deadline of 4 s for all its PMU waits together (`TICK_PMU_US`: the try, each voltage step that a late raise allows, and the power reading), because the same thread serves GR resets and HSHUB updates, whose requesters give up after 5 s. What does not fit waits for a later tick, and the next try goes on from the voltage that it measures. With less than 2 s left the power is not read, and the ceiling of the power limit stays where it is until the next tick. The same holds for a reading that this deadline cuts short; it does not turn power polling off. A try counts only if the rail, measured in that try, is high enough for the clock. Until then every write of the GPC clock stays at the cap of the boot rail (`clamp_p0_gpc_ndiv_for_volt_cap`). After a late raise the ceiling of the power limit goes to the new clock in one step, but only if nothing has lowered it and the power is more than 10 W below the limit (`PowerCapGovernor::follow_late_raise`). Symptom: the clock stays at 1110 or 930 MHz for up to about 95 s (and up to 4 s more for each try), or until the next load. This time starts with the first try, not with the load: an idle GPU or a target clock that the boot rail carries delays that try for as long as it lasts.
+  - **A start that did not raise the rail:** if a voltage went out at this start and no raise was measured, the 1 Hz tick tries again while the GPU is active and the target clock needs more than the boot rail (`retry_startup_volt`). A restore record of an earlier open is no reason to try. After a failed try it waits 1, 2, 4, 8, 16 and then 32 s, also when the PMU refuses, and after 8 tries it stops until the next load. After such a start each tick has one deadline of 4 s for all its PMU waits together (`TICK_PMU_US`: the try, each voltage step that a late raise allows, and the power reading), because the same thread serves GR resets and HSHUB updates, whose requesters give up after 5 s. What does not fit waits for a later tick, and the next try goes on from the voltage that it measures. With less than 2 s left the power is not read, and the ceiling of the power limit stays where it is until the next tick, unless a reading had failed before (SD-186). On a board without input limits the same holds for a reading that this deadline cuts short, until the next try about 1 s later; on one with them that reading has failed (SD-186). A try counts only if the rail, measured in that try, is high enough for the clock. Until then every write of the GPC clock stays at the cap of the boot rail (`clamp_p0_gpc_ndiv_for_volt_cap`). After a late raise the ceiling of the power limit goes to the new clock in one step, but only if nothing has lowered it and the power is more than 10 W below the limit (`PowerCapGovernor::follow_late_raise`). Symptom: the clock stays at 1110 or 930 MHz for up to about 95 s (and up to 4 s more for each try), or until the next load. This time starts with the first try, not with the load: an idle GPU or a target clock that the boot rail carries delays that try for as long as it lasts.
   - **Measured startup raise:** `runtime_pmu_volt_init_and_scale` reads `VID0_PWM_0/1` before and after each voltage reading (`runtime_pmu_volt_sample_verified_status`). It takes the boot voltage and the raised voltage only when both PWM reads are settled and equal and agree with the PMU within one 6,250 uV step, and it reports a raise only when the lower of the two values reaches the target. Once a SET went out, a startup voltage counts as confirmed only from such a reading after the last SET; an acknowledgment alone is not enough. Symptom: no raise is reported although the log line shows `set=0x0` and a higher PWM value.
   - **Measured restore:** `runtime_pmu_volt_restore_to` takes a bracketed measurement before it sends a SET, in the same way as startup. If that one fails its check, it sends none. It takes a fresh measurement only when its last SET is less than one step from the target, each SET was acknowledged, and the connection to the PMU is still usable; if no SET is needed, the first one decides. It reports success only when both values of the deciding measurement are less than one step from the target. Otherwise the retained record keeps the highest of its earlier value, the voltages sent and the valid PMU readings, also a reading whose check against the PWM fails. A PWM value counts only from a measurement that passed its check, and from the fresh one only if the connection is still usable after it. At startup, a reading is taken after the SETs only if every one was acknowledged and the connection is still usable; its PMU value then also counts if its check fails. A boot reading that fails its check is not recorded, and startup then sends no SET. Symptom of a restore whose measurement fails: the unload note `504d007b` although no SET is outstanding; the record is kept for a later try.
   - **One direction per call:** `runtime_pmu_volt_ensure_for_ndiv` only raises and `runtime_pmu_volt_step_live` only lowers. A failed raise still adds the highest voltage it sent or measured, its start included, to the retained rollback record. A transport error is never followed by a reading that would count it as done.
@@ -2657,22 +2657,63 @@ a new entry starts at SD-26.
   above a limit for a short time. In two card runs one of two Quadros read up to 192 W on inputs 1 and 2 and needed up
   to 1.7 s to get below 175 W. With a limit of 200 W on the total, the total of both cards stayed above 200 W for 1.5
   to 1.9 s. A warm card started higher. The PMU is read about five times a second, so a shorter peak would not be seen.
-- **Without a reading:** an input that reads 0 or cannot be read does not count in that tick. After a failed read of
-  the total there are no input limits. One failed read stops the readings until the runtime starts again. With the
-  default limit on the total the clock then has no power cap.
+- **Without a reading:** a reading counts only if it has the total and every input with a limit; if one of them is
+  missing, the whole reading has failed. Stock's PMU does the same: one channel without a sample ends its policy pass,
+  it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). An input at 0 mW is
+  a sample and lowers nothing, as in stock: if a sensor cannot be read for a status reply, the PMU halts (`0x18fff`) and
+  sends no 0. Only a channel that the PMU is told not to poll always reads 0 (`0x19055`). A limit on a channel that the
+  VBIOS does not list for the PMU is not applied, no reading waits for it, and log stage 22 names it with a 1 at the
+  end. Stock's policy pass would get an error for such a channel (`0x19014`) and skip itself, so it applies no limit
+  there either. The ROMs of two Quadro GV100 and a Tesla V100 PCIe have no such row. nvdriver may learn of a failed read
+  only after 4 s, and the cap of the last reading says nothing about the next load. So a board with input limits then
+  gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is idle and if the PMU never gave a
+  reading. The start-up may still raise the clock after a failed reading; the first tick lowers it. An idle clock above
+  555 MHz (`idle_pstate_gpc_khz`) stays until the board wakes. A board whose PMU is not asked, because the driver does
+  not understand its tables, keeps its clock, also when the PMU halts. The clock reason is SW Power Cap. Until the
+  failure is known, the last cap stays. No read is sent while any request that timed out has no answer, also one for the
+  voltage or the fan: that counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but
+  only once all of them are answered; then the cap rises in the usual steps. A PMU that stays silent, is known to have
+  halted or refused the power tables gets no request, and the cap stays until the runtime starts again. A halt that no
+  earlier request has shown is seen after one power request. A board without input limits has no cap at the default
+  limit without a reading, as before, but its readings can come back too. After a start that missed its voltage raise, a
+  tick has one deadline for all PMU waits (SD-47). A read that no longer fits is skipped and is not a failed one: the
+  cap stays, and the next tick reads. On a board with input limits a failure from before still counts: then the cap is
+  the lowest one, also in a tick that skips its read.
+- **A late reply that is irregular**, with a wrong frame number or a bad checksum, still ends the wait for a power
+  request that timed out, as in stock, where any matched reply does (`_nv052433rm` `0xa07689`). Only the voltage SET,
+  the VF status and the group SETs of the thermal unit and the fan refuse it (SD-36, SD-107, SD-142). Such a reply is no
+  reading: the next one counts only from a complete, regular reply of its own. The PMU's power task runs one command to
+  its end before it takes the next (PMU image, `0x1661e`) and posts the reply last (`0x1644a`), so after a request's own
+  reply it writes no more samples for it. That a frame with a bad checksum is the reply of the request that its sequence
+  number names was not established.
+- **A reply that never comes**, also one for the voltage or the fan, ends the PMU's power readings on any board until
+  the runtime starts again, even if the PMU answers other requests. A board with input limits keeps the lowest cap for
+  that time. Stock gives up only the request that got no reply (SD-36). Reading on would not help: the queue is a ring
+  of 16 elements, and its tail stops at the oldest one without an answer. After 14 more requests, about 3 s of readings,
+  it is full for everybody. Stock's queue does the same (`_nv013390rm` `0x573a1f`, `_nv013395rm` `0x573170`), and there
+  too only the late reply gives the element back (`0xa076fa`). The rest of stock's RM was not searched for a way out.
+  Stock's limits are kept in the PMU and do not depend on this queue.
 - **Boards with a sensor that the CPU reads:** at each start the driver looks for an INA3221 on the GPU's I2C ports. If
   it finds one, the CPU reads the total there, and the input limits are not applied. Only with `v100_pmu_power=1` are
-  they applied, in a tick where that read fails. On two Quadro GV100 and a Tesla V100 PCIe the search finds none.
-  Which boards have one there is not known; the search starts with the ports of a V100-SXM2.
+  they applied, in a tick where that read fails. If the PMU's read fails too, such a board does not get the lowest cap.
+  On two Quadro GV100 and a Tesla V100 PCIe the search finds none. Which boards have one there is not known; the search
+  starts with the ports of a V100-SXM2.
 - **Why:** nvdriver does not run the PMU's policies. A total within its limit had 196 W on inputs 1 and 2 of a Quadro.
 - **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
-  power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input.
-- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`), `src/nvidia/src/gpu/gv100_pmu_tables.rs`
-  (`pwr_policy_input_limits`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`), comments `stock
-  divergence SD-186`.
+  power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input. Or the clock
+  stays at 555 MHz under load and `nvidia-smi` shows no power: stage 8 has the status of the failed read, or stage 4 if
+  the start-up sent it. 0x63 means that it was not sent, because an earlier request has no answer, and 0x80000000
+  that the reply was short or irregular. If the driver could not read a row of a good reply, stage 8 has the status of
+  that.
+- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
+  `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
+  (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`,
+  `pmu_power_read_blocked`, `pmu_power_record`), comments `stock divergence SD-186`.
 - **Status:** open. Card runs on two Quadro GV100 and a Tesla V100 PCIe on 2026-12-24: from 3 s after the start of a
   load no reading was more than 0.4 W above a limit. No load came near the limit of input 0 or the Tesla's input limits.
+  On 2026-12-25 a test build held back one reply for 10 s on the two Quadros under load: the clock stayed at the lowest
+  cap until the reply came, and was back at 1,290 MHz 4 to 5 s later.
 
 ### SD-189: the PMU's own power policies are not started on a GV100
 
@@ -3193,9 +3234,9 @@ a new entry starts at SD-26.
 - **nvdriver:** on GV100 bit 0 is set while `PowerCapGovernor` holds the GPC clock below its target, from the first
   power reading above the limit until the cap is at the target again. After a thermal step it is also set while the
   power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor it is set while
-  the limit is low enough to lower the clock. Bit 1 (SW Thermal Slowdown) is set while the thermal tier (75 C, 81 C)
-  is the lower cap. An idle GPU has no reason. The times stay 0. Other chips without GSP-RM have no governor here, and
-  always show no reason.
+  the limit is low enough to lower the clock, and without a reading for the input limits (SD-186). Bit 1 (SW Thermal
+  Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. The times stay 0.
+  Other chips without GSP-RM have no governor here, and always show no reason.
 - **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** `nvidia-smi -q -d PERFORMANCE` shows other clock event reasons than stock under the same load, or

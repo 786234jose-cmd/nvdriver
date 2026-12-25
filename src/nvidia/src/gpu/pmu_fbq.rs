@@ -997,6 +997,13 @@ impl Transport {
         self.try_acquire_guarded(io, true, Self::has_unretired_voltage_mutation_or_rail_set)
     }
 
+    /// `Ok(NvStatus::OK)` once the PMU has answered every request that timed out: until its late
+    /// reply, such a request may still act. Like [`Self::try_acquire_fixed_surface`], it runs at
+    /// most one service pass, and sends nothing.
+    pub fn try_settle_timeouts<S: Io>(&mut self, io: &mut S) -> Result<NvStatus, NvStatus> {
+        self.try_acquire_guarded(io, false, |transport| transport.cancelled_mask != 0)
+    }
+
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
     fn cancelled_bit(sequence: u8) -> Option<u64> {

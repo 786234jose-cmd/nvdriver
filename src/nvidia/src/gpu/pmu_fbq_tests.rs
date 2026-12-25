@@ -2469,6 +2469,8 @@ fn voltage_authority_lost_on_dirty_shutdown_stays_lost_on_same_transport() {
                     Ok(NvStatus::OK)
                 );
             }
+            // The power reads need no voltage authority.
+            assert_eq!(transport.try_settle_timeouts(&mut model), Ok(NvStatus::OK));
             let rejected = outcome_of(Err(INVALID_STATE), false, ReplyCopy::None, false);
             if lost {
                 assert_eq!(

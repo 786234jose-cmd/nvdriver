@@ -37219,6 +37219,94 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
     assert_eq!(ask(0, 0xbadf_5040, Some(0)), refused);
 }
 
+/// `GET_COMPUTE_POLICY_CONFIG` lists the policies of the caller's release: TIMESLICE for R580 (580.178.04
+/// `subdevice_ctrl_gpu_kernel.c:2786-2833`), TIMESLICE and SCHEDULING_PRIORITY for R620 on a GPU run by GSP-RM
+/// (620.85.02 `subdevice_ctrl_gpu_kernel.c:2848-2909`, `g_kernel_fifo_nvoc.c:1404-1417`), both DEFAULT; the entries past
+/// `numConfigs` keep the caller's bytes, as stock copies the block in and back out.
+#[test]
+fn compute_policy_config_follows_the_caller_release_and_keeps_the_unused_entries() {
+    use super::channel::NoEngine;
+
+    let expect = |configs: &[u32]| {
+        let mut block = std::vec![0xa5u8; 260];
+        block[0..4].copy_from_slice(&(configs.len() as u32).to_le_bytes());
+        for (i, &policy) in configs.iter().enumerate() {
+            block[4 + 8 * i..8 + 8 * i].copy_from_slice(&policy.to_le_bytes());
+            block[8 + 8 * i..12 + 8 * i].copy_from_slice(&0u32.to_le_bytes());
+        }
+        block
+    };
+    let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+        let mut request = [0u8; 72];
+        request[8..8 + version.len()].copy_from_slice(version);
+        assert_eq!(node.check_version_str(owner, &mut request), 0);
+    };
+    for (gpu, gsp_rm) in [
+        (gsp_gpu(0, 0xb300, 0x2204, 0x1720_00a1), true),
+        (v100(0), false),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        for (file, version, configs) in [
+            (
+                1,
+                &b"620.85.02"[..],
+                if gsp_rm { &[0u32, 1][..] } else { &[0][..] },
+            ),
+            (2, &b"580.178.04"[..], &[0][..]),
+            (3, &b"615.71.09"[..], &[0][..]),
+        ] {
+            let who = caller(file, false, 1);
+            negotiate(&mut node, who.owner, version);
+            let client = root(&mut node, &who);
+            let (rc, device) = alloc_for_client(
+                &mut node,
+                &who,
+                client,
+                client,
+                CLASS_DEVICE,
+                &device_block(client),
+            );
+            assert_eq!(rc, 0);
+            let (rc, subdevice) =
+                alloc_for_client(&mut node, &who, client, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(rc, 0);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut params = [0xa5u8; 260];
+            let status = capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [client, subdevice],
+                CMD_GPU_COMPUTE_POLICY,
+                &mut params,
+                &mut [],
+            );
+            let label = core::str::from_utf8(version).unwrap();
+            assert_eq!(status, 0, "{label}, GSP-RM {gsp_rm}");
+            assert_eq!(
+                &params[..],
+                &expect(configs)[..],
+                "{label}, GSP-RM {gsp_rm}"
+            );
+            // the release is loaded for this control only
+            assert_eq!(node.classes.control_userspace_major, None);
+        }
+    }
+    // a caller with no release asks nothing of it
+    let mut params = [0xa5u8; 260];
+    assert_eq!(
+        super::gpu::compute_policy_config(&mut params, None, true),
+        status::OK
+    );
+    assert_eq!(&params[..], &expect(&[0])[..]);
+}
+
 #[test]
 fn gp100_floorswept_c0e1_geometry_respects_active_subp_mask() {
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);

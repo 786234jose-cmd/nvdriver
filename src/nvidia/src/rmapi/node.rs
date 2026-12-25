@@ -5457,6 +5457,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             self.handle_pid_control(os, caller, request, params)
         } else {
+            // the only object control whose answer follows the caller's release (`gpu::compute_policy_config`)
+            let userspace_major = if request.cmd == crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY {
+                self.negotiated_major(file_owner)
+            } else {
+                None
+            };
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -5464,9 +5470,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 engine,
                 nested,
             };
-            self.server.control_with_version(
+            bound.classes.control_userspace_major = userspace_major;
+            let result = self.server.control_with_version(
                 caller, request, params, &NoSystem, &mut bound, writes, store, neg_slice,
-            )
+            );
+            bound.classes.control_userspace_major = None;
+            result
         }
     }
 

@@ -26,7 +26,14 @@ def bind(cuda, signatures):
         function.restype = C.c_int
 
 
+class CudaError(RuntimeError):
+    def __init__(self, operation, status):
+        self.operation = operation
+        self.status = status
+        super().__init__(f"{operation} failed with CUDA status {status}")
+
+
 def call(function, *args):
     status = function(*args)
     if status:
-        raise RuntimeError(f"{function.__name__} failed with CUDA status {status}")
+        raise CudaError(function.__name__, status)

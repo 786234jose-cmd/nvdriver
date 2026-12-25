@@ -32,7 +32,10 @@ def bind(cuda, include_queued):
 
 
 @contextmanager
-def drained_scope(cuda, *owners):
+def drained_scope(synchronize, *owners):
+    # The driver benchmark supplies a drain callback that reports CUDA failures.
+    if not callable(synchronize):
+        synchronize = partial(call, synchronize.cuCtxSynchronize)
     with ExitStack() as release:
         needs_drain = False
 
@@ -45,7 +48,7 @@ def drained_scope(cuda, *owners):
         finally:
             if needs_drain:
                 try:
-                    call(cuda.cuCtxSynchronize)
+                    synchronize()
                 except BaseException:
                     # Queued work may still reference the allocations.
                     release.pop_all()

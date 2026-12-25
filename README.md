@@ -177,6 +177,7 @@ The project milestones group this by architecture: [docs/MILESTONES.md](docs/MIL
 - [docs/GPU_SUPPORT_MATRIX.md](docs/GPU_SUPPORT_MATRIX.md): support per GPU and feature, results from open PRs, subsystem coverage
 - [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): verification status per architecture, workload digests, unlocked restrictions
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): benchmarks against the proprietary driver, benchmark tools
+- [Driver benchmark](docs/DRIVER_BENCHMARK.md): paired CUDA measurements on the same GPU and [community results](benchmarks/results/SUMMARY.md). Optional `--llm` tests download about 2 GB on the first run.
 - [docs/FIELD_REPORTS.md](docs/FIELD_REPORTS.md): independent installs on real hardware
 - [docs/FEATURES.md](docs/FEATURES.md): goals and the full feature and unlock list
 - [docs/MODULE_PARAMETERS.md](docs/MODULE_PARAMETERS.md): module options, hwmon telemetry, live clock tuning

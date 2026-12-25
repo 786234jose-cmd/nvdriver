@@ -1,0 +1,5014 @@
+{
+  "schema": 1,
+  "runs": [
+    {
+      "schema": 1,
+      "driver": {
+        "device_name": "NVIDIA RTX 500 Ada Generation Laptop GPU",
+        "distro": "Ubuntu",
+        "kernel": "6.8.0-155-generic",
+        "nvrm_version": "580.196.07",
+        "module_version": "580.196.07",
+        "distro_version": "24.04",
+        "module": "nvidia",
+        "cuda_driver_api": 13000,
+        "compute_capability": [
+          8,
+          9
+        ],
+        "pci_device_id": "10de:28ba",
+        "vram_bytes": 3919904768,
+        "persistence_mode": "enabled",
+        "gpu_state": "unknown",
+        "nvidia_persistenced": false,
+        "architecture": "ada"
+      },
+      "tool": {
+        "version": "3",
+        "git_commit": null,
+        "date": "20261215"
+      },
+      "settings": {
+        "repetitions": 10,
+        "timeout_s": 120,
+        "quick": false,
+        "offline": false,
+        "module_cycle": false,
+        "llm_timeout_s": 3600,
+        "llm_backend": "cuda",
+        "only": [],
+        "skip": []
+      },
+      "passed": true,
+      "interrupted": false,
+      "stop": null,
+      "worker_errors": [
+        {
+          "code": "bar1_unsupported",
+          "source": "probe",
+          "operation": "BAR1 DMA-BUF mmap",
+          "case": "bar1"
+        }
+      ],
+      "tests": {
+        "cold": {
+          "status": "OK",
+          "seconds": 2.774
+        },
+        "context": {
+          "status": "OK",
+          "seconds": 1.498
+        },
+        "multi_context": {
+          "status": "OK",
+          "seconds": 3.129
+        },
+        "vram_64_mib": {
+          "status": "OK",
+          "seconds": 0.273
+        },
+        "vram_1024_mib": {
+          "status": "OK",
+          "seconds": 0.473
+        },
+        "vram_3072_mib": {
+          "status": "OK",
+          "seconds": 1.074
+        },
+        "after_free": {
+          "status": "OK",
+          "seconds": 1.275
+        },
+        "idle_alloc": {
+          "status": "OK",
+          "seconds": 0.281
+        },
+        "contended_alloc": {
+          "status": "OK",
+          "seconds": 0.481
+        },
+        "pinned": {
+          "status": "OK",
+          "seconds": 0.573
+        },
+        "pageable": {
+          "status": "OK",
+          "seconds": 0.574
+        },
+        "d2d": {
+          "status": "OK",
+          "seconds": 0.432
+        },
+        "register": {
+          "status": "OK",
+          "seconds": 0.323
+        },
+        "mapped_host": {
+          "status": "OK",
+          "seconds": 0.473
+        },
+        "bar1": {
+          "status": "SKIP",
+          "seconds": 0.172
+        },
+        "managed": {
+          "status": "OK",
+          "seconds": 0.674
+        },
+        "event": {
+          "status": "OK",
+          "seconds": 0.272
+        },
+        "launch": {
+          "status": "OK",
+          "seconds": 0.273
+        },
+        "smi": {
+          "status": "OK",
+          "seconds": 1.228
+        },
+        "vulkan": {
+          "status": "OK",
+          "seconds": 2.329
+        },
+        "llm_cuda": {
+          "status": "OK",
+          "seconds": 17.662
+        },
+        "module": {
+          "status": "SKIP",
+          "seconds": 0.0
+        }
+      },
+      "llm": {
+        "cuda": {
+          "output_sha256": "48f9bc79401b07058df6375843995089584f602c60cb7a467dacbe621e47bd7b",
+          "compute_capability": [
+            8,
+            9
+          ],
+          "model": {
+            "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+            "size": 1117320736,
+            "verified": true
+          },
+          "artifacts": {
+            "cuda": {
+              "sha256": "4608f69e25a100abf69f96a44d44cbf5adb0fc35ff8af2608d1a48ca75211772",
+              "size": 241569408,
+              "verified": true
+            },
+            "cudart": {
+              "sha256": "31cce14f8f3aa2f7dc7132718cb456acb3845d3e9771482847c13b0c452c5590",
+              "size": 594379494,
+              "verified": true
+            },
+            "model": {
+              "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+              "size": 1117320736,
+              "verified": true
+            }
+          },
+          "runtime": {
+            "tag": "b13304",
+            "origin": "release",
+            "version": "1"
+          }
+        }
+      },
+      "metrics": {
+        "init_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 51585.5405,
+            "p95": 81291.156,
+            "min": 50801.617,
+            "max": 81291.156
+          },
+          "trials": [
+            {
+              "value": 81291.156,
+              "bytes": null
+            },
+            {
+              "value": 55636.363,
+              "bytes": null
+            },
+            {
+              "value": 50801.617,
+              "bytes": null
+            },
+            {
+              "value": 51471.898,
+              "bytes": null
+            },
+            {
+              "value": 55091.074,
+              "bytes": null
+            },
+            {
+              "value": 51312.431,
+              "bytes": null
+            },
+            {
+              "value": 50884.113,
+              "bytes": null
+            },
+            {
+              "value": 51699.183,
+              "bytes": null
+            },
+            {
+              "value": 51279.467,
+              "bytes": null
+            },
+            {
+              "value": 53708.679,
+              "bytes": null
+            }
+          ]
+        },
+        "init_first_context_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 122352.3965,
+            "p95": 164670.856,
+            "min": 118124.463,
+            "max": 164670.856
+          },
+          "trials": [
+            {
+              "value": 164670.856,
+              "bytes": null
+            },
+            {
+              "value": 127806.746,
+              "bytes": null
+            },
+            {
+              "value": 118124.463,
+              "bytes": null
+            },
+            {
+              "value": 119692.597,
+              "bytes": null
+            },
+            {
+              "value": 125905.65,
+              "bytes": null
+            },
+            {
+              "value": 118643.059,
+              "bytes": null
+            },
+            {
+              "value": 121332.922,
+              "bytes": null
+            },
+            {
+              "value": 123371.871,
+              "bytes": null
+            },
+            {
+              "value": 121166.39,
+              "bytes": null
+            },
+            {
+              "value": 124229.606,
+              "bytes": null
+            }
+          ]
+        },
+        "warm_context_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 64099.929000000004,
+            "p95": 72440.849,
+            "min": 62430.813,
+            "max": 72440.849
+          },
+          "trials": [
+            {
+              "value": 66985.799,
+              "bytes": null
+            },
+            {
+              "value": 64956.501,
+              "bytes": null
+            },
+            {
+              "value": 62902.902,
+              "bytes": null
+            },
+            {
+              "value": 63243.357,
+              "bytes": null
+            },
+            {
+              "value": 70357.502,
+              "bytes": null
+            },
+            {
+              "value": 67759.465,
+              "bytes": null
+            },
+            {
+              "value": 62430.813,
+              "bytes": null
+            },
+            {
+              "value": 62895.156,
+              "bytes": null
+            },
+            {
+              "value": 72440.849,
+              "bytes": null
+            },
+            {
+              "value": 62756.485,
+              "bytes": null
+            }
+          ]
+        },
+        "warm_context_destroy_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 37766.0835,
+            "p95": 41067.386,
+            "min": 36400.206,
+            "max": 41067.386
+          },
+          "trials": [
+            {
+              "value": 37879.673,
+              "bytes": null
+            },
+            {
+              "value": 37557.87,
+              "bytes": null
+            },
+            {
+              "value": 40575.473,
+              "bytes": null
+            },
+            {
+              "value": 41067.386,
+              "bytes": null
+            },
+            {
+              "value": 36400.206,
+              "bytes": null
+            },
+            {
+              "value": 37652.494,
+              "bytes": null
+            },
+            {
+              "value": 38648.468,
+              "bytes": null
+            },
+            {
+              "value": 40676.001,
+              "bytes": null
+            },
+            {
+              "value": 37315.973,
+              "bytes": null
+            },
+            {
+              "value": 36514.281,
+              "bytes": null
+            }
+          ]
+        },
+        "warm_context_cycle_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 103952.0785,
+            "p95": 109767.989,
+            "min": 99281.385,
+            "max": 109767.989
+          },
+          "trials": [
+            {
+              "value": 104876.904,
+              "bytes": null
+            },
+            {
+              "value": 102533.386,
+              "bytes": null
+            },
+            {
+              "value": 103491.188,
+              "bytes": null
+            },
+            {
+              "value": 104322.562,
+              "bytes": null
+            },
+            {
+              "value": 106770.03,
+              "bytes": null
+            },
+            {
+              "value": 105422.792,
+              "bytes": null
+            },
+            {
+              "value": 101090.207,
+              "bytes": null
+            },
+            {
+              "value": 103581.595,
+              "bytes": null
+            },
+            {
+              "value": 109767.989,
+              "bytes": null
+            },
+            {
+              "value": 99281.385,
+              "bytes": null
+            }
+          ]
+        },
+        "context_2_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 56855.966,
+            "p95": 60813.113,
+            "min": 56024.569,
+            "max": 60813.113
+          },
+          "trials": [
+            {
+              "value": 60813.113,
+              "bytes": null
+            },
+            {
+              "value": 57201.428,
+              "bytes": null
+            },
+            {
+              "value": 56828.629,
+              "bytes": null
+            },
+            {
+              "value": 56386.034,
+              "bytes": null
+            },
+            {
+              "value": 56024.569,
+              "bytes": null
+            },
+            {
+              "value": 56253.386,
+              "bytes": null
+            },
+            {
+              "value": 56736.199,
+              "bytes": null
+            },
+            {
+              "value": 57103.415,
+              "bytes": null
+            },
+            {
+              "value": 57327.102,
+              "bytes": null
+            },
+            {
+              "value": 56883.303,
+              "bytes": null
+            }
+          ]
+        },
+        "context_3_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 59805.413,
+            "p95": 71421.426,
+            "min": 59067.104,
+            "max": 71421.426
+          },
+          "trials": [
+            {
+              "value": 71421.426,
+              "bytes": null
+            },
+            {
+              "value": 60396.433,
+              "bytes": null
+            },
+            {
+              "value": 59098.709,
+              "bytes": null
+            },
+            {
+              "value": 59591.543,
+              "bytes": null
+            },
+            {
+              "value": 59443.442,
+              "bytes": null
+            },
+            {
+              "value": 60047.211,
+              "bytes": null
+            },
+            {
+              "value": 62065.846,
+              "bytes": null
+            },
+            {
+              "value": 59307.277,
+              "bytes": null
+            },
+            {
+              "value": 59067.104,
+              "bytes": null
+            },
+            {
+              "value": 60019.283,
+              "bytes": null
+            }
+          ]
+        },
+        "vram_64_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 1078.3335000000002,
+            "p95": 1090.737,
+            "min": 82.934,
+            "max": 1090.737
+          },
+          "trials": [
+            {
+              "value": 82.934,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1025.179,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1066.633,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1073.982,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1079.896,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1078.2,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1078.467,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1080.604,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1086.505,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 1090.737,
+              "bytes": 67108864,
+              "fallbacks": []
+            }
+          ]
+        },
+        "vram_64_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 737.4290000000001,
+            "p95": 777.899,
+            "min": 558.532,
+            "max": 777.899
+          },
+          "trials": [
+            {
+              "value": 733.728,
+              "bytes": 67108864
+            },
+            {
+              "value": 750.256,
+              "bytes": 67108864
+            },
+            {
+              "value": 777.899,
+              "bytes": 67108864
+            },
+            {
+              "value": 735.541,
+              "bytes": 67108864
+            },
+            {
+              "value": 749.913,
+              "bytes": 67108864
+            },
+            {
+              "value": 739.317,
+              "bytes": 67108864
+            },
+            {
+              "value": 763.867,
+              "bytes": 67108864
+            },
+            {
+              "value": 666.433,
+              "bytes": 67108864
+            },
+            {
+              "value": 650.271,
+              "bytes": 67108864
+            },
+            {
+              "value": 558.532,
+              "bytes": 67108864
+            }
+          ]
+        },
+        "vram_64_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 1792.479,
+            "p95": 1844.5320000000002,
+            "min": 816.6619999999999,
+            "max": 1844.5320000000002
+          },
+          "trials": [
+            {
+              "value": 816.6619999999999,
+              "bytes": 67108864
+            },
+            {
+              "value": 1775.435,
+              "bytes": 67108864
+            },
+            {
+              "value": 1844.5320000000002,
+              "bytes": 67108864
+            },
+            {
+              "value": 1809.5230000000001,
+              "bytes": 67108864
+            },
+            {
+              "value": 1829.809,
+              "bytes": 67108864
+            },
+            {
+              "value": 1817.517,
+              "bytes": 67108864
+            },
+            {
+              "value": 1842.334,
+              "bytes": 67108864
+            },
+            {
+              "value": 1747.037,
+              "bytes": 67108864
+            },
+            {
+              "value": 1736.776,
+              "bytes": 67108864
+            },
+            {
+              "value": 1649.2690000000002,
+              "bytes": 67108864
+            }
+          ]
+        },
+        "vram_64_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 101.382,
+            "p95": 173.412,
+            "min": 70.214,
+            "max": 173.412
+          },
+          "trials": [
+            {
+              "value": 119.439,
+              "bytes": 67108864
+            },
+            {
+              "value": 173.412,
+              "bytes": 67108864
+            },
+            {
+              "value": 94.662,
+              "bytes": 67108864
+            },
+            {
+              "value": 103.261,
+              "bytes": 67108864
+            },
+            {
+              "value": 99.503,
+              "bytes": 67108864
+            },
+            {
+              "value": 112.645,
+              "bytes": 67108864
+            },
+            {
+              "value": 108.649,
+              "bytes": 67108864
+            },
+            {
+              "value": 96.787,
+              "bytes": 67108864
+            },
+            {
+              "value": 72.081,
+              "bytes": 67108864
+            },
+            {
+              "value": 70.214,
+              "bytes": 67108864
+            }
+          ]
+        },
+        "vram_1024_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 1880.523,
+            "p95": 24959.159,
+            "min": 86.773,
+            "max": 24959.159
+          },
+          "trials": [
+            {
+              "value": 86.773,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 2026.304,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 1883.293,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 1731.021,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 24959.159,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 1883.408,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 1798.515,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 23933.951,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 1877.753,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 1808.461,
+              "bytes": 1073741824,
+              "fallbacks": []
+            }
+          ]
+        },
+        "vram_1024_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 12415.837,
+            "p95": 12474.483,
+            "min": 8902.202,
+            "max": 12474.483
+          },
+          "trials": [
+            {
+              "value": 8902.202,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12345.317,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12392.041,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12407.432,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12424.242,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12454.468,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12295.92,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12431.305,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12461.26,
+              "bytes": 1073741824
+            },
+            {
+              "value": 12474.483,
+              "bytes": 1073741824
+            }
+          ]
+        },
+        "vram_1024_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 14310.41,
+            "p95": 37383.401,
+            "min": 8988.974999999999,
+            "max": 37383.401
+          },
+          "trials": [
+            {
+              "value": 8988.974999999999,
+              "bytes": 1073741824
+            },
+            {
+              "value": 14371.621,
+              "bytes": 1073741824
+            },
+            {
+              "value": 14275.333999999999,
+              "bytes": 1073741824
+            },
+            {
+              "value": 14138.453000000001,
+              "bytes": 1073741824
+            },
+            {
+              "value": 37383.401,
+              "bytes": 1073741824
+            },
+            {
+              "value": 14337.876,
+              "bytes": 1073741824
+            },
+            {
+              "value": 14094.435,
+              "bytes": 1073741824
+            },
+            {
+              "value": 36365.256,
+              "bytes": 1073741824
+            },
+            {
+              "value": 14339.013,
+              "bytes": 1073741824
+            },
+            {
+              "value": 14282.944,
+              "bytes": 1073741824
+            }
+          ]
+        },
+        "vram_1024_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 1466.1015,
+            "p95": 1615.861,
+            "min": 354.853,
+            "max": 1615.861
+          },
+          "trials": [
+            {
+              "value": 354.853,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1509.258,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1615.861,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1453.137,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1434.567,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1488.125,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1557.841,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1432.93,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1479.066,
+              "bytes": 1073741824
+            },
+            {
+              "value": 1377.023,
+              "bytes": 1073741824
+            }
+          ]
+        },
+        "vram_3072_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 53701.907999999996,
+            "p95": 54459.31,
+            "min": 139.325,
+            "max": 54459.31
+          },
+          "trials": [
+            {
+              "value": 139.325,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 53946.864,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 53566.843,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 53691.661,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 54459.31,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 53664.463,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 53586.14,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 54375.735,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 54400.699,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 53712.155,
+              "bytes": 3221225472,
+              "fallbacks": []
+            }
+          ]
+        },
+        "vram_3072_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 26596.453,
+            "p95": 26667.018,
+            "min": 26485.962,
+            "max": 26667.018
+          },
+          "trials": [
+            {
+              "value": 26485.962,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26649.863,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26575.268,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26595.793,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26537.005,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26600.019,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26597.113,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26604.674,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26595.426,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26667.018,
+              "bytes": 3221225472
+            }
+          ]
+        },
+        "vram_3072_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 80333.31349999999,
+            "p95": 80996.315,
+            "min": 26625.287,
+            "max": 80996.315
+          },
+          "trials": [
+            {
+              "value": 26625.287,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80596.727,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80142.111,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80287.454,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80996.315,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80264.482,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80183.253,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80980.409,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80996.125,
+              "bytes": 3221225472
+            },
+            {
+              "value": 80379.173,
+              "bytes": 3221225472
+            }
+          ]
+        },
+        "vram_3072_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 839.297,
+            "p95": 947.857,
+            "min": 653.489,
+            "max": 947.857
+          },
+          "trials": [
+            {
+              "value": 858.781,
+              "bytes": 3221225472
+            },
+            {
+              "value": 679.452,
+              "bytes": 3221225472
+            },
+            {
+              "value": 851.227,
+              "bytes": 3221225472
+            },
+            {
+              "value": 827.367,
+              "bytes": 3221225472
+            },
+            {
+              "value": 653.489,
+              "bytes": 3221225472
+            },
+            {
+              "value": 798.586,
+              "bytes": 3221225472
+            },
+            {
+              "value": 947.857,
+              "bytes": 3221225472
+            },
+            {
+              "value": 924.964,
+              "bytes": 3221225472
+            },
+            {
+              "value": 775.308,
+              "bytes": 3221225472
+            },
+            {
+              "value": 943.896,
+              "bytes": 3221225472
+            }
+          ]
+        },
+        "context_after_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 60993.373999999996,
+            "p95": 64507.013,
+            "min": 60320.838,
+            "max": 64507.013
+          },
+          "trials": [
+            {
+              "value": 64507.013,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 61426.95,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 61372.998,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60320.838,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60827.38,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 61330.35,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60476.095,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60690.864,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60796.893,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 61159.368,
+              "bytes": 268435456,
+              "retries": []
+            }
+          ]
+        },
+        "small_alloc_idle_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 37.349000000000004,
+            "p95": 50.323,
+            "min": 34.776,
+            "max": 50.323
+          },
+          "trials": [
+            {
+              "value": 47.187,
+              "bytes": 65536
+            },
+            {
+              "value": 44.89,
+              "bytes": 65536
+            },
+            {
+              "value": 41.392,
+              "bytes": 65536
+            },
+            {
+              "value": 37.171,
+              "bytes": 65536
+            },
+            {
+              "value": 50.323,
+              "bytes": 65536
+            },
+            {
+              "value": 37.527,
+              "bytes": 65536
+            },
+            {
+              "value": 35.646,
+              "bytes": 65536
+            },
+            {
+              "value": 34.776,
+              "bytes": 65536
+            },
+            {
+              "value": 35.402,
+              "bytes": 65536
+            },
+            {
+              "value": 36.154,
+              "bytes": 65536
+            }
+          ]
+        },
+        "small_alloc_contended_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 992.846,
+            "p95": 1044.515,
+            "min": 809.17,
+            "max": 1044.515
+          },
+          "trials": [
+            {
+              "value": 809.17,
+              "bytes": 65536
+            },
+            {
+              "value": 985.722,
+              "bytes": 65536
+            },
+            {
+              "value": 993.23,
+              "bytes": 65536
+            },
+            {
+              "value": 992.462,
+              "bytes": 65536
+            },
+            {
+              "value": 893.3,
+              "bytes": 65536
+            },
+            {
+              "value": 956.189,
+              "bytes": 65536
+            },
+            {
+              "value": 1006.427,
+              "bytes": 65536
+            },
+            {
+              "value": 1033.718,
+              "bytes": 65536
+            },
+            {
+              "value": 1044.515,
+              "bytes": 65536
+            },
+            {
+              "value": 1012.541,
+              "bytes": 65536
+            }
+          ]
+        },
+        "pinned_h2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 11.959353162809006,
+            "p95": 12.018291178163482,
+            "min": 11.842737919355784,
+            "max": 12.018291178163482
+          },
+          "trials": [
+            {
+              "value": 11.888397747773922,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.975270318064709,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.842737919355784,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.018291178163482,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.964637843839846,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.858831046878075,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.962871865152211,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.955834460465798,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.901212060808403,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.995198264625953,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "pinned_d2h_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 12.36479469233089,
+            "p95": 12.411203006406367,
+            "min": 12.231055121784076,
+            "max": 12.411203006406367
+          },
+          "trials": [
+            {
+              "value": 12.339749523299924,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.31956587986063,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.411203006406367,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.373454167846692,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.384117501816775,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.303475465233614,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.356135216815087,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.392679719057572,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.391970325243486,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.231055121784076,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "pageable_h2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 10.323468265700075,
+            "p95": 10.430066703200753,
+            "min": 10.159168142150225,
+            "max": 10.430066703200753
+          },
+          "trials": [
+            {
+              "value": 10.270742015897193,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.426381755900149,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.31807198387703,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.239296923276447,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.328864547523123,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.338134667613563,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.430066703200753,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.363035749140801,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.159168142150225,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.171936681009578,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "pageable_d2h_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 10.064877069252324,
+            "p95": 10.13893246761409,
+            "min": 9.797947170490087,
+            "max": 10.13893246761409
+          },
+          "trials": [
+            {
+              "value": 10.066711128351765,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.063043010152883,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.13893246761409,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.797947170490087,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.087474965021679,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.87209804537682,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.101474650604382,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.081813248787487,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.00392113837039,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.888086944734221,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "d2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 48.40001290196821,
+            "p95": 53.00280380179728,
+            "min": 41.313067364032705,
+            "max": 53.00280380179728
+          },
+          "trials": [
+            {
+              "value": 49.407602317654074,
+              "bytes": 33554432
+            },
+            {
+              "value": 48.59538354144762,
+              "bytes": 33554432
+            },
+            {
+              "value": 51.92175164410058,
+              "bytes": 33554432
+            },
+            {
+              "value": 41.920507727096684,
+              "bytes": 33554432
+            },
+            {
+              "value": 41.313067364032705,
+              "bytes": 33554432
+            },
+            {
+              "value": 43.893962008939845,
+              "bytes": 33554432
+            },
+            {
+              "value": 53.00280380179728,
+              "bytes": 33554432
+            },
+            {
+              "value": 48.20464226248881,
+              "bytes": 33554432
+            },
+            {
+              "value": 51.9007102729725,
+              "bytes": 33554432
+            },
+            {
+              "value": 42.80147712560032,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "host_register_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 644.522,
+            "p95": 800.948,
+            "min": 636.471,
+            "max": 800.948
+          },
+          "trials": [
+            {
+              "value": 800.948,
+              "bytes": 33554432
+            },
+            {
+              "value": 657.711,
+              "bytes": 33554432
+            },
+            {
+              "value": 647.707,
+              "bytes": 33554432
+            },
+            {
+              "value": 644.58,
+              "bytes": 33554432
+            },
+            {
+              "value": 646.727,
+              "bytes": 33554432
+            },
+            {
+              "value": 641.766,
+              "bytes": 33554432
+            },
+            {
+              "value": 644.464,
+              "bytes": 33554432
+            },
+            {
+              "value": 637.746,
+              "bytes": 33554432
+            },
+            {
+              "value": 642.531,
+              "bytes": 33554432
+            },
+            {
+              "value": 636.471,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "mapped_host_get_pointer_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 6.5665,
+            "p95": 9.779,
+            "min": 6.172,
+            "max": 9.779
+          },
+          "trials": [
+            {
+              "value": 6.699,
+              "bytes": 16777216
+            },
+            {
+              "value": 6.172,
+              "bytes": 16777216
+            },
+            {
+              "value": 6.202,
+              "bytes": 16777216
+            },
+            {
+              "value": 6.434,
+              "bytes": 16777216
+            },
+            {
+              "value": 6.258,
+              "bytes": 16777216
+            },
+            {
+              "value": 6.21,
+              "bytes": 16777216
+            },
+            {
+              "value": 7.139,
+              "bytes": 16777216
+            },
+            {
+              "value": 8.831,
+              "bytes": 16777216
+            },
+            {
+              "value": 8.862,
+              "bytes": 16777216
+            },
+            {
+              "value": 9.779,
+              "bytes": 16777216
+            }
+          ]
+        },
+        "mapped_host_gpu_read_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 11.945406806087565,
+            "p95": 12.120934695033494,
+            "min": 10.877612389309384,
+            "max": 12.120934695033494
+          },
+          "trials": [
+            {
+              "value": 10.877612389309384,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.886906857927892,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.918963176511626,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.950477777896495,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.884060886522386,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.947133351563211,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.120934695033494,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.94368026061192,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.004880027877697,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.967492665306132,
+              "bytes": 16777216
+            }
+          ]
+        },
+        "mapped_host_gpu_write_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 12.145265564823411,
+            "p95": 12.258831403598762,
+            "min": 11.841693064331249,
+            "max": 12.258831403598762
+          },
+          "trials": [
+            {
+              "value": 11.841693064331249,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.236702048127832,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.04936895501421,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.191184848449616,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.044836050332508,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.258831403598762,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.13871982542811,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.215897573307547,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.13566423045096,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.151811304218711,
+              "bytes": 16777216
+            }
+          ]
+        },
+        "bar1_cpu_read_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "bar1_unsupported",
+                "source": "probe",
+                "operation": "BAR1 DMA-BUF mmap"
+              }
+            }
+          ]
+        },
+        "bar1_cpu_write_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "bar1_unsupported",
+                "source": "probe",
+                "operation": "BAR1 DMA-BUF mmap"
+              }
+            }
+          ]
+        },
+        "managed_gpu_first_touch_pages_per_s": {
+          "unit": "pages/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 1894244.945640682,
+            "p95": 1970082.7352982697,
+            "min": 1817593.6497821861,
+            "max": 1970082.7352982697
+          },
+          "trials": [
+            {
+              "value": 1906377.5916856618,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1898726.4023793417,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1865872.2132633633,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1855059.8614592745,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1864868.5133387498,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1817593.6497821861,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1889763.4889020224,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1928415.5754397258,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1926563.8632873406,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 1970082.7352982697,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            }
+          ]
+        },
+        "managed_cpu_readback_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 7278.7035,
+            "p95": 7381.305,
+            "min": 7220.459,
+            "max": 7381.305
+          },
+          "trials": [
+            {
+              "value": 7327.975,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7290.337,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7250.573,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7248.359,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7381.305,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7303.626,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7220.459,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7267.07,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7265.875,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 7323.958,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            }
+          ]
+        },
+        "empty_stream_event_sync_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 1.616,
+            "p95": 3.881,
+            "min": 1.492,
+            "max": 3.881
+          },
+          "trials": [
+            {
+              "value": 3.881,
+              "bytes": null
+            },
+            {
+              "value": 3.297,
+              "bytes": null
+            },
+            {
+              "value": 2.064,
+              "bytes": null
+            },
+            {
+              "value": 1.877,
+              "bytes": null
+            },
+            {
+              "value": 1.63,
+              "bytes": null
+            },
+            {
+              "value": 1.602,
+              "bytes": null
+            },
+            {
+              "value": 1.506,
+              "bytes": null
+            },
+            {
+              "value": 1.59,
+              "bytes": null
+            },
+            {
+              "value": 1.551,
+              "bytes": null
+            },
+            {
+              "value": 1.492,
+              "bytes": null
+            }
+          ]
+        },
+        "empty_kernel_submit_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 6.13,
+            "p95": 8.769,
+            "min": 5.411,
+            "max": 8.769
+          },
+          "trials": [
+            {
+              "value": 8.769,
+              "bytes": null
+            },
+            {
+              "value": 7.64,
+              "bytes": null
+            },
+            {
+              "value": 7.026,
+              "bytes": null
+            },
+            {
+              "value": 6.039,
+              "bytes": null
+            },
+            {
+              "value": 6.793,
+              "bytes": null
+            },
+            {
+              "value": 6.114,
+              "bytes": null
+            },
+            {
+              "value": 5.411,
+              "bytes": null
+            },
+            {
+              "value": 5.554,
+              "bytes": null
+            },
+            {
+              "value": 6.146,
+              "bytes": null
+            },
+            {
+              "value": 5.933,
+              "bytes": null
+            }
+          ]
+        },
+        "empty_kernel_launch_and_sync_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 20.0295,
+            "p95": 28.17,
+            "min": 10.05,
+            "max": 28.17
+          },
+          "trials": [
+            {
+              "value": 13.837,
+              "bytes": null
+            },
+            {
+              "value": 10.571,
+              "bytes": null
+            },
+            {
+              "value": 10.05,
+              "bytes": null
+            },
+            {
+              "value": 28.17,
+              "bytes": null
+            },
+            {
+              "value": 21.28,
+              "bytes": null
+            },
+            {
+              "value": 19.922,
+              "bytes": null
+            },
+            {
+              "value": 19.23,
+              "bytes": null
+            },
+            {
+              "value": 22.451,
+              "bytes": null
+            },
+            {
+              "value": 20.991,
+              "bytes": null
+            },
+            {
+              "value": 20.137,
+              "bytes": null
+            }
+          ]
+        },
+        "smi_wall_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 113893.39,
+            "p95": 113917.863,
+            "min": 113850.246,
+            "max": 113917.863
+          },
+          "trials": [
+            {
+              "value": 113850.246,
+              "bytes": null
+            },
+            {
+              "value": 113917.863,
+              "bytes": null
+            },
+            {
+              "value": 113873.916,
+              "bytes": null
+            },
+            {
+              "value": 113913.929,
+              "bytes": null
+            },
+            {
+              "value": 113911.748,
+              "bytes": null
+            },
+            {
+              "value": 113882.187,
+              "bytes": null
+            },
+            {
+              "value": 113913.43,
+              "bytes": null
+            },
+            {
+              "value": 113893.862,
+              "bytes": null
+            },
+            {
+              "value": 113876.195,
+              "bytes": null
+            },
+            {
+              "value": 113892.918,
+              "bytes": null
+            }
+          ]
+        },
+        "vulkan_wall_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 214023.876,
+            "p95": 314672.501,
+            "min": 213991.498,
+            "max": 314672.501
+          },
+          "trials": [
+            {
+              "value": 314672.501,
+              "bytes": null
+            },
+            {
+              "value": 214013.48,
+              "bytes": null
+            },
+            {
+              "value": 214378.745,
+              "bytes": null
+            },
+            {
+              "value": 214242.61,
+              "bytes": null
+            },
+            {
+              "value": 214009.574,
+              "bytes": null
+            },
+            {
+              "value": 213991.498,
+              "bytes": null
+            },
+            {
+              "value": 214080.218,
+              "bytes": null
+            },
+            {
+              "value": 214033.351,
+              "bytes": null
+            },
+            {
+              "value": 214014.253,
+              "bytes": null
+            },
+            {
+              "value": 214014.401,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_pp512_tps": {
+          "unit": "tokens/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 6257.745000000001,
+            "p95": 6293.9,
+            "min": 6130.74,
+            "max": 6293.9
+          },
+          "trials": [
+            {
+              "value": 6172.12,
+              "bytes": null
+            },
+            {
+              "value": 6273.87,
+              "bytes": null
+            },
+            {
+              "value": 6269.76,
+              "bytes": null
+            },
+            {
+              "value": 6289.57,
+              "bytes": null
+            },
+            {
+              "value": 6250.22,
+              "bytes": null
+            },
+            {
+              "value": 6228.72,
+              "bytes": null
+            },
+            {
+              "value": 6230.65,
+              "bytes": null
+            },
+            {
+              "value": 6265.27,
+              "bytes": null
+            },
+            {
+              "value": 6293.9,
+              "bytes": null
+            },
+            {
+              "value": 6130.74,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_tg128_tps": {
+          "unit": "tokens/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 105.2835,
+            "p95": 105.592,
+            "min": 105.172,
+            "max": 105.592
+          },
+          "trials": [
+            {
+              "value": 105.592,
+              "bytes": null
+            },
+            {
+              "value": 105.413,
+              "bytes": null
+            },
+            {
+              "value": 105.454,
+              "bytes": null
+            },
+            {
+              "value": 105.387,
+              "bytes": null
+            },
+            {
+              "value": 105.288,
+              "bytes": null
+            },
+            {
+              "value": 105.257,
+              "bytes": null
+            },
+            {
+              "value": 105.279,
+              "bytes": null
+            },
+            {
+              "value": 105.172,
+              "bytes": null
+            },
+            {
+              "value": 105.199,
+              "bytes": null
+            },
+            {
+              "value": 105.218,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_load_ms": {
+          "unit": "ms",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 1,
+          "stats": {
+            "median": 281.17,
+            "p95": 281.17,
+            "min": 281.17,
+            "max": 281.17
+          },
+          "trials": [
+            {
+              "value": 281.17,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_cuda_model_mib": {
+          "unit": "MiB",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 1,
+          "stats": {
+            "median": 934.7,
+            "p95": 934.7,
+            "min": 934.7,
+            "max": 934.7
+          },
+          "trials": [
+            {
+              "value": 934.7,
+              "bytes": null
+            }
+          ]
+        },
+        "module_unload_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "module_load_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "driver": {
+        "device_name": "NVIDIA RTX 500 Ada Generation Laptop GPU",
+        "distro": "Ubuntu",
+        "kernel": "6.8.0-155-generic",
+        "nvrm_version": "580.196.07",
+        "module_version": "0.3.2",
+        "distro_version": "24.04",
+        "module": "nvidia_rs",
+        "cuda_driver_api": 13000,
+        "compute_capability": [
+          8,
+          9
+        ],
+        "pci_device_id": "10de:28ba",
+        "vram_bytes": 3889954816,
+        "persistence_mode": "disabled",
+        "gpu_state": "unknown",
+        "nvidia_persistenced": false,
+        "architecture": "ada"
+      },
+      "tool": {
+        "version": "3",
+        "git_commit": null,
+        "date": "20261215"
+      },
+      "settings": {
+        "repetitions": 10,
+        "timeout_s": 120,
+        "quick": false,
+        "offline": false,
+        "module_cycle": false,
+        "llm_timeout_s": 3600,
+        "llm_backend": "cuda",
+        "only": [],
+        "skip": []
+      },
+      "passed": true,
+      "interrupted": false,
+      "stop": null,
+      "worker_errors": [
+        {
+          "code": "bar1_unsupported",
+          "source": "probe",
+          "operation": "BAR1 DMA-BUF mmap",
+          "case": "bar1"
+        }
+      ],
+      "tests": {
+        "cold": {
+          "status": "OK",
+          "seconds": 2.251
+        },
+        "context": {
+          "status": "OK",
+          "seconds": 1.357
+        },
+        "multi_context": {
+          "status": "OK",
+          "seconds": 2.828
+        },
+        "vram_64_mib": {
+          "status": "OK",
+          "seconds": 0.272
+        },
+        "vram_1024_mib": {
+          "status": "OK",
+          "seconds": 1.376
+        },
+        "vram_3072_mib": {
+          "status": "OK",
+          "seconds": 3.68
+        },
+        "after_free": {
+          "status": "OK",
+          "seconds": 1.434
+        },
+        "idle_alloc": {
+          "status": "OK",
+          "seconds": 0.232
+        },
+        "contended_alloc": {
+          "status": "OK",
+          "seconds": 1.083
+        },
+        "pinned": {
+          "status": "OK",
+          "seconds": 0.524
+        },
+        "pageable": {
+          "status": "OK",
+          "seconds": 0.524
+        },
+        "d2d": {
+          "status": "OK",
+          "seconds": 0.373
+        },
+        "register": {
+          "status": "OK",
+          "seconds": 0.223
+        },
+        "mapped_host": {
+          "status": "OK",
+          "seconds": 0.431
+        },
+        "bar1": {
+          "status": "SKIP",
+          "seconds": 0.122
+        },
+        "managed": {
+          "status": "OK",
+          "seconds": 0.523
+        },
+        "event": {
+          "status": "OK",
+          "seconds": 0.222
+        },
+        "launch": {
+          "status": "OK",
+          "seconds": 0.222
+        },
+        "smi": {
+          "status": "OK",
+          "seconds": 1.628
+        },
+        "vulkan": {
+          "status": "OK",
+          "seconds": 3.25
+        },
+        "llm_cuda": {
+          "status": "OK",
+          "seconds": 17.061
+        },
+        "module": {
+          "status": "SKIP",
+          "seconds": 0.0
+        }
+      },
+      "llm": {
+        "cuda": {
+          "output_sha256": "48f9bc79401b07058df6375843995089584f602c60cb7a467dacbe621e47bd7b",
+          "compute_capability": [
+            8,
+            9
+          ],
+          "model": {
+            "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+            "size": 1117320736,
+            "verified": true
+          },
+          "artifacts": {
+            "cuda": {
+              "sha256": "4608f69e25a100abf69f96a44d44cbf5adb0fc35ff8af2608d1a48ca75211772",
+              "size": 241569408,
+              "verified": true
+            },
+            "cudart": {
+              "sha256": "31cce14f8f3aa2f7dc7132718cb456acb3845d3e9771482847c13b0c452c5590",
+              "size": 594379494,
+              "verified": true
+            },
+            "model": {
+              "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+              "size": 1117320736,
+              "verified": true
+            }
+          },
+          "runtime": {
+            "tag": "b13304",
+            "origin": "release",
+            "version": "1"
+          }
+        }
+      },
+      "metrics": {
+        "init_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 8208.042,
+            "p95": 16411.522,
+            "min": 7658.842,
+            "max": 16411.522
+          },
+          "trials": [
+            {
+              "value": 16411.522,
+              "bytes": null
+            },
+            {
+              "value": 8243.764,
+              "bytes": null
+            },
+            {
+              "value": 7658.842,
+              "bytes": null
+            },
+            {
+              "value": 8023.25,
+              "bytes": null
+            },
+            {
+              "value": 8754.553,
+              "bytes": null
+            },
+            {
+              "value": 7770.916,
+              "bytes": null
+            },
+            {
+              "value": 7989.366,
+              "bytes": null
+            },
+            {
+              "value": 8678.471,
+              "bytes": null
+            },
+            {
+              "value": 8720.484,
+              "bytes": null
+            },
+            {
+              "value": 8172.32,
+              "bytes": null
+            }
+          ]
+        },
+        "init_first_context_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 81073.287,
+            "p95": 97982.304,
+            "min": 76852.773,
+            "max": 97982.304
+          },
+          "trials": [
+            {
+              "value": 97982.304,
+              "bytes": null
+            },
+            {
+              "value": 81326.954,
+              "bytes": null
+            },
+            {
+              "value": 78589.133,
+              "bytes": null
+            },
+            {
+              "value": 76852.773,
+              "bytes": null
+            },
+            {
+              "value": 82805.048,
+              "bytes": null
+            },
+            {
+              "value": 80819.62,
+              "bytes": null
+            },
+            {
+              "value": 82118.571,
+              "bytes": null
+            },
+            {
+              "value": 77930.712,
+              "bytes": null
+            },
+            {
+              "value": 79124.245,
+              "bytes": null
+            },
+            {
+              "value": 82936.443,
+              "bytes": null
+            }
+          ]
+        },
+        "warm_context_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 68732.043,
+            "p95": 70312.642,
+            "min": 62452.067,
+            "max": 70312.642
+          },
+          "trials": [
+            {
+              "value": 69523.804,
+              "bytes": null
+            },
+            {
+              "value": 70052.29,
+              "bytes": null
+            },
+            {
+              "value": 69023.256,
+              "bytes": null
+            },
+            {
+              "value": 68440.83,
+              "bytes": null
+            },
+            {
+              "value": 62452.067,
+              "bytes": null
+            },
+            {
+              "value": 66750.575,
+              "bytes": null
+            },
+            {
+              "value": 67201.66,
+              "bytes": null
+            },
+            {
+              "value": 70305.958,
+              "bytes": null
+            },
+            {
+              "value": 66946.684,
+              "bytes": null
+            },
+            {
+              "value": 70312.642,
+              "bytes": null
+            }
+          ]
+        },
+        "warm_context_destroy_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 32312.792,
+            "p95": 38484.44,
+            "min": 30441.394,
+            "max": 38484.44
+          },
+          "trials": [
+            {
+              "value": 38484.44,
+              "bytes": null
+            },
+            {
+              "value": 36353.097,
+              "bytes": null
+            },
+            {
+              "value": 35675.485,
+              "bytes": null
+            },
+            {
+              "value": 33225.584,
+              "bytes": null
+            },
+            {
+              "value": 33157.14,
+              "bytes": null
+            },
+            {
+              "value": 30683.972,
+              "bytes": null
+            },
+            {
+              "value": 31468.444,
+              "bytes": null
+            },
+            {
+              "value": 31298.957,
+              "bytes": null
+            },
+            {
+              "value": 31157.156,
+              "bytes": null
+            },
+            {
+              "value": 30441.394,
+              "bytes": null
+            }
+          ]
+        },
+        "warm_context_cycle_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 101194.2705,
+            "p95": 108019.45,
+            "min": 95620.472,
+            "max": 108019.45
+          },
+          "trials": [
+            {
+              "value": 108019.45,
+              "bytes": null
+            },
+            {
+              "value": 106422.076,
+              "bytes": null
+            },
+            {
+              "value": 104713.936,
+              "bytes": null
+            },
+            {
+              "value": 101677.502,
+              "bytes": null
+            },
+            {
+              "value": 95620.472,
+              "bytes": null
+            },
+            {
+              "value": 97448.765,
+              "bytes": null
+            },
+            {
+              "value": 98682.066,
+              "bytes": null
+            },
+            {
+              "value": 101620.099,
+              "bytes": null
+            },
+            {
+              "value": 98118.71,
+              "bytes": null
+            },
+            {
+              "value": 100768.442,
+              "bytes": null
+            }
+          ]
+        },
+        "context_2_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 54474.233,
+            "p95": 57482.488,
+            "min": 54088.325,
+            "max": 57482.488
+          },
+          "trials": [
+            {
+              "value": 57482.488,
+              "bytes": null
+            },
+            {
+              "value": 55495.399,
+              "bytes": null
+            },
+            {
+              "value": 55016.347,
+              "bytes": null
+            },
+            {
+              "value": 54641.796,
+              "bytes": null
+            },
+            {
+              "value": 54541.27,
+              "bytes": null
+            },
+            {
+              "value": 54088.325,
+              "bytes": null
+            },
+            {
+              "value": 54252.711,
+              "bytes": null
+            },
+            {
+              "value": 54407.196,
+              "bytes": null
+            },
+            {
+              "value": 54401.458,
+              "bytes": null
+            },
+            {
+              "value": 54396.546,
+              "bytes": null
+            }
+          ]
+        },
+        "context_3_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 54831.3495,
+            "p95": 65945.555,
+            "min": 53905.671,
+            "max": 65945.555
+          },
+          "trials": [
+            {
+              "value": 65945.555,
+              "bytes": null
+            },
+            {
+              "value": 56198.605,
+              "bytes": null
+            },
+            {
+              "value": 55120.597,
+              "bytes": null
+            },
+            {
+              "value": 54482.774,
+              "bytes": null
+            },
+            {
+              "value": 54898.804,
+              "bytes": null
+            },
+            {
+              "value": 53967.792,
+              "bytes": null
+            },
+            {
+              "value": 54939.809,
+              "bytes": null
+            },
+            {
+              "value": 53905.671,
+              "bytes": null
+            },
+            {
+              "value": 54763.895,
+              "bytes": null
+            },
+            {
+              "value": 54146.302,
+              "bytes": null
+            }
+          ]
+        },
+        "vram_64_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 6709.98,
+            "p95": 6865.052,
+            "min": 5930.803,
+            "max": 6865.052
+          },
+          "trials": [
+            {
+              "value": 5930.803,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 6104.294,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 5934.108,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 6765.091,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 6715.717,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 6865.052,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 6704.243,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 6838.677,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 6684.629,
+              "bytes": 67108864,
+              "fallbacks": []
+            },
+            {
+              "value": 6815.893,
+              "bytes": 67108864,
+              "fallbacks": []
+            }
+          ]
+        },
+        "vram_64_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 768.851,
+            "p95": 790.16,
+            "min": 587.109,
+            "max": 790.16
+          },
+          "trials": [
+            {
+              "value": 631.078,
+              "bytes": 67108864
+            },
+            {
+              "value": 658.57,
+              "bytes": 67108864
+            },
+            {
+              "value": 782.763,
+              "bytes": 67108864
+            },
+            {
+              "value": 772.04,
+              "bytes": 67108864
+            },
+            {
+              "value": 790.16,
+              "bytes": 67108864
+            },
+            {
+              "value": 765.662,
+              "bytes": 67108864
+            },
+            {
+              "value": 772.502,
+              "bytes": 67108864
+            },
+            {
+              "value": 678.527,
+              "bytes": 67108864
+            },
+            {
+              "value": 787.119,
+              "bytes": 67108864
+            },
+            {
+              "value": 587.109,
+              "bytes": 67108864
+            }
+          ]
+        },
+        "vram_64_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 7474.2465,
+            "p95": 7630.714,
+            "min": 6561.880999999999,
+            "max": 7630.714
+          },
+          "trials": [
+            {
+              "value": 6561.880999999999,
+              "bytes": 67108864
+            },
+            {
+              "value": 6762.864,
+              "bytes": 67108864
+            },
+            {
+              "value": 6716.871,
+              "bytes": 67108864
+            },
+            {
+              "value": 7537.131,
+              "bytes": 67108864
+            },
+            {
+              "value": 7505.8769999999995,
+              "bytes": 67108864
+            },
+            {
+              "value": 7630.714,
+              "bytes": 67108864
+            },
+            {
+              "value": 7476.745000000001,
+              "bytes": 67108864
+            },
+            {
+              "value": 7517.204,
+              "bytes": 67108864
+            },
+            {
+              "value": 7471.748,
+              "bytes": 67108864
+            },
+            {
+              "value": 7403.002,
+              "bytes": 67108864
+            }
+          ]
+        },
+        "vram_64_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 54.667500000000004,
+            "p95": 82.487,
+            "min": 39.072,
+            "max": 82.487
+          },
+          "trials": [
+            {
+              "value": 82.487,
+              "bytes": 67108864
+            },
+            {
+              "value": 39.622,
+              "bytes": 67108864
+            },
+            {
+              "value": 52.378,
+              "bytes": 67108864
+            },
+            {
+              "value": 58.308,
+              "bytes": 67108864
+            },
+            {
+              "value": 66.961,
+              "bytes": 67108864
+            },
+            {
+              "value": 51.511,
+              "bytes": 67108864
+            },
+            {
+              "value": 53.374,
+              "bytes": 67108864
+            },
+            {
+              "value": 61.176,
+              "bytes": 67108864
+            },
+            {
+              "value": 55.961,
+              "bytes": 67108864
+            },
+            {
+              "value": 39.072,
+              "bytes": 67108864
+            }
+          ]
+        },
+        "vram_1024_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 106585.353,
+            "p95": 107765.999,
+            "min": 104374.713,
+            "max": 107765.999
+          },
+          "trials": [
+            {
+              "value": 104374.713,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 105388.606,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 105138.857,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 105464.168,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 107484.359,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 107550.272,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 107540.121,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 107765.999,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 107685.135,
+              "bytes": 1073741824,
+              "fallbacks": []
+            },
+            {
+              "value": 105686.347,
+              "bytes": 1073741824,
+              "fallbacks": []
+            }
+          ]
+        },
+        "vram_1024_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 9130.3135,
+            "p95": 9141.257,
+            "min": 9047.587,
+            "max": 9141.257
+          },
+          "trials": [
+            {
+              "value": 9138.795,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9047.587,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9083.395,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9103.641,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9141.257,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9138.254,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9129.96,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9102.038,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9130.667,
+              "bytes": 1073741824
+            },
+            {
+              "value": 9131.474,
+              "bytes": 1073741824
+            }
+          ]
+        },
+        "vram_1024_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 115721.71849999999,
+            "p95": 116868.037,
+            "min": 113513.508,
+            "max": 116868.037
+          },
+          "trials": [
+            {
+              "value": 113513.508,
+              "bytes": 1073741824
+            },
+            {
+              "value": 114436.193,
+              "bytes": 1073741824
+            },
+            {
+              "value": 114222.25200000001,
+              "bytes": 1073741824
+            },
+            {
+              "value": 114567.80900000001,
+              "bytes": 1073741824
+            },
+            {
+              "value": 116625.616,
+              "bytes": 1073741824
+            },
+            {
+              "value": 116688.526,
+              "bytes": 1073741824
+            },
+            {
+              "value": 116670.081,
+              "bytes": 1073741824
+            },
+            {
+              "value": 116868.037,
+              "bytes": 1073741824
+            },
+            {
+              "value": 116815.802,
+              "bytes": 1073741824
+            },
+            {
+              "value": 114817.821,
+              "bytes": 1073741824
+            }
+          ]
+        },
+        "vram_1024_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 80.5795,
+            "p95": 113.618,
+            "min": 54.697,
+            "max": 113.618
+          },
+          "trials": [
+            {
+              "value": 113.618,
+              "bytes": 1073741824
+            },
+            {
+              "value": 79.88,
+              "bytes": 1073741824
+            },
+            {
+              "value": 74.289,
+              "bytes": 1073741824
+            },
+            {
+              "value": 81.279,
+              "bytes": 1073741824
+            },
+            {
+              "value": 86.737,
+              "bytes": 1073741824
+            },
+            {
+              "value": 64.646,
+              "bytes": 1073741824
+            },
+            {
+              "value": 91.738,
+              "bytes": 1073741824
+            },
+            {
+              "value": 86.013,
+              "bytes": 1073741824
+            },
+            {
+              "value": 75.998,
+              "bytes": 1073741824
+            },
+            {
+              "value": 54.697,
+              "bytes": 1073741824
+            }
+          ]
+        },
+        "vram_3072_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 317590.4125,
+            "p95": 321031.961,
+            "min": 310497.229,
+            "max": 321031.961
+          },
+          "trials": [
+            {
+              "value": 316430.781,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 316965.355,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 310497.229,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 317639.413,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 318980.137,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 316470.947,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 319656.897,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 321031.961,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 317541.412,
+              "bytes": 3221225472,
+              "fallbacks": []
+            },
+            {
+              "value": 320175.645,
+              "bytes": 3221225472,
+              "fallbacks": []
+            }
+          ]
+        },
+        "vram_3072_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 26693.803999999996,
+            "p95": 26754.23,
+            "min": 26633.588,
+            "max": 26754.23
+          },
+          "trials": [
+            {
+              "value": 26720.87,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26633.588,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26723.775,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26679.824,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26738.687,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26691.813,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26754.23,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26695.795,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26690.581,
+              "bytes": 3221225472
+            },
+            {
+              "value": 26680.527,
+              "bytes": 3221225472
+            }
+          ]
+        },
+        "vram_3072_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 344275.615,
+            "p95": 347727.756,
+            "min": 337221.004,
+            "max": 347727.756
+          },
+          "trials": [
+            {
+              "value": 343151.651,
+              "bytes": 3221225472
+            },
+            {
+              "value": 343598.94299999997,
+              "bytes": 3221225472
+            },
+            {
+              "value": 337221.004,
+              "bytes": 3221225472
+            },
+            {
+              "value": 344319.237,
+              "bytes": 3221225472
+            },
+            {
+              "value": 345718.82399999996,
+              "bytes": 3221225472
+            },
+            {
+              "value": 343162.76,
+              "bytes": 3221225472
+            },
+            {
+              "value": 346411.127,
+              "bytes": 3221225472
+            },
+            {
+              "value": 347727.756,
+              "bytes": 3221225472
+            },
+            {
+              "value": 344231.993,
+              "bytes": 3221225472
+            },
+            {
+              "value": 346856.172,
+              "bytes": 3221225472
+            }
+          ]
+        },
+        "vram_3072_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 111.706,
+            "p95": 186.591,
+            "min": 78.748,
+            "max": 186.591
+          },
+          "trials": [
+            {
+              "value": 122.892,
+              "bytes": 3221225472
+            },
+            {
+              "value": 78.748,
+              "bytes": 3221225472
+            },
+            {
+              "value": 186.591,
+              "bytes": 3221225472
+            },
+            {
+              "value": 116.498,
+              "bytes": 3221225472
+            },
+            {
+              "value": 107.962,
+              "bytes": 3221225472
+            },
+            {
+              "value": 115.45,
+              "bytes": 3221225472
+            },
+            {
+              "value": 143.373,
+              "bytes": 3221225472
+            },
+            {
+              "value": 86.641,
+              "bytes": 3221225472
+            },
+            {
+              "value": 102.165,
+              "bytes": 3221225472
+            },
+            {
+              "value": 100.153,
+              "bytes": 3221225472
+            }
+          ]
+        },
+        "context_after_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 60058.571500000005,
+            "p95": 61528.341,
+            "min": 58824.884,
+            "max": 61528.341
+          },
+          "trials": [
+            {
+              "value": 61528.341,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60785.467,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60869.737,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 59913.661,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 59641.304,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60215.251,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 59847.164,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 60203.482,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 58824.884,
+              "bytes": 268435456,
+              "retries": []
+            },
+            {
+              "value": 59509.39,
+              "bytes": 268435456,
+              "retries": []
+            }
+          ]
+        },
+        "small_alloc_idle_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 218.3655,
+            "p95": 239.659,
+            "min": 201.157,
+            "max": 239.659
+          },
+          "trials": [
+            {
+              "value": 231.349,
+              "bytes": 65536
+            },
+            {
+              "value": 239.659,
+              "bytes": 65536
+            },
+            {
+              "value": 235.289,
+              "bytes": 65536
+            },
+            {
+              "value": 227.577,
+              "bytes": 65536
+            },
+            {
+              "value": 220.345,
+              "bytes": 65536
+            },
+            {
+              "value": 202.605,
+              "bytes": 65536
+            },
+            {
+              "value": 208.088,
+              "bytes": 65536
+            },
+            {
+              "value": 201.157,
+              "bytes": 65536
+            },
+            {
+              "value": 216.386,
+              "bytes": 65536
+            },
+            {
+              "value": 202.308,
+              "bytes": 65536
+            }
+          ]
+        },
+        "small_alloc_contended_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 52949.678499999995,
+            "p95": 107269.95,
+            "min": 50110.685,
+            "max": 107269.95
+          },
+          "trials": [
+            {
+              "value": 107269.95,
+              "bytes": 65536
+            },
+            {
+              "value": 50881.71,
+              "bytes": 65536
+            },
+            {
+              "value": 51405.124,
+              "bytes": 65536
+            },
+            {
+              "value": 53009.385,
+              "bytes": 65536
+            },
+            {
+              "value": 53051.388,
+              "bytes": 65536
+            },
+            {
+              "value": 50110.685,
+              "bytes": 65536
+            },
+            {
+              "value": 52952.005,
+              "bytes": 65536
+            },
+            {
+              "value": 53122.304,
+              "bytes": 65536
+            },
+            {
+              "value": 52947.352,
+              "bytes": 65536
+            },
+            {
+              "value": 51325.652,
+              "bytes": 65536
+            }
+          ]
+        },
+        "pinned_h2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 11.734909450680583,
+            "p95": 11.868109138227348,
+            "min": 11.673823230518684,
+            "max": 11.868109138227348
+          },
+          "trials": [
+            {
+              "value": 11.71001662218844,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.673823230518684,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.706642040028985,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.759802279172725,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.70796140895689,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.69721088871722,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.805301234660853,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.868109138227348,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.792025286072594,
+              "bytes": 33554432
+            },
+            {
+              "value": 11.802593835814717,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "pinned_d2h_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 12.157328262948111,
+            "p95": 12.331251201265376,
+            "min": 12.111213538512182,
+            "max": 12.331251201265376
+          },
+          "trials": [
+            {
+              "value": 12.1170259826224,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.111213538512182,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.331251201265376,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.125669669556808,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.237581225106377,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.188275446974565,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.159059350114363,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.17832225572986,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.149492522441005,
+              "bytes": 33554432
+            },
+            {
+              "value": 12.155597175781859,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "pageable_h2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 10.339142058783253,
+            "p95": 10.456547021757963,
+            "min": 10.174650969147741,
+            "max": 10.456547021757963
+          },
+          "trials": [
+            {
+              "value": 10.200651782674255,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.28423400698684,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.275796575288979,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.174650969147741,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.35164154424241,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.326642573324097,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.456547021757963,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.397991206103729,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.376630276461242,
+              "bytes": 33554432
+            },
+            {
+              "value": 10.380967378367684,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "pageable_d2h_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 9.849416913774496,
+            "p95": 9.881019963502478,
+            "min": 9.62588288956368,
+            "max": 9.881019963502478
+          },
+          "trials": [
+            {
+              "value": 9.805325561021396,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.850018273700403,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.807153980330996,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.75121612553839,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.879478043809625,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.62588288956368,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.881019963502478,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.853729474353147,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.862212376661475,
+              "bytes": 33554432
+            },
+            {
+              "value": 9.848815553848588,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "d2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 47.93761382660811,
+            "p95": 52.94501388538248,
+            "min": 43.26846113574057,
+            "max": 52.94501388538248
+          },
+          "trials": [
+            {
+              "value": 48.75404038422699,
+              "bytes": 33554432
+            },
+            {
+              "value": 46.797914106835776,
+              "bytes": 33554432
+            },
+            {
+              "value": 43.26846113574057,
+              "bytes": 33554432
+            },
+            {
+              "value": 50.27483743369992,
+              "bytes": 33554432
+            },
+            {
+              "value": 47.121187268989225,
+              "bytes": 33554432
+            },
+            {
+              "value": 45.31516824494779,
+              "bytes": 33554432
+            },
+            {
+              "value": 51.04290536480589,
+              "bytes": 33554432
+            },
+            {
+              "value": 49.99155544828532,
+              "bytes": 33554432
+            },
+            {
+              "value": 52.94501388538248,
+              "bytes": 33554432
+            },
+            {
+              "value": 47.08045977011494,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "host_register_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 494.525,
+            "p95": 673.999,
+            "min": 457.789,
+            "max": 673.999
+          },
+          "trials": [
+            {
+              "value": 673.999,
+              "bytes": 33554432
+            },
+            {
+              "value": 546.151,
+              "bytes": 33554432
+            },
+            {
+              "value": 467.712,
+              "bytes": 33554432
+            },
+            {
+              "value": 468.538,
+              "bytes": 33554432
+            },
+            {
+              "value": 457.789,
+              "bytes": 33554432
+            },
+            {
+              "value": 475.303,
+              "bytes": 33554432
+            },
+            {
+              "value": 515.281,
+              "bytes": 33554432
+            },
+            {
+              "value": 513.747,
+              "bytes": 33554432
+            },
+            {
+              "value": 590.646,
+              "bytes": 33554432
+            },
+            {
+              "value": 459.508,
+              "bytes": 33554432
+            }
+          ]
+        },
+        "mapped_host_get_pointer_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 5.9245,
+            "p95": 7.222,
+            "min": 5.389,
+            "max": 7.222
+          },
+          "trials": [
+            {
+              "value": 6.655,
+              "bytes": 16777216
+            },
+            {
+              "value": 5.635,
+              "bytes": 16777216
+            },
+            {
+              "value": 5.781,
+              "bytes": 16777216
+            },
+            {
+              "value": 5.598,
+              "bytes": 16777216
+            },
+            {
+              "value": 5.389,
+              "bytes": 16777216
+            },
+            {
+              "value": 6.082,
+              "bytes": 16777216
+            },
+            {
+              "value": 5.698,
+              "bytes": 16777216
+            },
+            {
+              "value": 6.068,
+              "bytes": 16777216
+            },
+            {
+              "value": 6.107,
+              "bytes": 16777216
+            },
+            {
+              "value": 7.222,
+              "bytes": 16777216
+            }
+          ]
+        },
+        "mapped_host_gpu_read_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 12.137177100711199,
+            "p95": 12.27742810329094,
+            "min": 11.107215658079324,
+            "max": 12.27742810329094
+          },
+          "trials": [
+            {
+              "value": 12.12848788034324,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.27742810329094,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.131320559348126,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.208928114011597,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.004106973053535,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.208617162866547,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.107215658079324,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.14303364207427,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.126699501407307,
+              "bytes": 16777216
+            },
+            {
+              "value": 12.203697359185025,
+              "bytes": 16777216
+            }
+          ]
+        },
+        "mapped_host_gpu_write_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 11.72724489202352,
+            "p95": 11.956856948599789,
+            "min": 10.731786198602974,
+            "max": 11.956856948599789
+          },
+          "trials": [
+            {
+              "value": 11.916355745907955,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.647317895415,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.811821526005456,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.686480093117277,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.68076016909975,
+              "bytes": 16777216
+            },
+            {
+              "value": 10.731786198602974,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.929395837244094,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.956856948599789,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.768009690929764,
+              "bytes": 16777216
+            },
+            {
+              "value": 11.581971926661112,
+              "bytes": 16777216
+            }
+          ]
+        },
+        "bar1_cpu_read_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "bar1_unsupported",
+                "source": "probe",
+                "operation": "BAR1 DMA-BUF mmap"
+              }
+            }
+          ]
+        },
+        "bar1_cpu_write_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "bar1_unsupported",
+                "source": "probe",
+                "operation": "BAR1 DMA-BUF mmap"
+              }
+            }
+          ]
+        },
+        "managed_gpu_first_touch_pages_per_s": {
+          "unit": "pages/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 12547752.167051371,
+            "p95": 14153689.859344251,
+            "min": 10715177.960636893,
+            "max": 14153689.859344251
+          },
+          "trials": [
+            {
+              "value": 13051756.13991763,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 14153689.859344251,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 12730618.13118504,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 12643555.753111115,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 12090156.676151456,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 10715177.960636893,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 12451948.580991626,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 12153292.901479995,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 12383339.329497803,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 12741171.621653147,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            }
+          ]
+        },
+        "managed_cpu_readback_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 2079.168,
+            "p95": 2119.654,
+            "min": 2020.071,
+            "max": 2119.654
+          },
+          "trials": [
+            {
+              "value": 2119.654,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2104.351,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2083.902,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2089.683,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2041.2,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2074.434,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2097.782,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2034.398,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2030.335,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            },
+            {
+              "value": 2020.071,
+              "bytes": 33554432,
+              "page_bytes": 4096
+            }
+          ]
+        },
+        "empty_stream_event_sync_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 1.6724999999999999,
+            "p95": 3.658,
+            "min": 1.522,
+            "max": 3.658
+          },
+          "trials": [
+            {
+              "value": 3.658,
+              "bytes": null
+            },
+            {
+              "value": 2.893,
+              "bytes": null
+            },
+            {
+              "value": 1.954,
+              "bytes": null
+            },
+            {
+              "value": 1.704,
+              "bytes": null
+            },
+            {
+              "value": 1.721,
+              "bytes": null
+            },
+            {
+              "value": 1.616,
+              "bytes": null
+            },
+            {
+              "value": 1.605,
+              "bytes": null
+            },
+            {
+              "value": 1.631,
+              "bytes": null
+            },
+            {
+              "value": 1.641,
+              "bytes": null
+            },
+            {
+              "value": 1.522,
+              "bytes": null
+            }
+          ]
+        },
+        "empty_kernel_submit_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 7.965,
+            "p95": 13.855,
+            "min": 6.863,
+            "max": 13.855
+          },
+          "trials": [
+            {
+              "value": 13.855,
+              "bytes": null
+            },
+            {
+              "value": 9.833,
+              "bytes": null
+            },
+            {
+              "value": 9.358,
+              "bytes": null
+            },
+            {
+              "value": 8.599,
+              "bytes": null
+            },
+            {
+              "value": 8.013,
+              "bytes": null
+            },
+            {
+              "value": 7.917,
+              "bytes": null
+            },
+            {
+              "value": 6.863,
+              "bytes": null
+            },
+            {
+              "value": 7.062,
+              "bytes": null
+            },
+            {
+              "value": 7.017,
+              "bytes": null
+            },
+            {
+              "value": 7.376,
+              "bytes": null
+            }
+          ]
+        },
+        "empty_kernel_launch_and_sync_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 23.076,
+            "p95": 32.167,
+            "min": 20.751,
+            "max": 32.167
+          },
+          "trials": [
+            {
+              "value": 20.751,
+              "bytes": null
+            },
+            {
+              "value": 32.167,
+              "bytes": null
+            },
+            {
+              "value": 27.457,
+              "bytes": null
+            },
+            {
+              "value": 21.45,
+              "bytes": null
+            },
+            {
+              "value": 24.392,
+              "bytes": null
+            },
+            {
+              "value": 23.663,
+              "bytes": null
+            },
+            {
+              "value": 22.774,
+              "bytes": null
+            },
+            {
+              "value": 22.388,
+              "bytes": null
+            },
+            {
+              "value": 22.68,
+              "bytes": null
+            },
+            {
+              "value": 23.378,
+              "bytes": null
+            }
+          ]
+        },
+        "smi_wall_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 163873.67849999998,
+            "p95": 164021.263,
+            "min": 113801.702,
+            "max": 164021.263
+          },
+          "trials": [
+            {
+              "value": 163849.37,
+              "bytes": null
+            },
+            {
+              "value": 163965.613,
+              "bytes": null
+            },
+            {
+              "value": 163872.799,
+              "bytes": null
+            },
+            {
+              "value": 164021.263,
+              "bytes": null
+            },
+            {
+              "value": 164004.215,
+              "bytes": null
+            },
+            {
+              "value": 113848.377,
+              "bytes": null
+            },
+            {
+              "value": 113801.702,
+              "bytes": null
+            },
+            {
+              "value": 163899.961,
+              "bytes": null
+            },
+            {
+              "value": 163861.764,
+              "bytes": null
+            },
+            {
+              "value": 163874.558,
+              "bytes": null
+            }
+          ]
+        },
+        "vulkan_wall_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 314363.4365,
+            "p95": 314517.661,
+            "min": 314168.605,
+            "max": 314517.661
+          },
+          "trials": [
+            {
+              "value": 314284.574,
+              "bytes": null
+            },
+            {
+              "value": 314217.938,
+              "bytes": null
+            },
+            {
+              "value": 314184.562,
+              "bytes": null
+            },
+            {
+              "value": 314168.605,
+              "bytes": null
+            },
+            {
+              "value": 314517.661,
+              "bytes": null
+            },
+            {
+              "value": 314475.305,
+              "bytes": null
+            },
+            {
+              "value": 314452.725,
+              "bytes": null
+            },
+            {
+              "value": 314335.373,
+              "bytes": null
+            },
+            {
+              "value": 314439.297,
+              "bytes": null
+            },
+            {
+              "value": 314391.5,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_pp512_tps": {
+          "unit": "tokens/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 6220.235,
+            "p95": 6250.73,
+            "min": 6078.63,
+            "max": 6250.73
+          },
+          "trials": [
+            {
+              "value": 6078.63,
+              "bytes": null
+            },
+            {
+              "value": 6228.97,
+              "bytes": null
+            },
+            {
+              "value": 6237.81,
+              "bytes": null
+            },
+            {
+              "value": 6197.05,
+              "bytes": null
+            },
+            {
+              "value": 6209.77,
+              "bytes": null
+            },
+            {
+              "value": 6211.98,
+              "bytes": null
+            },
+            {
+              "value": 6243.89,
+              "bytes": null
+            },
+            {
+              "value": 6250.73,
+              "bytes": null
+            },
+            {
+              "value": 6228.49,
+              "bytes": null
+            },
+            {
+              "value": 6100.17,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_tg128_tps": {
+          "unit": "tokens/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 105.101,
+            "p95": 105.303,
+            "min": 104.987,
+            "max": 105.303
+          },
+          "trials": [
+            {
+              "value": 105.303,
+              "bytes": null
+            },
+            {
+              "value": 105.262,
+              "bytes": null
+            },
+            {
+              "value": 105.171,
+              "bytes": null
+            },
+            {
+              "value": 105.087,
+              "bytes": null
+            },
+            {
+              "value": 105.115,
+              "bytes": null
+            },
+            {
+              "value": 105.145,
+              "bytes": null
+            },
+            {
+              "value": 105.07,
+              "bytes": null
+            },
+            {
+              "value": 105.032,
+              "bytes": null
+            },
+            {
+              "value": 105.003,
+              "bytes": null
+            },
+            {
+              "value": 104.987,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_load_ms": {
+          "unit": "ms",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 1,
+          "stats": {
+            "median": 394.15,
+            "p95": 394.15,
+            "min": 394.15,
+            "max": 394.15
+          },
+          "trials": [
+            {
+              "value": 394.15,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_cuda_model_mib": {
+          "unit": "MiB",
+          "direction": "lower",
+          "status": "ok",
+          "requested": 1,
+          "stats": {
+            "median": 934.7,
+            "p95": 934.7,
+            "min": 934.7,
+            "max": 934.7
+          },
+          "trials": [
+            {
+              "value": 934.7,
+              "bytes": null
+            }
+          ]
+        },
+        "module_unload_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "module_load_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "min_effect_pct": 5,
+  "comparison": {
+    "hardware_mismatch": false,
+    "llm_mismatches": []
+  }
+}

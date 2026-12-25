@@ -39,6 +39,12 @@
 #   tools/cuda_parity_suite.c                          only if cuda_basic.py round-tripped its data
 #   tools/perf_bench.py (3 runs, no llama.cpp)         only if SKIP_PERF != 1 and the parity suite
 #                                                      passed; a failed perf run ends the series
+#   insmod nvidia_rs_modeset, nvidia_rs_drm modeset=0 fbdev=0, then tools/vm/vulkan_smoke.c --no-kms
+#                                                      only with VULKAN=1 and every step before it passed
+# VULKAN=1 (580 mode only; set it for both `prepare` and `run`) adds an offscreen Vulkan test: transfer, compute and
+# draw on the GPU, no image on the screen. It needs the system's Vulkan loader and a few X client libraries (`prepare` names a missing one); the NVIDIA Vulkan
+# libraries come from the extracted 580 package. nvidia_rs_drm is loaded with modeset=0, so nothing drives the display.
+#
 # result=pass in summary.txt means every step completed; it is no parity verdict (the stock reference results
 # are kept beside the run, in RUN/reference, for comparing afterwards).
 # The kernel log is streamed to disk the whole time. After every step: taint and stuck-task check; a
@@ -170,7 +176,13 @@ export NO_REBOOT   # the watchdog (__watchdog) restarts nothing with NO_REBOOT=1
 FWPROF_DIR=$FW_ROOT/nvidia/$TRIAL_REL
 FWPROF_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
 # Step budgets in seconds (the watchdog adds 60 s of grace to each).
-B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3
+B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3 B_VULKAN=120 B_MODPROBE=60
+VULKAN=${VULKAN:-0}
+VULKAN_MODULES="nvidia_rs_modeset nvidia_rs_drm"
+VULKAN_LIBS="libGLX_nvidia libnvidia-glcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls libEGL_nvidia libnvidia-eglcore"
+# the system libraries the NVIDIA Vulkan ICD needs even without a display; a server install lacks some of them
+VULKAN_SYSLIBS="libvulkan.so.1 libX11.so.6 libXext.so.6 libX11-xcb.so.1 libxcb-dri3.so.0 libxcb-present.so.0 libxcb-sync.so.1 libxcb-glx.so.0"
+if [ "$VULKAN" = 1 ] && [ "$TRIAL_FORM" != 580 ]; then echo "ABORT: VULKAN=1 is for the 580 form only (unset GSP_RM)" >&2; exit 1; fi
 
 OWNER=${SUDO_USER:-$(id -un)}
 OWNER_HOME=$(getent passwd "$OWNER" | cut -d: -f6)
@@ -456,6 +468,12 @@ gate_key() {
     printf 'v2:%s:%s %s\n' "$rev" "$state" "$krel"
 }
 
+# the helper modules the Vulkan modules in DIR import from, which insmod does not pull in
+vulkan_deps() { # vulkan_deps DIR
+    local m
+    for m in $VULKAN_MODULES; do modinfo -F depends "$1/$m.ko"; done | tr ',' '\n' | grep -v '^nvidia' | grep . | sort -u
+}
+
 worst_case_minutes() {
     if [ "$TRIAL_FORM" != 580 ]; then
         local perf_prof=0
@@ -466,8 +484,10 @@ worst_case_minutes() {
     fi
     local perf=0
     [ "${SKIP_PERF:-0}" = 1 ] || perf=$(( PERF_RUNS * (B_PERF + 70) ))
+    local vk=0
+    [ "$VULKAN" != 1 ] || vk=$(( $(vulkan_deps "$PREP" | wc -l) * (B_MODPROBE + 70) + 2 * (B_INSMOD + 70) + B_VULKAN + 70 ))
     echo $(( (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY \
-              + 7 * 70 + perf + 240 + 59) / 60 ))
+              + 7 * 70 + perf + vk + 240 + 59) / 60 ))
 }
 
 # The reference run's health gate (AGENTS.md section 2): new oops/machine-check/soft-lockup taint bits or a task
@@ -607,6 +627,38 @@ prepare() {
         touch "$PREP/venv-cu128/.ok"
     fi
 
+    rm -rf "${PREP:?}/vklib" "$PREP/vulkan-smoke"
+    local m
+    for m in $VULKAN_MODULES; do rm -f "$PREP/$m.ko"; done
+    if [ "$VULKAN" = 1 ]; then
+        log "== Vulkan test (VULKAN=1)"
+        for n in $VULKAN_SYSLIBS; do
+            ldconfig -p | grep -qF "$n (" || die "VULKAN=1 needs the system library $n (Debian/Ubuntu: apt install libvulkan1 libxext6 libx11-xcb1 libxcb-dri3-0 libxcb-present0 libxcb-sync1 libxcb-glx0)"
+        done
+        for m in $VULKAN_MODULES; do
+            cp -f "$REPO/kernel-open/$m.ko" "$PREP/$m.ko" || die "copy of $m.ko failed (did make modules build it?)"
+        done
+        mkdir -p "$PREP/vklib"
+        for n in $VULKAN_LIBS; do
+            cp -f "$pkg/$n.so.$NV_VER" "$PREP/vklib/" || die "missing $n.so.$NV_VER in the package"
+        done
+        # without a display the ICD goes through EGL: the package's own libglvnd, found through our vendor file
+        cp -f "$pkg/libGLdispatch.so.0" "$PREP/vklib/" || die "missing libGLdispatch.so.0 in the package"
+        cp -f "$pkg/libEGL.so.1.1.0" "$PREP/vklib/libEGL.so.1" || die "missing libEGL.so.1.1.0 in the package"
+        printf '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}\n' > "$PREP/vklib/egl_vendor.json"
+        ldconfig -n "$PREP/vklib"
+        [ -e "$PREP/vklib/libEGL_nvidia.so.0" ] || die "ldconfig did not create $PREP/vklib/libEGL_nvidia.so.0"
+        [ -e "$PREP/vklib/libGLX_nvidia.so.0" ] || die "ldconfig did not create $PREP/vklib/libGLX_nvidia.so.0"
+        # a library missing here would only show as VK_ERROR_INCOMPATIBLE_DRIVER in the test boot
+        for n in "$PREP"/vklib/*.so.*; do
+            ! LD_LIBRARY_PATH="$PREP/vklib" ldd "$n" | grep -q 'not found' || die "unresolved library: run LD_LIBRARY_PATH=$PREP/vklib ldd $n"
+        done
+        printf '{"file_format_version":"1.0.1","ICD":{"library_path":"%s","api_version":"1.4.312"}}\n' \
+            "$PREP/vklib/libGLX_nvidia.so.0" > "$PREP/vklib/nvidia_icd.json"
+        cc -O2 -Wall -Wextra "$REPO/tools/vm/vulkan_smoke.c" -ldl -o "$PREP/vulkan-smoke" 2> "$PREP/vulkan-build.log" \
+            || die "vulkan_smoke build failed, see $PREP/vulkan-build.log"
+    fi
+
     log "== reference run on the installed driver ($(head -n 1 /proc/driver/nvidia/version 2>/dev/null))"
     local cu12 rc
     # the references are a set from this run only: none of an earlier prepare survives (the recorder appends, and
@@ -659,6 +711,9 @@ prepare() {
         echo "BDF=$bdf"
         echo "DEVID=$devid"
         echo "KO_SHA256=$(sha_of "$PREP/nvidia_rs.ko")"
+        if [ "$VULKAN" = 1 ]; then
+            for m in $VULKAN_MODULES; do echo "SHA256_$m=$(sha_of "$PREP/$m.ko")"; done
+        fi
         echo "GIT_REV=$(git -C "$REPO" describe --always --dirty --abbrev=12)"
         echo "PREPARED=$(date -Iseconds)"
         # the driver the reference results were recorded on: a run is compared only with its own release's
@@ -678,6 +733,7 @@ starts with 'linux':
 
 boot with Ctrl-X, do not start X, log in on a text console and run ONE of:
 
+$([ "$VULKAN" != 1 ] || echo "  sudo VULKAN=1 bash $SELF run       (580 run with the Vulkan test)")
 $(for r in $(nv_rs_profile_releases); do
     printf '  sudo GSP_RM=%s bash %s run     (GSP-RM %s with the installed %s userspace)\n' "$r" "$SELF" "$r" "$r"
 done)
@@ -844,6 +900,10 @@ ns_child() { # ns_child RUNDIR BDF CMD...
     touch /dev/nvidiactl /dev/nvidia-uvm || exit 230
     mount --bind /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl || exit 231
     if [ -c /dev/nvidia-rs-uvm ]; then mount --bind /dev/nvidia-rs-uvm /dev/nvidia-uvm || exit 232; fi
+    # only there with nvidia_rs_modeset loaded (VULKAN=1); libcuda's Vulkan path opens /dev/nvidia-modeset
+    if [ -c /dev/nvidia-rs-modeset ]; then
+        touch /dev/nvidia-modeset && mount --bind /dev/nvidia-rs-modeset /dev/nvidia-modeset || exit 232
+    fi
     mkdir -p /dev/char
     ln -sfn ../nvidiactl /dev/char/195:255
     for node in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
@@ -997,6 +1057,14 @@ run() {
         || die "cannot copy the prepared config and module into $stage"
     CONF=$stage/config
     KO=$stage/nvidia_rs.ko
+    local vm
+    if [ "$VULKAN" = 1 ]; then
+        for vm in $VULKAN_MODULES; do
+            cp "$PREP/$vm.ko" "$stage/$vm.ko" || die "$PREP/$vm.ko missing; rerun prepare with VULKAN=1"
+            sha_ok "$stage/$vm.ko" "$(cfg "SHA256_$vm")" || die "$PREP/$vm.ko does not match the prepared config; rerun prepare with VULKAN=1"
+        done
+        [ -x "$PREP/vulkan-smoke" ] && [ -f "$PREP/vklib/nvidia_icd.json" ] || die "the Vulkan test is not prepared; rerun prepare with VULKAN=1"
+    fi
     local krel ko_sha m tok list b f holders
     krel=$(cfg KREL); BDF=$(cfg BDF); ko_sha=$(cfg KO_SHA256)
     [ "$(uname -r)" = "$krel" ] || die "running kernel $(uname -r), prepared for $krel"
@@ -1254,7 +1322,31 @@ EOF
             [ "$STEP_RC" -eq 0 ] || { passed=0; failed=" (perf run $i rc $STEP_RC; later runs skipped"; break; }
         done
     fi
+    if [ "$VULKAN" = 1 ] && [ "$passed" = 1 ] && [ -z "$REQUIRED_FAILED" ]; then vulkan_stage "$stage"; fi
     finish "all steps ran${failed:+$failed)}" "$passed"
+}
+
+# VULKAN=1: the modeset and DRM modules on the loaded core, then the offscreen test. Never returns on a failure.
+vulkan_stage() { # vulkan_stage STAGEDIR
+    local dep
+    for dep in $(vulkan_deps "$1"); do
+        step "modprobe_$dep" "$B_MODPROBE" modprobe "$dep"
+        gate "modprobe $dep"
+        [ "$STEP_RC" -eq 0 ] || finish "modprobe $dep failed (rc $STEP_RC)"
+    done
+    step insmod_modeset "$B_INSMOD" insmod "$1/nvidia_rs_modeset.ko"
+    gate "insmod nvidia_rs_modeset"
+    [ "$STEP_RC" -eq 0 ] || finish "insmod nvidia_rs_modeset failed (rc $STEP_RC)"
+    # modeset=0 fbdev=0: no display takeover
+    step insmod_drm "$B_INSMOD" insmod "$1/nvidia_rs_drm.ko" modeset=0 fbdev=0
+    gate "insmod nvidia_rs_drm"
+    [ "$STEP_RC" -eq 0 ] || finish "insmod nvidia_rs_drm failed (rc $STEP_RC)"
+    NS_EXTRA_LD=$PREP/vklib step vulkan "$B_VULKAN" "${NS[@]}" env "VK_DRIVER_FILES=$PREP/vklib/nvidia_icd.json" \
+        "__EGL_VENDOR_LIBRARY_FILENAMES=$PREP/vklib/egl_vendor.json" VK_LOADER_DEBUG=error,warn \
+        "NV_CAPTURE_OUT=$RUN/capture-vulkan.jsonl" "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$PREP/vulkan-smoke" --no-kms
+    gate "the Vulkan test"
+    # vulkan_smoke also passes when it skips the draw (no graphics queue), so the draw result is required too
+    [ "$STEP_RC" -eq 0 ] && grep -q '^VK_GRAPHICS_OK' "$RUN/vulkan.out" && grep -q '^VK_SMOKE_PASS' "$RUN/vulkan.out" || finish "the Vulkan test failed (rc $STEP_RC)"
 }
 
 report() {
@@ -1287,7 +1379,7 @@ report() {
         echo "--- ${r%.txt}; driver profile $(sed -n 's/^gsp_rm: //p' "$run/info.txt" 2>/dev/null) ($run/$r)"
         grep -E 'ga10x: (615|gmc|GSP-RM|RUSD|gsp|ucodes|booter|fwsec|WPR2|boot failed|unload|static info|heap|BAR1|GR0|runlists|events|internal control|kernel-side)|nvidia_rs: ga10x_gsp_rm' "$run/$r" | tail -n 80
     done
-    for f in first_open smi_L capture_cuda_basic parity perf1; do
+    for f in first_open smi_L capture_cuda_basic parity perf1 vulkan; do
         [ -f "$run/$f.out" ] && { echo "--- $f"; tail -c 2000 "$run/$f.out"; echo; }
     done
     local tarball

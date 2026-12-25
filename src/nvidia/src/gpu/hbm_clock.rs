@@ -668,6 +668,28 @@ pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
     None
 }
 
+/// The lowest NDIV a backoff goes to: the surveyed baseline where the card starts below the
+/// Tesla default (63 = 850.5 MHz on a Quadro GV100), else that default. `0` is no baseline.
+const fn backoff_floor_ndiv(baseline_ndiv: u8) -> u8 {
+    if baseline_ndiv != 0 && baseline_ndiv < STOCK_V100_NDIV {
+        baseline_ndiv
+    } else {
+        STOCK_V100_NDIV
+    }
+}
+
+/// The rung a single instability signal steps down to: the ladder, then the card's own floor.
+const fn next_backoff_ndiv(active_ndiv: u8, baseline_ndiv: u8) -> Option<u8> {
+    let floor = backoff_floor_ndiv(baseline_ndiv);
+    if active_ndiv <= floor {
+        return None;
+    }
+    match next_lower_hbm_ndiv(active_ndiv) {
+        Some(rung) => Some(rung),
+        None => Some(floor),
+    }
+}
+
 /// Memory-subsystem trigger reason for adaptive HBM2 stability backoff (#260).
 ///
 /// Bitmask values are shared with `nv_rs_hbm_clock_backoff_log` in `gpu_owner.c` so each
@@ -727,11 +749,7 @@ impl HbmAutoBackoff {
     /// session by stepping straight back to the stock baseline NDIV and locking `ceiling_ndiv`
     /// there so passive polling cannot re-raise it.
     pub fn on_dbe_disqualify(&mut self, baseline_ndiv: u8) -> Option<u8> {
-        let floor = if baseline_ndiv != 0 {
-            baseline_ndiv.min(STOCK_V100_NDIV)
-        } else {
-            STOCK_V100_NDIV
-        };
+        let floor = backoff_floor_ndiv(baseline_ndiv);
         if self.active_ndiv <= floor {
             self.ceiling_ndiv = self.ceiling_ndiv.min(floor);
             return None;
@@ -744,12 +762,10 @@ impl HbmAutoBackoff {
 
     /// Called when a memory-subsystem instability signal (CE scrub timeout, FBPA ECC
     /// SBE/DBE, or ECC poison Xid) occurs.
-    /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung.
-    pub fn on_instability(&mut self) -> Option<u8> {
-        if self.active_ndiv <= STOCK_V100_NDIV {
-            return None;
-        }
-        let next = next_lower_hbm_ndiv(self.active_ndiv)?;
+    /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung, the
+    /// last one being the card's own `baseline_ndiv` (63 on a Quadro GV100, below the ladder).
+    pub fn on_instability(&mut self, baseline_ndiv: u8) -> Option<u8> {
+        let next = next_backoff_ndiv(self.active_ndiv, baseline_ndiv)?;
         self.active_ndiv = next;
         self.ceiling_ndiv = next;
         self.backoff_count = self.backoff_count.saturating_add(1);
@@ -1165,6 +1181,14 @@ impl HbmSession {
         }
     }
 
+    /// The surveyed baseline NDIV, or the Tesla default when the survey gave none.
+    const fn baseline_or_stock_ndiv(&self) -> u8 {
+        match self.baseline {
+            Some(base) => base.ndiv(),
+            None => STOCK_V100_NDIV,
+        }
+    }
+
     /// Programs a new NDIV target if not write-inhibited. On lock failure, rolls back
     /// and inhibits further writes (`RolledBack` or `ClockUnknown`).
     pub fn step_to(
@@ -1327,7 +1351,7 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        let next = self.backoff.on_instability()?;
+        let next = self.backoff.on_instability(self.baseline_or_stock_ndiv())?;
         Some(self.step_to(io, next, delay_us))
     }
 
@@ -1522,10 +1546,7 @@ pub const QUIESCE_ABORT_LOG_INTERVAL_TICKS: u32 = 10;
 #[inline]
 const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) -> u8 {
     if requested_ndiv == 0 {
-        match session.baseline {
-            Some(base) => base.ndiv(),
-            None => STOCK_V100_NDIV,
-        }
+        session.baseline_or_stock_ndiv()
     } else if requested_ndiv < MIN_STOCK_NDIV {
         MIN_STOCK_NDIV
     } else if requested_ndiv > MAX_SAFE_NDIV {
@@ -1536,31 +1557,17 @@ const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) ->
 }
 
 #[inline]
-const fn dbe_floor_ndiv(session: &HbmSession) -> u8 {
-    match session.baseline {
-        Some(base) => {
-            let b = base.ndiv();
-            if b != 0 && b < STOCK_V100_NDIV {
-                b
-            } else {
-                STOCK_V100_NDIV
-            }
-        }
-        None => STOCK_V100_NDIV,
-    }
-}
-
-#[inline]
 const fn required_backoff_target(session: &HbmSession, dbe_urgent: bool) -> Option<u8> {
+    let baseline_ndiv = session.baseline_or_stock_ndiv();
     if dbe_urgent {
-        let floor = dbe_floor_ndiv(session);
+        let floor = backoff_floor_ndiv(baseline_ndiv);
         if session.backoff.active_ndiv > floor {
             Some(floor)
         } else {
             None
         }
     } else {
-        next_lower_hbm_ndiv(session.backoff.active_ndiv)
+        next_backoff_ndiv(session.backoff.active_ndiv, baseline_ndiv)
     }
 }
 
@@ -1817,14 +1824,8 @@ impl HbmDeferredStep {
         if session.write_inhibited() || !self.pending_backoff {
             return false;
         }
-        let floor = session
-            .baseline
-            .map_or(STOCK_V100_NDIV, |b| b.ndiv().min(STOCK_V100_NDIV));
-        if self.dbe_urgent && session.backoff.active_ndiv > floor {
-            return true;
-        }
-        self.pending_backoff_ticks >= MAX_SBE_DEFER_TICKS
-            && next_lower_hbm_ndiv(session.backoff.active_ndiv).is_some()
+        session.backoff.active_ndiv > backoff_floor_ndiv(session.baseline_or_stock_ndiv())
+            && (self.dbe_urgent || self.pending_backoff_ticks >= MAX_SBE_DEFER_TICKS)
     }
 
     /// Applies at most one queued HBM2 PLL step once `engines_idle` is true and
@@ -1965,11 +1966,11 @@ impl HbmDeferredStep {
         }
         if self.pending_backoff {
             let saved_backoff = session.backoff;
-            let baseline_ndiv = session.baseline.map_or(STOCK_V100_NDIV, |b| b.ndiv());
+            let baseline_ndiv = session.baseline_or_stock_ndiv();
             let next_opt = if self.dbe_urgent {
                 session.backoff.on_dbe_disqualify(baseline_ndiv)
             } else {
-                session.backoff.on_instability()
+                session.backoff.on_instability(baseline_ndiv)
             };
             let Some(next) = next_opt else {
                 self.pending_backoff = false;
@@ -3099,12 +3100,12 @@ mod tests {
     #[test]
     fn adaptive_hbm_backoff_ladder_and_bidirectional_step_down() {
         let mut backoff = HbmAutoBackoff::new(82);
-        assert_eq!(backoff.on_instability(), Some(78));
-        assert_eq!(backoff.on_instability(), Some(74));
-        assert_eq!(backoff.on_instability(), Some(70));
-        assert_eq!(backoff.on_instability(), Some(67));
-        assert_eq!(backoff.on_instability(), Some(65));
-        assert_eq!(backoff.on_instability(), None);
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(78));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(74));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(70));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(67));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), Some(65));
+        assert_eq!(backoff.on_instability(STOCK_V100_NDIV), None);
         assert_eq!(backoff.backoff_count, 5);
 
         // User can explicitly override via sysfs (both up and down to stock 0 -> 65).
@@ -3114,7 +3115,7 @@ mod tests {
         // Issue #260: after backing off from 81 -> 78, polling 81 must preserve backoff,
         // while an explicit sysfs re-write of the *same* 81 must climb back to 81.
         let mut b2 = HbmAutoBackoff::new(81);
-        assert_eq!(b2.on_instability(), Some(78));
+        assert_eq!(b2.on_instability(STOCK_V100_NDIV), Some(78));
         assert_eq!(b2.on_user_request(81), None);
         assert_eq!(b2.active_ndiv, 78);
         assert_eq!(b2.on_user_write(81), Some(81));
@@ -5178,6 +5179,33 @@ mod tests {
         assert_eq!(sess.backoff.active_ndiv, 78);
         assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
         assert_eq!(def.pending_backoff_ticks, 0);
+    }
+
+    /// A Quadro GV100 starts at 63, below the ladder's last rung: single-bit errors must end
+    /// there and not at the Tesla default 65, and not go on below it.
+    #[test]
+    fn sbe_backoff_ends_at_a_baseline_below_the_ladder() {
+        let mut io = MockGv100::new(63);
+        let (mut sess, _) = HbmSession::begin(&mut io, 67, |_| {});
+        let mut def = HbmDeferredStep::new();
+        for want in [65, 63] {
+            def.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+            for _ in 0..MAX_SBE_DEFER_TICKS {
+                def.observe_busy_tick();
+            }
+            assert!(def.needs_active_quiesce(&sess));
+            assert!(def
+                .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+                .is_some());
+            assert_eq!(sess.backoff.active_ndiv, want);
+            assert_eq!(survey_gv100_hbm(&mut io).unwrap().ndiv(), want);
+        }
+        def.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        assert!(!def.needs_active_quiesce(&sess));
+        assert!(def
+            .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+            .is_none());
+        assert_eq!(sess.backoff.active_ndiv, 63);
     }
 
     #[test]

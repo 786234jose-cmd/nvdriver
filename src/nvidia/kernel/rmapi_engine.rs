@@ -14641,6 +14641,9 @@ pub(crate) const fn default_space_vram_pte(
 }
 
 #[cfg(test)]
+pub(crate) use tests::take_test_notes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
@@ -14690,6 +14693,11 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, code: u32, value: u32) {
         NOTES.with_borrow_mut(|notes| notes.push((code, value)));
+    }
+
+    /// The bring-up notes since the last call, as `(code, value)`.
+    pub(crate) fn take_test_notes() -> Vec<(u32, u32)> {
+        NOTES.take()
     }
 
     #[unsafe(no_mangle)]

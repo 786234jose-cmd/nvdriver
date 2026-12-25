@@ -948,7 +948,21 @@ int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_read64, void *, u64, u64 *)
+/* The BAR1 window read (`drain_bar1_wc`): reads zero, or fails with the code `fixture_bar1_read_fails` set. */
+static int bar1_read_rc;
+void fixture_bar1_read_fails(int rc)
+{
+    bar1_read_rc = rc;
+}
+int nv_rs_pci_bar1_wc_read64(void *pci, u64 offset, u64 *value)
+{
+    (void)pci;
+    (void)offset;
+    if (bar1_read_rc)
+        return bar1_read_rc;
+    *value = 0;
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64_batch, void *, u64, const u64 *, u32)
@@ -963,6 +977,14 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 static bool gsp_regs_on;
 /* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
 static void *gsp_regs_pci;
+/* One failing register read (`fixture_gsp_read_fails_once`): the next read of that offset returns the code. */
+static u64 gsp_read_fail_offset;
+static int gsp_read_fail_rc;
+void fixture_gsp_read_fails_once(u64 offset, int rc)
+{
+    gsp_read_fail_offset = offset;
+    gsp_read_fail_rc = rc;
+}
 static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
@@ -989,6 +1011,15 @@ void fixture_tlb_invalidate_stuck(bool stuck)
                 gsp_reg_values[i] &= ~(1u << 31);
         }
     }
+}
+/* Whether the register at `offset` was read or written since the window was last switched on. */
+bool fixture_gsp_reg_touched(u64 offset);
+bool fixture_gsp_reg_touched(u64 offset)
+{
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] == offset)
+            return true;
+    return false;
 }
 static u32 *gsp_reg(u64 offset)
 {
@@ -1020,6 +1051,11 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     }
     if (gsp_regs_removed(pci))
         return -ENODEV;
+    if (gsp_read_fail_rc && offset == gsp_read_fail_offset) {
+        int rc = gsp_read_fail_rc;
+        gsp_read_fail_rc = 0;
+        return rc;
+    }
     *value = *gsp_reg(offset);
     return 0;
 }

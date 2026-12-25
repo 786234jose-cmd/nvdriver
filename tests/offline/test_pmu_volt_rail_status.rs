@@ -41,6 +41,8 @@ struct State {
     budget: RefCell<Option<u64>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
+    input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
+    input_limit_logged: RefCell<bool>,
     power_req_buf: RefCell<Vec<u8>>,
     pmu_vbios: RefCell<Option<PmuVbios>>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
@@ -419,7 +421,10 @@ struct PmuIo<'a, 'b> {
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     number: u16,
-    copy_out_read_fails: bool,
+    /// The channel whose copy-out record cannot be read.
+    copy_out_read_fails: Option<u8>,
+    /// The (channel, mW) that the PMU puts into each copy-out.
+    copy_out_power: Vec<(u8, u32)>,
     claim_loss_on_reply: Option<ClaimLoss>,
 }
 
@@ -514,7 +519,8 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fail_on_func: None,
             fw_on_func: None,
             number: 1,
-            copy_out_read_fails: false,
+            copy_out_read_fails: None,
+            copy_out_power: Vec::new(),
             claim_loss_on_reply: None,
         };
         io.map_surface();
@@ -594,7 +600,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
 
     fn bar2_read_bytes(&mut self, off: u32, out: &mut [u8]) -> Result<(), NvStatus> {
         let off = off - self.space.surface_offset().unwrap();
-        if self.copy_out_read_fails && off == gv100_pmu_tables::COPY_OUT.surface + 0x1c {
+        if self.copy_out_read_fails.map(gv100_pmu_tables::copy_out_power_at) == Some(off) {
             return Err(NvStatus(0xffff));
         }
         if off >= BASE && off < BASE + SIZE {
@@ -777,6 +783,12 @@ impl Io for PmuIo<'_, '_> {
         let at = (LPQ_OFFSET + idx * COMMAND_ELEMENT + REQUEST_OFFSET) as usize;
         let func = self.surface[at + 2];
         let copy_out = self.surface[at + 0x11];
+        if copy_out == 1 && self.surface[at + 0x10] == gv100_pmu_tables::COPY_OUT.class {
+            for &(channel, mw) in &self.copy_out_power {
+                let row = gv100_pmu_tables::COPY_OUT.surface as usize + 0x10 + 0x60 * usize::from(channel);
+                self.surface[row + 0xc..][..4].copy_from_slice(&mw.to_le_bytes());
+            }
+        }
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
             if func == target_func { fw } else { 0 }
         } else if let Mode::Fw(fw) | Mode::Unclean(_, _, fw) = self.posted_reply_mode() {
@@ -1677,7 +1689,7 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     });
 
     *state.status_shape.borrow_mut() = None;
-    io.copy_out_read_fails = true;
+    io.copy_out_read_fails = Some(0);
     reset_logs();
     runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
 
@@ -1694,6 +1706,52 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
             &[(4, sets + 1, 0, 0), (8, 0xffff, 0, 0), (7, sets, 0, 0)]
         );
     });
+}
+
+#[test]
+fn power_input_limits_use_the_rows_of_the_same_copy_out() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    let limit = |channel, limit_mw| gv100_pmu_tables::PwrInputLimit { channel, limit_mw };
+    // Channel 0, 3 and 6: the total, input 0 and inputs 1 and 2. 5 is only a part of 6.
+    let mut read = |mask, limits, rows: &[(u8, u32)], fails| {
+        reset_logs();
+        *state.status_shape.borrow_mut() = Some((mask, 1));
+        *state.input_limits.borrow_mut() = limits;
+        *state.input_limit_logged.borrow_mut() = false;
+        io.copy_out_power = rows.to_vec();
+        io.copy_out_read_fails = fails;
+        let posts = io.posts.len();
+        let total = pmu_power_read(&mut io);
+        assert_eq!(io.posts.len(), posts + 1);
+        if let Some(total) = total {
+            // Twice: one line in a session.
+            pmu_check_input_limits(&mut io, total);
+            pmu_check_input_limits(&mut io, total);
+        }
+        assert_eq!(io.posts.len(), posts + 1);
+        (total, POWER_LOGS.with(|logs| logs.borrow().clone()))
+    };
+    let quadro = [limit(3, 66_000), limit(6, 175_000), limit(0, 0), limit(0, 0)];
+    let rows = [(0, 250_000), (3, 50_000), (5, 131_000), (6, 200_000)];
+    let total = Some(250_000);
+    assert_eq!(read(0x83ff, quadro, &rows, None), (total, vec![(23, 6, 200_000, 250_000)]));
+    let low = [limit(3, 40_000), quadro[1], limit(0, 0), limit(0, 0)];
+    assert_eq!(read(0x83ff, low, &rows, None), (total, vec![(23, 3, 50_000, 250_000)]));
+    // No limits, at the limit, inputs not asked for, not measured or not readable.
+    let at_limit = [(0, 241_000), (3, 66_000), (6, 175_000)];
+    for (mask, limits, rows, fails) in [
+        (0x83ff, Default::default(), &rows[..], None),
+        (0x83ff, quadro, &at_limit[..], None),
+        (0x83b7, quadro, &rows[..], None),
+        (0x83ff, quadro, &rows[..1], None),
+        (0x83ff, quadro, &rows[..], Some(6)),
+    ] {
+        assert_eq!(read(mask, limits, rows, fails), (Some(rows[0].1), vec![]));
+    }
+    assert_eq!(read(0x83ff, quadro, &rows, Some(0)), (None, vec![(8, 0, 0, 0)]));
 }
 
 #[test]

@@ -15,6 +15,7 @@ FUNCTIONS = [
     "pmu_status_record",
     "runtime_pmu_power_poll_status",
     "pmu_power_read",
+    "pmu_check_input_limits",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -125,6 +126,10 @@ def extract_production(bringup_path: Path) -> str:
 class VoltRailStatusCallerTests(unittest.TestCase):
     def test_volt_rail_status_callers(self):
         production = extract_production(BRINGUP_RS)
+        # The start-up stores the limits, and the tick compares them right after the power read.
+        source = " ".join(BRINGUP_RS.read_text(encoding="utf-8").split())
+        self.assertIn("*field!(io, input_limits) = input_limits;", source)
+        self.assertIn("mw = pmu_power_read(&mut pio)?; pmu_check_input_limits(&mut pio, mw);", source)
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),

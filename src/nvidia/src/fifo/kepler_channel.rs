@@ -1,8 +1,9 @@
 //! Kepler GK10x channel control: the register operations that differ from Maxwell.
 //!
-//! The runlist entry and its submission, the instance block bind and unbind and the channel
-//! disable are the same as Maxwell's: `encode_runlist_channel_v1`, `encode_runlist_submit_mmio`,
-//! `ccsr_bind_mmio`, `ccsr_unbind_mmio` and `ccsr_disable_mmio` in `legacy_hal::fifo`.
+//! The runlist submission, the instance block bind and unbind and the channel disable are the
+//! same as Maxwell's: `encode_runlist_submit_mmio`, `ccsr_bind_mmio`, `ccsr_unbind_mmio` and
+//! `ccsr_disable_mmio` in `legacy_hal::fifo`. Kepler's runlist entry is there too,
+//! `encode_runlist_channel_v1`.
 //!
 //! The bodies are those the 470.256.02 FIFO installers select for GK107. nouveau
 //! `nvkm/engine/fifo/gk104.c` does the same.

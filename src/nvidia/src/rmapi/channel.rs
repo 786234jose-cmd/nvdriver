@@ -3218,12 +3218,13 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // Pascal's six-bit TSG length is checked before allocating a CHID
-        // or modifying any channel/runlist state.
-        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
-            63
-        } else {
-            MAX_GROUP_CHANNELS
+        // The runlist entry's TSG length is checked before allocating a CHID
+        // or modifying any channel/runlist state: Pascal's has six bits, and
+        // GM107's `NV_RAMRL_ENTRY_TSG_LENGTH_MAX` is 0x20.
+        let max_members = match request.class {
+            CLASS_CHANNEL_MAXWELL => 32,
+            CLASS_CHANNEL_PASCAL => 63,
+            _ => MAX_GROUP_CHANNELS,
         };
         if members >= max_members {
             cleanup_rm_group(self, engine);

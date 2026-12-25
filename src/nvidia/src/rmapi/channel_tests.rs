@@ -5841,8 +5841,18 @@ fn gm107_video_classes_are_reported_but_allocation_is_unsupported() {
 
 #[test]
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
+    let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    group_refuses_one_channel_more_than(63, gp100, channel::CLASS_CHANNEL_PASCAL);
+}
+
+#[test]
+fn maxwell_group_refuses_the_thirty_third_channel_before_touching_the_engine() {
+    let gm107 = GpuFacts::new(0x1170_00a2, 0x13bd_10de, 0x0000_10de, 0xa2);
+    group_refuses_one_channel_more_than(32, gm107, channel::CLASS_CHANNEL_MAXWELL);
+}
+
+fn group_refuses_one_channel_more_than(limit: u32, mut facts: GpuFacts, class: u32) {
     let mut world = World::bare();
-    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
     facts.video = v100().facts.unwrap().video;
     world.node.gpus.set_facts(GPU, facts).unwrap();
     world.populate(world.client);
@@ -5851,29 +5861,17 @@ fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     params.userd = 0;
     params.userd_offset = 0;
     let params = params.bytes();
-    for index in 0..63 {
-        assert_eq!(
-            world
-                .alloc(TSG, CH0 + index, channel::CLASS_CHANNEL_PASCAL, &params)
-                .0,
-            0
-        );
+    for index in 0..limit {
+        assert_eq!(world.alloc(TSG, CH0 + index, class, &params).0, 0);
     }
     world.engine.take();
     assert_eq!(
-        world
-            .alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params)
-            .0,
+        world.alloc(TSG, CH0 + limit, class, &params).0,
         status::INSUFFICIENT_RESOURCES.0
     );
     assert!(world.engine.take().is_empty());
     assert_eq!(world.free(CH0), 0);
-    assert_eq!(
-        world
-            .alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params)
-            .0,
-        0
-    );
+    assert_eq!(world.alloc(TSG, CH0 + limit, class, &params).0, 0);
 }
 
 #[test]

@@ -683,6 +683,25 @@ def check_fifo_runlist_and_ccsr_mmio(emu: Emulator, hooks: MmioHooks) -> dict:
     if hooks.writes != [(0x80002C, 0x800)]:
         diffs.append(f"_nv040204rm (CCSR disable ch5): got {hooks.writes}, expected [(0x80002C, 0x800)]")
 
+    # 6. Runlist entry encoders (_nv006009rm): one TSG entry for all, and a channel entry that has a runqueue from GP102 on
+    for cid, cname, exp_ch in [
+        (0x18, "GM107", "_nv055350rm"),
+        (0x19, "GM108", "_nv055350rm"),
+        (0x1A, "GM200", "_nv055350rm"),
+        (0x1B, "GM204", "_nv055350rm"),
+        (0x1C, "GM206", "_nv055350rm"),
+        (0x1D, "GP100", "_nv055350rm"),
+        (0x1E, "GP102", "_nv055351rm"),
+        (0x1F, "GP104", "_nv055351rm"),
+        (0x20, "GP106", "_nv055351rm"),
+        (0x21, "GP107", "_nv055351rm"),
+        (0x22, "GP108", "_nv055351rm"),
+    ]:
+        for slot, exp_fn in [(0x48, exp_ch), (0x50, "_nv055353rm")]:
+            fn = _probe_hal_slot(emu, "_nv006009rm", cid, slot)
+            if fn != exp_fn:
+                diffs.append(f"runlist entry[{cname}]+0x{slot:x}: got {fn}, expected {exp_fn}")
+
     return {"name": "fifo_runlist_and_ccsr_mmio_maxwell_pascal", "passed": not diffs, "diffs": diffs}
 
 

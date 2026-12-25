@@ -23,6 +23,7 @@ use nv_rs_core::rmapi::mem_mapper::{
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::node::nvos46;
 use nv_rs_core::rmapi::pid_info as pi;
+use nv_rs_core::rmapi::providers::kernel_graphics as kgr;
 use nv_rs_core::rmapi::rusd;
 use nv_rs_core::uvm::managed::InvalidateMembar;
 
@@ -2594,6 +2595,36 @@ fn class_list_cpu_rm(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
     }
 }
 
+/// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` on the kernel side: `subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`
+/// (580.178.04 `kernel_graphics.c:3362-3431`, 620.85.02 `:3468-3537`) reads the first GR engine's SM issue throttle
+/// list from the static info `kgraphicsLoadStaticInfo_KERNEL` (620.85.02 `kernel_graphics.c:1446-1468`) loads with
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` on the internal subdevice. Static info that does not
+/// change is asked for here, at each call, instead of at load (stock divergence SD-197): a NOT_SUPPORTED answer leaves
+/// no list (NOT_SUPPORTED, stock's answer on GA102); any other failure would have failed the static-info load
+/// (INVALID_STATE).
+#[inline(never)]
+fn sm_issue_throttle_ctrl(g: &mut Ga10xGpu, params: &mut [u8]) -> u32 {
+    let Ok(mut table) = crate::ga10x_mem::params(kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES) else {
+        return ST_NO_MEMORY;
+    };
+    let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
+    let reply = g.rm_control_with_copyback(
+        client,
+        subdevice,
+        kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+        table.get(),
+    );
+    let st = match reply {
+        Ok((0, true)) => {
+            let gr0 = &table.get()[..kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+            kgr::sm_issue_throttle_ctrl(params, Some(gr0))
+        }
+        Ok((ST_NOT_SUPPORTED, _)) => kgr::sm_issue_throttle_ctrl(params, None),
+        _ => nv_rs_core::rmapi::status::INVALID_STATE,
+    };
+    st.0
+}
+
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 B) for every path that builds it (the control itself and its v1 form):
 /// the CPU-RM's own answer where there is one ([`class_list_cpu_rm`]), otherwise GSP-RM's (cached per GPU,
 /// stock divergence SD-60).
@@ -3853,6 +3884,18 @@ pub(crate) fn pre_for_file(
                 0,
                 0,
             );
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL (2044 B, flags 0x8, no ROUTE_TO_PHYSICAL): the kernel side's
+        // KernelGraphics answers from its GR static info (`sm_issue_throttle_ctrl`). GSP-RM has no KernelGraphics and
+        // answered INVALID_STATE. With MIG on, stock takes the GR engine of the caller's GPU instance, which is not
+        // known here, so the control still goes to GSP-RM (stock divergence SD-197).
+        c if c == kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL
+            && m.class == 0x2080
+            && params.len() == kgr::SM_ISSUE_THROTTLE_LIST_BYTES
+            && !mig_is_on(g) =>
+        {
+            wr(top, 28, sm_issue_throttle_ctrl(g, params));
             return Some(0);
         }
         // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE: the sum of the channel's context buffers
@@ -26762,6 +26805,98 @@ mod tests {
         assert_eq!(res, Some(0));
         assert_eq!(rd(&top, 28), 0);
         assert_eq!(params, [0], "persistence status reply byte must be zeroed");
+    }
+
+    /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2044 B) on the kernel side
+    /// (`subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`, 620.85.02 `kernel_graphics.c:3468`): after the MIG query,
+    /// GSP-RM's static list is asked for on the internal subdevice (`0x2080_0b05`). NOT_SUPPORTED there (GA102) is
+    /// NOT_SUPPORTED with the caller's bytes untouched, as stock answered; a list is read as stock reads it.
+    #[test]
+    fn sm_issue_throttle_ctrl_answers_from_gsp_rms_static_list() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0014u32;
+        let owner = 0x7714u64;
+        let client = 0xc1e0_0014u32;
+        let subdev = 0x2080_0014u32;
+        let size = kgr::SM_ISSUE_THROTTLE_LIST_BYTES;
+        let run = |static_reply: &[u8], params: &mut [u8]| {
+            let mut mig = std::vec![0u8; H];
+            wr(&mut mig, 8, 0x2080_0102);
+            wr(&mut mig, 12, ST_NOT_SUPPORTED);
+            let replies: [(u32, &[u8]); 2] = [
+                (fw::function::GSP_RM_CONTROL, &mig),
+                (fw::function::GSP_RM_CONTROL, static_reply),
+            ];
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL);
+            wr(&mut top, 24, size as u32);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut node = Node::new();
+            let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        params,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                });
+                (res, gsp.test_cmdq_writes())
+            });
+            (res, rd(&top, 28), sent)
+        };
+        // GA102: GSP-RM has no list
+        let mut none = std::vec![0u8; H];
+        wr(&mut none, 8, kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL);
+        wr(&mut none, 12, ST_NOT_SUPPORTED);
+        let mut params = std::vec![0xa5u8; size];
+        // the MIG query, then the static query (16 KiB: more than one queue page)
+        let (res, st, pages) = run(&none, &mut params);
+        assert_eq!((res, st), (Some(0), ST_NOT_SUPPORTED));
+        assert!(pages > 2, "{pages}");
+        assert!(params.iter().all(|&b| b == 0xa5));
+        // a chip with a list: GR0's entry, read for list size 0
+        let mut list = std::vec![0u8; H + kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES];
+        wr(&mut list, 8, kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL);
+        wr(&mut list, 16, kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES as u32);
+        for (at, v) in [(0, 2), (4, 5), (8, 0x55), (12, 6), (16, 0x66)] {
+            wr(&mut list, H + at, v);
+        }
+        // GR1's entry is not read
+        wr(&mut list, H + size, 1);
+        let mut params = std::vec![0u8; size];
+        assert_eq!(run(&list, &mut params).1, 0);
+        assert_eq!(
+            [0, 4, 8, 12, 16, 20].map(|at| rd(&params, at)),
+            [2, 5, 0x55, 6, 0x66, 0]
+        );
     }
 
     /// `0x2080_3d03` is an OK-only host-side control (no output): its caller byte stays as sent.

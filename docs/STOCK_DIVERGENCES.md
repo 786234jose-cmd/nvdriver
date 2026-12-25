@@ -1793,6 +1793,23 @@ a new entry starts at SD-26.
 
 ## RM API objects
 
+### SD-197: the SM issue throttle list is asked of GSP-RM at each query, and not answered with MIG on
+- **Stock:** `kgraphicsLoadStaticInfo_KERNEL` (620.85.02 `kernel_graphics.c:1446-1468`) asks GSP-RM once per GR engine
+  for `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x20800b05`) and keeps the list (none after
+  NOT_SUPPORTED). `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080123d`,
+  `subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`, `kernel_graphics.c:3468-3537`) reads the kept list: of the first
+  GR engine, or with MIG on of the GR engine of the caller's GPU instance.
+- **nvdriver:** the GA10x route sends `0x20800b05` (16,352 bytes) to GSP-RM at each `0x2080123d` and reads the first
+  GR engine's list from the reply. With MIG on it sends `0x2080123d` itself to GSP-RM, which has no KernelGraphics.
+- **Why:** the list does not change while GSP-RM runs, so the answers are the same; asking at the query keeps the
+  boot sequence as it is. The GPU instance of a MIG caller is not known on this route.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a trace shows a 16 KiB internal control for each SM issue throttle query, or a MIG client gets
+  INVALID_STATE (`0x40`) from `0x2080123d`.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`sm_issue_throttle_ctrl`, comment `stock divergence SD-197`),
+  `src/nvidia/src/rmapi/providers/kernel_graphics.rs`.
+- **Status:** open.
+
 ### SD-113: the ECC state of a GV100 can come from bit 0 of `0x9a050c`, and UVM is told that ECC is on
 - **Stock:** takes the ECC state from FECS register `0x409660`: bit 16 for the FBPA and 15 for L2 (`_nv031834rm`). A
   graphics unit is on with its own bit (12, 13, 14 and 17: `_nv033918rm`, `_nv033911rm`, `_nv033914rm`, `_nv033905rm`)

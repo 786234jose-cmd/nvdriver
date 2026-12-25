@@ -86,6 +86,41 @@ pub fn initialize_interrupts(
     io.write32(0x2100, u32::MAX)?;
     io.write32(0x2140, masks.fifo)
 }
+
+/// 470 `_nv020647rm` (HAL slot `+0xbb0`): whether an enabled PFIFO MMU-fault
+/// interrupt (bit 28) is pending, computed as `(status_0x2100 & enable_0x2140) >> 28 & 1`.
+/// Pure value predicate: performs no BAR0 reads and applies no `readable_u32` filter.
+///
+/// `intr_status` is the value of the `0x2100` read (the original function's second
+/// MMIO read); `intr_enable` is the value of the `0x2140` read (the first MMIO read,
+/// saved in `r12d` and used as the AND mask). The original MMIO read order is
+/// `0x2140` first and `0x2100` second; this pure function performs no MMIO reads.
+///
+/// [A] Static evidence from NVIDIA 470.256.02 (`nv-kernel.o_binary`, SHA-256
+/// `f1a669292097e62ae6255cf5a62b5068cd5fe8a4157e5d0c38852d57d5038a43`, extracted
+/// from `NVIDIA-Linux-x86_64-470.256.02.run`, SHA-256
+/// `d6451862deb695bb0447f3b7cd6268f73e81168c10e2c10597ff3fa01349b1de`):
+/// `_nv020647rm` at `0x3cb2c0` (size 74 B, `[0x3cb2c0, 0x3cb30a)`) reads `0x2140`
+/// (`0x3cb2cd`), saves it in `r12d` (`0x3cb2e5`), reads `0x2100` (`0x3cb2eb`), and
+/// combines them with `and eax,r12d` (`0x3cb2f9`), `shr eax,0x1c` (`0x3cb300`) and
+/// `and eax,0x1` (`0x3cb303`), with no `readable_u32` filter. In `_nv003105rm` the
+/// slot `+0xbb0` store at `0x898a40` is gated by `1 << chip_bit & 0x1ffb8000`.
+/// The `0x1ffb8000` mask bits `{15,16,17,19,20,21,22,23,24,25,26,27,28}` are a
+/// Kepler+Maxwell superset: they contain every Kepler mask `0xfb8000` bit plus
+/// Maxwell bits 24–28, so this slot implementation is shared by Kepler (inclusive)
+/// and some Maxwell parts; this module does not claim GK104 exclusivity.
+///
+/// [S] Cross-reference: nouveau `drivers/gpu/drm/nouveau/nvkm/engine/fifo/gk104.c:670`
+/// reads `0x002100` and `:714` tests `0x10000000` (bit 28) to call
+/// `gf100_fifo_intr_mmu_fault`. Nouveau first ANDs `0x2100` with its handler `mask`
+/// argument before dispatch, whereas 470 ANDs with the value read from `0x2140`
+/// (the FIFO interrupt enable register, matching `fifo/load.rs` `INTERRUPT` /
+/// `INTERRUPT_ENABLE` and `initialize_interrupts` above); that is a read-context
+/// difference in how the enable/mask value is obtained, not a value conflict.
+pub const fn kepler_fifo_mmu_intr_pending(intr_status: u32, intr_enable: u32) -> bool {
+    ((intr_status & intr_enable) >> 28) & 1 != 0
+}
+
 ///027979: exact selected PBDMA interrupt initialization, including write order.
 /// Count is the actual KernelFifo+288 result, never runqueue count or constant2.
 pub fn initialize_pbdma_interrupts(io: &mut impl RegisterIo, count: u8) -> Result<(), NvStatus> {
@@ -620,5 +655,30 @@ mod tests {
             assert_eq!(result, Err(NvStatus(0x65)));
             assert_eq!(events.borrow().len(), fail);
         }
+    }
+    #[test]
+    fn kepler_fifo_mmu_intr_pending_vectors() {
+        let vectors = [
+            (0x1000_0000, 0x1000_0000, true),
+            (0x1000_0000, 0x0000_0000, false),
+            (0x0000_0000, 0x1000_0000, false),
+            (0x9000_0000, 0x5000_0000, true),
+            (0xe000_0000, 0xf000_0000, false),
+            (0x0fff_ffff, 0xffff_ffff, false),
+            (0xdead_beef, 0x1234_5678, true),
+            (0xffff_ffff, 0xffff_ffff, true),
+            (0xbad0_0000, 0xffff_ffff, true),
+        ];
+        for (intr_status, intr_enable, expected) in vectors {
+            assert_eq!(
+                kepler_fifo_mmu_intr_pending(intr_status, intr_enable),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn kepler_fifo_mmu_intr_registers_match_fifo_load_constants() {
+        use crate::fifo::load::{INTERRUPT, INTERRUPT_ENABLE};
+        assert_eq!((INTERRUPT, INTERRUPT_ENABLE), (0x2100, 0x2140));
     }
 }

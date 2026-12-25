@@ -7856,12 +7856,20 @@ impl LiveEngine {
                     continue;
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
+                let mut pending = true;
                 for _ in 0..50_000 {
                     let v = self.rd32(TSG_PREEMPT_REG);
                     if v == u32::MAX || v & (1 << 20) == 0 {
+                        pending = false;
                         break;
                     }
                     unsafe { nv_rs_os_busy_us(1) };
+                }
+                // The bit is one for all groups: once a preempt hangs, each further group would
+                // wait 50 ms for it. The runlist preempt below asks for all of them (stock
+                // divergence SD-110).
+                if pending && self.arch_mode.is_legacy_8b_runlist() {
+                    break;
                 }
             }
             // 3. Stop & drain all used runlists (`_nv028277rm` + `_nv028181rm` + `_nv028101rm`):
@@ -25473,6 +25481,42 @@ mod tests {
         assert_eq!(eng3.gpu_id, 49);
         eng3.clear_and_free();
         mock.with(|m| m.gr_busy_forever = false);
+    }
+
+    /// The teardown knows every group since the load. On Maxwell and Pascal it waits only once for a
+    /// preempt that hangs; the runlist preempt after it asks for all groups.
+    #[test]
+    fn deactivate_waits_once_for_a_hung_group_preempt_on_maxwell_and_pascal() {
+        let stop = |mode: EngineArchMode, preempt_state: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.plain_regs.insert(TSG_PREEMPT_REG, preempt_state);
+            });
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 47;
+            eng.pci = mock.pci();
+            eng.arch_mode = mode;
+            eng.used_runlists = 1;
+            for tsg_id in [3, 4, 5] {
+                eng.record_tsg(tsg_id, 0);
+            }
+            eng.deactivate();
+            eng.clear_and_free();
+            assert_eq!(mock_writes_to(RUNLIST_PREEMPT_REG), [1], "{mode:?}");
+            mock_writes_to(TSG_PREEMPT_REG)
+        };
+        let all = [0x0100_0003, 0x0100_0004, 0x0100_0005];
+        for mode in [
+            EngineArchMode::Maxwell(ChipId::Gm107),
+            EngineArchMode::Pascal(ChipId::Gp100),
+            EngineArchMode::Pascal(ChipId::Gp104),
+        ] {
+            assert_eq!(stop(mode, 0), all, "{mode:?}");
+            assert_eq!(stop(mode, TSG_PREEMPT_PENDING), all[..1], "{mode:?}");
+        }
+        // A GV100 answers per group in its status registers; its teardown stays as it is.
+        assert_eq!(stop(EngineArchMode::VoltaGv100, TSG_PREEMPT_PENDING), all);
     }
 
     /// PBDMA interrupt register of unit `index`, `INTR_0` (`+0x108`) or `INTR_1` (`+0x148`).

@@ -194,6 +194,8 @@ a new entry starts at SD-26.
   one also holds its group (#996: a GP100 and two GP102 boards). The teardown releases the group's
   memory after the wait, so a wait that ends early leaves the grid on freed memory. One teardown
   waits about a dozen times under the RM node lock, so a hung group may use the limit once.
+  The end of the runtime preempts every group since the load, 50 ms each. After the first one that
+  stays pending it goes on to the runlist preempt, because `0x2634` has one bit for all groups.
 - **Stock's likely reason.** Guess: 4 s is the general GPU timeout.
 - **Suspect it when.** RM calls of other GPUs stall for up to about 6 s after a process was killed,
   or `cuCtxCreate` fails after a grid of more than 4 s was killed. Maxwell and Pascal have no engine

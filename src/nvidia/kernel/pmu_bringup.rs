@@ -4985,6 +4985,12 @@ fn run_runtime_engines(
                                     p0_state.pmu_volt_loaded,
                                 );
                                 runtime_video_unload(io.registers, io.parts.records);
+                                #[cfg(not(nv_rs_edu_guest))]
+                                // SAFETY: GV100 runtime teardown has stopped polling; release any
+                                // live ECC slot reclaimed after `nv_rs_rmapi_gpu_remove`.
+                                unsafe {
+                                    crate::rmapi_node::clear_live_ecc(io.registers.pci_token());
+                                }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5756,9 +5762,28 @@ fn poll_and_publish_ecc(
     prev_dbe: u64,
     known: &mut nv_rs_core::gpu::hbm_clock::SubpDbe,
 ) -> (u64, u64, u32) {
+    let pci = regs.pci_token();
+    // SAFETY: `pci` is the live token held by `regs` (`LockedGpuRegisters`) for an open runtime GPU.
+    if unsafe { crate::rmapi_node::live_ecc_needs_expected_mask(pci) } {
+        let mut rd = |off: u32| RegisterIo::read32(regs, off).unwrap_or(u32::MAX);
+        let boot0 = rd(0x0000);
+        let num_fbpas = rd(0x0002_243c);
+        let opt_fbio = rd(0x0002_1c14);
+        let opt_half_fbpa = rd(0x0002_1c00);
+        if let Some(mask) = nv_rs_core::rmapi::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(
+            boot0,
+            num_fbpas,
+            opt_fbio,
+            opt_half_fbpa,
+        ) {
+            // SAFETY: `pci` is live while `regs` is locked and `mask` came from hardware fuses.
+            unsafe { crate::rmapi_node::ensure_live_ecc_expected_mask_for_pci(pci, mask) };
+        }
+    }
     let ecc = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
+    // SAFETY: `pci` stays valid until teardown completes after the PMU polling path quiesces.
     unsafe {
-        crate::rmapi_node::update_live_ecc(regs.pci_token(), &ecc);
+        crate::rmapi_node::update_live_ecc(pci, &ecc);
     }
     let risen = if ecc.total_dbe > prev_dbe { ecc.take_risen_dbe(known) } else { 0 };
     (ecc.total_sbe, ecc.total_dbe, risen)

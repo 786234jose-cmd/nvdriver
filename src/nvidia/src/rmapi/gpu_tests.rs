@@ -5168,6 +5168,7 @@ fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
     ] {
         let set = |f: &mut GpuFacts| {
             f.ecc_enabled = ecc_on;
+            f.live_ecc.valid = true;
             f.gr_fs = Some(gpcs_with_tpcs(&tpcs));
         };
         for (unit, loc) in (0..37).flat_map(|unit| (0..21).map(move |loc| (unit, loc))) {
@@ -5189,6 +5190,7 @@ fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
     // A board with 12 FBPAs, 10 LTCs of two slices and 5 GPCs, and one whose GPCs were not read [D].
     let fused = |f: &mut GpuFacts| {
         f.ecc_enabled = true;
+        f.live_ecc.valid = true;
         f.gr_fs = Some(gpcs_with_tpcs(&[7, 5, 4, 3, 7]));
         f.fb_geo = Some(FbGeometry {
             partition_mask: 0xfff0,
@@ -5219,7 +5221,7 @@ fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
         (params[0], params[4]) = (9, loc);
         let counted = |f: &mut GpuFacts| {
             fused(f);
-            f.live_ecc_per_fbpa_sbe = core::array::from_fn(|fbpa| 100 + fbpa as u64);
+            f.live_ecc.per_fbpa_sbe = core::array::from_fn(|fbpa| 100 + fbpa as u64);
         };
         let (st, reply) = subdevice_control_with(0x1400_00a1, 0x1db5, counted, CMD, params);
         assert_eq!((st, word(&reply, 0x18)), (0, want), "{loc}");
@@ -5288,8 +5290,9 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
             f.gp100_inforom = een.then_some(&EEN);
             f.ecc_enabled = bit0;
             f.vbios_ecc_capable = Some(gate);
-            f.live_ecc_per_fbpa_sbe[15] = 7;
-            f.live_ecc_per_fbpa_dbe[15] = 3;
+            f.live_ecc.valid = true;
+            f.live_ecc.per_fbpa_sbe[15] = 7;
+            f.live_ecc.per_fbpa_dbe[15] = 3;
             f.gr_fs = Some(gpcs_with_tpcs(&[7; 6]));
         };
         // Units off with an `EEN` are an answer too. Every other row without ECC gets NOT_SUPPORTED.
@@ -5321,6 +5324,7 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
                 f.gv100_ecc_units = off;
                 f.gp100_inforom = Some(&EEN);
                 f.ecc_enabled = bit0;
+                f.live_ecc.valid = true;
             });
             assert_eq!(reply, (0, u32::from(bit0)), "{special}");
         }
@@ -7873,7 +7877,11 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     //    leaving unit 0 (LRF / Register File at 0x000) cleanly at zero (#289).
     let mut agg = [0xffu8; 1440];
     assert_eq!(
-        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, 11, 2, &mut agg),
+        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, false, 11, 2, &mut agg),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, true, 11, 2, &mut agg),
         status::OK
     );
     assert_eq!(word(&agg, 0x000), 0x3); // LRF valid
@@ -7895,7 +7903,15 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     det[4..8].copy_from_slice(&3u32.to_le_bytes()); // location = partition 3
     det[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
     assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, 0xffff, &per_sbe, &per_dbe, &mut det),
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true, false, 0xffff, &per_sbe, &per_dbe, &mut det
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true, true, 0xffff, &per_sbe, &per_dbe, &mut det
+        ),
         status::OK
     );
     assert_eq!(word(&det, 0x10), 0x1);
@@ -7914,6 +7930,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(
         nvml_ctrl::ecc_detailed_error_counts_with_dram(
             true,
+            true,
             0xffff,
             &per_sbe,
             &per_dbe,
@@ -7928,6 +7945,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(
         nvml_ctrl::ecc_detailed_error_counts_with_dram(
             true,
+            true,
             0xffff,
             &per_sbe,
             &per_dbe,
@@ -7941,14 +7959,19 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     let mut past = [0u8; 56];
     past[0] = 9;
     let (sbe, dbe) = (&[7; 16], &[7; 16]);
-    let st = nvml_ctrl::ecc_detailed_error_counts_with_dram(true, 0x1_0000, sbe, dbe, &mut past);
+    let st =
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, true, 0x1_0000, sbe, dbe, &mut past);
     let counts = (word(&past, 0x18), word(&past, 0x28));
     assert_eq!((st, word(&past, 0x10), counts), (status::OK, 1, (0, 0)));
 
     // 3. 0xc3e10101 `_nv029277rm` exact 1552-byte layout: { u64 dbe (+0), u64 sbe (+8) } (#289)
     let mut fb = [0xAAu8; 0x610];
     assert_eq!(
-        nvml_ctrl::fb_ecc_get_errors_with_dram(true, &per_sbe, &per_dbe, &mut fb),
+        nvml_ctrl::fb_ecc_get_errors_with_dram(true, false, &per_sbe, &per_dbe, &mut fb),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        nvml_ctrl::fb_ecc_get_errors_with_dram(true, true, &per_sbe, &per_dbe, &mut fb),
         status::OK
     );
     assert_eq!(word(&fb, 0x00), 4);
@@ -7964,70 +7987,77 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
 
     // 3b. Session-volatile baseline: sticky FBPA latches from prior loads start at 0,
     //     only new errors increment volatile counts, and external hardware clears reset baseline.
-    //     Each row is one poll of partition 9: subpartitions read, raw sums, and the counts published afterwards.
+    //     Each row is one poll of partition 9: subpartitions read, raw counts (placed on subp 0
+    //     when subp 0 is readable, or split across subp 0/1 when testing unread-at-start), and
+    //     the published counts afterwards.
     const WRAP: u64 = 1 << 32;
-    let both_read_at_start: &[(u32, [u64; 2], (u64, u64))] = &[
-        (3, [2305, 1830], (0, 0)),
-        (3, [2308, 1831], (3, 1)),
-        // A poll that cannot read the partition, or one subpartition of it, changes nothing.
-        (0, [0, 0], (3, 1)),
-        (1, [2304, 3], (3, 1)),
-        (3, [2309, 1831], (4, 1)),
+    let both_read_at_start: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (3, [[2305, 0], [1830, 0]], (0, 0)),
+        (3, [[2308, 0], [1831, 0]], (3, 1)),
+        // A poll that cannot read the partition, or one subpartition of it, keeps last counts.
+        (0, [[0, 0], [0, 0]], (3, 1)),
+        (1, [[2308, 0], [1831, 0]], (3, 1)),
+        (3, [[2309, 0], [1831, 0]], (4, 1)),
         // Hardware latch cleared externally -> subsequent counts report directly from 0.
-        (3, [2, 0], (2, 0)),
+        (3, [[2, 0], [0, 0]], (2, 0)),
     ];
-    // Single-bit: 100 old errors and no overflow bit. Double-bit: one subpartition starts with its overflow bit set and
-    // the word 0xffff_fff0, the other one with 500,000 old errors.
-    let overflow: &[(u32, [u64; 2], (u64, u64))] = &[
-        (3, [100, 2 * WRAP - 16 + 500_000], (0, 0)),
-        (3, [100 + 0x1_0002, 2 * WRAP - 6 + 500_000], (0x1_0002, 10)),
-        // First overflow of the single-bit count: exact, also around a failed read.
-        (3, [WRAP + 3, 2 * WRAP - 6 + 500_000], (WRAP - 97, 10)),
-        (0, [0, 0], (WRAP - 97, 10)),
+    let overflow: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (3, [[100, 0], [2 * WRAP - 16, 500_000]], (0, 0)),
         (
             3,
-            [2 * WRAP - 2, 2 * WRAP - 6 + 500_000],
+            [[100 + 0x1_0002, 0], [2 * WRAP - 6, 500_000]],
+            (0x1_0002, 10),
+        ),
+        // First overflow of the single-bit count: exact, also around a failed read.
+        (3, [[WRAP + 3, 0], [2 * WRAP - 6, 500_000]], (WRAP - 97, 10)),
+        (0, [[0, 0], [0, 0]], (WRAP - 97, 10)),
+        (
+            3,
+            [[2 * WRAP - 2, 0], [2 * WRAP - 6, 500_000]],
             (2 * WRAP - 102, 10),
         ),
         // Second overflow of both: too low from here on, but no old error is published.
-        (3, [WRAP + 3, WRAP + 4 + 500_000], (WRAP + 3, 10)),
-        (3, [WRAP + 4, WRAP + 5 + 500_000], (WRAP + 4, 11)),
-        // The largest sum a poll can give.
-        (3, [4 * WRAP - 4; 2], (4 * WRAP - 4, 3 * WRAP - 499_998)),
+        (3, [[WRAP + 3, 0], [WRAP + 4, 500_000]], (WRAP + 3, 10)),
+        (3, [[WRAP + 4, 0], [WRAP + 5, 500_000]], (WRAP + 4, 11)),
+        // Largest sum a poll can give.
+        (
+            3,
+            [[2 * WRAP - 2, 2 * WRAP - 2], [2 * WRAP - 2, 2 * WRAP - 2]],
+            (4 * WRAP - 4, 3 * WRAP - 499_998),
+        ),
     ];
-    let unread_at_start: &[(u32, [u64; 2], (u64, u64))] = &[
-        (0, [0, 0], (0, 0)),
-        (1, [500, 60], (0, 0)),
-        (1, [501, 62], (1, 2)),
-        // The other subpartition is read for the first time: alone it changes nothing, and with both read its old
-        // counts are left out and the counts of the first one stay.
-        (2, [300, 30], (1, 2)),
-        (3, [900, 100], (1, 2)),
-        (3, [901, 101], (2, 3)),
+    let unread_at_start: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (0, [[0, 0], [0, 0]], (0, 0)),
+        (1, [[500, 0], [60, 0]], (0, 0)),
+        (1, [[501, 0], [62, 0]], (1, 2)),
+        // Subpartition 1 is read for the first time: its pre-start counts are baselined at 0
+        // while subpartition 0 keeps its last published counts.
+        (2, [[0, 300], [0, 30]], (1, 2)),
+        (3, [[501, 300], [62, 30]], (1, 2)),
+        (3, [[502, 300], [63, 30]], (2, 3)),
     ];
-    let fall_at_first_read: &[(u32, [u64; 2], (u64, u64))] = &[
-        (1, [500, 60], (0, 0)),
-        // A poll without a new error changes nothing.
-        (1, [500, 60], (0, 0)),
-        (1, [510, 62], (10, 2)),
-        // Cleared, and the other subpartition is first read in the same poll: a sum below the published count starts
-        // again from the sum, a sum above it keeps the published count.
-        (3, [4, 5], (4, 2)),
-        (3, [6, 5], (6, 2)),
+    // Per-subpartition baselines preserve subpartition 0's full runtime delta (`+99` -> `100`)
+    // even on the same poll where previously unreadable subpartition 1 first reports (`300`),
+    // while excluding subpartition 1's pre-start errors (`SD-120`).
+    let simultaneous_advance_and_first_obs: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (1, [[500, 0], [60, 0]], (0, 0)),
+        (1, [[501, 0], [62, 0]], (1, 2)),
+        (3, [[600, 300], [62, 30]], (100, 2)),
+        (3, [[600, 305], [62, 31]], (105, 3)),
     ];
-    let falls: &[(u32, [u64; 2], (u64, u64))] = &[
-        (3, [900, 100], (0, 0)),
-        (3, [910, 104], (10, 4)),
-        // A fall that stays above the start value.
-        (3, [905, 101], (10, 4)),
-        // One subpartition cleared alone: the old errors of the other one are not published.
-        (3, [400, 40], (10, 4)),
-        (3, [401, 42], (11, 6)),
+    let falls: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (3, [[900, 0], [100, 0]], (0, 0)),
+        (3, [[910, 0], [104, 0]], (10, 4)),
+        // A fall that stays above the start value keeps the published count.
+        (3, [[905, 0], [101, 0]], (10, 4)),
+        // One subpartition cleared alone: old errors are not published.
+        (3, [[400, 0], [40, 0]], (10, 4)),
+        (3, [[401, 0], [42, 0]], (11, 6)),
     ];
     for polls in [
         both_read_at_start,
         unread_at_start,
-        fall_at_first_read,
+        simultaneous_advance_and_first_obs,
         falls,
         overflow,
     ] {
@@ -8035,14 +8065,39 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         for &(subps, [sbe, dbe], published) in polls {
             let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
             snap.valid_subp_mask = !(3 << 18) | subps << 18;
-            (snap.per_fbpa_sbe[9], snap.per_fbpa_dbe[9]) = (sbe, dbe);
-            facts.update_live_ecc_snapshot(&snap);
-            let total = (facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe);
-            assert_eq!(total, published, "{subps} {sbe} {dbe}");
-            assert_eq!(facts.live_ecc_per_fbpa_sbe[9], published.0);
-            assert_eq!(facts.live_ecc_per_fbpa_dbe[9], published.1);
+            (snap.per_subp_sbe[9], snap.per_subp_dbe[9]) = (sbe, dbe);
+            facts.update_live_ecc_from_snapshot(&snap);
+            let total = (facts.live_ecc.dram_sbe, facts.live_ecc.dram_dbe);
+            assert_eq!(total, published, "{subps} {sbe:?} {dbe:?}");
+            assert_eq!(facts.live_ecc.per_fbpa_sbe[9], published.0);
+            assert_eq!(facts.live_ecc.per_fbpa_dbe[9], published.1);
         }
     }
+
+    // Per-FBPA totals retain full subpartition sums above u16::MAX (40,000 + 40,000 = 80,000).
+    let mut two_subp = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    two_subp.valid_subp_mask = 0b11;
+    let mut wide_ecc = LiveEccState::new();
+    wide_ecc.update_from_snapshot(&two_subp, 0b11);
+    two_subp.per_subp_sbe[0][0] = 40_000;
+    two_subp.per_subp_sbe[0][1] = 40_000;
+    wide_ecc.update_from_snapshot(&two_subp, 0b11);
+    assert_eq!(wide_ecc.dram_sbe, 80_000);
+    assert_eq!(wide_ecc.per_fbpa_sbe[0], 80_000);
+    let mut det_wide = [0u8; 56];
+    det_wide[0..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true,
+            true,
+            0xffff,
+            &wide_ecc.per_fbpa_sbe,
+            &wide_ecc.per_fbpa_dbe,
+            &mut det_wide,
+        ),
+        status::OK
+    );
+    assert_eq!(word(&det_wide, 0x18), 80_000);
 
     // 4. Truthful telemetry: live_power_mw == 0 -> NOT_SUPPORTED; absent InfoROM -> NOT_SUPPORTED
     let mut pwr = std::vec![0u8; 16916];
@@ -36245,4 +36300,1318 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
     assert_eq!(ask(0, 0, Some(0xbadf_1300)), refused);
     assert_eq!(ask(0xbadf_5040, 0, Some(0)), refused);
     assert_eq!(ask(0, 0xbadf_5040, Some(0)), refused);
+}
+
+#[test]
+fn gp100_floorswept_c0e1_geometry_respects_active_subp_mask() {
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    facts.ecc_enabled = true;
+    // Floorswept GP100: 12 active partitions (phys 0..11), with partition 11 half-width (subp 0 only).
+    let mask = 0x007f_ffffu32;
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 3072,
+        fbp_count: 6,
+        ltc_count: 12,
+        lts_count: 24,
+        l2_cache_bytes: 3 * 1024 * 1024,
+        ram_type: 0,
+        fbp_mask: 0x3f,
+        partition_mask: 0x0fff,
+        active_subp_mask: mask,
+    });
+    let geo = facts.c0e1_ecc_geometry();
+    assert_eq!(geo.partition_count, 12);
+    assert_eq!(geo.subpartition_count, 2);
+    assert!(geo.is_gp100);
+    assert!(geo.geometry_valid);
+    assert_eq!(facts.c0e1_active_subp_mask(), mask);
+    let mut addr = [0u8; 0x310];
+    addr[0..4].copy_from_slice(&11u32.to_le_bytes()); // logical partition 11
+    addr[4..8].copy_from_slice(&1u32.to_le_bytes()); // disabled subpartition 1
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+            geo,
+            mask,
+            true,
+            &facts.live_ecc.per_subp_sbe,
+            &mut addr,
+        ),
+        status::INVALID_ARGUMENT
+    );
+}
+
+#[test]
+fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
+    use crate::gpu::inforom_spi::{InfoRomScanScratch, NV_PROM_DATA_BASE};
+    use crate::gpu::registers::RegisterIo;
+    use crate::gpu::vbios_devinit::inforom_calculate_checksum;
+    use crate::rmapi::ctrl_ext10;
+    use nv_rs_abi::NvStatus;
+
+    struct PromSlice<'a>(&'a [u8]);
+    impl RegisterIo for PromSlice<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+            if offset as usize >= NV_PROM_DATA_BASE && rel + 4 <= self.0.len() {
+                Ok(u32::from_le_bytes([
+                    self.0[rel],
+                    self.0[rel + 1],
+                    self.0[rel + 2],
+                    self.0[rel + 3],
+                ]))
+            } else {
+                Ok(0xffff_ffff)
+            }
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    let finish = |buf: &mut [u8], tag: &[u8; 3], ver: u8, subver: u8| {
+        let sz = buf.len() as u16;
+        buf[0..3].copy_from_slice(tag);
+        buf[3] = ver;
+        buf[4] = subver;
+        buf[5..7].copy_from_slice(&sz.to_le_bytes());
+        buf[7] = 0;
+        buf[7] = inforom_calculate_checksum(buf);
+    };
+
+    let alloc = |node: &mut Node,
+                 who: Caller,
+                 client: u32,
+                 parent: u32,
+                 class: u32,
+                 p: &[u8]|
+     -> (u32, u32) {
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut vec = p.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        (word(&top, 40), word(&top, 8))
+    };
+
+    let ctrl =
+        |node: &mut Node, who: Caller, client: u32, obj: u32, cmd: u32, params: &mut [u8]| -> u32 {
+            let mut req = [0u8; 0x20];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&obj.to_le_bytes());
+            req[8..12].copy_from_slice(&cmd.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut buf = params.to_vec();
+            let (rc, top) = escape_call(node, &call, &req, &mut buf);
+            assert_eq!(rc, 0);
+            params.copy_from_slice(&buf[..params.len()]);
+            word(&top, 28)
+        };
+
+    // 1. GP104 admits 0xc0e1 (while keeping 0xc0e0 NOT_SUPPORTED); GV100 rejects 0xc0e1.
+    let mut node = Box::new(Node::new());
+    let mut p4_gpu = v100(0);
+    p4_gpu.card.pci_info.device_id = 0x1bb3;
+    p4_gpu.card.gpu_id = 0x0100;
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+    facts.ecc_enabled = true;
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 256,
+        ram_type: 0x0c,
+        fbp_count: 4,
+        fbp_mask: 0x0f,
+        partition_mask: 0x0f,
+        l2_cache_bytes: 2 * 1024 * 1024,
+        ltc_count: 8,
+        lts_count: 16,
+        active_subp_mask: 0xff,
+    });
+    facts.live_ecc.per_subp_sbe[2][0] = 9;
+    facts.live_ecc.per_subp_dbe[2][0] = 1;
+    facts.live_ecc.valid = true;
+    p4_gpu.facts = Some(facts);
+    node.gpus.add(p4_gpu).unwrap();
+    node.gpus.open(0).unwrap();
+
+    let mut gv_gpu = v100(1);
+    gv_gpu.card.gpu_id = 0xb300;
+    node.gpus.add(gv_gpu).unwrap();
+    node.gpus.open(1).unwrap();
+
+    let who = caller(1, true, 3);
+    let (res, client) = alloc(&mut node, who, 0, 0, 0x41, &[]);
+    assert_eq!(res, status::OK.0);
+    let (res, dev) = alloc(&mut node, who, client, client, CLASS_DEVICE, &[0u8; 0x28]);
+    assert_eq!(res, status::OK.0);
+    let (res, sub) = alloc(&mut node, who, client, dev, CLASS_SUBDEVICE, &[0u8; 4]);
+    assert_eq!(res, status::OK.0);
+
+    // 0xc0e0 stays NOT_SUPPORTED so libnvidia-ml skips SRAM ECC (`N/A`) on GP104.
+    assert_eq!(
+        alloc(&mut node, who, client, sub, 0xc0e0, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+    let (res, c0e1) = alloc(&mut node, who, client, sub, 0xc0e1, &[]);
+    assert_eq!(res, status::OK.0);
+
+    // Wrong object class (0x2080 subdevice) rejected at RM control dispatch before reaching 0xc0e1.
+    let mut mask = [0xAAu8; 4];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            sub,
+            ctrl_ext10::CMD_CLS_C0E1_0108,
+            &mut mask
+        ),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 0xc0e10108: bit 0 = DRAM ECC (1), bit 1 = LTC ECC (0 on GP104).
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0108,
+            &mut mask
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&mask, 0), 1);
+
+    // 0xc0e10101: clamps to (2, 2, 4) and places { u64 corrected_sbe, u64 uncorrected_dbe } at +0x20/+0x28.
+    let mut counts = [0xAAu8; 0x410];
+    counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+    counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+    counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&counts, 0x00), 2);
+    assert_eq!(word(&counts, 0x04), 2);
+    assert_eq!(word(&counts, 0x08), 4);
+    let p2 = 0x10 + 2 * 0x40;
+    assert_eq!(word(&counts, p2 + 0x20), 9); // subp 0 SBE
+    assert_eq!(word(&counts, p2 + 0x28), 1); // subp 0 DBE
+    assert_eq!(word(&counts, p2 + 0x30), 0); // subp 1 cleared
+    assert_eq!(word(&counts, p2 + 0x38), 0);
+
+    // 0xc0e10103 / 0xc0e10104 validate bounds (`< 4` partitions, `< 2` subp) -> `0x1f`, and return
+    // `OK` with `addressCount = 0` when no ECC fault addresses are logged (`_nv045111rm`/`_nv044836rm`).
+    let mut addrs = [0xAAu8; 76];
+    addrs[0..4].copy_from_slice(&3u32.to_le_bytes());
+    addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut addrs
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&addrs, 8), 0);
+    addrs[0..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0104,
+            &mut addrs
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // 0xc0e10105 / 010b / 010c return NOT_SUPPORTED when InfoROM ECC v4.1 is absent.
+    let mut agg = std::vec![0xAAu8; 2112];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0105,
+            &mut agg
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    let mut list_fb = std::vec![0xAAu8; 784];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010B,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 0xc0e10109 volatile nonzero FBPA entry list + 0xc0e1010a (NOT_SUPPORTED on GP104) + 0106 latest addrs.
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x00), 0);
+    assert_eq!(word(&list_fb, 0x308), 1);
+    assert_eq!(word(&list_fb, 0x08), 2); // partition 2
+    assert_eq!(word(&list_fb, 0x0c), 0); // subpartition 0
+    assert_eq!(word(&list_fb, 0x10), 9); // SBE
+    assert_eq!(word(&list_fb, 0x18), 1); // DBE
+                                         // `_nv045004rm`: non-GP100 (GP104) returns NOT_SUPPORTED on volatile LTC 0xc0e1010a.
+    let mut list_ltc = std::vec![0xAAu8; 520];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010A,
+            &mut list_ltc
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    // `_nv044983rm`: 0xc0e10106 returns NOT_SUPPORTED when live counts are nonzero without address tracking.
+    let mut latest = std::vec![0xAAu8; 1544];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0106,
+            &mut latest
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(latest.iter().all(|&b| b == 0xAA));
+
+    // Zero-error `(0, 0)` on 0xc0e10103 returns OK (`addressCount = 0`), while `(2, 0)` with
+    // nonzero SBE returns NOT_SUPPORTED because fault addresses are not tracked.
+    let mut sbe_addr = [0u8; 76];
+    sbe_addr[0..4].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut sbe_addr
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    let mut zero_sbe_addr = [0u8; 76];
+    for chunk in zero_sbe_addr[8..].as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut zero_sbe_addr
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&zero_sbe_addr, 8), 0);
+    // Stock `_nv045111rm` leaves the 16 address slots `[12..76]` untouched when count is 0.
+    for off in (12..76).step_by(4) {
+        assert_eq!(word(&zero_sbe_addr, off), 0xdead_beef);
+    }
+
+    // Floorswept active_subp_mask 0xf3 (logical [0, 1, 2] -> physical [0, 2, 3]):
+    // physical P2 error must fail logical 1, pass logical 2 (physical P3 = 0), and fail 0106
+    // when only physical P3 has an error.
+    let fs_geo = crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+        is_gp100: false,
+        geometry_valid: true,
+        dram_ecc_enabled: true,
+        ltc_ecc_enabled: false,
+        partition_count: 3,
+        subpartition_count: 2,
+        ltc_slice_count: 2,
+    };
+    let mut fs_sbe = [[0u64; 2]; 16];
+    fs_sbe[2][0] = 9;
+    let fs_dbe = [[0u64; 2]; 16];
+    let mut fs_p1 = [0u8; 76];
+    fs_p1[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(fs_geo, 0xf3, true, &fs_sbe, &mut fs_p1,),
+        status::NOT_SUPPORTED
+    );
+    let mut fs_p2 = [0u8; 76];
+    fs_p2[0..4].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(fs_geo, 0xf3, true, &fs_sbe, &mut fs_p2,),
+        status::OK
+    );
+    let mut fs_p3_only = [[0u64; 2]; 16];
+    fs_p3_only[3][1] = 1;
+    let mut fs_latest = [0xAAu8; 1544];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(
+            fs_geo,
+            0xf3,
+            true,
+            &fs_p3_only,
+            &fs_dbe,
+            &mut fs_latest,
+        ),
+        status::NOT_SUPPORTED
+    );
+
+    // Zero-error snapshot (`valid == true`, all counts 0) returns empty OK on 0xc0e10106.
+    let mut zero_poll = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    zero_poll.valid_subp_mask = 0xffff;
+    {
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.clear_live_ecc();
+        p4_facts.update_live_ecc_from_snapshot(&zero_poll);
+        assert!(p4_facts.live_ecc.valid);
+    }
+    latest.fill(0xAA);
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0106,
+            &mut latest
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&latest, 0), 0);
+    assert_eq!(word(&latest, 4), 0);
+    assert!(latest.iter().all(|&b| b == 0));
+
+    // Narrowing expected mask after an initial broad (0xff) snapshot clears inactive established
+    // bits cleanly and immediately recomputes `per_fbpa_*` and `dram_*` totals before the next
+    // poll so excluded subpartitions cannot leave stale counts in published totals.
+    {
+        let narrow_facts = node.gpus.facts_mut(0x0100).unwrap();
+        narrow_facts.clear_live_ecc();
+        let mut broad = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        broad.valid_subp_mask = 0xff;
+        narrow_facts.live_ecc.update_from_snapshot(&broad, 0);
+        // Accumulate errors on subp 6 (fbpa 3, subp 0) and subp 7 (fbpa 3, subp 1).
+        broad.per_subp_sbe[3][0] = 2;
+        broad.per_subp_dbe[3][0] = 1;
+        broad.per_subp_sbe[3][1] = 5;
+        broad.per_subp_dbe[3][1] = 3;
+        narrow_facts.live_ecc.update_from_snapshot(&broad, 0);
+        assert_eq!(narrow_facts.live_ecc.established_subp_mask, 0xff);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_sbe[3], 7);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_dbe[3], 4);
+        assert_eq!(narrow_facts.live_ecc.dram_sbe, 7);
+        assert_eq!(narrow_facts.live_ecc.dram_dbe, 4);
+        narrow_facts.live_ecc.reconcile_expected_mask(0x7f);
+        assert_eq!(narrow_facts.live_ecc.established_subp_mask, 0x7f);
+        assert_eq!(narrow_facts.live_ecc.per_subp_sbe[3][1], 0);
+        assert_eq!(narrow_facts.live_ecc.per_subp_dbe[3][1], 0);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_sbe[3], 2);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_dbe[3], 1);
+        assert_eq!(narrow_facts.live_ecc.dram_sbe, 2);
+        assert_eq!(narrow_facts.live_ecc.dram_dbe, 1);
+        let mut narrowed = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        narrowed.valid_subp_mask = 0x7f;
+        narrowed.per_subp_sbe[3][0] = 2;
+        narrowed.per_subp_dbe[3][0] = 1;
+        narrow_facts.live_ecc.update_from_snapshot(&narrowed, 0x7f);
+        assert!(narrow_facts.live_ecc.valid);
+    }
+
+    // 1b. Invalid/missing live ECC sample returns NOT_SUPPORTED on 0xc0e10101, 0xc0e10103, 0xc0e10106,
+    //     and 0xc0e10109, valid zero sample preserves OK, partial poll failures preserve baselines without
+    //     resetting to zero, and GP100 LTC-enabled 0xc0e10101 returns NOT_SUPPORTED.
+    {
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.clear_live_ecc();
+        assert!(!p4_facts.live_ecc.valid);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut zero_sbe_addr
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0106,
+            &mut latest
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Partial first snapshot (missing active partition 1): must stay invalid (`NOT_SUPPORTED`
+        // from controls) until all non-floorswept partitions read cleanly, while establishing
+        // baselines for the readable partitions.
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.clear_live_ecc();
+        let mut first_partial = FbpaEccSnapshot::zero();
+        first_partial.valid_subp_mask = 0b11_11_00_11;
+        for p in [0, 2, 3] {
+            first_partial.per_subp_sbe[p][0] = 100;
+            first_partial.per_subp_sbe[p][1] = 200;
+        }
+        p4_facts.update_live_ecc_from_snapshot(&first_partial);
+        assert!(!p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[0], [100, 200]);
+        assert_eq!(p4_facts.live_ecc.established_subp_mask, 0b11_11_00_11);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Full snapshot completes partition 1's baseline; delta on partition 0 (105 - 100 = 5) is visible.
+        let mut snap = FbpaEccSnapshot::zero();
+        snap.valid_subp_mask = 0xff;
+        for slot in snap.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        snap.per_subp_sbe[0][0] = 105;
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&snap);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 5);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1], [0, 0]);
+        // Floorswept partition mask (e.g. partition 1 floorswept -> active_subp_mask = 0b11_11_00_11):
+        // partial-hardware-only poll covering all non-floorswept partitions succeeds immediately.
+        let mut floorswept = LiveEccState::new();
+        let mut fs_snap = FbpaEccSnapshot::zero();
+        fs_snap.valid_subp_mask = 0b11_11_00_11;
+        floorswept.update_from_snapshot(&fs_snap, 0b11_11_00_11);
+        assert!(floorswept.valid);
+        let mut p4_snap = FbpaEccSnapshot::zero();
+        p4_snap.valid_subp_mask = 0xff;
+        for slot in p4_snap.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        p4_facts.clear_live_ecc();
+        p4_facts.update_live_ecc_from_snapshot(&p4_snap);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 0);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x308), 0);
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Partition 1 transiently unreadable (mask missing partition 1): must invalidate sample
+        // without clobbering partition 1's baseline (100, 200).
+        let mut partial = FbpaEccSnapshot::zero();
+        partial.valid_subp_mask = 0b11_11_00_11; // partitions 0, 2, 3 valid; partition 1 unreadable
+        for p in [0, 2, 3] {
+            partial.per_subp_sbe[p][0] = 100;
+            partial.per_subp_sbe[p][1] = 200;
+        }
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&partial);
+        assert!(!p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[1][0], 100);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[1][1], 200);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Partition 1 recovers at 105 / 65535 (plus 65535 on subp 1): delta is 5 / 65335 without u16 clipping.
+        let mut recovered = FbpaEccSnapshot::zero();
+        recovered.valid_subp_mask = 0xff;
+        for slot in recovered.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        recovered.per_subp_sbe[1][0] = 105;
+        recovered.per_subp_sbe[1][1] = 65535;
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&recovered);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1][0], 5);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1][1], 65335);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 65340);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    let p1_entry = 0x10 + 0x40;
+    assert_eq!(word(&counts, p1_entry + 0x20), 5);
+    assert_eq!(word(&counts, p1_entry + 0x30), 65335);
+    // GP100 (`_nv044860rm` / `_nv045005rm`): returns OK when live DRAM sample is valid (0 LTC errors)
+    // and NOT_SUPPORTED when live_ecc_valid is false.
+    // 1. GP100 volatile 0xc0e10101 / 0xc0e1010a with live LTC ECC enabled fail closed (SD-91);
+    // DRAM-only geometry succeeds when live DRAM counts are valid.
+    let gp100_geo = crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+        partition_count: 16,
+        subpartition_count: 2,
+        ltc_slice_count: 2,
+        dram_ecc_enabled: true,
+        ltc_ecc_enabled: true,
+        is_gp100: true,
+        geometry_valid: true,
+    };
+    let mut gp100_counts = [0xAAu8; 0x410];
+    gp100_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+    gp100_counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+    gp100_counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+    let mut gp100_dram_sbe = [[0u64; 2]; 16];
+    gp100_dram_sbe[1][0] = 7;
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_geo,
+            0,
+            true,
+            &gp100_dram_sbe,
+            &[[0; 2]; 16],
+            &mut gp100_counts,
+        ),
+        status::NOT_SUPPORTED
+    );
+    let mut gp100_dram_only = gp100_geo;
+    gp100_dram_only.ltc_ecc_enabled = false;
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_dram_only,
+            0,
+            false,
+            &gp100_dram_sbe,
+            &[[0; 2]; 16],
+            &mut gp100_counts,
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_dram_only,
+            0,
+            true,
+            &gp100_dram_sbe,
+            &[[0; 2]; 16],
+            &mut gp100_counts,
+        ),
+        status::OK
+    );
+    assert_eq!(word(&gp100_counts, 0x10 + 0x40 + 0x20), 7);
+    let mut gp100_ltc = [0xAAu8; 520];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ltc_ecc_counts(
+            gp100_geo,
+            false,
+            false,
+            &[[0; 8]; 16],
+            &mut gp100_ltc,
+        ),
+        status::NOT_SUPPORTED
+    );
+    // Floorswept partition (partition 1 absent -> active_subp_mask = 0xf3, bus_width = 192)
+    // and half-width FBPA (partition 3 half -> active_subp_mask = 0x7f, bus_width = 224):
+    // partition_count matches active FBPAs, and logical index packs physical slots without dropping P3.
+    {
+        let mut fs_facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0, 0xa1);
+        fs_facts.ecc_enabled = true;
+        fs_facts.fb_geo = Some(FbGeometry {
+            bus_width: 192,
+            ram_type: 0x0f,
+            fbp_count: 3,
+            fbp_mask: 0x0b,
+            partition_mask: 0x0b,
+            l2_cache_bytes: 1536 * 1024,
+            ltc_count: 6,
+            lts_count: 12,
+            active_subp_mask: 0b11_11_00_11,
+        });
+        let fs_geo = fs_facts.c0e1_ecc_geometry();
+        assert_eq!(fs_geo.partition_count, 3);
+        assert_eq!(fs_geo.subpartition_count, 2);
+        let mut fs_snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        fs_snap.valid_subp_mask = 0b11_11_00_11;
+        fs_facts.update_live_ecc_from_snapshot(&fs_snap);
+        fs_snap.per_subp_sbe[3] = [9, 4];
+        fs_snap.per_subp_dbe[3][1] = 2;
+        fs_facts.update_live_ecc_from_snapshot(&fs_snap);
+        assert!(fs_facts.live_ecc.valid);
+        let mut fs_counts = [0u8; 0x410];
+        fs_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+        fs_counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+        fs_counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+                fs_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                fs_facts.live_ecc.valid,
+                &fs_facts.live_ecc.per_subp_sbe,
+                &fs_facts.live_ecc.per_subp_dbe,
+                &mut fs_counts,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&fs_counts, 8), 3);
+        let logical_2 = 0x10 + 2 * 0x40;
+        assert_eq!(word(&fs_counts, logical_2 + 0x20), 9);
+        assert_eq!(word(&fs_counts, logical_2 + 0x30), 4);
+        assert_eq!(word(&fs_counts, logical_2 + 0x38), 2);
+        let mut fs_list = [0u8; 784];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                fs_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                false,
+                false,
+                &[[0; 8]; 16],
+                fs_facts.live_ecc.valid,
+                &fs_facts.live_ecc.per_subp_sbe,
+                &fs_facts.live_ecc.per_subp_dbe,
+                &mut fs_list,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&fs_list, 0x308), 2);
+        assert_eq!(word(&fs_list, 0x08), 2);
+        assert_eq!(word(&fs_list, 0x0c), 0);
+        assert_eq!(word(&fs_list, 0x10), 9);
+        assert_eq!(word(&fs_list, 0x08 + 24), 2);
+        assert_eq!(word(&fs_list, 0x0c + 24), 1);
+        assert_eq!(word(&fs_list, 0x10 + 24), 4);
+        assert_eq!(word(&fs_list, 0x18 + 24), 2);
+
+        fs_facts.fb_geo = Some(FbGeometry {
+            bus_width: 224,
+            ram_type: 0x0f,
+            fbp_count: 4,
+            fbp_mask: 0x0f,
+            partition_mask: 0x0f,
+            l2_cache_bytes: 2 * 1024 * 1024,
+            ltc_count: 8,
+            lts_count: 16,
+            active_subp_mask: 0b01_11_11_11,
+        });
+        let half_geo = fs_facts.c0e1_ecc_geometry();
+        assert_eq!(half_geo.partition_count, 4);
+        assert_eq!(half_geo.subpartition_count, 2);
+
+        // Half-width expected mask (0x7f): readable disabled subpartition P3[1] (bit 7) with nonzero
+        // counters in a 0xff snapshot is excluded from baselines, established_subp_mask, and DRAM totals,
+        // and subsequent 0x7f polls keep valid=true.
+        fs_facts.clear_live_ecc();
+        let mut half_poll0 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        half_poll0.valid_subp_mask = 0xff;
+        half_poll0.per_subp_sbe[3] = [10, 500];
+        fs_facts.update_live_ecc_from_snapshot(&half_poll0);
+        assert!(fs_facts.live_ecc.valid);
+        assert_eq!(fs_facts.live_ecc.valid_subp_mask, 0x7f);
+        assert_eq!(fs_facts.live_ecc.established_subp_mask, 0x7f);
+        let mut half_poll1 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        half_poll1.valid_subp_mask = 0xff;
+        half_poll1.per_subp_sbe[3] = [13, 999];
+        fs_facts.update_live_ecc_from_snapshot(&half_poll1);
+        assert!(fs_facts.live_ecc.valid);
+        assert_eq!(fs_facts.live_ecc.dram_sbe, 3);
+        assert_eq!(fs_facts.live_ecc.per_subp_sbe[3], [3, 0]);
+        let mut half_poll2 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        half_poll2.valid_subp_mask = 0x7f;
+        half_poll2.per_subp_sbe[3] = [15, 0];
+        fs_facts.update_live_ecc_from_snapshot(&half_poll2);
+        assert!(fs_facts.live_ecc.valid);
+        assert_eq!(fs_facts.live_ecc.dram_sbe, 5);
+        assert_eq!(fs_facts.live_ecc.per_subp_sbe[3], [5, 0]);
+
+        let mut half_counts = [0u8; 0x410];
+        half_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+        half_counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+        half_counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                fs_facts.live_ecc.valid,
+                &fs_facts.live_ecc.per_subp_sbe,
+                &fs_facts.live_ecc.per_subp_dbe,
+                &mut half_counts,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&half_counts, 0x10 + 3 * 0x40 + 0x20), 5);
+        assert_eq!(word(&half_counts, 0x10 + 3 * 0x40 + 0x30), 0);
+
+        // Disabled subpartition (3, 1) under half-width mask 0x7f must fail closed INVALID_ARGUMENT
+        // in fb_c0e1_get_ecc_addresses, while enabled (3, 0) with 0 counts succeeds.
+        let mut half_addrs = [0u8; 76];
+        half_addrs[0..4].copy_from_slice(&3u32.to_le_bytes());
+        half_addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                &[[0; 2]; 16],
+                &mut half_addrs,
+            ),
+            status::INVALID_ARGUMENT
+        );
+        half_addrs[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                &[[0; 2]; 16],
+                &mut half_addrs,
+            ),
+            status::OK
+        );
+        // Stock `_nv037265rm` (0xc0e10105) and `_nv037261rm` (0xc0e1010b) index InfoROM ECC v4.1
+        // linearly across `0..partition_count` and `0..subpartition_count` without physical FBPA
+        // remapping or per-subpartition mask filtering.
+        let mut half_ir = [[0u32; 8]; 16];
+        half_ir[3][4] = 17;
+        half_ir[3][5] = 2;
+        half_ir[3][6] = 88;
+        half_ir[3][7] = 9;
+        let mut half_agg = std::vec![0u8; 2112];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_aggregate_ecc_counts(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                &half_ir,
+                &mut half_agg,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&half_agg, 3 * 0x60 + 0x40), 17);
+        assert_eq!(word(&half_agg, 3 * 0x60 + 0x48), 2);
+        assert_eq!(word(&half_agg, 3 * 0x60 + 0x50), 88);
+        assert_eq!(word(&half_agg, 3 * 0x60 + 0x58), 9);
+        let mut half_list = [0u8; 784];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                true,
+                &half_ir,
+                false,
+                &[[0; 2]; 16],
+                &[[0; 2]; 16],
+                &mut half_list,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&half_list, 0x308), 2);
+        assert_eq!(word(&half_list, 0x08), 3);
+        assert_eq!(word(&half_list, 0x0c), 0);
+        assert_eq!(word(&half_list, 0x10), 17);
+        assert_eq!(word(&half_list, 0x18), 2);
+        assert_eq!(word(&half_list, 0x08 + 24), 3);
+        assert_eq!(word(&half_list, 0x0c + 24), 1);
+        assert_eq!(word(&half_list, 0x10 + 24), 88);
+        assert_eq!(word(&half_list, 0x18 + 24), 9);
+
+        // Non-64-aligned bus_width (e.g. 224-bit) with active_subp_mask == 0 fails closed
+        // instead of silently truncating to 192-bit (3 partitions).
+        fs_facts.fb_geo.as_mut().unwrap().active_subp_mask = 0;
+        assert!(!fs_facts.c0e1_ecc_geometry().geometry_valid);
+        assert_eq!(fs_facts.expected_live_ecc_subp_mask(), u32::MAX);
+
+        // Unavailable non-GP100 fb_geo: expected_live_ecc_subp_mask requires all 32 subpartitions,
+        // and 0xc0e1 count/address controls fail closed instead of guessing 4 partitions.
+        fs_facts.fb_geo = None;
+        let unavail_geo = fs_facts.c0e1_ecc_geometry();
+        assert!(!unavail_geo.geometry_valid);
+        assert_eq!(fs_facts.expected_live_ecc_subp_mask(), u32::MAX);
+
+        // When GP100 `fb_geo` is unavailable (e.g. LTC PRI error) but `ecc_active_subp_mask` was
+        // decoded from fuses (`0xffff_ff00`: physical FBPAs 4..16), both `c0e1_ecc_geometry()` and
+        // `c0e1_active_subp_mask()` must derive from that same fuse mask so logical partition 0
+        // maps to physical FBPA 4 instead of falling back to 16-partition identity mapping.
+        let mut gp100_fuse_only = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        assert!(gp100_fuse_only.is_gp100());
+        gp100_fuse_only.ecc_enabled = true;
+        gp100_fuse_only.ecc_active_subp_mask = Some(0xffff_ff00);
+        let gp100_geo = gp100_fuse_only.c0e1_ecc_geometry();
+        assert!(gp100_geo.geometry_valid);
+        assert_eq!(gp100_geo.partition_count, 12);
+        assert_eq!(gp100_geo.subpartition_count, 2);
+        assert_eq!(gp100_fuse_only.c0e1_active_subp_mask(), 0xffff_ff00);
+        assert_eq!(
+            gp100_fuse_only.known_live_ecc_subp_mask(),
+            Some(0xffff_ff00)
+        );
+        // Full 16-partition GV100/GP100 mask (`0xffff_ffff`) is a known mask, not unknown.
+        let mut gp100_full = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        assert!(gp100_full.is_gp100());
+        gp100_full.ecc_active_subp_mask = Some(u32::MAX);
+        assert_eq!(gp100_full.known_live_ecc_subp_mask(), Some(u32::MAX));
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+                unavail_geo,
+                0,
+                true,
+                &[[0; 2]; 16],
+                &[[0; 2]; 16],
+                &mut fs_counts,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                unavail_geo,
+                0,
+                false,
+                false,
+                &[[0; 8]; 16],
+                true,
+                &[[0; 2]; 16],
+                &[[0; 2]; 16],
+                &mut fs_list,
+            ),
+            status::NOT_SUPPORTED
+        );
+        let mut unavail_agg = std::vec![0u8; 2112];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_aggregate_ecc_counts(
+                unavail_geo,
+                0,
+                true,
+                &[[0; 8]; 16],
+                &mut unavail_agg,
+            ),
+            status::NOT_SUPPORTED
+        );
+        let mut unavail_addrs = [0xAAu8; 76];
+        unavail_addrs[0..4].copy_from_slice(&1u32.to_le_bytes());
+        unavail_addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                unavail_geo,
+                0,
+                true,
+                &[[0; 2]; 16],
+                &mut unavail_addrs
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(word(&unavail_addrs, 0), 1);
+        assert_eq!(word(&unavail_addrs, 4), 1);
+        assert!(unavail_addrs[8..76].iter().all(|&b| b == 0xAA));
+    }
+
+    // 2. Populate InfoROM ECC v4.1 (4032 B) from PROM and check 0xc0e10105 / 010b / 010c.
+    let mut prom = std::vec![0u8; 0x2000];
+    let dir_base = 256usize;
+    prom[dir_base + 0x0e..dir_base + 0x11].copy_from_slice(b"ECC");
+    prom[dir_base + 0x11..dir_base + 0x13].copy_from_slice(&0x40u16.to_le_bytes());
+    finish(&mut prom[dir_base..dir_base + 0x40], b"ROM", 1, 0);
+
+    let mut ecc = std::vec![0u8; 4032];
+    let row = 0x10 + 20;
+    ecc[row..row + 4].copy_from_slice(&4u32.to_le_bytes()); // ltc0 sbe
+    ecc[row + 4] = 1; // ltc0 dbe
+    ecc[row + 10..row + 14].copy_from_slice(&11u32.to_le_bytes()); // fb0 sbe
+    ecc[row + 14] = 2; // fb0 dbe
+    ecc[row + 15..row + 19].copy_from_slice(&3u32.to_le_bytes()); // fb1 sbe
+    finish(&mut ecc, b"ECC", 4, 1);
+    prom[dir_base + 0x40..dir_base + 0x40 + ecc.len()].copy_from_slice(&ecc);
+
+    let mut scratch = InfoRomScanScratch::new();
+    node.gpus
+        .facts_mut(0x0100)
+        .unwrap()
+        .props
+        .populate_inforom_from_prom(&mut PromSlice(&prom), &mut scratch);
+    assert!(scratch.ecc_v41_valid);
+    let ecc_v41: &'static [[u32; 8]; 16] =
+        std::boxed::Box::leak(std::boxed::Box::new(scratch.ecc_v41_entries));
+    node.gpus.facts_mut(0x0100).unwrap().props.inforom_ecc_v41 =
+        Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(ecc_v41));
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0105,
+            &mut agg
+        ),
+        status::OK.0
+    );
+    let p1 = 0x60;
+    assert_eq!(word(&agg, p1), 4); // ltc0 sbe
+    assert_eq!(word(&agg, p1 + 0x08), 1); // ltc0 dbe
+    assert_eq!(word(&agg, p1 + 0x40), 11); // fb0 sbe
+    assert_eq!(word(&agg, p1 + 0x48), 2); // fb0 dbe
+    assert_eq!(word(&agg, p1 + 0x50), 3); // fb1 sbe
+    assert_eq!(word(&agg, p1 + 0x58), 0); // fb1 dbe
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010B,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x308), 2);
+    assert_eq!(word(&list_fb, 0x08), 1);
+    assert_eq!(word(&list_fb, 0x0c), 0);
+    assert_eq!(word(&list_fb, 0x10), 11);
+    assert_eq!(word(&list_fb, 0x18), 2);
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010C,
+            &mut list_ltc
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_ltc, 0x204), 1);
+    assert_eq!(word(&list_ltc, 0x04), 1);
+    assert_eq!(word(&list_ltc, 0x08), 0);
+    assert_eq!(word(&list_ltc, 0x0c), 4);
+    assert_eq!(word(&list_ltc, 0x10), 1);
+
+    // 3. GV100 refuses 0xc0e1 allocation (`class_db_gv100` uses 0xc3e0/0xc3e1).
+    let (res, gv_dev) = alloc(
+        &mut node,
+        who,
+        client,
+        client,
+        CLASS_DEVICE,
+        &1u32.to_le_bytes(),
+    );
+    assert_eq!(res, status::OK.0);
+    let (res, gv_sub) = alloc(&mut node, who, client, gv_dev, CLASS_SUBDEVICE, &[0u8; 4]);
+    assert_eq!(res, status::OK.0);
+    assert_eq!(
+        alloc(&mut node, who, client, gv_sub, 0xc0e1, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn reconcile_expected_mask_invalidates_partial_sample_on_u32_max_widening() {
+    let mut ecc = super::gpu::LiveEccState::new();
+    let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap.valid_subp_mask = 0xff;
+    // Establish a complete sample for 4 FBPAs (8 subpartitions: 0xff).
+    ecc.update_from_snapshot(&snap, 0xff);
+    assert!(ecc.valid);
+    assert_eq!(ecc.valid_subp_mask, 0xff);
+
+    // Widening to a full 16-FBPA / 32-subpartition mask (`u32::MAX`) leaves 24 subpartitions
+    // unsampled and must invalidate `ecc.valid`.
+    ecc.reconcile_expected_mask(u32::MAX);
+    assert!(!ecc.valid);
+    assert_eq!(ecc.valid_subp_mask, 0xff);
+}
+
+#[test]
+fn active_fbpa_subp_mask_from_fuses_rejects_unrepresentable_fbpa_ge_16() {
+    // GP104 boot0 with 17 FBPAs and bit 16 active (`opt_fbio = 0`) cannot fit in the 32-bit
+    // subpartition completeness mask and must fail closed (`None`).
+    assert_eq!(
+        super::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(0x1340_00a1, 17, 0, 0),
+        None
+    );
+    // 16 active FBPAs (`0..=15`) remain representable as `u32::MAX`.
+    assert_eq!(
+        super::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(0x1340_00a1, 16, 0, 0),
+        Some(u32::MAX)
+    );
+}
+
+#[test]
+fn c0e1_geometry_and_active_mask_agree_when_fb_geo_lacks_subp_mask() {
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+    facts.ecc_enabled = true;
+    // `fb_geo` has a 256-bit bus width (4 full FBPAs) with `active_subp_mask == 0`, while
+    // `ecc_active_subp_mask` holds a narrower 3-partition mask (`0xf3`: phys 0, 2, 3).
+    // Both `c0e1_ecc_geometry` and `c0e1_active_subp_mask` must derive from the same
+    // authoritative `fb_geo` source (4 partitions, mask `0xff`) so logical partitions 2 and 3
+    // never alias onto physical partition 3.
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 256,
+        fbp_count: 4,
+        ltc_count: 8,
+        lts_count: 16,
+        l2_cache_bytes: 2 * 1024 * 1024,
+        ram_type: 3,
+        fbp_mask: 0x0f,
+        partition_mask: 0x0f,
+        active_subp_mask: 0,
+    });
+    facts.ecc_active_subp_mask = Some(0xf3);
+    let geo = facts.c0e1_ecc_geometry();
+    let active_mask = facts.c0e1_active_subp_mask();
+    assert_eq!(geo.partition_count, 4);
+    assert_eq!(active_mask, 0xff);
+
+    let mut snap0 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap0.valid_subp_mask = 0xff;
+    facts.update_live_ecc_from_snapshot(&snap0);
+
+    let mut snap1 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap1.valid_subp_mask = 0xff;
+    snap1.per_subp_sbe[0][0] = 1;
+    snap1.per_subp_sbe[1][0] = 2;
+    snap1.per_subp_sbe[2][0] = 3;
+    snap1.per_subp_sbe[3][0] = 4;
+    facts.update_live_ecc_from_snapshot(&snap1);
+
+    let mut counts = [0u8; 0x410];
+    counts[0x00..0x04].copy_from_slice(&2u32.to_le_bytes()); // sliceCount
+    counts[0x04..0x08].copy_from_slice(&2u32.to_le_bytes()); // subLocationCount
+    counts[0x08..0x0c].copy_from_slice(&4u32.to_le_bytes()); // partitionCount
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            geo,
+            active_mask,
+            facts.live_ecc.valid,
+            &facts.live_ecc.per_subp_sbe,
+            &facts.live_ecc.per_subp_dbe,
+            &mut counts,
+        ),
+        status::OK
+    );
+    for p in 0..4usize {
+        let entry = 0x10 + p * 0x40;
+        let fb0_sbe = u64::from_le_bytes(counts[entry + 0x20..entry + 0x28].try_into().unwrap());
+        assert_eq!(fb0_sbe, (p + 1) as u64, "logical partition {p}");
+    }
+}
+
+#[test]
+fn pascal_detailed_ecc_counts_uses_fb_geo_partition_mask_when_live_ecc_invalid() {
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);
+    let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+    {
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.ecc_enabled = true;
+        facts.live_ecc.valid = false;
+        facts.fb_geo = Some(FbGeometry {
+            bus_width: 128,
+            fbp_count: 2,
+            ltc_count: 4,
+            lts_count: 8,
+            l2_cache_bytes: 1024 * 1024,
+            ram_type: 3,
+            fbp_mask: 0x05,
+            partition_mask: 0x05,
+            active_subp_mask: 0x33,
+        });
+    }
+
+    // `partition_mask = 0x05` has 2 enabled FBPAs (physical 0 and 2), so logical locations
+    // `0..2` resolve to present FBPAs (`NOT_SUPPORTED` while `!live_ecc.valid`), while logical
+    // locations `>= 2` are absent and return empty `OK`.
+    for (loc, want) in [
+        (0u32, status::NOT_SUPPORTED),
+        (1, status::NOT_SUPPORTED),
+        (2, status::OK),
+        (4, status::OK),
+    ] {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&9u32.to_le_bytes()); // unit = DRAM
+        params[4..8].copy_from_slice(&loc.to_le_bytes()); // location = FBPA index
+        params[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
+        let (engine, at) = (&mut super::channel::NoEngine, [client, subdevice]);
+        assert_eq!(
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                at,
+                CMD_ECC_GET_DETAILED_ERROR_COUNTS,
+                &mut params,
+                &mut [],
+            ),
+            want.0,
+            "location={loc}"
+        );
+    }
+}
+
+#[test]
+fn pascal_detailed_ecc_counts_falls_back_to_fuse_subp_mask_when_fb_geo_absent() {
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);
+    let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+    {
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.ecc_enabled = true;
+        facts.fb_geo = None;
+        // Floorswept fuse mask `0xf3`: active physical FBPAs are 0, 2, 3 (physical 1 disabled).
+        facts.ecc_active_subp_mask = Some(0xf3);
+        facts.live_ecc.valid = true;
+        facts.live_ecc.per_fbpa_sbe[0] = 11;
+        facts.live_ecc.per_fbpa_sbe[1] = 999; // inactive physical partition 1
+        facts.live_ecc.per_fbpa_sbe[2] = 22;
+        facts.live_ecc.per_fbpa_sbe[3] = 33;
+    }
+
+    // Logical partition 1 must map to active physical partition 2 (SBE=22), NOT inactive
+    // physical partition 1 (SBE=999), and logical partition 3 must return empty OK.
+    for (loc, want_sbe) in [(0u32, 11u64), (1, 22), (2, 33), (3, 0)] {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&9u32.to_le_bytes()); // unit = DRAM
+        params[4..8].copy_from_slice(&loc.to_le_bytes()); // location = logical FBPA
+        params[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
+        let (engine, at) = (&mut super::channel::NoEngine, [client, subdevice]);
+        assert_eq!(
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                at,
+                CMD_ECC_GET_DETAILED_ERROR_COUNTS,
+                &mut params,
+                &mut [],
+            ),
+            status::OK.0,
+            "location={loc}"
+        );
+        let got_sbe = u64::from_le_bytes(params[24..32].try_into().unwrap());
+        assert_eq!(got_sbe, want_sbe, "location={loc}");
+    }
 }

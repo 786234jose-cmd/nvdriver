@@ -868,32 +868,40 @@ pub const FBPA_ECC_DED_COUNT_OFF: u32 = 0x0488;
 const FBPA_ECC_STATUS_SEC_OVERFLOW: u32 = 1 << 17;
 const FBPA_ECC_STATUS_DED_OVERFLOW: u32 = 1 << 18;
 
-/// Live snapshot of GV100 BAR0 FBPA DRAM ECC counters across all 16 partitions.
+/// Live snapshot of GV100/Pascal BAR0 FBPA DRAM ECC counters across all 16 partitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbpaEccSnapshot {
     pub total_sbe: u64,
     pub total_dbe: u64,
     pub per_fbpa_sbe: [u64; FBPA_COUNT],
     pub per_fbpa_dbe: [u64; FBPA_COUNT],
+    pub per_subp_sbe: SubpDbe,
     pub per_subp_dbe: SubpDbe,
-    /// Bit `2 * i + s`: subpartition `s` of partition `i` was read. The partition number is physical, as in stock.
-    pub valid_subp_mask: u32,
     pub valid_partitions: u32,
+    /// Bit `2 * i + s`: subpartition `s` (`0..2`) of partition `i` read cleanly. The partition number is physical, as in stock.
+    pub valid_subp_mask: u32,
 }
 
-/// Double-bit count of each subpartition, by partition.
+/// Double-bit (or single-bit) count of each subpartition, by partition.
 pub type SubpDbe = [[u64; FBPA_ECC_SUBPARTITIONS as usize]; FBPA_COUNT];
 
 impl FbpaEccSnapshot {
-    pub const fn zero() -> Self {
+    pub fn zero() -> Self {
         Self {
             total_sbe: 0,
             total_dbe: 0,
-            per_fbpa_sbe: [0; FBPA_COUNT],
-            per_fbpa_dbe: [0; FBPA_COUNT],
-            per_subp_dbe: [[0; FBPA_ECC_SUBPARTITIONS as usize]; FBPA_COUNT],
-            valid_subp_mask: 0,
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_fbpa_sbe: [core::hint::black_box(0u64); FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_fbpa_dbe: [core::hint::black_box(0u64); FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_subp_sbe: [[core::hint::black_box(0u64); FBPA_ECC_SUBPARTITIONS as usize];
+                FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_subp_dbe: [[core::hint::black_box(0u64); FBPA_ECC_SUBPARTITIONS as usize];
+                FBPA_COUNT],
             valid_partitions: 0,
+            valid_subp_mask: 0,
         }
     }
 
@@ -929,18 +937,19 @@ fn fbpa_ecc_count(word: u32, status: u32, overflow: u32) -> u64 {
 
 /// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
 /// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
-/// Floorswept or `0xbadf` partitions are skipped safely.
+/// Floorswept or `0xbadf` partitions are skipped safely and excluded from `valid_subp_mask`.
 pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
-    let mut snap = FbpaEccSnapshot {
-        total_sbe: 0,
-        total_dbe: 0,
-        per_fbpa_sbe: [core::hint::black_box(0u64); FBPA_COUNT],
-        per_fbpa_dbe: [core::hint::black_box(0u64); FBPA_COUNT],
-        per_subp_dbe: [[core::hint::black_box(0); 2]; FBPA_COUNT],
-        valid_subp_mask: 0,
-        valid_partitions: 0,
-    };
+    poll_fbpa_ecc_partitions(io, 0xffff)
+}
+
+/// Polls the FBPA ECC partitions selected by `partition_mask` (bit `i` = partition `i`)
+/// across both subpartitions (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
+pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -> FbpaEccSnapshot {
+    let mut snap = FbpaEccSnapshot::zero();
     for i in 0..FBPA_COUNT {
+        if (partition_mask & (1u16 << i)) == 0 {
+            continue;
+        }
         let base = FBPA_ECC_BASE + (i as u32) * FBPA_ECC_STRIDE;
         let mut part_valid = false;
         let mut part_sbe = 0u64;
@@ -963,10 +972,12 @@ pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
                 continue;
             }
             part_valid = true;
+            let sbe = fbpa_ecc_count(sec, status, FBPA_ECC_STATUS_SEC_OVERFLOW);
             let ded = fbpa_ecc_count(ded, status, FBPA_ECC_STATUS_DED_OVERFLOW);
-            part_sbe += fbpa_ecc_count(sec, status, FBPA_ECC_STATUS_SEC_OVERFLOW);
-            part_dbe += ded;
+            snap.per_subp_sbe[i][s as usize] = sbe;
             snap.per_subp_dbe[i][s as usize] = ded;
+            part_sbe += sbe;
+            part_dbe += ded;
             snap.valid_subp_mask |= 1 << (2 * i + s as usize);
         }
         if part_valid {
@@ -4218,6 +4229,7 @@ mod tests {
         mock_ecc.sbe[15][0] = 99; // floorswept -> ignored
         let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
         assert_eq!(snap.valid_partitions, 15);
+        assert_eq!(snap.valid_subp_mask, 0x3fff_ffff);
         assert_eq!(snap.total_sbe, 147);
         assert_eq!(snap.total_dbe, 1);
         assert_eq!(snap.per_fbpa_sbe[0], 3);
@@ -4225,7 +4237,8 @@ mod tests {
         assert_eq!(snap.per_fbpa_sbe[7], 5);
         assert_eq!(snap.per_fbpa_dbe[7], 1);
         assert_eq!(snap.per_fbpa_sbe[15], 0);
-        assert_eq!(snap.valid_subp_mask, 0x3fff_ffff);
+        assert_eq!(snap.per_subp_sbe[6], [137, 2]);
+        assert_eq!(snap.per_subp_dbe[7], [0, 1]);
 
         let mut known = SubpDbe::default();
         let mut risen = |ecc: &mut MockEcc| poll_gv100_fbpa_ecc(ecc).take_risen_dbe(&mut known);
@@ -4299,6 +4312,21 @@ mod tests {
         assert_eq!(risen(&mut mock_ecc), 0);
         mock_ecc.dbe[3][0] = 1;
         assert_eq!(risen(&mut mock_ecc), 1 << 6);
+
+        // Two subpartitions holding 40,000+ errors each sum cleanly in u64 via partition-masked poll.
+        let mut wide_ecc = MockEcc {
+            sbe: [[0; 2]; FBPA_COUNT],
+            dbe: [[0; 2]; FBPA_COUNT],
+            status: [[2; 2]; FBPA_COUNT],
+            floorswept_mask: 0xfffe,
+        };
+        wide_ecc.sbe[0] = [40_000, 40_000];
+        wide_ecc.dbe[0] = [40_001, 40_002];
+        let wide_snap = poll_fbpa_ecc_partitions(&mut wide_ecc, 1);
+        assert_eq!(wide_snap.per_fbpa_sbe[0], 80_000);
+        assert_eq!(wide_snap.per_fbpa_dbe[0], 80_003);
+        assert_eq!(wide_snap.total_sbe, 80_000);
+        assert_eq!(wide_snap.total_dbe, 80_003);
     }
 
     #[test]

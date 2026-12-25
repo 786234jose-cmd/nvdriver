@@ -701,12 +701,15 @@ a new entry starts at SD-26.
   `0x60006` to the status words and 0 to the counts; the recorded first open of stock does the same.
 - **nvdriver:** writes none of them. A count is the word, plus 2^32 while its overflow bit is set. That bit stays set,
   so a second overflow makes the count fall by 2^32: no Xid 48 line or lower memory clock until the total passes its old
-  maximum. The NVML counts stay, or fall to the new sum if that is smaller, and go on from there: too low, never too
-  high. Counts from before the start are only in the Xid 48 totals.
+  maximum. The NVML counts are tracked with independent per-subpartition baselines, so each subpartition stays or falls
+  to its new reading if smaller (too low, never too high), and an already-established subpartition preserves its runtime
+  delta even on a poll where a previously unreadable sibling subpartition is first observed and baselined at 0 (matching
+  stock's per-subpartition session start without exposing pre-start errors). Counts from before the start are only in
+  the Xid 48 totals.
 - **Why:** the poll only reads, and what a write to the status word does has not been tested on a card.
 - **Stock's likely reason:** guess: it clears the interrupt with the same write, and starts each session at 0.
 - **Suspect it when:** the first Xid 48 total is larger than its `delta`, a total is above 4.29 billion, or NVML counts fall.
-- **Code:** `fbpa_ecc_count` in `src/nvidia/src/gpu/hbm_clock.rs`, `update_live_ecc_snapshot` in `rmapi/gpu.rs`.
+- **Code:** `fbpa_ecc_count` in `src/nvidia/src/gpu/hbm_clock.rs`, `LiveEccState::update_from_snapshot` in `rmapi/gpu.rs`.
 - **Status:** open.
 
 ### SD-125: some of the GV100 driver's own memory can lie on a retired page
@@ -3540,3 +3543,15 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/cpu_rm_info.rs` (`PcieGenRegs`), `src/nvidia/src/rmapi/gpu.rs`
   (`pcie_gen_info_from_caps`).
 - **Status:** open.
+
+## Pascal `0xc0e1` ECC controls
+
+### SD-148 — Volatile GP100 LTC ECC counts and nonzero ECC fault-address logs fail closed (`NV_ERR_NOT_SUPPORTED`)
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary`: `_nv044860rm` (`0xc0e10101`), `_nv045005rm` (`0xc0e1010a` on GP100), `_nv045111rm`/`_nv044836rm` (`0xc0e10103`/`0xc0e10104`), and `_nv044983rm` (`0xc0e10106`) report volatile GP100 LTC ECC counts and return tracked DRAM ECC fault addresses (`addressCount`, address list) even after SBE/DBE counters become nonzero.
+- **nvdriver**: `fb_c0e1_get_ltc_ecc_counts` (`0xc0e1010a`) returns `NV_ERR_NOT_SUPPORTED` for all volatile queries (including GP100) and `fb_c0e1_get_ecc_counts` (`0xc0e10101`) returns `NV_ERR_NOT_SUPPORTED` when `ltc_ecc_enabled` is true; `fb_c0e1_get_ecc_addresses` (`0xc0e10103`/`0xc0e10104`) and `fb_c0e1_get_latest_ecc_addresses` (`0xc0e10106`) return empty `status::OK` only while live ECC is valid and relevant subpartition SBE/DBE counts are `0`, failing closed with `NV_ERR_NOT_SUPPORTED` when any relevant count is nonzero.
+- **Why**: Live GP100 LTC ECC registers and per-page ECC fault-address FIFOs are not yet wired in the kernel runtime, so returning `NV_ERR_NOT_SUPPORTED` avoids fabricating stale zero volatile LTC counts or zero `addressCount` responses once errors occur.
+- **Stock's likely reason**: Guess: stock attaches IRQ-driven LTC ECC and fault-address tracking objects inside `OBJFB` on capable GPUs.
+- **Suspect it when**: A GP100 query hits `0xc0e10101`/`0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`.
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ltc_ecc_counts`, comments `stock divergence SD-148`).
+- **Status**: Open.

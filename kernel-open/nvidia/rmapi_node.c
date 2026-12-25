@@ -427,6 +427,20 @@ void nv_rs_live_fan_lock_release(void)
     spin_unlock(&nv_rs_live_fan_lock);
 }
 
+/* Dedicated leaf spinlock guarding LIVE_ECC_SLOTS across runtime ECC pollers
+ * (pmu_bringup/adapter_start) and RM_CONTROL/gpu_remove under nv_rs_rmapi_lock.
+ * Strict leaf lock: zero inner locks, never sleeps, never dereferences RMAPI_NODE_PTR. */
+static DEFINE_SPINLOCK(nv_rs_live_ecc_lock);
+void nv_rs_live_ecc_lock_acquire(void);
+void nv_rs_live_ecc_lock_acquire(void)
+{
+    spin_lock(&nv_rs_live_ecc_lock);
+}
+void nv_rs_live_ecc_lock_release(void);
+void nv_rs_live_ecc_lock_release(void)
+{
+    spin_unlock(&nv_rs_live_ecc_lock);
+}
 /* Dedicated strict-leaf IRQ-safe spinlock guarding KcbQueue<N> (Events::kcb
  * and SEMSURF_KCB). Lock order: nv_rs_fast_semsurf_lock (spin_lock) ->
  * nv_rs_kcb_lock (spin_lock_irqsave, zero inner locks, never held across callbacks). */

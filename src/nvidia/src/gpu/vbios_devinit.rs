@@ -854,7 +854,7 @@ pub struct InfoRomOem {
     pub payload_len: u16,
 }
 
-/// Decoded InfoROM `ECC` object (v3 / v5 / v6 aggregate SBE/DBE counts).
+/// Decoded InfoROM `ECC` object (v3 / v4.1 / v5 / v6 aggregate SBE/DBE counts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InfoRomEcc {
     pub header: InfoRomObjectHeader,
@@ -1274,16 +1274,35 @@ pub fn parse_inforom_oem(raw: &[u8]) -> Result<InfoRomOem, NvStatus> {
     })
 }
 
-/// Parses an InfoROM `ECC` object (v3 / v5 / v6 aggregate SBE/DBE counts).
+/// Parses an InfoROM `ECC` object (v3 / v4.1 / v5 / v6 aggregate SBE/DBE counts).
+///
+/// For `v4.1` (`_nv037406rm` `"3s2bwb2d..."`, `_nv037265rm`), each of the 16 FB
+/// partitions at packed `raw[0x10 + p*20..]` holds 4 `(u32 sbe, u8 dbe)` pairs
+/// (`ltc[0], ltc[1], subp[0], subp[1]`).
 pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"ECC" || header.size < 24 {
+    if !crate::le::idx::eq(&header.object_type, b"ECC") || header.size < 24 {
         return Err(NvStatus(0x25));
     }
     let (sbe_total, dbe_total) = match header.version {
         3 => {
             let sbe = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as u64;
             let dbe = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as u64;
+            (sbe, dbe)
+        }
+        4 if header.subversion == 1 => {
+            let mut sbe = 0u64;
+            let mut dbe = 0u64;
+            if !for_each_inforom_ecc_v41_partition(&header, raw, |_, entry| {
+                sbe = sbe
+                    .saturating_add(u64::from(entry[4]))
+                    .saturating_add(u64::from(entry[6]));
+                dbe = dbe
+                    .saturating_add(u64::from(entry[5]))
+                    .saturating_add(u64::from(entry[7]));
+            }) {
+                return Err(NvStatus(0x25));
+            }
             (sbe, dbe)
         }
         5 | 6 => {
@@ -1302,6 +1321,71 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
         sbe_total,
         dbe_total,
     })
+}
+
+#[inline]
+fn decode_inforom_ecc_v41_partition(raw: &[u8], b: usize) -> [u32; 8] {
+    [
+        crate::le::idx::u32(raw, b),
+        u32::from(raw[b + 4]),
+        crate::le::idx::u32(raw, b + 5),
+        u32::from(raw[b + 9]),
+        crate::le::idx::u32(raw, b + 10),
+        u32::from(raw[b + 14]),
+        crate::le::idx::u32(raw, b + 15),
+        u32::from(raw[b + 19]),
+    ]
+}
+
+#[inline]
+fn for_each_inforom_ecc_v41_partition(
+    header: &InfoRomObjectHeader,
+    raw: &[u8],
+    mut visit: impl FnMut(usize, [u32; 8]),
+) -> bool {
+    const NEEDED: usize = 0x10 + 16 * 20;
+    if !crate::le::idx::eq(&header.object_type, b"ECC")
+        || header.version != 4
+        || header.subversion != 1
+        || header.size < NEEDED as u16
+        || raw.len() < NEEDED
+    {
+        return false;
+    }
+    let mut p = 0usize;
+    while p < 16 {
+        visit(p, decode_inforom_ecc_v41_partition(raw, 0x10 + p * 20));
+        p += 1;
+    }
+    true
+}
+
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place (`0` kernel stack,
+/// no `memcpy`/`memset`), matching `_nv037406rm` + `_nv037265rm`.
+/// Each `[u32; 8]` partition holds `[ltc0_sbe, ltc0_dbe, ltc1_sbe, ltc1_dbe, fb0_sbe, fb0_dbe, fb1_sbe, fb1_dbe]`.
+/// Set `verify_checksum = false` when decoding an object already verified at the JFFS block level.
+#[inline(never)]
+pub fn parse_inforom_ecc_v41_into_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out: &mut [[u32; 8]; 16],
+) -> bool {
+    let Ok(header) = parse_inforom_header_with_checksum(raw, verify_checksum) else {
+        return false;
+    };
+    for_each_inforom_ecc_v41_partition(&header, raw, |p, entry| {
+        let mut k = 0usize;
+        while k < 8 {
+            out[p][k] = entry[k];
+            k += 1;
+        }
+    })
+}
+
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place, verifying the
+/// inner object checksum (`inforom_verify_checksum`).
+pub fn parse_inforom_ecc_v41_into(raw: &[u8], out: &mut [[u32; 8]; 16]) -> bool {
+    parse_inforom_ecc_v41_into_with_checksum(raw, true, out)
 }
 
 /// Parses an InfoROM `RRL` row-remapper log object (`_nv037182rm` / `_nv037183rm`).
@@ -2358,5 +2442,27 @@ mod tests {
             assert_eq!(is_gpu_posted(&mut io), Ok(posted));
             assert_eq!(io.trace, [std::format!("r:2240c:{word:x}")]);
         }
+    }
+
+    #[test]
+    fn inforom_ecc_v41_parses_4032b_object_and_partitions() {
+        let mut ecc = std::vec![0u8; 4032];
+        // Partition 1 (`0x10 + 1*20`): ltc0=(5,1), ltc1=(0,0), fb0=(12,2), fb1=(3,0)
+        let p1 = 0x10 + 20;
+        ecc[p1..p1 + 4].copy_from_slice(&5u32.to_le_bytes());
+        ecc[p1 + 4] = 1;
+        ecc[p1 + 10..p1 + 14].copy_from_slice(&12u32.to_le_bytes());
+        ecc[p1 + 14] = 2;
+        ecc[p1 + 15..p1 + 19].copy_from_slice(&3u32.to_le_bytes());
+        finalize_inforom(&mut ecc, b"ECC", 4, 1);
+
+        let parsed = parse_inforom_ecc(&ecc).expect("v4.1 ECC object parses");
+        assert_eq!((parsed.header.version, parsed.header.subversion), (4, 1));
+        assert_eq!((parsed.sbe_total, parsed.dbe_total), (15, 2));
+
+        let mut parts = [[0u32; 8]; 16];
+        assert!(parse_inforom_ecc_v41_into(&ecc, &mut parts));
+        assert_eq!(parts[1], [5, 1, 0, 0, 12, 2, 3, 0]);
+        assert_eq!(parts[0], [0; 8]);
     }
 }

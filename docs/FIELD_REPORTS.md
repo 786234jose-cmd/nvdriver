@@ -105,6 +105,14 @@ four clocks together. Stock also preempts a compute kernel in the middle: 59 of 
 while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
 sensor reading. One card, one session.
 
+## Tesla P100 PCIe 16 GB, stock driver baseline (580.178.04), kernel 6.8.0-149 — [full report](FIELD-REPORT-tesla-p100-stock-baseline.md)
+
+Stock driver only, for comparison with nvdriver. The report lists the digests that eleven CUDA programs of this repository give
+on a P100, CUDA's results and the log lines for nine deliberate errors, and how the ring for replayable page faults behaves:
+4608 entries, both pointers wrap there. Stock also preempts a compute kernel in the middle: 56 of 56 small kernels of a second
+process ran while all 56 SMs stood still, with a median latency of 0.25 ms. Copy speeds, clocks and power are an orientation
+only, because the card sits in a PCIe 3.0 x4 slot. One card, one session.
+
 ## V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](FIELD-REPORT-v100-sxm2.md)
 
 Single card, bare metal, a 251B-class MoE (`IQ3_S`, 84 GiB, ~45 GiB of experts streamed) at

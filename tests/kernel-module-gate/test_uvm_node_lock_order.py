@@ -2348,7 +2348,8 @@ static bool nv_rs_hmm_devmem_has_roots(struct nv_rs_hmm_devmem *devmem) { (void)
 static struct nv_rs_hmm_root *nv_rs_hmm_root_alloc(void) { return NULL; }
 static void nv_rs_hmm_root_free(struct nv_rs_hmm_root *root) { (void)root; }
 static void nv_rs_hmm_kept_release(u32 gpu_id) { (void)gpu_id; }
-static void nv_rs_uvm_lost_trees_stopped(u32 gpu_id) { (void)gpu_id; assert(nv_rs_uvm_lock.locked); }
+static u32 g_stopped_gpu;
+static void nv_rs_uvm_lost_trees_stopped(u32 gpu_id) { assert(nv_rs_uvm_lock.locked); g_stopped_gpu = gpu_id; }
 static int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out) {
     (void)gpu_id; (void)size; (void)out; return -EFAULT;
 }
@@ -3118,6 +3119,10 @@ int main(void) {
         assert(f_fail.private_data == NULL && f_fail.f_mapping == NULL && !g_rmapi_lock);
     }
     g_file_init_rc = 0;
+
+    /* 14. The confirmed stop of a GPU tells its lost page trees, under nv_rs_uvm_lock. */
+    nv_rs_uvm_hmm_gpu_quiesced(7);
+    assert(g_stopped_gpu == 7 && !nv_rs_uvm_lock.locked);
 
     reset_trace();
     assert(nv_rs_uvm_release_entry(&inode, &f1) == 0);

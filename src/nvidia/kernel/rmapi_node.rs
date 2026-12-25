@@ -13182,6 +13182,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_copy_out(top: *const u8, top_length:
     unsafe { !top.is_null() && Node::nested_copy_out(slice::from_raw_parts(top, top_length)) }
 }
 
+/// Whether the parameter block is copied back out; see `ControlNode::params_copy_out`.
+///
+/// # Safety
+/// `top` holds `top_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_params_copy_out(
+    escape: u32,
+    top: *const u8,
+    top_length: usize,
+) -> bool {
+    // SAFETY: the adapter passes its kernel copy of the request block, `top_length` bytes long.
+    unsafe {
+        !top.is_null() && Node::params_copy_out(escape, slice::from_raw_parts(top, top_length))
+    }
+}
+
 /// Node exit: releases the UVM pins that waited for the node mutex. C calls it before the
 /// rmapi memory leak check, and the CLOSE_SHUTDOWN_OWNER close calls it again (a no-op then).
 /// Returns the count of UVM pins that could not be released at all, for C to report.

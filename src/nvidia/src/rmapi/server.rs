@@ -85,6 +85,8 @@ const CLASS_INTERNAL_ONLY: u32 = 0x80;
 const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
 pub const CONTROL_FLAG_SERIALIZED: u32 = 4;
+/// `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (620.85.02 `control.h:263`): a failed control still copies its parameters out.
+pub const RMCTRL_COPYOUT_ON_ERROR: u32 = 0x800;
 
 /// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
 pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;

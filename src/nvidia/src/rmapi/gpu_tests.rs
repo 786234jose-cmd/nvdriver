@@ -34392,3 +34392,76 @@ fn utilization_answers_the_graphics_domain_of_the_public_map() {
         assert_eq!((graphics, words(8), words(24), tail), expected);
     }
 }
+
+/// `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) copies a failed control's parameters out
+/// only when its method has `RMCTRL_FLAGS_COPYOUT_ON_ERROR`; the adapter asks `params_copy_out`.
+#[test]
+fn failed_control_params_stay_untouched_like_stock() {
+    let top = |cmd: u32, size: usize, status: u32| {
+        let mut top = std::vec![0u8; size];
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        if size >= 32 {
+            top[28..32].copy_from_slice(&status.to_le_bytes());
+        }
+        top
+    };
+    let rm_control = escape::RM_CONTROL;
+    // OK copies out; a failure without COPYOUT_ON_ERROR does not.
+    assert!(Node::params_copy_out(rm_control, &top(0x2080_1357, 32, 0)));
+    for cmd in [0x2080_018b, 0x2080_1357, 0x2080_182d, 0x2080_2a03] {
+        assert!(
+            !Node::params_copy_out(rm_control, &top(cmd, 32, status::NOT_SUPPORTED.0)),
+            "{cmd:#x}"
+        );
+    }
+    // NV0073_CTRL_CMD_DP_AUXCH_CTRL is exported with flags 0x844 and copies out on any status.
+    assert!(Node::params_copy_out(
+        rm_control,
+        &top(0x0073_1341, 32, status::INVALID_ARGUMENT.0)
+    ));
+    // A command without a method has no flags.
+    assert!(!Node::params_copy_out(
+        rm_control,
+        &top(0xdead_beef, 32, status::NOT_SUPPORTED.0)
+    ));
+    // Other escapes and malformed blocks keep their copy.
+    assert!(Node::params_copy_out(
+        escape::RM_ALLOC,
+        &top(0, 32, status::NOT_SUPPORTED.0)
+    ));
+    assert!(Node::params_copy_out(rm_control, &top(0x2080_1357, 16, 0)));
+    // An output copy fault turns OK into INVALID_ADDRESS, which no longer copies out, so the adapter
+    // decides before its write and nested copies (tests/offline/test_rmapi_params_copy_out_order.py).
+    let mut faulted = top(0x2080_1357, 32, 0);
+    assert_eq!(Node::copy_fault(rm_control, &mut faulted, true), 0);
+    assert_eq!(word(&faulted, 28), status::INVALID_ADDRESS.0);
+    assert!(!Node::params_copy_out(rm_control, &faulted));
+
+    // End to end: a native handler that fails still decides nothing about the caller's buffer.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let call = Call {
+        caller: who,
+        escape: rm_control,
+        control_node: true,
+    };
+    let mut req = [0u8; 0x20];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    req[8..12].copy_from_slice(&0x2080_1357u32.to_le_bytes());
+    req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&4u32.to_le_bytes());
+    let mut params = std::vec![0xa5u8; 4];
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    // GV100 keeps the extended batch's NOT_SUPPORTED, after clearing the reply.
+    assert_eq!(word(&top, 28), status::NOT_SUPPORTED.0);
+    assert!(!Node::params_copy_out(rm_control, &top));
+}

@@ -1166,6 +1166,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
     }
 
+    /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
+    /// A control that failed keeps the caller's bytes unless its method is exported with
+    /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR`: `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) marks the
+    /// copy `SKIP_COPYOUT` for any other non-OK status, and a command with no method has no flags. Other
+    /// escapes keep their copy.
+    pub fn params_copy_out(escape: u32, top: &[u8]) -> bool {
+        if escape != escape::RM_CONTROL {
+            return true;
+        }
+        let Some(offset) = status_offset(escape, top.len()) else {
+            return true;
+        };
+        word(top, offset) == 0
+            || server::control_info(word(top, 8))
+                .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
+    }
+
     /// The nested buffers of a control request, when the command has some: 0x80170d
     /// `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` carries `numChannels` handles at
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`

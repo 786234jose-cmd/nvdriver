@@ -4792,7 +4792,8 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes).
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the channels of a GV100, also
+/// on a Tesla P100 (stock divergence SD-268).
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
     if params.len() < 11680 {
@@ -5014,6 +5015,125 @@ pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> 
         put(params, 0x03f8, limits.max_mw);
     }
     st
+}
+
+/// The power policies of a Tesla P100 PCIe 16 GB (`GP100`, 10de:15f8), as stock 580.178.04 lists them [O]: index, type
+/// word, lowest, rated and highest limit. Policy 2 is the limit of the whole board, which NVML reports; its limits come
+/// from the caller, so they are 0 here.
+const GP100_PCIE_PWR_POLICIES: [(usize, u32, [u32; 3]); 9] = [
+    (0, 0x10b, [1, 5_001_000, 5_001_000]),
+    (1, 0x703, [1, 1_001_000, 1_001_000]),
+    (GP100_PCIE_BOARD_POLICY, 0, [0; 3]),
+    (3, 0x303, [1_000, 66_000, 66_000]),
+    (4, 0x403, [1_000, 240_000, 240_000]),
+    (7, 0x1_0404, [1_000, 35_000, 35_000]),
+    (10, 0x1_0304, [1_000, 13_000, 13_000]),
+    (14, 0x10b, [1, 5_001_000, 5_001_000]),
+    (15, 0x10b, [1, 5_001_000, 5_001_000]),
+];
+const GP100_PCIE_BOARD_POLICY: usize = 2;
+
+/// `0x2080a618` on a Tesla P100 PCIe 16 GB: stock's policy table with the board limits of this GPU. A table to read:
+/// nothing here acts on a policy.
+/// stock divergence SD-268: `0x2080a612` does not have the power channels that go with this table.
+#[inline(never)]
+pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
+    // The words outside the limits. The low byte of 0x28 is the index of the board policy.
+    const WORDS: [(usize, &[u32]); 29] = [
+        (0x0000, &[0x130, 0xc49f, 0xc001]),
+        (0x0010, &[0x49e]),
+        (0x0028, &[0xff_ff02, 0x14, 0x14_0014, 0x32, 0x1000]),
+        (0x0044, &[0xffff_02ff, 0xffff_0e0f, 0xffff_ffff]),
+        (0x0050, &[0xffff_ffff, 0xff_ffff]),
+        (0x0088, &[0xff_0001, 0x1_0001, 0x102]),
+        (0x0164, &[0x1_0000]),
+        (0x0240, &[0x0c00_072b, 0x1080]),
+        (0x0250, &[0x1_0000, 0xff, 0xff00_0002]),
+        (0x0264, &[0x10ff, 0x2]),
+        (0x0274, &[0xff, 0x0102_0002]),
+        (0x0284, &[0x100, 0xffff_0000, 0xffff, 0x1000_0000, 0x1000]),
+        (0x02d0, &[0xffff_ffff, 0x1000_0000, 0x1000]),
+        (0x02f4, &[0x1]),
+        (0x06c0, &[0xff00_00ff]),
+        (0x096c, &[0xff00_00ff]),
+        (0x0cf8, &[0x1]),
+        (0x0d00, &[0xff_0001, 0x1_0001, 0x102]),
+        (0x0de4, &[0xff_0001, 0x1_0001, 0x102]),
+        (0x1cd8, &[0x63]),
+        (0x1ce0, &[0x1000_0000]),
+        (0x1d00, &[0x100, 0x1000_0000]),
+        (0x1d90, &[0x700, 0x1000_0000]),
+        (0x1db4, &[0xa00, 0x1000_0000]),
+        (0x215c, &[0xff]),
+        (0x2164, &[0xff]),
+        (0x216c, &[0xff]),
+        (0x2174, &[0xff]),
+        (0x217c, &[0x7fff_ffff, 0x1, 0x0101_0000]),
+    ];
+    if params.len() < 8620 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let board = [limits.min_mw, limits.default_mw, limits.max_mw];
+    // By reference: a copy of the tables would be a call of `memcpy`.
+    for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
+        let at = 0x58 + index * 0xe4;
+        put(params, at, 0x30);
+        put(params, at + 0x04, *kind);
+        let mw = if *index == GP100_PCIE_BOARD_POLICY {
+            &board
+        } else {
+            rated
+        };
+        for (i, &value) in mw.iter().enumerate() {
+            put(params, at + 0x08 + 4 * i, value);
+            put(params, at + 0x14 + 4 * i, u32::MAX);
+        }
+        put(params, at + 0xd8, 1);
+    }
+    for &(at, words) in &WORDS {
+        for (i, &word) in words.iter().enumerate() {
+            put(params, at + 4 * i, word);
+        }
+    }
+    status::OK
+}
+
+/// `0x2080a61a` on a Tesla P100 PCIe 16 GB: the limit in force is the one of the board policy, as in
+/// [`gp100_pcie_pwr_policy_info`]. Its type is 0 [O], which a GV100 has as 3 in its policy 4. Stock was
+/// observed with the mask of that policy only.
+#[inline(never)]
+pub fn gp100_pcie_pwr_policy_control(
+    limits: PwrLimits,
+    limit_mw: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    pwr_policy_control((GP100_PCIE_BOARD_POLICY, 0), limits, limit_mw, params)
+}
+
+/// The reply to `0x2080a61a`: the limit in force of one policy, given as (index, type word). A request
+/// without a mask gets the mask of that policy. With any other mask the other policies stay 0.
+fn pwr_policy_control(
+    (index, kind): (usize, u32),
+    limits: PwrLimits,
+    limit_mw: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 4432 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mask = get(params, 0x10);
+    zero_slice(params);
+    put(params, 0x0c, 0xff);
+    put(params, 0x10, if mask != 0 { mask } else { 1 << index });
+    let at = 0x14 + index * 0x7c;
+    put(params, at, kind);
+    put(
+        params,
+        at + 4,
+        resolved_limit_mw(limit_mw, limits.default_mw),
+    );
+    status::OK
 }
 
 /// The power policy controls on a board whose VBIOS names no limit, see
@@ -5293,20 +5413,7 @@ pub fn pmgr_pwr_policy_control_for_limits(
     limit_mw: u32,
     params: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 4432 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let mask = get(params, 0x10);
-    zero_slice(params);
-    put(params, 0x0c, 0xff);
-    put(params, 0x10, if mask != 0 { mask } else { 0x10 });
-    put(params, 0x204, 0x3);
-    put(
-        params,
-        0x208,
-        resolved_limit_mw(limit_mw, limits.default_mw),
-    );
-    status::OK
+    pwr_policy_control((4, 0x3), limits, limit_mw, params)
 }
 
 /// 0x2080a61a `_nv058592rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`, 4432 bytes).

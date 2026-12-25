@@ -2916,6 +2916,21 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_policy_without_limit`).
 - **Status:** open.
 
+### SD-268: a Tesla P100 lists the power channels of a GV100
+
+- **Stock:** on a Tesla P100 PCIe 16 GB (`10de:15f8`) 580.178.04 names ten channels in `0x2080a612`: 0 to 7, 10 and 11
+  (mask 0xcff). Observed in replies to `nvidia-smi`.
+- **nvdriver:** still names the three channels of a GV100 there: 0, 1 and 7 (mask 0x83). The policies in `0x2080a618` are
+  those of the P100. The second byte of their type word looks like the channel of the policy: it is 1, 7, 0 and 1 for the
+  policies of a GV100. If so, the policies 3, 4, 7 and 10 of a P100 name the channels 3 and 4, which `0x2080a612` does not
+  have.
+- **Why:** the channels belong with the power reading, and a P100 has none here: `0x2080a613` is refused, and
+  `nvidia-smi` shows the draw as N/A. NVML takes the limits from the policies alone (SD-163).
+- **Stock's likely reason:** guess: it takes both tables from the same VBIOS, so they fit together.
+- **Suspect it when:** a tool that goes from a power policy to its channel finds none on a P100, or lists too few channels.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `gp100_pcie_pwr_policy_info`).
+- **Status:** open, until the power reading of a P100 brings its own channels.
+
 ## FIFO and PBDMA
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA

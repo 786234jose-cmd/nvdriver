@@ -190,8 +190,10 @@ with identical bytes ([#618](https://github.com/nvdriver/nvdriver/issues/618), b
 `gtt_evict_mapped=1` on top of both (GPUs with GSP firmware) also moves CUDA
 memory that programs other than the requesting one have mapped: their channels
 are stopped, the memory is copied, the page table entries are written again and
-the channels continue. Moved memory returns once its program works again and its
-old place in video memory is free. Both ran on one RTX 2080 with 580.178.04
+the channels continue. On Ampere and later nothing moves yet: whether a program is
+idle cannot be read there. Moved memory returns once its program works again and
+its old place in video memory is free; after a failed try it stays in system
+memory. Both ran on one RTX 2080 with 580.178.04
 firmware (`docs/STOCK_DIVERGENCES.md` SD-243).
 
 `eviction_holds_both_endpoints_across_handle_close_until_retired` checks that

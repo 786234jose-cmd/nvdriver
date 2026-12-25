@@ -24362,6 +24362,15 @@ mod pr10_tests {
                 "not in one VA space"
             );
             let only = |_: &memory::Object, held: &[u32]| (held == [pin]).then_some(SPACE);
+            let movable = |classes: &mut GpuClasses<_, _>, eng: &_| {
+                classes.movable_bytes(eng, gpu, &only).unwrap()
+            };
+            assert_eq!(classes.movable_bytes(&eng, gpu, &|_, _| None), Ok(0));
+            eng.no_copies = true;
+            assert!(classes.movable_bytes(&eng, gpu, &|_, _| None).is_err());
+            eng.no_copies = false;
+            assert_eq!(movable(classes, &eng), source.size);
+            assert!(eng.space_runs.is_empty(), "asking stops nothing");
             let moved = classes
                 .move_mapped(&mut os, &mut eng, gpu, &mut pins, &only)
                 .unwrap()
@@ -24384,6 +24393,8 @@ mod pr10_tests {
                 assert_eq!(backing(classes), source.backing);
             }
             classes.finish_mapped(&mut os, &mut eng, &moved);
+            let left = if undo { source.size } else { 0 };
+            assert_eq!(movable(classes, &eng), left);
             assert_eq!(eng.space_runs[1..], [(SPACE, true, 1)]);
             // Only the backing without a holder is free.
             assert_eq!(os.freed_pages.len(), usize::from(undo));
@@ -24576,10 +24587,8 @@ mod pr10_tests {
             assert!(try_return(classes, &mut os, &mut eng, &in_space)
                 .unwrap()
                 .is_none());
-            let again = classes
-                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &in_space)
-                .unwrap();
-            assert_eq!(again.is_some(), case == "done");
+            let left = if case == "done" { source.size } else { 0 };
+            assert_eq!(classes.movable_bytes(&eng, gpu, &in_space), Ok(left));
         }
     }
 
@@ -24614,6 +24623,12 @@ mod pr10_tests {
             }
             // The copy engine may still write to the pages of a copy that did not end.
             assert_eq!(os.freed_pages.is_empty(), parked);
+            let movable = classes.movable_bytes(&eng, gpu, &|_, _| Some(SPACE));
+            assert_eq!(
+                movable.is_err(),
+                parked,
+                "nothing moves before it has ended"
+            );
             eng.retired = true;
             classes.retire_eviction(&mut os, &mut eng, gpu).unwrap();
             assert_eq!(os.freed_pages.len(), 1);
@@ -24642,6 +24657,7 @@ mod pr10_tests {
                 eng.eviction = Some(ScrubCeOutcome::Done);
                 let next = classes.move_mapped(&mut os, &mut eng, gpu, &mut pins, &space);
                 assert!(next.unwrap().is_none(), "another program's memory is next");
+                assert_eq!(classes.movable_bytes(&eng, gpu, &space), Ok(0));
                 assert!(eng.space_runs.is_empty(), "a request starts nothing");
             }
             let mut starts = |eng: &mut TestEngine, gpu| {

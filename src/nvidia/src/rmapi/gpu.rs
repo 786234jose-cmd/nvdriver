@@ -8340,6 +8340,34 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }))
     }
 
+    /// The bytes that [`Self::move_mapped`] calls with the same `locate` could move, one object after the other.
+    pub fn movable_bytes(
+        &mut self,
+        engine: &dyn EvictionEngine,
+        gpu: u32,
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
+    ) -> Result<u64, NvStatus> {
+        if !engine.copy_ready(gpu) {
+            return Err(status::NOT_SUPPORTED);
+        }
+        if self.pending_eviction(gpu).is_some() {
+            return Err(status::BUSY_RETRY);
+        }
+        let others = self.memory_in_other_use()?;
+        self.memory
+            .mapped_victim_bytes(engine, gpu, |source, pins| {
+                stays(
+                    &others,
+                    &self.stopped_spaces,
+                    (&self.entries, &self.spaces),
+                    engine,
+                    locate,
+                    source,
+                    pins,
+                )
+            })
+    }
+
     fn set_space_running(
         &self,
         engine: &mut dyn EvictionEngine,

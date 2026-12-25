@@ -2002,6 +2002,52 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     return 0;
 }
 
+/* Rust MemoryReport (rmapi_node.rs), in bytes. */
+struct nv_rs_memory_report {
+    u64 total;
+    u64 free;
+    u64 largest_free;
+    u64 movable;
+    u64 move_max;
+    bool movable_known;
+};
+extern bool nv_rs_rmapi_memory_report(u32 gpu_id, u32 pid, struct nv_rs_memory_report *out);
+
+/* Not in stock (SD-243): what a program can read to size itself. HEAP_FREE and the like do not count movable memory.
+ * The movable memory depends on the reader: its own never moves for it. */
+static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
+{
+    struct nv_rs_rmapi_gpu_node *node = m->private;
+    struct nv_rs_memory_report report = { 0 };
+    unsigned long flags;
+    u32 gpu_id = 0;
+    bool ok = false;
+
+    (void)v;
+    BUILD_BUG_ON(sizeof(struct nv_rs_memory_report) != 48);
+    nv_rs_rmapi_lock_acquire();
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (node && node->live)
+        gpu_id = node->gpu_id;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (gpu_id)
+        ok = nv_rs_rmapi_memory_report(gpu_id, (u32)task_tgid_nr(current), &report);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (!ok) {
+        seq_puts(m, "# unavailable\n");
+        return 0;
+    }
+    seq_printf(m, "Total:           %10llu kB\n", report.total >> 10);
+    seq_printf(m, "Free:            %10llu kB\n", report.free >> 10);
+    seq_printf(m, "LargestFree:     %10llu kB\n", report.largest_free >> 10);
+    if (report.movable_known)
+        seq_printf(m, "Movable:         %10llu kB\n", report.movable >> 10);
+    else
+        seq_puts(m, "Movable:            unknown\n");
+    seq_printf(m, "MoveMaxRequest:  %10llu kB\n", report.move_max >> 10);
+    return 0;
+}
+
 static int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v)
 {
     (void)v;
@@ -14749,6 +14795,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
                                     nv_rs_proc_gpu_info_show, node);
             proc_create_single_data("power", 0444, node->proc_dir,
                                     nv_rs_proc_gpu_power_show, node);
+            proc_create_single_data("memory", 0444, node->proc_dir,
+                                    nv_rs_proc_gpu_memory_show, node);
             proc_create_single_data("registry", 0444, node->proc_dir,
                                     nv_rs_proc_gpu_registry_show, node);
         }

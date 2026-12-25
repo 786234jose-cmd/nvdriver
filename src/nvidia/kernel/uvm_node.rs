@@ -9332,6 +9332,15 @@ unsafe fn space_of_pins(gpu: u32, pins: &[u32]) -> Option<(*mut UvmFile, u64)> {
     })
 }
 
+/// `f` with [`space_of_pins`] for `gpu`.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_space_of_pins<T>(gpu: u32, f: impl FnOnce(&dyn Fn(&[u32]) -> Option<u64>) -> T) -> T {
+    unsafe { with_rmapi_lock(|| f(&|pins| space_of_pins(gpu, pins).map(|(_, space)| space))) }
+}
+
 /// One move that `step` begins, with the page table entries. The bytes moved; `None`: no memory to move, or it failed.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]

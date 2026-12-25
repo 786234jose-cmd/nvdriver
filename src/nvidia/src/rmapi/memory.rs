@@ -5135,6 +5135,21 @@ impl<A: RmAlloc> Table<A> {
         self.oldest_video(engine, gpu, None, |source, _| exclude(source))
     }
 
+    /// The bytes of every object that [`Self::select_mapped_victim`] could answer.
+    pub(super) fn mapped_victim_bytes(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+        exclude: impl Fn(&Object, &[u32]) -> bool,
+    ) -> Result<u64, NvStatus> {
+        let (mut pins, mut sum) = (DynVec::new(), 0u64);
+        self.each_victim(engine, gpu, Some(&mut pins), exclude, |obj, _| {
+            sum = sum.saturating_add(obj.size);
+            u64::MAX
+        })?;
+        Ok(sum)
+    }
+
     /// The oldest memory object that only its own handle and UVM's mappings use, and in `pins` those mappings'
     /// [`Table::pin_object`] pins, as [`Table::retarget_mapped`] takes them. A CPU map, an export, a BAR1 map for a
     /// peer or a second handle on any part of the memory keeps it in place. The ThirdPartyP2P registration alone does
@@ -10884,6 +10899,28 @@ mod tests {
         let (table, a, _) = tracked_eviction_pair();
         assert_eq!(table.last_handle(a.client), a.handle);
         assert_eq!(table.last_handle(0x1234), 0);
+    }
+
+    #[test]
+    fn the_movable_bytes_are_those_of_every_possible_victim() {
+        let (mut table, a, b) = tracked_eviction_pair();
+        let bytes = |table: &mut Table, leave: u32| {
+            table
+                .mapped_victim_bytes(&crate::rmapi::channel::NoEngine, 7, |obj, _| {
+                    obj.client == leave
+                })
+                .unwrap()
+        };
+        assert_eq!(bytes(&mut table, 0), 0, "nothing is mapped");
+        table.pin_object(a.client, a.handle).unwrap();
+        assert_eq!(bytes(&mut table, 0), a.size);
+        table.pin_object(b.client, b.handle).unwrap();
+        assert_eq!(bytes(&mut table, 0), a.size + b.size);
+        assert_eq!(bytes(&mut table, a.client), b.size);
+        let (victim, pins) = mapped_victim(&mut table).unwrap();
+        let host = System::gtt(victim.size).backing(0x77, 0, true);
+        table.retarget_mapped(victim, host, &pins).unwrap();
+        assert_eq!(bytes(&mut table, 0), a.size + b.size - victim.size);
     }
 
     #[test]

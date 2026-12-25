@@ -6106,20 +6106,20 @@ fn patch_fb_info_v2_heap(
 
 /// A GA10x GPU's client heap as the stock CPU-RM's PMA reports it, in bytes.
 #[derive(Clone, Copy, Default)]
-struct HeapInfo {
+pub(crate) struct HeapInfo {
     /// `HEAP_SIZE` (`pmaGetTotalMemory`) and RUSD's `totalPmaMemory`.
-    size: u64,
+    pub size: u64,
     /// `HEAP_FREE` (`pmaGetFreeMemory`) and RUSD's `freePmaMemory`; 0 unless asked for.
-    free: u64,
+    pub free: u64,
     /// `LARGEST_FREE_REGION_SIZE_KB`'s bytes; 0 unless `free` is asked for.
-    largest_free: u64,
+    pub largest_free: u64,
 }
 
 /// [`HeapInfo`] from the kernel-side client heap `[client_base, client_last]` and `Node`'s live video-memory
 /// accounting; `with_free` subtracts live allocations from the client heap size. The kernel pool reduces the
 /// space available to clients. The free-memory gap to stock also depends on heap sizes and live usage on both
 /// drivers (stock divergence SD-177).
-fn heap_info(
+pub(crate) fn heap_info(
     g: &Ga10xGpu,
     node: &mut Node,
     gpu_id: u32,

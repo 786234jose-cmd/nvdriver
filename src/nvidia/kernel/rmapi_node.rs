@@ -14803,6 +14803,7 @@ pub(crate) unsafe fn move_mapped(
     let node = unsafe { RMAPI_NODE_PTR.as_mut() }?;
     let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
+    crate::ga10x::nv_rs_sample_channels();
     let server = &node.server;
     let locate = movable_for(server, short.gpu, server.client_pid(short.client), locate);
     node.classes.move_mapped(&mut KernelOs, engine, short.gpu, pins, &locate).ok()?
@@ -14836,7 +14837,6 @@ fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::R
     requester: Option<u32>,
     locate: &'a dyn Fn(&[u32]) -> Option<u64>,
 ) -> impl Fn(&nv_rs_core::rmapi::memory::Object, &[u32]) -> Option<u64> + 'a {
-    crate::ga10x::nv_rs_sample_channels();
     move |source, pins| {
         let owner = server.client_pid(source.client)?;
         let g = crate::ga10x::get(gpu)?;
@@ -14847,6 +14847,65 @@ fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::R
             && crate::ga10x_objects::program_idle(g, source.client, owner);
         movable.then(|| locate(pins)).flatten()
     }
+}
+
+/// What `/proc/driver/nvidia/gpus/<address>/memory` shows, in bytes. The C side has the same struct.
+#[repr(C)]
+pub struct MemoryReport {
+    total: u64,
+    free: u64,
+    largest_free: u64,
+    /// Memory of idle processes other than the reader's that [`move_mapped`] could move, over any number of requests.
+    movable: u64,
+    /// The largest request that memory moves for.
+    move_max: u64,
+    /// False: a lock was busy or the tables could not be read; `movable` says nothing.
+    movable_known: bool,
+}
+const _: () = assert!(size_of::<MemoryReport>() == 48);
+
+/// Fills `out` for a reader in the process `pid`; false for a GPU without this report.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` but not `nv_rs_uvm_lock`; `out` is writable.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_memory_report(gpu_id: u32, pid: u32, out: *mut MemoryReport) -> bool {
+    unsafe {
+        let (Some(node), Some(g)) = (RMAPI_NODE_PTR.as_mut(), crate::ga10x::get(gpu_id)) else {
+            return false;
+        };
+        let Ok(heap) = crate::gsp_route::heap_info(g, node, gpu_id, true) else {
+            return false;
+        };
+        let enabled = nv_rs_rmapi_evict_mapped_enabled();
+        let mut movable = if enabled { None } else { Some(0) };
+        if enabled && nv_rs_uvm_trylock() {
+            movable = crate::uvm_node::with_space_of_pins(gpu_id, |locate| {
+                let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, gpu_id)?;
+                // With the state of the last second: a reader makes no work on other GPUs.
+                let locate = movable_for(&node.server, gpu_id, Some(pid), locate);
+                node.classes.movable_bytes(engine, gpu_id, &locate).ok()
+            });
+            nv_rs_uvm_unlock();
+        }
+        out.write(MemoryReport {
+            total: heap.size,
+            free: heap.free,
+            largest_free: heap.largest_free,
+            movable: movable.unwrap_or(0),
+            move_max: if enabled { MAPPED_MOVE_MAX } else { 0 },
+            movable_known: movable.is_some(),
+        });
+        true
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_memory_report(_gpu_id: u32, _pid: u32, _out: *mut MemoryReport) -> bool {
+    false
 }
 
 /// `GpuClasses::undo_mapped`. The caller holds the RM API node's lock.

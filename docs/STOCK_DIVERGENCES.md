@@ -1293,6 +1293,31 @@ a new entry starts at SD-26.
   `link_counters`, `clear_counters_gv100`).
 - **Status:** open.
 
+### SD-199: a GV100 that is alone gets no NVLink PLL or PHY start
+
+- **Stock:** seen on one Quadro GV100 without a bridge (580.178.04, 2026-12-25; two runs with the default settings,
+  one with `NVreg_NvLinkDisable=1`). Its first power input takes about 10 W more from a certain moment on, which does
+  not come with NVLink disabled. That moment is not the open of the board: in one default run the input stayed at
+  13.5 W for 10 s (1132 MHz, no load) and rose when a CUDA program started. In the other it rose to 23 W before any
+  load, right after NVML had first been asked for the state of the links, among other things. The four links stayed in
+  state 0. So stock powers link hardware of a board without a partner, on some request. Which request, and where in
+  the driver, was not read.
+- **nvdriver:** with `nvlink=1` (the default) a GV100 boots MINION, the link microcontroller, if its firmware is
+  there, and sets up the clock words and resets of its links. The commands that start the link PLLs and the PHYs
+  (`INITRXTERM`, `INITPLL`, `INITPHY`), the calibration and the training are sent only once two GV100s are running
+  with MINION booted, and then to the links of both, bridged or not. Bridged links are then trained and used. A GV100
+  that is alone does not get these commands.
+- **Why:** a link needs a partner, and nvdriver looks for one only among the GPUs it runs itself. On a board that is
+  alone the power would buy nothing. Under a load that stock held at 238 W with and without NVLink, stock without it
+  ran the cores about 1% faster (1322 against 1304 MHz).
+- **Stock's likely reason:** guess: its NVLink library brings the links up as far as they get before it knows
+  whether anything is connected.
+- **Suspect it when:** after a CUDA program has started (perhaps also after an NVML query), a single GV100 draws 8 to
+  10 W less than on stock at the same clocks (before that, stock draws no more either); the split between its power
+  inputs differs from stock's; its power rises when a second GV100 is opened.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`set_nvlink_ready_and_train`, comment `stock divergence SD-199`).
+- **Status:** open. Not measured: nvdriver's own power with two GV100s open, and a V100 PCIe or SXM2 on stock.
+
 ## Channel preemption
 
 ### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s

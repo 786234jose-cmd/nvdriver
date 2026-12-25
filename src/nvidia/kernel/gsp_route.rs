@@ -24,6 +24,7 @@ use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::node::nvos46;
 use nv_rs_core::rmapi::pid_info as pi;
 use nv_rs_core::rmapi::rusd;
+use nv_rs_core::uvm::managed::InvalidateMembar;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_note(
@@ -13786,10 +13787,10 @@ pub(crate) fn scrub_retire(gpu: u32) {
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs), after the posted BAR1 writes of video memory page tables are drained.
-/// `None`: not one; `Some(false)`: the flush or the invalidate timed out.
-pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
+/// `None`: not one; `Some(false)`: the flush or the invalidate timed out. `membar`: `Ga10xMem::tlb_invalidate_with`.
+pub(crate) fn ga10x_flush(gpu: u32, membar: InvalidateMembar) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok();
+    let ok = g.fb_flush().is_ok() & g.mem.tlb_invalidate_with(0, membar).is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
     }

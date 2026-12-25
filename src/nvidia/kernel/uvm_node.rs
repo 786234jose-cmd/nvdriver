@@ -12,6 +12,7 @@ use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::gpu_slots::GpuSlots;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::managed::InvalidateMembar;
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
 use nv_rs_core::uvm::procfs::{self, EntryNames, GpuInfo};
 use nv_rs_core::uvm::r620_service::BlockPageMask;
@@ -2808,6 +2809,13 @@ impl SysmemPageTree {
         }
     }
 
+    /// [`Self::clear_channel_range`] with a TLB invalidate of its own, for memory that is freed next. An invalidate
+    /// that does not complete stays owed ([`Self::flush_rollback_tlb`]).
+    fn clear_channel_range_and_invalidate(&mut self, va: u64, length: u64) {
+        self.clear_channel_range(va, length);
+        self.flush_rollback_tlb();
+    }
+
     /// PTEs that no caller clears again may still be valid (stock divergence SD-82).
     fn note_refused_clear(&mut self) {
         self.clear_refused = true;
@@ -3148,22 +3156,42 @@ impl SysmemPageTree {
         self.flush_tlb_checked()
     }
 
+    /// The invalidate that is right after any change of the tree.
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
+        self.flush_tlb_with(InvalidateMembar::Sys)
+    }
+
+    /// The invalidate that ends a complete external map. It only added PTEs, so as in stock there is no access in
+    /// flight to wait for (`UVM_MEMBAR_NONE`, 580.178.04 `uvm_map_external.c:243-252`), unless the tree still owes an
+    /// invalidate for something it removed: this one settles that too ([`Self::note_tlb_invalidated`]).
+    fn flush_tlb_after_map(&mut self) -> Result<(), NvStatus> {
+        let owed = self.rollback_pending() || self.has_pending_splits || self.tlb_flush_needed;
+        self.flush_tlb_with(if owed {
+            InvalidateMembar::Sys
+        } else {
+            InvalidateMembar::None
+        })
+    }
+
+    fn flush_tlb_with(&mut self, membar: InvalidateMembar) -> Result<(), NvStatus> {
+        let (gpu_id, root_phys) = (self.gpu_id, self.root_phys);
+        // SAFETY: the caller holds the RM API node lock, under which the live engines are used. `.mmap` gets here only
+        // after it could take that lock (`eager_trees_ready_trylock`); its own flushes and those of `vm_ops->close` go
+        // through `managed_tlb_flushed`, which only tries the lock. In a unit test the test thread stands in for the
+        // holder.
+        let flush = || unsafe { rmapi_node::flush_gpu_tlb_checked_with(gpu_id, root_phys, membar) };
         #[cfg(test)]
         let res = {
             tests::run_tlb_invalidate_hook();
+            tests::TLB_MEMBARS.with_borrow_mut(|membars| membars.push(membar));
             match tests::tlb_invalidate_result() {
                 Some(true) => Ok(()),
                 Some(false) => Err(nv_rs_core::rmapi::status::TIMEOUT),
-                // SAFETY: the test thread stands in for the holder of the RM API node lock.
-                None => unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) },
+                None => flush(),
             }
         };
         #[cfg(not(test))]
-        // SAFETY: the caller holds the RM API node lock, under which the live engines are used. `.mmap` gets here only
-        // after it could take that lock (`eager_trees_ready_trylock`); its own flushes and those of `vm_ops->close` go
-        // through `managed_tlb_flushed`, which only tries the lock.
-        let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
+        let res = flush();
         if res.is_ok() {
             self.note_tlb_invalidated();
         }
@@ -4748,8 +4776,14 @@ fn finish_or_rollback_external_map(
     mapped_bytes: u64,
     map_err: Option<NvStatus>,
 ) -> NvStatus {
+    // Only the first invalidate of a complete map follows nothing but new PTEs: after a failure they are removed again.
+    let mut mapped = map_err.is_none();
     finish_or_rollback_external_map_with(tree, base, mapped_bytes, map_err, |t| {
-        t.flush_tlb_checked()
+        if mem::take(&mut mapped) {
+            t.flush_tlb_after_map()
+        } else {
+            t.flush_tlb_checked()
+        }
     })
 }
 
@@ -5864,8 +5898,7 @@ impl Backend for KernelUvmBackend {
             mmu_v2::channel_resource_pte(resource.id, descriptor + i * PAGE_4K, video)
         }) {
             if mapped > 0 {
-                tree.clear_channel_range(va, mapped * PAGE_4K);
-                tree.flush_rollback_tlb();
+                tree.clear_channel_range_and_invalidate(va, mapped * PAGE_4K);
             }
             return Ok(status::NO_MEMORY);
         }
@@ -5896,7 +5929,9 @@ impl Backend for KernelUvmBackend {
         size: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.clear_channel_range(va, (size / PAGE_4K) * PAGE_4K);
+            // Stock clears these PTEs with an invalidate of their own, before RM frees the buffer
+            // (`uvm_va_range_destroy_channel`, 580.178.04 `uvm_va_range.c:537-541`).
+            tree.clear_channel_range_and_invalidate(va, (size / PAGE_4K) * PAGE_4K);
         }
         Ok(())
     }
@@ -6114,15 +6149,13 @@ impl Backend for KernelUvmBackend {
         for i in 0..pages {
             if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
                 if i > 0 {
-                    tree.clear_channel_range(base, i * PAGE_4K);
-                    tree.flush_rollback_tlb();
+                    tree.clear_channel_range_and_invalidate(base, i * PAGE_4K);
                 }
                 return Ok(status::NO_MEMORY);
             }
         }
         if let Err(st) = tree.flush_tlb_checked() {
-            tree.clear_channel_range(base, length);
-            tree.flush_rollback_tlb();
+            tree.clear_channel_range_and_invalidate(base, length);
             return Ok(st);
         }
         Ok(status::OK)
@@ -6135,8 +6168,7 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.clear_channel_range(base, (length / PAGE_4K) * PAGE_4K);
-            tree.flush_rollback_tlb();
+            tree.clear_channel_range_and_invalidate(base, (length / PAGE_4K) * PAGE_4K);
         }
         Ok(())
     }
@@ -9664,6 +9696,9 @@ mod tests {
         static TLB_INVALIDATE: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
         static TLB_INVALIDATE_HOOK: core::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { core::cell::RefCell::new(None) };
+        /// The membar of every [`SysmemPageTree::flush_tlb_with`].
+        pub(super) static TLB_MEMBARS: core::cell::RefCell<Vec<InvalidateMembar>> =
+            const { core::cell::RefCell::new(Vec::new()) };
         static PEEK_DMA_HOOK: core::cell::RefCell<Option<PeekDmaHook>> =
             const { core::cell::RefCell::new(None) };
         static EAGER_FAULT_BUF_OVERRIDE: core::cell::RefCell<Vec<(u32, bool)>> =
@@ -21662,6 +21697,74 @@ mod tests {
         }
     }
 
+    /// Only the invalidate that ends a complete external map leaves the membar out, and only while the tree owes none.
+    #[test]
+    fn only_a_complete_external_map_of_a_settled_tree_is_invalidated_without_the_membar() {
+        const VA: u64 = 0x3_0000_0000;
+        let finish = |tree: &mut SysmemPageTree, err| {
+            TLB_MEMBARS.take();
+            let _ = finish_or_rollback_external_map(tree, VA, PAGE_4K, err);
+            TLB_MEMBARS.take()
+        };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        let tlb = TlbInvalidateGuard::completes();
+        for owe in [
+            |t: &mut SysmemPageTree| t.tlb_rollback_pending = true,
+            |t: &mut SysmemPageTree| t.has_pending_splits = true,
+            |t: &mut SysmemPageTree| t.tlb_flush_needed = true,
+        ] {
+            assert_eq!(finish(&mut tree, None), [InvalidateMembar::None]);
+            owe(&mut tree);
+            assert_eq!(finish(&mut tree, None), [InvalidateMembar::Sys]);
+        }
+        // A map that failed half way removes what it added.
+        assert_eq!(finish(&mut tree, Some(status::NO_MEMORY)), [InvalidateMembar::Sys]);
+        drop(tlb);
+        // So does one whose own invalidate did not complete.
+        let _tlb = TlbInvalidateGuard::fails();
+        assert_eq!(finish(&mut tree, None), [InvalidateMembar::None, InvalidateMembar::Sys]);
+        assert!(tree.tlb_rollback_pending);
+    }
+
+    /// The membar reaches the invalidate register of a GSP-RM GPU: only the invalidate after a pure map goes without
+    /// `SYS_MEMBAR` and `ACK_GLOBALLY` (SD-24).
+    #[test]
+    fn a_gsp_rm_gpu_is_invalidated_with_the_membar_of_the_caller() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        const GPU: u32 = 1;
+        // SAFETY (all three): the test thread stands in for the holder of the RM API node lock.
+        let with_membar: [fn(&mut SysmemPageTree) -> bool; 4] = [
+            |tree| tree.flush_tlb_checked().is_ok(),
+            |_| unsafe { rmapi_node::flush_gpu_tlb_checked(GPU, 0) }.is_ok(),
+            |_| unsafe { rmapi_node::flush_gpu_tlb(GPU, 0) },
+            |_| unsafe { rmapi_node::flush_gpu_tlb_completed(GPU, 0) },
+        ];
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                // the fixture completes the invalidate: the trigger bit is clear again
+                let command = || {
+                    let regs = &crate::ga10x::get(GPU).unwrap().mem.regs;
+                    regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE)
+                };
+                let mut tree = SysmemPageTree::new();
+                tree.gpu_id = GPU;
+                for flush in with_membar {
+                    assert_eq!(tree.flush_tlb_after_map(), Ok(()));
+                    assert_eq!(command(), 0x03);
+                    assert!(flush(&mut tree));
+                    assert_eq!(command(), 0xc3);
+                }
+            });
+        });
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
+    }
+
     /// The rollback of an external map whose clear is refused leaves PTEs that may be valid. With an unconfirmed channel
     /// stop the page directory stays attached, so an invalidate that completes must not open the VA space again.
     #[test]
@@ -23626,6 +23729,15 @@ mod tests {
         assert!(!find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
         assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
         assert_eq!(flushes.get(), 2);
+
+        // Each buffer goes with an invalidate of its own; one that does not complete stays owed.
+        assert_eq!(backend.unmap_channel_resource(TOKEN, 0x4_0000_0000, resources[0].size), Ok(()));
+        assert_eq!(flushes.get(), 3);
+        assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+        let _tlb_fail = TlbInvalidateGuard::fails();
+        assert_eq!(backend.unmap_channel_resource(TOKEN, 0x4_0010_0000, resources[1].size), Ok(()));
+        assert_eq!(flushes.get(), 4);
+        assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
     }
 
     #[test]

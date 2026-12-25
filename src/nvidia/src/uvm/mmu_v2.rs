@@ -1006,7 +1006,7 @@ mod tests {
         ] {
             let flush = body(route, f);
             let drain = flush.find("fb_flush()").unwrap();
-            assert!(drain < flush.find("tlb_invalidate(0)").unwrap(), "{f}");
+            assert!(drain < flush.find("tlb_invalidate").unwrap(), "{f}");
         }
         // a timed out flush keeps managed backing pending (uvm_node::managed_tlb_flushed)
         let rmapi = include_str!("../../kernel/rmapi_node.rs");

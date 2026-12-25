@@ -337,24 +337,29 @@ a new entry starts at SD-26.
   `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
 - **Status**: open.
 
-### SD-24: the Turing membar WAR is set on every client TLB invalidate, not only on downgrades
+### SD-24: the membar WAR is set on client TLB invalidates after most maps, not only on downgrades
 - **Stock:** `kgmmuInvalidateTlb_GM107` (`kern_gmmu_gm107.c:230-235`, 620.85.02) calls
-  `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop). On Turing
-  (`kern_gmmu_tu102.c:181-182`) that sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in `MMU_INVALIDATE`. On Ampere and
-  later the callback does nothing.
-- **nvdriver:** `Ga10xMem::tlb_invalidate` sets both bits on every Turing client invalidate (`0x8000_00c1`, or
-  `0x8000_00c3` for all PDBs). Its callers do not say whether the change was a downgrade. Before this entry, both
-  bits were missing on every invalidate.
+  `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop), which
+  sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in `MMU_INVALIDATE` (`kern_gmmu_tu102.c:181-182`). 620.73.04 does so on
+  every GPU nvdriver runs under GSP-RM (`g_kern_gmmu_nvoc.c:513-521`; only T234D, T238D and T264D have an empty
+  callback). 580.178.04 does it on Turing only (`g_kern_gmmu_nvoc.c:577-585`), but in both the UVM driver sets the same
+  two bits in its own invalidates after an unmap, on Ampere and Ada too (`uvm_ampere_host.c:243-251` in 580.178.04).
+- **nvdriver:** `Ga10xMem::tlb_invalidate` sets both bits on every GSP-RM GPU (`0x8000_00c1`, or `0x8000_00c3` for
+  all PDBs), also for callers that only mapped something. Only the invalidate that ends a complete UVM external map
+  leaves them out, as stock's does (`SysmemPageTree::flush_tlb_after_map`), and only while the tree owes no older
+  invalidate. BAR1 invalidates on Ampere and later keep the 580.178.04 form without the bits, although 620.73.04 sets
+  them for a BAR1 unmap too: BAR1 maps no system memory, so a late write there cannot land in pages that went back to
+  the kernel.
 - **Why:** without the barrier, an engine write already translated through a dropped entry can land after the pages
   go back to the kernel. That is the leading suspect for the 2026-12-17 memory corruption, which showed
   up once the PAT pool no longer held freed WC/UC pages back. Setting the bits on upgrades too costs a little
   latency and is never wrong.
 - **Stock's likely reason:** guess: it skips the system membar on upgrades because nothing in flight can be using a mapping
   that does not exist yet.
-- **Suspect it when:** map-heavy workloads (UVM, many small allocations) have noticeably higher latency on Turing
-  than stock. The fix is to pass a downgrade flag from the unmap callers.
+- **Suspect it when:** map-heavy workloads other than UVM external maps (RM maps, managed memory) have noticeably
+  higher latency than stock. The fix is `Ga10xMem::tlb_invalidate_with` from callers that only added entries.
 - **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`VfTlbInvalidate::MEMBAR_WAR`), `src/nvidia/kernel/ga10x_mem.rs`
-  (`tlb_invalidate`).
+  (`tlb_invalidate`), `src/nvidia/kernel/uvm_node.rs` (`flush_tlb_after_map`).
 - **Status:** open.
 
 ### SD-25: GPU-cacheable sysmem frees do not evict the L2 on Hopper and GB10x

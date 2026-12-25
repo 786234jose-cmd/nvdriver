@@ -8268,9 +8268,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }))
     }
 
-    /// The way back of [`Self::move_mapped`], under the same rules for the caller: copies memory that it moved to its old
-    /// place in video memory, when nothing else uses that place now. After a failure the memory stays in system pages
-    /// for good.
+    /// The way back of [`Self::move_mapped`], under the same rules for the caller: copies memory that it moved, or
+    /// [`Self::evict_one`] before it was mapped, to its old place in video memory, when nothing else uses that place
+    /// now. After a failure the memory stays in system pages for good.
     #[inline(never)]
     pub fn return_mapped(
         &mut self,

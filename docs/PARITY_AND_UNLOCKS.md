@@ -180,8 +180,11 @@ active GV100 with only the scrub copy channel tracked, and on GPUs with GSP
 firmware (Turing and later) while other channels run, through the driver's own
 copy channel (offline tests only). On VRAM exhaustion,
 RM tries one unmapped, unaliased victim across clients and retries the grant
-once after a completed copy to coherent host memory. Before the first GPU map,
-each tracked displaced grant can return to its original extent if still free.
+once after a completed copy to coherent host memory. Before the first RM map
+(`NVOS46`), each tracked displaced grant can return to its original extent if still
+free. While CUDA maps a grant, which goes through UVM, it returns only with
+`gtt_evict_mapped=1`, and not on GV100 or on Ampere and later. Once CUDA has
+unmapped it, the next RM map can return it again, with `gtt_evict=1` alone too.
 CPU mappings, exports and aliases cancel only that grant's opportunity. Active mappings
 are not migrated. A grant that is in system memory, spilled or displaced, cannot become the USERD of a new channel: the
 channel allocation fails. On a Tesla V100 SXM2 16 GB a 32 MiB allocation moved to system memory and back before its first map
@@ -191,10 +194,12 @@ with identical bytes ([#618](https://github.com/nvdriver/nvdriver/issues/618), b
 memory that programs other than the requesting one have mapped: their channels
 are stopped, the memory is copied, the page table entries are written again and
 the channels continue. On Ampere and later nothing moves yet: whether a program is
-idle cannot be read there. Moved memory returns once its program works again and
-its old place in video memory is free; after a failed try it stays in system
+idle cannot be read there. Moved memory, also what `gtt_evict=1` moved before it was
+mapped, returns once its program works again and its old place in video memory is
+free; after a failed try it stays in system
 memory. Both ran on one RTX 2080 with 580.178.04
-firmware (`docs/STOCK_DIVERGENCES.md` SD-243).
+firmware, and with 620.73.04 firmware in a build with #1818, there also for memory
+that moved before it was mapped (`docs/STOCK_DIVERGENCES.md` SD-243).
 
 `eviction_holds_both_endpoints_across_handle_close_until_retired` checks that
 closing a handle cannot recycle either endpoint of an outstanding transfer.

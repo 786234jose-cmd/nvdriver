@@ -4364,6 +4364,7 @@ impl<A: RmAlloc> Table<A> {
             self.export_pin_index.insert(k0, k1, idx);
             self.export_pins_live += 1;
         }
+        self.end_return(backing);
         self.video_cache_on_add(gpu, backing);
         true
     }
@@ -4379,6 +4380,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn commit_cpu_map_pin(&mut self, slot: usize, owner: u64, gpu: u32, backing: Backing) {
         if let Some(entry) = self.cpu_map_pins.get_mut(slot) {
             *entry = Some((owner, gpu, backing));
+            self.end_return(backing);
             self.video_cache_on_add(gpu, backing);
         }
     }
@@ -4581,11 +4583,15 @@ impl<A: RmAlloc> Table<A> {
         Some((offset, bytes, scatter_id))
     }
 
-    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
-        // A system alias, export or CPU pin may outlive its RM handle.
+    /// A new user of `backing` other than the kernel's own pins ends the return of that memory: a system alias, export
+    /// or CPU pin may outlive its RM handle.
+    fn end_return(&mut self, backing: Backing) {
         if let Backing::System { pages, .. } = backing {
             self.forget_promotion(|_, token| token == pages);
         }
+    }
+
+    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
         let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
             return;
         };
@@ -5000,9 +5006,10 @@ impl<A: RmAlloc> Table<A> {
         !self.promotions.is_empty()
     }
 
-    /// An object that [`Table::retarget_mapped`] took from video memory and whose place there is free again: the
-    /// object, that place, and in `pins` its mappings' pins. Any other user it got since then has ended its note.
-    /// `exclude` sees the object as it would be there.
+    /// A mapped object that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before it was mapped, took from
+    /// video memory and whose place there is free again: the object, that place, and in `pins` its mappings' pins. Any
+    /// other user it got since then has ended its note. `exclude` sees the object as it would be there and refuses pins
+    /// that are not of mappings.
     pub(super) fn select_return(
         &mut self,
         engine: &dyn super::channel::Engine,
@@ -8318,6 +8325,11 @@ impl<A: RmAlloc> Table<A> {
                 self.dma_refs[slot] = 0;
             }
         }
+        // The pins of UVM mappings move with the memory; any other pin of the kernel keeps it in place while it exists
+        // (`exclude` of [`Table::select_return`]).
+        if object.client != 0 {
+            self.end_return(object.backing);
+        }
         self.video_cache_on_add(object.gpu, object.backing);
         match object.backing {
             Backing::Virtual {
@@ -11102,6 +11114,64 @@ mod tests {
             assert_eq!(return_target(&mut table, host), None, "{case}");
             assert_eq!(return_target(&mut table, other), Some(b.backing), "{case}");
         }
+    }
+
+    /// CUDA maps through UVM, which holds the memory by its own reference and not by an RM map.
+    #[test]
+    fn memory_that_moved_unmapped_can_return_after_uvm_maps_it() {
+        let (mut table, a, _) = displaced_pair();
+        let host = table.find(a.client, a.handle).unwrap();
+        let heap = VideoRegion {
+            base: 0,
+            last: 0xffff,
+        };
+        let select = |table: &mut Table| {
+            let mut pins = DynVec::new();
+            let found = table
+                .select_return(
+                    &crate::rmapi::channel::NoEngine,
+                    7,
+                    heap,
+                    &mut pins,
+                    |_, _| false,
+                )
+                .unwrap();
+            let mut pins = pins.as_slice().to_vec();
+            pins.sort_unstable();
+            found.map(|(source, target)| (source, target, pins))
+        };
+        assert_eq!(select(&mut table), None, "nothing is mapped");
+        let first = table.pin_object(a.client, a.handle).unwrap();
+        assert_eq!(
+            select(&mut table),
+            Some((host, a.backing, std::vec![first]))
+        );
+        let second = table.pin_object(0, first).unwrap();
+        let found = Some((host, a.backing, std::vec![first, second]));
+        assert_eq!(select(&mut table), found, "with every mapping");
+        assert_eq!(
+            return_target(&mut table, host),
+            None,
+            "not without the entries of the mappings"
+        );
+        table.remove(0, first).unwrap();
+        table.remove(0, second).unwrap();
+        assert_eq!(select(&mut table), None, "unmapped again");
+        assert_eq!(
+            return_target(&mut table, host),
+            Some(a.backing),
+            "an RM map brings it back then"
+        );
+        table.pin_object(a.client, a.handle).unwrap();
+        assert!(select(&mut table).is_some());
+        let alias = Object {
+            handle: 11,
+            duped: true,
+            ..host
+        };
+        table.insert(alias).unwrap();
+        table.remove(alias.client, alias.handle).unwrap();
+        assert_eq!(select(&mut table), None, "another user ends it");
     }
 
     #[test]

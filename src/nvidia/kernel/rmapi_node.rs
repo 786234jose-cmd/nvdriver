@@ -14779,8 +14779,8 @@ pub unsafe extern "C" fn nv_rs_return_mapped() {
     }
 }
 
-/// The largest request that memory moves for, and the largest object that moves. A move holds the locks of every RM and
-/// UVM call: 2 GiB, the most for one request, take about 0.2 s over PCIe 3.0 x16.
+/// The largest request that memory moves for, and the largest object that moves for it. A move holds the locks of
+/// every RM and UVM call: 2 GiB, the most for one request, take about 0.2 s over PCIe 3.0 x16.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const MAPPED_MOVE_MAX: u64 = 1 << 30;
 

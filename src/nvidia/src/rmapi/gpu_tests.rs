@@ -24478,24 +24478,36 @@ mod pr10_tests {
 
     #[test]
     fn moved_memory_returns_to_its_old_place_once_that_is_free() {
-        for case in ["done", "copy failed", "entries failed", "no page address"] {
+        for case in [
+            "done",
+            "moved before it was mapped",
+            "copy failed",
+            "entries failed",
+            "no page address",
+        ] {
             let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
             let gpu = source.gpu;
             let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
             let classes = &mut node.classes;
+            let unmapped = case == "moved before it was mapped";
+            if unmapped {
+                assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(true));
+            }
             let pin = classes
                 .memory
                 .pin_object(source.client, source.handle)
                 .unwrap();
             let mut pins = crate::rmapi::slab::DynVec::new();
             let in_space = |_: &memory::Object, held: &[u32]| (held == [pin]).then_some(SPACE);
-            let moved = classes
-                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &in_space)
-                .unwrap()
-                .unwrap();
-            classes.finish_mapped(&mut os, &mut eng, &moved);
+            if !unmapped {
+                let moved = classes
+                    .move_mapped(&mut os, &mut eng, gpu, &mut pins, &in_space)
+                    .unwrap()
+                    .unwrap();
+                classes.finish_mapped(&mut os, &mut eng, &moved);
+            }
             let host = classes.memory.find(source.client, source.handle).unwrap();
-            assert_eq!(host.backing, moved.target);
+            assert!(matches!(host.backing, Backing::System { .. }));
             eng.space_runs.clear();
             eng.copy_endpoints.clear();
 
@@ -24540,6 +24552,15 @@ mod pr10_tests {
             assert!(try_return(classes, &mut os, &mut eng, &|_, _| None)
                 .unwrap()
                 .is_none());
+            // The kernel holds it for something other than a mapping.
+            let other = classes
+                .memory
+                .pin_object(source.client, source.handle)
+                .unwrap();
+            assert!(try_return(classes, &mut os, &mut eng, &in_space)
+                .unwrap()
+                .is_none());
+            classes.memory.remove(0, other).unwrap();
             assert!(eng.space_runs.is_empty(), "asking stops nothing");
             // A map by the RM alone would leave UVM's entries on the old pages.
             assert_eq!(
@@ -24570,7 +24591,8 @@ mod pr10_tests {
                 assert_ne!(classes.memory.video_epoch(), epoch, "free memory changed");
                 assert_eq!(eng.space_runs[1..], [(SPACE, true, 1)]);
             }
-            let now = if case == "done" {
+            let returned = unmapped || case == "done";
+            let now = if returned {
                 source.backing
             } else {
                 host.backing
@@ -24587,7 +24609,7 @@ mod pr10_tests {
             assert!(try_return(classes, &mut os, &mut eng, &in_space)
                 .unwrap()
                 .is_none());
-            let left = if case == "done" { source.size } else { 0 };
+            let left = if returned { source.size } else { 0 };
             assert_eq!(classes.movable_bytes(&eng, gpu, &in_space), Ok(left));
         }
     }

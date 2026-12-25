@@ -1180,9 +1180,14 @@ a new entry starts at SD-26.
   the memory is copied, its page table entries are written again, the channels start. Once a second, memory that moved
   returns in the same way when a channel of its program was seen in use and its old place in video memory is free. After
   256 MiB, which the last object may exceed, the rest waits for the next second. Nothing else moves for it, so two
-  programs in use take no memory from each other. It does not return to another place, nor after a failed try or after
-  it got a new user or mapping. No request above 1 GiB moves memory, no object above 1 GiB moves, and one request moves
-  at most 64 objects. A request that could not use system memory instead moves nothing. libcuda's own buffers stay:
+  programs in use take no memory from each other. Memory that `gtt_evict=1` moved while nothing mapped it returns in the
+  same way once CUDA has mapped it again, whatever its size, so a large object can hold up its program and every driver
+  call for longer. On GV100 and on Ampere and later, where nobody can tell that a program works, it stays in system
+  memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back. No
+  memory returns to another place, nor after a failed try or after it got a user other than its mappings in one GPU VA
+  space. No request above 1 GiB moves mapped memory, no mapped object above 1 GiB moves, and one request moves at most
+  64 objects. A request that could not use system memory
+  instead moves nothing. libcuda's own buffers stay:
   those with a handle up to the client's highest when it ended its context creation
   (`NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`); nothing of a client moves before that. A later context, also one on
   another GPU, makes all memory that the program had by then stay too. The rule relies on libcuda counting its handles
@@ -1215,7 +1220,8 @@ a new entry starts at SD-26.
   a short kernel every 0.5 s; there the request spilled. One request of 1 GiB moved four blocks of an idle program in
   0.2 s. Graphics programs were not tried. The return (2026-12-25): after the second program had freed its memory, all 5
   blocks came back within 5.6 s of the first one's next kernel, and all 8 after requests of 1 GiB within 8.6 s; a round
-  then took 1.4 ms again.
+  then took 1.4 ms again. With 620.73.04 firmware (2026-12-25, build with #1818): 5 of 14 blocks that moved while unmapped
+  came back within 5.2 s after the other program had freed its memory; before the fix they stayed.
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
 

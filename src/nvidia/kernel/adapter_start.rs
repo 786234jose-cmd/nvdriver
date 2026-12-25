@@ -3024,20 +3024,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let pci = lease.pci_token();
-    unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
-        }
-        let _ = nv_rs_pci_bus_master(pci, true);
-        open_trace_note(pci, 0x06);
-        nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
-        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
-    }
-    if level == 0 {
-        return Err(-95);
-    }
     #[cfg(not(nv_rs_edu_guest))]
-    let (gm200_cg_mode, gm200_elcg_mode) = if runtime && profile.id == ChipId::Gm200 {
+    let (gm200_cg_mode, gm200_elcg_mode) = if level != 0 && runtime && profile.id == ChipId::Gm200 {
         unsafe extern "C" {
             fn nv_rs_gm200_cg() -> u32;
             fn nv_rs_gm200_elcg() -> u32;
@@ -3057,6 +3045,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             nv_rs_core::gpu::gm200_clock_gating::ElcgMode::Off,
         )
     };
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+        }
+        let _ = nv_rs_pci_bus_master(pci, true);
+        open_trace_note(pci, 0x06);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
+    }
+    if level == 0 {
+        return Err(-95);
+    }
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let _api = unsafe { ApiGuard::acquire() };

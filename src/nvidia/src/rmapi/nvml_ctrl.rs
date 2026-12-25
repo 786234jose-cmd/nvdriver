@@ -338,14 +338,15 @@ pub fn read_gv100_ecc_units(
     }
 }
 
-/// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status.
-pub type EccModes = Result<(bool, bool), NvStatus>;
+/// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status. The
+/// default is `None` when its byte could not be read: `0x20800133` then refuses, and `0x20800157` does not ask for it.
+pub type EccModes = Result<(bool, Option<bool>), NvStatus>;
 
 /// Reads the [`EccModes`] from flash. Stock `_nv057868rm` takes the first word from `EEN` (`_nv037256rm`), the second
 /// from bit 3 of OBJVBIOS+0x534, which `_nv037435rm` fills at `0x26347b` from slot 20 of the BIT `'i'` token: data byte
 /// `0x25` in every format that has it. Without a valid `EEN` the answer is NOT_SUPPORTED, and `_nv037353rm` loads `EEN`
 /// only with the gate set and its bit set. The last token handled has more than `0x43` bytes, so it also filled +0x534
-/// [D]. Also NOT_SUPPORTED: a failed read, all ones or a PRI error at either byte (stock divergence SD-113).
+/// [D]. Also NOT_SUPPORTED: a failed read, all ones or a PRI error at the gate byte (stock divergence SD-113).
 #[inline(never)]
 pub fn read_ecc_modes(
     inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
@@ -355,14 +356,13 @@ pub fn read_ecc_modes(
     let een_on = een_on.ok_or(status::NOT_SUPPORTED)?;
     let (mut prom, mut gate_word, mut data) = (PromReadStatus::default(), 0, 0);
     let gate = read_prom_vbios_ecc_gate(prom.reader(&mut rd32), &mut gate_word, &mut data);
-    let at = data + 0x25;
-    let word = prom.reader(&mut rd32)(PROM_BASE + u64::from(at & !3));
-    let default_on = prom_u8(&mut |_| word, at) & 8 != 0;
-    let known = |word| !crate::gpu::bar0_poll::is_pri_fault_word(word);
-    match prom.finish(gate) {
-        Some(true) if known(gate_word) && known(word) => Ok((een_on, default_on)),
-        _ => Err(status::NOT_SUPPORTED),
+    let known = |word: &u32| !crate::gpu::bar0_poll::is_pri_fault_word(*word);
+    if prom.finish(gate) != Some(true) || !known(&gate_word) {
+        return Err(status::NOT_SUPPORTED);
     }
+    let at = data + 0x25;
+    let word = rd32(PROM_BASE + u64::from(at & !3)).filter(known);
+    Ok((een_on, word.map(|word| prom_u8(&mut |_| word, at) & 8 != 0)))
 }
 
 /// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `'i'`
@@ -1678,7 +1678,9 @@ pub fn gpu_query_ecc_configuration(modes: EccModes, params: &mut [u8]) -> NvStat
         return status::INVALID_PARAM_STRUCT;
     }
     let (configured, default_on) = match modes {
-        Ok(modes) => modes,
+        Ok((configured, Some(default_on))) => (configured, default_on),
+        // stock divergence SD-113: stock has the VBIOS in memory, so the default is always known there.
+        Ok((_, None)) => return status::NOT_SUPPORTED,
         Err(st) => return st,
     };
     put(params, 0, u32::from(configured));
@@ -6875,9 +6877,9 @@ mod tests {
         let closed = (b'i', 2, 0x60, 0x500); // the gate is open at 0x400 and closed at 0x500
         let (least, short) = ((b'i', 2, 0x44, 0x400), |v, size| (b'i', v, size, 0x500));
         for (tokens, want) in [
-            (&[short(2, 0x43), least][..], Ok((true, true))),
-            (&[closed, OPEN], Ok((true, true))),
-            (&[OPEN, short(3, 0x60)], Ok((true, true))),
+            (&[short(2, 0x43), least][..], Ok((true, Some(true)))),
+            (&[closed, OPEN], Ok((true, Some(true)))),
+            (&[OPEN, short(3, 0x60)], Ok((true, Some(true)))),
             (&[OPEN, closed], NONE),
             (&[OPEN, short(2, 0x25)], NONE),
             (&[(b'i', 2, 0x43, 0x400)], NONE),
@@ -6889,15 +6891,16 @@ mod tests {
         // A failed read, all ones or a PRI error word where one of the two bytes is, here 0x427 and 0x445.
         let mut good = prom(&[(b'i', 2, 0x60, 0x402)], 0);
         (good[0x427], good[0x445]) = (8, 1);
-        assert_eq!(modes(Some(&on), &good), Ok((true, true)));
-        for at in [0x424, 0x444] {
+        assert_eq!(modes(Some(&on), &good), Ok((true, Some(true))));
+        // Without the first, `EEN` and the gate are still known, but not the default.
+        for (at, want) in [(0x424, Ok((true, None))), (0x444, NONE)] {
             for word in [u32::MAX, 0xbadf_1100] {
                 let mut bad = good;
                 bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                assert_eq!(modes(Some(&on), &bad), NONE, "{at:#x} {word:#x}");
+                assert_eq!(modes(Some(&on), &bad), want, "{at:#x} {word:#x}");
             }
             let failing = |a| (a != PROM_BASE + at as u64).then(|| prom_reader(&good)(a));
-            assert_eq!(read_ecc_modes(Some(&on), failing), NONE);
+            assert_eq!(read_ecc_modes(Some(&on), failing), want);
         }
     }
 

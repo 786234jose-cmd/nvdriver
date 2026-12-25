@@ -4320,7 +4320,7 @@ fn an_activation_stores_the_ecc_modes_of_its_inforom() {
     copy(&mut prom[0x1b0..], b"\xff\xb8BIT\0\0\0\x0c\x06\x01\0i\x02\x60\0\0\x04");
     prom[0x443] = 1;
     let blank = &(|_: u64| Some(u32::MAX)) as &dyn Fn(u64) -> _;
-    let (on, refused) = (Some(Ok((true, false))), Some(Err(NvStatus::NOT_SUPPORTED)));
+    let (on, refused) = (Some(Ok((true, Some(false)))), Some(Err(NvStatus::NOT_SUPPORTED)));
     for (bus, device, boot0, virtual_gpu, disabled, want) in [
         (0x6a, 0x1db5, 0x1400_00a1, false, false, [refused, refused, refused, refused, on, refused]),
         (0x6e, 0x1db5, 0x1400_00a1, false, true, [None; 6]),

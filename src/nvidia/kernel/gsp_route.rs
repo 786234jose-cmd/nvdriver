@@ -3108,6 +3108,10 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// (`RmGssLegacyRpcCmd` returns the physical RM's status). `pre` answers events `0x15` and `0x16`
 /// of the second from the thermal limits before it asks here.
 ///
+/// Also `NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT` (`0x2080_0157`): its flags (`0x48`) carry
+/// `ROUTE_TO_PHYSICAL`, and stock answers `NOT_SUPPORTED` on a TU117 and a GA104 without
+/// ECC. The pre-GSP answer is OK unless a closed VBIOS gate was read.
+///
 /// Also `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
 /// `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`, so stock serializes it to GSP-RM on a firmware client
 /// (`rmresControlSerialization_Prologue_IMPL`, `resource.c:220`) and returns GSP-RM's status as
@@ -3123,6 +3127,7 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
             && (matches!(
                 cmd,
                 0x2080_1322
+                    | nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_INFOROM_ECC_SUPPORT
                     | nv_rs_core::rmapi::r620_translate::CMD_GPU_QUERY_ECC_STATUS
                     | 0x2080_8546
             ) || gsp_clock_offset_control(cmd)
@@ -22895,6 +22900,20 @@ mod tests {
         // Retired Pages as N/A (stock) instead of the CPU-RM zero fallback (0/0/No).
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_1322));
         assert!(!gsp_not_supported_is_final(0x0080, 0x2080_1322));
+    }
+
+    #[test]
+    fn gsp_not_supported_for_inforom_ecc_support_is_final() {
+        // Stock sends it to GSP-RM (flag 0x40) and answers 0x56 on boards without ECC.
+        // The local answer must not replace that.
+        let m = nv_rs_core::rmapi::server::control_info(0x2080_0157).expect("in 580 table");
+        assert_eq!((m.param_size, m.flags), (0, 0x48));
+        assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(0x2080_0157));
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_0157));
+        assert!(!gsp_not_supported_is_final(0x0080, 0x2080_0157));
+        // The InfoROM version controls beside it keep their fallback.
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_014b));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_0156));
     }
 
     #[test]

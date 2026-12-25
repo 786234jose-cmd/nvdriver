@@ -2150,15 +2150,16 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
         ctrl(&mut node, CMD_BUS_SET_KBIF_PCIE_GEN, &mut b1),
         status::NOT_SUPPORTED.0
     );
+    // An empty list on GV100: the handler's own refusal (`powergating_parameter_list_matches_stock` has the rest).
     let mut pg_q = std::vec![0u8; 16];
     assert_eq!(
         ctrl(&mut node, CMD_MC_QUERY_POWERGATING_PARAMETER, &mut pg_q),
-        status::NOT_SUPPORTED.0
+        status::INVALID_ARGUMENT.0
     );
     let mut pg_s = std::vec![0u8; 24];
     assert_eq!(
         ctrl(&mut node, CMD_MC_SET_POWERGATING_PARAMETER, &mut pg_s),
-        status::NOT_SUPPORTED.0
+        status::INVALID_ARGUMENT.0
     );
 
     // 16. Controls 0x20800189, 0x20800183, 0x20800190, 0x20800192, 0x2080206e,
@@ -18177,6 +18178,75 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
 /// Expected replies: stock 580.178.04 (`_nv016237rm`) executed offline for GM107 with the register
 /// words of a stock trace of a GTX 750 Ti. Its `nvidia-smi` shows 101 C (shutdown, event 3) and
 /// 96 C (slowdown, the lowest of events 5 and 6).
+/// `0x20801706` / `0x20801707` (`_nv058223rm` / `_nv058225rm`): stock refuses a list its copy refuses and an empty one
+/// with INVALID_ARGUMENT on Maxwell, Pascal and GV100; a list that passes would be answered from the power-gating
+/// controller, NOT_SUPPORTED here (SD-166). Turing and later answer NOT_SUPPORTED to everything (GSP-RM and the
+/// kernel-open RM have no such control). No reply writes a byte of the parameters.
+#[test]
+fn powergating_parameter_list_matches_stock() {
+    use crate::rmapi::gpu::{CMD_MC_QUERY_POWERGATING_PARAMETER, CMD_MC_SET_POWERGATING_PARAMETER};
+    const LIST: u64 = 0x7f00_1234_5000;
+    const INV: u32 = status::INVALID_ARGUMENT.0;
+    const NS: u32 = status::NOT_SUPPORTED.0;
+    // (listSize, parameterList, pre-GSP status)
+    let cases: [(u32, u64, u32); 10] = [
+        (0, 0, INV),              // the handler: NULL list
+        (1, 0, INV),              // the copy: a size without a pointer
+        (0, LIST, INV),           // the copy: a pointer without a size
+        (1, LIST, NS),            // reaches the controller (SD-166)
+        (87_381, LIST, NS),       // 0xffffc bytes, the longest list the copy takes
+        (87_382, LIST, INV),      // 0x100008 bytes, above 1 MiB
+        (0x1555_5555, LIST, INV), // 0xfffffffc bytes
+        (0x1555_5556, LIST, INV), // wraps to 8 bytes: not 12 per entry
+        (0x4000_0000, LIST, INV), // wraps to 0 bytes
+        (u32::MAX, LIST, INV),
+    ];
+    let ask = |sub: &mut Gp100Subdevice, cmd: u32, count: u32, list: u64| {
+        let mut params =
+            std::vec![0xa5u8; if cmd == CMD_MC_SET_POWERGATING_PARAMETER { 24 } else { 16 }];
+        params[0..4].copy_from_slice(&count.to_le_bytes());
+        params[4..8].copy_from_slice(&[0; 4]);
+        params[8..16].copy_from_slice(&list.to_le_bytes());
+        let sent = params.clone();
+        let rc = sub.control(cmd, &mut params);
+        assert_eq!(
+            params, sent,
+            "{cmd:#x} {count:#x} {list:#x}: parameters written"
+        );
+        rc
+    };
+    let pre_gsp = [
+        (0x1170_00a2, 0x1380_10de), // GM107
+        (0x1240_00a1, 0x13f2_10de), // GM204
+        (0x1300_00a1, 0x15f8_10de), // GP100
+        (0x1340_00a1, 0x1bb3_10de), // GP104
+        (0x1400_00a1, 0x1db5_10de), // GV100
+    ];
+    let gsp = [
+        (0x1620_00a1, 0x1e07_10de), // TU102
+        (0x1720_00a1, 0x2204_10de), // GA102
+        (0x1920_00a1, 0x2684_10de), // AD102
+        (0x1b20_00a1, 0x2b85_10de), // GB202
+    ];
+    for (boot0, pci) in pre_gsp.into_iter().chain(gsp) {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let native = (boot0 >> 20) < 0x160;
+        for cmd in [
+            CMD_MC_QUERY_POWERGATING_PARAMETER,
+            CMD_MC_SET_POWERGATING_PARAMETER,
+        ] {
+            for (count, list, want) in cases {
+                let want = if native { want } else { NS };
+                assert_eq!(
+                    ask(&mut sub, cmd, count, list),
+                    want,
+                    "{boot0:#x} {cmd:#x} {count:#x} {list:#x}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn maxwell_thermal_limits_match_stock() {
     use crate::rmapi::{gpu::CMD_THERMAL_EVENT_TEMP, maxwell_therm::MaxwellThermalLimits};

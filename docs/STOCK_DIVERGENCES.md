@@ -2830,3 +2830,32 @@ a new entry starts at SD-26.
   unbound.
 - **Code:** `src/nvidia/src/rmapi/system.rs` (`GpuTable::drop_nvlinks_of`, comment `stock divergence SD-164`).
 - **Status:** open.
+
+### SD-166: a power-gating parameter list that stock accepts is NOT_SUPPORTED on Maxwell, Pascal and GV100
+
+- **Stock:** 580.178.04 `nv-kernel.o_binary` (proprietary flavour, monolithic RM). `0x20801706`
+  QUERY_POWERGATING_PARAMETER (`_nv058223rm`) and `0x20801707` SET_POWERGATING_PARAMETER (`_nv058225rm`) take a list
+  of 12-byte entries (`parameter`, `parameterExtended`, `parameterValue`). `embeddedParamCopyIn` (`_nv026822rm`) copies
+  the list in first, before the handle lookup, for a user caller only. A list that passes goes to `_nv043115rm` /
+  `_nv043147rm`. Both skip an entry whose engine (`parameterExtended`) is above `0x14` or not in the mask at `+0xe0` of
+  the power-gating controller (`Lpwr+0x11c0`, `_nv042890rm`). For the other entries the query reads the controller's
+  per-engine state and the PMU (parameters 1, 2, 5..8, `0xe`, `0x13`, `0x15`, `0x21`, `0x22`, `0x26`..`0x2b`,
+  `0x200`, `0x202`, `0x303`, `0x304`; another one gives NOT_SUPPORTED). The set (parameters 1, 2, `0xe`, `0x303`,
+  `0x304`; another one gives INVALID_ARGUMENT) disallows or allows power gating of the engine (`0xe`,
+  `_nv042924rm` / `_nv042925rm`) or changes its thresholds. A set without a controller gives NOT_SUPPORTED, and a
+  query without one gives OK with the list unchanged.
+- **nvdriver:** gives NOT_SUPPORTED, with the parameters unchanged, to every list that stock's copy and handler
+  accept. It refuses a NULL list, a zero count and a list the copy refuses with INVALID_ARGUMENT, as stock does, but
+  only after the handle lookup. It also applies the copy's 1 MiB limit to kernel callers. A serialized request with
+  valid handles and the expected parameter size gets LIB_RM_VERSION_MISMATCH before the list check.
+- **Why:** nvdriver has no model of the power-gating controller. Its supported-engine mask starts as `0x1ffff7` in
+  `_nv021616rm` and loses bits through Lpwr and PMU state that is not settled
+  (`reports/gpu-graphics-zbc-validation.json`). A guessed answer would be worse than a refusal, and a set would change
+  power gating on the hardware. The only user found is `libcuda.so.580.178.04` (set, parameter `0xe`, one entry),
+  and it sends that only after `0x20801704` succeeds, which stock 580 does not export.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a tool on Maxwell, Pascal or Volta reports that ELPG, MSCG or another power-gating feature
+  cannot be queried or changed, or a kernel client gets INVALID_ARGUMENT from one of these two controls for a list of
+  more than 87381 entries.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`powergating_parameter_list`, comment `stock divergence SD-166`).
+- **Status:** open.

@@ -3945,6 +3945,39 @@ fn fb_get_offlined_pages(
     put(params, 0x800, count as u32);
     status::OK
 }
+/// Bytes of one `parameterList` entry of `0x20801706` / `0x20801707` (`parameter`, `parameterExtended`,
+/// `parameterValue`): the size stock's list copy multiplies `listSize` by (`_nv026822rm`).
+const POWERGATING_PARAMETER_BYTES: u32 = 12;
+
+/// `NV2080_CTRL_CMD_MC_QUERY_POWERGATING_PARAMETER` (`0x20801706`, `_nv058223rm`, 16 bytes) and
+/// `..._SET_POWERGATING_PARAMETER` (`0x20801707`, `_nv058225rm`, 24 bytes): `listSize` at +0, the `parameterList`
+/// pointer at +8, SET's flags at +0x10. Both are `ROUTE_TO_PHYSICAL` (flags `0x48`) [A].
+///
+/// - Turing and later: GSP-RM has no such method (`gsp_tu10x.bin`, `gsp_ga10x.bin` of 580.178.04 and 620.85.02), and
+///   neither has the kernel-open RM, so stock answers NOT_SUPPORTED; GSP-RM's own NOT_SUPPORTED falls back to here.
+/// - Maxwell, Pascal and GV100 (580.178.04 only; 620 has no ChipHal before Turing): the user list is copied first
+///   (`_nv026822rm` -> `rmapiParamsAcquire`, [`abi::embedded_entries_refused`], skipped for a kernel or serialized
+///   caller), then the handler needs the Lpwr object (`GPU+0x22c8`, present on all of them) with byte `+0x275` set.
+///   The Lpwr property initializer `_nv005803rm` sets it on every one of these ChipHals (GM107 0x18 .. GV100 0x23,
+///   `0xf1f0ffef` at `0xc71b78` for GP106..GV100, an unconditional 1 at `0xc71cd7` for the others) [A, E].
+///   A NULL list or a zero count is then INVALID_ARGUMENT (`0x1f`).
+/// - A list that passes reaches `_nv043115rm` / `_nv043147rm` (Lpwr slots `+0x1b8` / `+0x1c0`, monolithic RM only),
+///   which answer from the power-gating controller at `Lpwr+0x11c0`: stock divergence SD-166.
+fn powergating_parameter_list(architecture: u32, params: &[u8]) -> NvStatus {
+    if !matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
+        return status::NOT_SUPPORTED;
+    }
+    let count = get(params, 0);
+    let list = quad(params, 8);
+    // The copy refuses a count without a list and the reverse; the handler then refuses the empty list.
+    if crate::rmapi::abi::embedded_entries_refused(count, list, POWERGATING_PARAMETER_BYTES)
+        || count == 0
+    {
+        return status::INVALID_ARGUMENT;
+    }
+    // stock divergence SD-166: the power-gating controller's state is not modelled.
+    status::NOT_SUPPORTED
+}
 fn get(params: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
 }
@@ -15269,9 +15302,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 0x20801341 `_nv057683rm` [A]: sets MemorySystem+0x8c49 byte and returns NV_OK.
             CMD_FB_SET_MEMSYS_8C49 => status::OK,
-            // 0x20801706 `_nv058223rm` & 0x20801707 `_nv058225rm` [A]: Lpwr+0x275 == 0 on GV100 -> NOT_SUPPORTED.
             CMD_MC_QUERY_POWERGATING_PARAMETER | CMD_MC_SET_POWERGATING_PARAMETER => {
-                status::NOT_SUPPORTED
+                powergating_parameter_list(gpu.arch()[0], params)
             }
             // 0x2080170c `_nv058217rm` [A]: calls OBJGMMU+0x200 and returns NV_OK.
             CMD_MC_SET_GMMU_200 => status::OK,

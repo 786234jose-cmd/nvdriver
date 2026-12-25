@@ -760,11 +760,13 @@ int main(int argc, char **argv)
     CHECK(control(fd, client, hbin, 0x20810108, block, 992, &status) == 0 && status == 0);
     CHECK(block[0] == 0 && block[1] == 0xa5 && block[0x84] == 0 && block[0x87] == 0 && block[0x88] == 0xa5 && block[0x3d8] == 0);
     /* Slice 3. The class list after the missing-engine sweep: the fixture's display fuse
-     * word says "no display", so the nine display classes are gone (99 of 108). */
+     * word says "no display", so the nine display classes are gone, and without virtual
+     * heads so is GRID_DISPLAYLESS (98 of 108). */
     memset(list, 0xa5, sizeof list);
     CHECK(control(fd, client, hdev, 0x800292, list, 804, &status) == 0 && status == 0);
-    CHECK(list[0] == 99 && list[1] == 0xf && list[99] == 0xc361 && list[100] == 0xa5a5a5a5);
-    for (i = 1, status = 0; i <= 99; i++) status |= list[i] == 0x73 || (list[i] & 0xfff0) == 0xc370;
+    CHECK(list[0] == 98 && list[1] == 0xf && list[98] == 0xc361 && list[99] == 0xa5a5a5a5);
+    for (i = 1, status = 0; i <= 98; i++)
+        status |= list[i] == 0x73 || (list[i] & 0xfff0) == 0xc370 || list[i] == 0xa083;
     CHECK(status == 0);
     CHECK(control(fd, client, hsub, 0x800292, list, 804, &status) == 0 && status == 0x56);
     /* Host capabilities (no NVIDIA host bridge), PCIe atomics words, RC watchdog requests. */

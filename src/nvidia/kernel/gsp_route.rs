@@ -4781,13 +4781,17 @@ pub(crate) fn pre_for_file(
             );
         }
     }
+    // a kept answer gives `numSm`, `numTpc` and the valid entries only; the rest keeps this caller's bytes
     if cmd == 0x2080_121b
         && m.class == 0x2080
         && tail_route_is_default(params, 20)
         && g.gr_sm_order_cached
         && params.len() == g.gr_sm_order_len as usize
+        && nv_rs_core::rmapi::r620_translate::global_sm_order_copy_answer(
+            &g.gr_sm_order_buf[..params.len()],
+            params,
+        )
     {
-        fw::copy(params, &g.gr_sm_order_buf[..params.len()]);
         wr(top, 28, 0);
         return Some(0);
     }

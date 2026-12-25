@@ -164,6 +164,29 @@ const SM_ORDER_ROUTE_OFFSET_580: usize = 0x2408;
 const SM_ORDER_ROUTE_OFFSET_620: usize = 0x2808;
 const SM_ORDER_ROUTE_BYTES: usize = 16;
 
+/// Copies the bytes stock writes in `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` from an earlier `answer` of the same
+/// layout into a caller's `params`: `numSm`, `numTpc` and the first `numSm` entries (580.178.04
+/// `kernel_graphics.c:3155-3171`, 18-byte entries; 615/620/621, 20-byte entries, 620.85.02 `kernel_graphics.c:3260-3277`).
+/// The other entries, the padding and `grRouteInfo` keep the caller's bytes, not those of the client the answer came
+/// from. `false` (nothing copied): a block of neither size, or an answer with more SMs than the block holds.
+pub fn global_sm_order_copy_answer(answer: &[u8], params: &mut [u8]) -> bool {
+    let (entry, tail) = match params.len() {
+        SIZE_580_GLOBAL_SM_ORDER => (SM_ORDER_ENTRY_580, SM_ORDER_TAIL_580),
+        SIZE_620_GLOBAL_SM_ORDER => (SM_ORDER_ENTRY_620, SM_ORDER_TAIL_620),
+        _ => return false,
+    };
+    if answer.len() != params.len() {
+        return false;
+    }
+    let sms = usize::from(idx::u16(answer, tail));
+    if sms > SM_ORDER_MAX_COUNT {
+        return false;
+    }
+    copy(&mut params[..sms * entry], &answer[..sms * entry]);
+    copy(&mut params[tail..tail + 4], &answer[tail..tail + 4]);
+    true
+}
+
 pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const SIZE_580_PMGR_PWR_MONITOR_INFO: usize = 11_680;
 pub const SIZE_620_PMGR_PWR_MONITOR_INFO: usize = 54_352;
@@ -964,32 +987,35 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[valid..valid + 4], &v580_in[216..220]);
             Ok(())
         }
+        // `subdeviceCtrlCmdKGrGetGlobalSmOrder_IMPL` (620.85.02 `kernel_graphics.c:3260-3277`, flags 0x118: CPU-RM)
+        // refuses a static SM count above 512 before it writes anything, then stores `numSm`, `numTpc` and the ten
+        // fields of the first `numSm` entries. The entries past them, the padding before `grRouteInfo` and
+        // `grRouteInfo` (a `const` input, `kernel_graphics_manager.c:423`) keep the caller's bytes: stock copies the
+        // whole block in and back out.
         CMD_GR_GET_GLOBAL_SM_ORDER
             if v580_in.len() == SIZE_580_GLOBAL_SM_ORDER
                 && r620_out.len() == SIZE_620_GLOBAL_SM_ORDER =>
         {
-            zero(r620_out);
+            let num_sm = usize::from(idx::u16(v580_in, SM_ORDER_TAIL_580));
+            if num_sm > SM_ORDER_MAX_COUNT {
+                return Err(status::INVALID_LIMIT.0);
+            }
             let mut i = 0usize;
-            while i < SM_ORDER_MAX_COUNT {
+            while i < num_sm {
                 let s = i * SM_ORDER_ENTRY_580;
                 let d = i * SM_ORDER_ENTRY_620;
                 // gpcId, localTpcId, localSmId, globalTpcId, virtualGpcId (5 * u16 = 10 B).
                 copy(&mut r620_out[d..d + 10], &v580_in[s..s + 10]);
-                // virtualDpcId (+10..+12) stays 0 (added in R620).
+                // virtualDpcId (+10..+12, added in R620): 0, which 580 GSP-RM cannot report.
+                zero(&mut r620_out[d + 10..d + 12]);
                 // migratableTpcId, ugpuId, physicalCpcId, virtualTpcId (4 * u16 = 8 B).
                 copy(&mut r620_out[d + 12..d + 20], &v580_in[s + 10..s + 18]);
                 i += 1;
             }
-            // numSm, numTpc (4 bytes) + grRouteInfo (16 bytes).
+            // numSm, numTpc (4 bytes).
             copy(
                 &mut r620_out[SM_ORDER_TAIL_620..SM_ORDER_TAIL_620 + 4],
                 &v580_in[SM_ORDER_TAIL_580..SM_ORDER_TAIL_580 + 4],
-            );
-            copy(
-                &mut r620_out
-                    [SM_ORDER_ROUTE_OFFSET_620..SM_ORDER_ROUTE_OFFSET_620 + SM_ORDER_ROUTE_BYTES],
-                &v580_in
-                    [SM_ORDER_ROUTE_OFFSET_580..SM_ORDER_ROUTE_OFFSET_580 + SM_ORDER_ROUTE_BYTES],
             );
             Ok(())
         }
@@ -2434,7 +2460,8 @@ mod tests {
             let off = 511 * 18 + k * 2;
             v580[off..off + 2].copy_from_slice(&w.to_le_bytes());
         }
-        v580[SM_ORDER_TAIL_580..SM_ORDER_TAIL_580 + 2].copy_from_slice(&56u16.to_le_bytes());
+        // Every SM is valid, so SM 511 is written too.
+        v580[SM_ORDER_TAIL_580..SM_ORDER_TAIL_580 + 2].copy_from_slice(&512u16.to_le_bytes());
         v580[SM_ORDER_TAIL_580 + 2..SM_ORDER_TAIL_580 + 4].copy_from_slice(&28u16.to_le_bytes());
 
         decode_single_reply(CMD_GR_GET_GLOBAL_SM_ORDER, &v580, &mut r620).unwrap();
@@ -2452,10 +2479,107 @@ mod tests {
                 .collect::<vec::Vec<_>>(),
             vec![10, 11, 12, 13, 14, 0, 15, 16, 17, 18]
         );
-        assert_eq!(read_u16(&r620, SM_ORDER_TAIL_620), 56);
+        assert_eq!(read_u16(&r620, SM_ORDER_TAIL_620), 512);
         assert_eq!(read_u16(&r620, SM_ORDER_TAIL_620 + 2), 28);
         assert_eq!(idx::u32(&r620, SM_ORDER_ROUTE_OFFSET_620), 0xdead_beef);
         assert_eq!(idx::u32(&r620, SM_ORDER_ROUTE_OFFSET_620 + 8), 0xcafe_babe);
+    }
+
+    /// A kept GR_GET_GLOBAL_SM_ORDER answer gives a later caller `numSm`, `numTpc` and the valid entries only, at the 580
+    /// and the 620 layout: the first client's unused entries, padding and route never reach another.
+    #[test]
+    fn a_kept_global_sm_order_answer_gives_only_the_valid_sms() {
+        use crate::le::idx::put_u16 as wr16;
+        for (size, entry, tail) in [
+            (
+                SIZE_580_GLOBAL_SM_ORDER,
+                SM_ORDER_ENTRY_580,
+                SM_ORDER_TAIL_580,
+            ),
+            (
+                SIZE_620_GLOBAL_SM_ORDER,
+                SM_ORDER_ENTRY_620,
+                SM_ORDER_TAIL_620,
+            ),
+        ] {
+            // the first client's block: 0x5a everywhere stock does not write
+            let mut answer = vec![0x5au8; size];
+            for (i, b) in answer[..82 * entry].iter_mut().enumerate() {
+                *b = i as u8;
+            }
+            wr16(&mut answer, tail, 82);
+            wr16(&mut answer, tail + 2, 41);
+            let mut params = vec![0xa5u8; size];
+            assert!(global_sm_order_copy_answer(&answer, &mut params));
+            let mut expected = vec![0xa5u8; size];
+            expected[..82 * entry].copy_from_slice(&answer[..82 * entry]);
+            expected[tail..tail + 4].copy_from_slice(&answer[tail..tail + 4]);
+            assert_eq!(params, expected, "{size}");
+
+            // more SMs than the block holds, or blocks of different sizes: nothing is copied
+            wr16(&mut answer, tail, 513);
+            let mut params = vec![0xa5u8; size];
+            assert!(!global_sm_order_copy_answer(&answer, &mut params));
+            assert!(params.iter().all(|&b| b == 0xa5));
+            assert!(!global_sm_order_copy_answer(
+                &answer[..size - 1],
+                &mut params[..size - 1]
+            ));
+        }
+        let mut params = vec![0xa5u8; SIZE_580_GLOBAL_SM_ORDER];
+        assert!(!global_sm_order_copy_answer(
+            &vec![0u8; SIZE_620_GLOBAL_SM_ORDER],
+            &mut params
+        ));
+    }
+
+    /// Stock 620 (`kernel_graphics.c:3260-3277`) writes `numSm`, `numTpc` and the first `numSm` entries only: with a
+    /// 0xa5-filled block and the 82 SMs of an RTX 3090, bytes 0..1640 and 10240..10244 are written, and the other
+    /// 512 - 82 entries, the padding at 10244..10248 and `grRouteInfo` stay the caller's.
+    #[test]
+    fn global_sm_order_writes_only_the_valid_sms() {
+        use crate::le::idx::put_u16 as wr16;
+        const SMS: usize = 82;
+        let caller = vec![0xa5u8; SIZE_620_GLOBAL_SM_ORDER];
+        let mut v580 = vec![0u8; SIZE_580_GLOBAL_SM_ORDER];
+        encode_single_req(CMD_GR_GET_GLOBAL_SM_ORDER, &caller, &mut v580).unwrap();
+        // 580 GSP-RM's reply: SM i carries the fields 9 * i + 1 .. 9 * i + 9; the entries past numSm are left as they
+        // came, which is zero in the 580 request.
+        for i in 0..SMS {
+            for k in 0..9 {
+                wr16(&mut v580, i * 18 + k * 2, (9 * i + k + 1) as u16);
+            }
+        }
+        wr16(&mut v580, SM_ORDER_TAIL_580, SMS as u16);
+        wr16(&mut v580, SM_ORDER_TAIL_580 + 2, 41);
+        let mut r620 = caller.clone();
+        decode_single_reply(CMD_GR_GET_GLOBAL_SM_ORDER, &v580, &mut r620).unwrap();
+        let mut expected = caller;
+        for i in 0..SMS {
+            let fields = [0, 1, 2, 3, 4].map(|k| 9 * i + k + 1);
+            for (k, value) in fields.into_iter().enumerate() {
+                wr16(&mut expected, i * 20 + k * 2, value as u16);
+            }
+            wr16(&mut expected, i * 20 + 10, 0);
+            for k in 5..9 {
+                wr16(&mut expected, i * 20 + (k + 1) * 2, (9 * i + k + 1) as u16);
+            }
+        }
+        wr16(&mut expected, SM_ORDER_TAIL_620, SMS as u16);
+        wr16(&mut expected, SM_ORDER_TAIL_620 + 2, 41);
+        assert_eq!(r620, expected);
+        // the 430 unused entries, the padding and `grRouteInfo`
+        assert!(r620[SMS * 20..SM_ORDER_TAIL_620].iter().all(|&b| b == 0xa5));
+        assert!(r620[SM_ORDER_TAIL_620 + 4..].iter().all(|&b| b == 0xa5));
+
+        // A static SM count above 512 is refused before anything is written.
+        wr16(&mut v580, SM_ORDER_TAIL_580, 513);
+        let mut r620 = vec![0xa5u8; SIZE_620_GLOBAL_SM_ORDER];
+        assert_eq!(
+            decode_single_reply(CMD_GR_GET_GLOBAL_SM_ORDER, &v580, &mut r620),
+            Err(status::INVALID_LIMIT.0)
+        );
+        assert!(r620.iter().all(|&b| b == 0xa5));
     }
 
     #[test]

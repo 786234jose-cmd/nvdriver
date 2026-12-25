@@ -19097,8 +19097,9 @@ fn video_engine_utilisation_is_measured_or_refused() {
 /// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to
 /// GPC2CLK (`0x1000`) at 50 %, memory to MCLK, video to SYS2CLK (`0x8000`) at 50 % with flags
 /// 0, lists the 2x domains in `0x20809001`, and answers GPC2CLK at twice the clock nvidia-smi
-/// shows [O]. The node answers twice its live 1x clocks there, and twice its GPCCLK rating in
-/// `0x2080a026`. GV100 and GP102 keep their answers.
+/// shows [O]. The node answers twice its live 1x clocks there; on the recorded PCIe 16 GB
+/// board `0x2080a026` answers NVIDIA's recorded vpstate index, 715000 memory clock and GPC2CLK
+/// rating. GV100 and GP102 keep their answers.
 #[test]
 fn gp100_answers_the_doubled_clock_domains() {
     let public_map = |sub: &mut Gp100Subdevice| {
@@ -19156,8 +19157,9 @@ fn gp100_answers_the_doubled_clock_domains() {
     );
     assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
     assert_eq!(clock_info(&mut p100), [2_379_000, 715_000, 2_150_000]);
-    // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
-    assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
+    // The recorded GP100 board answers NVIDIA's arch rating for every virtual pstate: boost
+    // 1328 MHz and its GPC2CLK 2657 MHz (not twice GPCCLK: 2656).
+    assert_eq!(vpstate_boost(&mut p100), (2_657_000, 1_328_000));
 
     for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
@@ -19175,6 +19177,255 @@ fn gp100_answers_the_doubled_clock_domains() {
         assert_eq!(clock_info(&mut other), [0, 715_000, 0], "{boot0:#x}");
         let boost = GpuFacts::arch_clock_defaults(boot0).1;
         assert_eq!(vpstate_boost(&mut other), (0, boost), "{boot0:#x}");
+    }
+}
+
+/// Sets entry `i` of a `0x20809064` public-domain request.
+fn public_entry(params: &mut [u8], i: usize, public: u32) {
+    let at = 8 + 16 * i;
+    params[at..at + 4].copy_from_slice(&public.to_le_bytes());
+}
+
+/// FNV-1a of a reply, for the recorded whole-answer checks below.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `0x2080a060` and `0x208090b0` on the recorded GP100 board (Tesla P100 PCIe 16 GB, 10de:15f8)
+/// are NVIDIA's whole answers (`gp100_clock_domains`: parity5 and parity3 recordings, zero
+/// input); GV100 and the other GP100 boards (10de:15f7, 10de:15f9) keep theirs.
+#[test]
+fn gp100_a060_and_clock_units_are_nvidia_s_answers() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut a060 = std::vec![0u8; 28];
+    assert_eq!(p100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+    assert_eq!(fnv1a(&a060), 0x5d69_e6a4_8e23_9792);
+    let mut units = std::vec![0u8; 928];
+    assert_eq!(p100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+    assert_eq!(fnv1a(&units), 0x1ec4_57b1_e7af_be53);
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut a060 = std::vec![0u8; 28];
+    assert_eq!(v100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+    assert_eq!(word(&a060, 0x10), 0x0038_0037);
+    let mut units = std::vec![0u8; 928];
+    assert_eq!(v100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+    assert!(units.iter().all(|&b| b == 0));
+    for pci in [0x15f7_10de, 0x15f9_10de] {
+        let mut other = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        let mut a060 = std::vec![0u8; 28];
+        assert_eq!(other.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+        assert_eq!(word(&a060, 0x10), 0x0038_0037, "{pci:#x}");
+        let mut units = std::vec![0u8; 928];
+        assert_eq!(other.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+        assert!(units.iter().all(|&b| b == 0), "{pci:#x}");
+    }
+}
+
+/// GP100's doubled clock domains and vpstate answers as NVIDIA's driver gives them on the
+/// recorded Tesla P100 PCIe 16 GB board: the domain masks, the public map, the boost virtual
+/// pstate (index 2, GPC2CLK 2657000, MCLK 715000) and the domains info carry the same masks.
+/// A single query of an unmeasured domain is N/A; on that board XBAR2CLK follows GPC2CLK and
+/// SYS2CLK. GV100 keeps its 1x answers.
+#[test]
+fn gp100_clock_domains_are_the_doubled_ones_nvidia_answers() {
+    let hex = |text: &str| -> std::vec::Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    };
+    let ask = |p100: &mut Gp100Subdevice, cmd: u32, bytes: usize, input: &str| {
+        let mut params = std::vec![0u8; bytes];
+        let input = hex(input);
+        params[..input.len()].copy_from_slice(&input);
+        let rc = p100.control(cmd, &mut params);
+        (rc, params)
+    };
+    let mut p100 = Gp100Subdevice::new();
+    // Domains, type 0.
+    let (rc, out) = ask(&mut p100, CMD_CLK_GET_DOMAINS, 8, "0000000000000000");
+    assert_eq!((rc, out), (0, hex("30f02d0000000000")));
+    // Public domains: graphics and memory, then video.
+    let input = "000000000200000001000000000000000000000000000000040000";
+    let (rc, out) = ask(&mut p100, CMD_CLK_GET_PUBLIC_DOMAIN_INFO, 520, input);
+    assert_eq!(rc, 0);
+    let recorded = "00000000020000000100000000100000010000003200000004000000100000000100000064";
+    assert_eq!(out[..recorded.len() / 2], hex(recorded)[..]);
+    let (_, out) = ask(
+        &mut p100,
+        CMD_CLK_GET_PUBLIC_DOMAIN_INFO,
+        520,
+        "000000000100000008",
+    );
+    let recorded = hex("000000000100000008000000008000000000000032000000");
+    assert_eq!(out[..24], recorded[..]);
+    // The boost virtual pstate for GPC2CLK and MCLK: NVIDIA's recorded whole answer.
+    let input = "0004000000000000000000000000000002000000001000000000000000000000000000001000";
+    let (rc, out) = ask(&mut p100, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, 532, input);
+    assert_eq!(rc, 0);
+    let recorded = hex(concat!(
+        "00040000020000000400000001000000020000000010000000000000e88a2800",
+        "000000001000000000000000f8e80a0000000000"
+    ));
+    assert_eq!(out[..recorded.len()], recorded[..]);
+    // CUDA_MAX (0x10000) keeps its index 1 and answers the boost GPC2CLK; BASE (0x800) is
+    // index 2 with the base GPC2CLK; both carry NVIDIA's 715000 memory clock.
+    for (vpstate, index, gpc2) in [
+        (0x0001_0000u32, 1u32, 2_657_000u32),
+        (0x0000_0800, 2, 2_379_000),
+    ] {
+        let mut vp = std::vec![0u8; 532];
+        vp[0..4].copy_from_slice(&vpstate.to_le_bytes());
+        vp[16] = 2;
+        vp[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        vp[36..40].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp), 0);
+        assert_eq!(
+            (vp[4] as u32, word(&vp, 28), word(&vp, 44)),
+            (index, gpc2, 715_000),
+            "vpstate {vpstate:#x}"
+        );
+    }
+    // The domains info and the domain mask are the same.
+    let (rc, out) = ask(&mut p100, CMD_CLK_DOMAINS_GET_INFO, 10800, "");
+    let masks = (word(&out, 0x10), word(&out, 0x14));
+    assert_eq!((rc, masks), (0, (0x002d_f030, 0x0029_f000)));
+
+    // GPC2CLK: twice the graphics clock; N/A when no 1x clock is known (0).
+    let ask1 = |p100: &mut Gp100Subdevice, domain: u32| {
+        let mut params = std::vec![0u8; 1544];
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        params[12..16].copy_from_slice(&domain.to_le_bytes());
+        let rc = p100.control(CMD_CLK_GET_INFO_V2, &mut params);
+        (rc, word(&params, 16), word(&params, 20))
+    };
+    p100.facts().live_gpc_khz = 0;
+    assert_eq!(ask1(&mut p100, 0x1000), (status::NOT_SUPPORTED.0, 0, 0));
+    p100.facts().live_gpc_khz = 405_000;
+    assert_eq!(ask1(&mut p100, 0x1000), (0, 810_000, 810_000));
+    // LTC2CLK and HUB2CLK are not measured: N/A as a single query.
+    for domain in [0x2000u32, 0x1_0000] {
+        assert_eq!(
+            ask1(&mut p100, domain),
+            (status::NOT_SUPPORTED.0, 0, 0),
+            "domain {domain:#x}"
+        );
+    }
+    // XBAR2CLK, SYS2CLK and NVDCLK unknown are N/A too.
+    p100.facts().live_xbar_khz = 0;
+    p100.facts().live_sys_khz = 0;
+    p100.facts().live_nvd_khz = 0;
+    for domain in [0x2u32, 0x4000, 0x8000, 0x10_0000] {
+        assert_eq!(
+            ask1(&mut p100, domain),
+            (status::NOT_SUPPORTED.0, 0, 0),
+            "domain {domain:#x}"
+        );
+    }
+    let facts = p100.facts();
+    facts.live_gpc_khz = 1_189_500;
+    facts.live_xbar_khz = 1_189_500;
+    facts.live_sys_khz = 1_075_500;
+    facts.live_nvd_khz = 540_000;
+    assert_eq!(ask1(&mut p100, 0x4000), (0, 2_379_000, 2_379_000));
+    assert_eq!(ask1(&mut p100, 0x8000), (0, 2_151_000, 2_151_000));
+    assert_eq!(ask1(&mut p100, 0x4), (0, 1_075_500, 1_075_500));
+
+    // GV100 keeps its 1x domains.
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut out = std::vec![0u8; 8];
+    assert_eq!(v100.control(CMD_CLK_GET_DOMAINS, &mut out), 0);
+    assert_eq!(word(&out, 0), 0x003c_0037);
+}
+
+/// GP100 boards other than the recorded PCIe 16 GB board (the 12 GB PCIe board, 10de:15f7, and
+/// the SXM2 module, 10de:15f9) keep their merge-base answers: the doubled clock domains (the
+/// 2x masks, the public map GPC2CLK 50 % / MCLK / SYS2CLK 50 %, twice a populated live clock,
+/// the GP100 domain-info table and GP100 utilization), the shared `0x2080a060` without clock
+/// units and the shared vpstate index and live memory clock. None of the recorded overrides
+/// is given on them: `0x2080a060`/`0x208090b0` words, vpstate index 2 / 715000 / GPC2 rating,
+/// XBAR2CLK doubling and the N/A of a single unmeasured clock (OK with 0 instead).
+#[test]
+fn other_gp100_boards_keep_their_previous_clock_answers() {
+    use crate::gpu::gp100_clock_domains as dom2;
+    for pci in [0x15f7_10deu32, 0x15f9_10de] {
+        let mut p100 = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        assert!(p100.facts().is_gp100());
+        let mut domains = std::vec![0u8; 8];
+        assert_eq!(p100.control(CMD_CLK_GET_DOMAINS, &mut domains), 0);
+        assert_eq!(word(&domains, 0), 0x002d_f030, "{pci:#x}");
+        let mut public = std::vec![0u8; 520];
+        public[4] = 2;
+        for (i, public_dom) in [1u32, 4].into_iter().enumerate() {
+            public_entry(&mut public, i, public_dom);
+        }
+        assert_eq!(p100.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut public), 0);
+        assert_eq!(
+            (
+                (word(&public, 12), word(&public, 16), word(&public, 20)),
+                (word(&public, 28), word(&public, 32), word(&public, 36))
+            ),
+            ((0x1000, 1, 50), (0x10, 1, 100)),
+            "{pci:#x}"
+        );
+        // The domain-info reply keeps the GP100 table (merge-base guard), the same layout
+        // the P-state replies use on these boards.
+        let mut info = std::vec![0u8; 10800];
+        assert_eq!(p100.control(CMD_CLK_DOMAINS_GET_INFO, &mut info), 0);
+        let mut gp100_info = std::vec![0u8; 10800];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::clk_domains_info_gp100(&mut gp100_info),
+            status::OK
+        );
+        assert!(info == gp100_info, "{pci:#x}");
+        // 0x2080a060 and the clock units are the shared ones (no clock units).
+        let mut a060 = std::vec![0u8; 28];
+        assert_eq!(p100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+        let mut shared_a060 = std::vec![0u8; 28];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::perf_pstates20_boost(&mut shared_a060),
+            status::OK
+        );
+        assert!(a060 == shared_a060, "{pci:#x}");
+        let mut units = std::vec![0u8; 928];
+        assert_eq!(p100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+        assert!(units.iter().all(|&b| b == 0), "{pci:#x}");
+        // Twice a populated live clock; an unmeasured single clock is OK with 0 (no N/A).
+        let facts = p100.facts();
+        facts.live_gpc_khz = 1_328_500;
+        facts.live_sys_khz = 1_075_000;
+        facts.live_xbar_khz = 1_075_000;
+        let ask1 = |p100: &mut Gp100Subdevice, domain: u32| {
+            let mut params = std::vec![0u8; 1544];
+            params[4..8].copy_from_slice(&1u32.to_le_bytes());
+            params[12..16].copy_from_slice(&domain.to_le_bytes());
+            let rc = p100.control(CMD_CLK_GET_INFO_V2, &mut params);
+            (rc, word(&params, 16))
+        };
+        assert_eq!(ask1(&mut p100, dom2::GPC2CLK), (0, 2_657_000), "{pci:#x}");
+        assert_eq!(ask1(&mut p100, dom2::SYS2CLK), (0, 2_150_000), "{pci:#x}");
+        // XBAR2CLK is not doubled on these boards (recorded override absent).
+        assert_eq!(ask1(&mut p100, dom2::XBAR2CLK), (0, 0), "{pci:#x}");
+        p100.facts().live_gpc_khz = 0;
+        assert_eq!(ask1(&mut p100, 0x1), (0, 0), "{pci:#x}");
+        // The boost virtual pstate: the live memory clock, nothing for GPC2CLK, the shared index.
+        p100.facts().live_mclk_khz = 729_000;
+        p100.facts().mclk_state = crate::gpu::telemetry_validity::State::Valid;
+        let mut vp = std::vec![0u8; 532];
+        vp[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+        vp[16..20].copy_from_slice(&2u32.to_le_bytes());
+        vp[20..24].copy_from_slice(&dom2::GPC2CLK.to_le_bytes());
+        vp[36..40].copy_from_slice(&dom2::MCLK.to_le_bytes());
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp), 0);
+        // Index 3 (the 0x400 selector, the shared rule), GPC2CLK twice the boost GPCCLK
+        // rating (2 * 1_328_000, the merge-base answer), live MCLK 729000.
+        assert_eq!(
+            (word(&vp, 4), word(&vp, 28), word(&vp, 44)),
+            (3, 2_656_000, 729_000),
+            "{pci:#x}"
+        );
     }
 }
 

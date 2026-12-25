@@ -232,6 +232,12 @@ const NOTE_MAP_STATUS: u32 = 0x504d_001a;
 const NOTE_CLOCK_KHZ: u32 = 0x504d_001b;
 /// OBJFUSE+150: status in bits 15:0, its byte in bit 16.
 const NOTE_FUSE_150: u32 = 0x504d_001c;
+/// Timing word `0x9a0290` after the step to stock's precharge time.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_HBM_PRECHARGE: u32 = 0x504d_001e;
+/// The PMU did not run the step to stock's precharge time: the timing word before it.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_HBM_PRECHARGE_FAILED: u32 = 0x504d_001f;
 /// Failed to restore `NV_PFIFO_SCHED_DISABLE` (`0x2630`) after pausing it for an HBM step.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
@@ -4963,6 +4969,9 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
+    if goes_on {
+        runtime_hbm_precharge(io, (xve_id >> 16) as u16);
+    }
     let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers, goes_on);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
@@ -5144,6 +5153,51 @@ fn runtime_prepare_ce_and_video(
     true
 }
 
+/// Runs a script of the PMU's sequencer (`RM_PMU_UNIT_SEQ`) and waits for its end, which stock does
+/// in another way (stock divergence SD-193). `variable_bytes` is the size of the script's variables,
+/// which the PMU clears first.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -> bool {
+    let bytes = words.len() * 4;
+    let Ok(size) = u8::try_from(bytes) else {
+        return false;
+    };
+    let stored = io.surface_at(0x0020_6f60, bytes).and_then(|at| {
+        io.bar2_bytes(at, bytes, |i| (words[i >> 2] >> ((i & 3) * 8)) as u8)
+    });
+    if stored.is_err() {
+        return false;
+    }
+    let mut rpc = [0u8; 0x20];
+    rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
+    rpc[0x18] = size;
+    rpc[0x1c] = variable_bytes;
+    let transport = field!(io, transport);
+    matches!(transport.execute(io, &mut rpc), Ok(NvStatus::OK))
+}
+
+/// Raises the precharge time of the HBM2 to stock's 20 clocks on the 16 GB Tesla V100 boards
+/// (`_nv045929rm`), before a client uses the memory. As in stock a failure does not end the start.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) {
+    use nv_rs_core::gpu::hbm_precharge as rp;
+    if !rp::stock_sets_precharge(device_id) {
+        return;
+    }
+    let config0 = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
+    if !rp::needs_stock_precharge(config0) {
+        return;
+    }
+    let done = run_pmu_sequence(io, &rp::PRECHARGE_SEQUENCE, rp::PRECHARGE_VARIABLE_BYTES);
+    let after = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
+    io.parts.notes.note(NOTE_HBM_PRECHARGE, after);
+    if !done {
+        io.parts.notes.note(NOTE_HBM_PRECHARGE_FAILED, config0);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_hshub_update(
@@ -5228,30 +5282,7 @@ fn runtime_hshub_update(
         0x0002_0016, // EXIT (opcode 0x16, size=2 dwords)
         0,
     ];
-    let wrote = hshub_ok
-        && tmp_io
-            .surface_at(0x0020_6f60, 24)
-            .and_then(|at| {
-                tmp_io.bar2_bytes(at, 24, |idx| {
-                    let w = words[idx >> 2];
-                    ((w >> ((idx & 3) * 8)) & 0xff) as u8
-                })
-            })
-            .is_ok();
-    let seq_ok = if wrote {
-        let mut seq_rpc = [0u8; 0x20];
-        seq_rpc[0] = 0x00;
-        seq_rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
-        seq_rpc[2] = 0x00;
-        seq_rpc[0x18] = 24;
-        let transport = field!(tmp_io, transport);
-        matches!(
-            transport.execute(&mut tmp_io, &mut seq_rpc),
-            Ok(NvStatus::OK)
-        )
-    } else {
-        false
-    };
+    let seq_ok = hshub_ok && run_pmu_sequence(&mut tmp_io, &words, 0);
 
     *field!(tmp_io, budget) = saved_budget;
     hshub_ok && seq_ok

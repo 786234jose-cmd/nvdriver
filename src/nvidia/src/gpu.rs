@@ -152,6 +152,7 @@ pub mod gv100_irq_service;
 pub mod gv100_p0_boost;
 pub mod gv100_pmu_tables;
 pub mod hbm_clock;
+pub mod hbm_precharge;
 pub mod hdcp;
 pub mod host_time;
 pub mod hwmon_12vhpwr;

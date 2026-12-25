@@ -103,6 +103,10 @@ pub(super) struct RecordingEngine {
     pub reused: Vec<u64>,
     /// The BAR0 registers a control can read; every other one is refused.
     pub bar0: BTreeMap<u32, u32>,
+    /// The peer ids the next P2P link gets on its two GPUs; `None` refuses it.
+    pub peer_ids: Option<(u8, u8)>,
+    /// The P2P link: (local GPU, remote GPU, peer id) of each side.
+    pub p2p_link: Option<[(u32, u32, u8); 2]>,
 }
 
 impl Default for RecordingEngine {
@@ -146,6 +150,8 @@ impl Default for RecordingEngine {
             pinned_userd_block_owner: None,
             instances: 0,
             bar0: BTreeMap::new(),
+            peer_ids: None,
+            p2p_link: None,
         }
     }
 }
@@ -202,6 +208,27 @@ impl Engine for RecordingEngine {
                 time
             })),
         }
+    }
+    fn p2p_mailbox_setup(
+        &mut self,
+        gpu_a: u32,
+        _: u64,
+        _: u64,
+        gpu_b: u32,
+        _: u64,
+        _: u64,
+    ) -> Option<(u8, u8)> {
+        let (a, b) = self.peer_ids?;
+        self.p2p_link = Some([(gpu_a, gpu_b, a), (gpu_b, gpu_a, b)]);
+        Some((a, b))
+    }
+    fn p2p_mailbox_teardown(&mut self, _: u32, _: u32) {
+        self.p2p_link = None;
+    }
+    fn p2p_peer_id(&self, local: u32, remote: u32) -> Option<u8> {
+        self.p2p_link?
+            .into_iter()
+            .find_map(|(from, to, id)| (from == local && to == remote).then_some(id))
     }
     fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
         let (next, time) = self.clocks.pop_front()?;

@@ -802,6 +802,10 @@ pub trait SystemView {
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
     }
+    /// Whether the GPU's chip has peer ids for extended GPU memory (GH100 and later).
+    fn has_egm_peer_ids(&self, _gpu_id: u32) -> bool {
+        false
+    }
     /// System properties +0x6c, +0x6d and +0x6e, which select the fabric status of 0x136.
     fn fabric(&self) -> [bool; 3] {
         [false; 3]
@@ -1140,30 +1144,44 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             crate::le::idx::copy(&mut params[0x90..0x9c], &NO_P2P_STATUS);
         }
     }
-    // 0x12b (`NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`, 8348 bytes): fill busPeerIds (+0x9c)
-    // and busEgmPeerIds (+0x109c) with BUS_INVALID_PEER (0xffffffff), except valid peer pairs.
-    // In _nv000117rm [A] the row end advances by the requested gpuCount (0x912e9).
-    // MAX_GPUS sizes the buffer, while each row has only raw_count entries.
-    if params.len() >= 8348 {
-        for off in (0x9c..8348).step_by(4) {
-            put(params, off, INVALID_ID);
-        }
-        if gpu_count > 1 {
-            for a in 0..raw_count {
-                let id_a = get(params, 4 * a);
-                for b in 0..raw_count {
-                    let id_b = get(params, 4 * b);
-                    if id_a != id_b
-                        && (system.has_reciprocal_nvlink(id_a, id_b)
-                            || system.pcie_p2p_allowed(id_a, id_b))
-                    {
-                        put(params, 0x9c + 4 * (a * raw_count + b), 0);
-                    }
-                }
-            }
+    status::OK
+}
+
+/// The peer id tables of 0x12b (`NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`, 8348 bytes) for the GPUs that
+/// [`p2p_get_caps_v2`] accepted: `busPeerIds` (+0x9c) and `busEgmPeerIds` (+0x109c), 1024 words each.
+///
+/// `CliGetSystemP2pCaps` (580.178.04 `client_resource.c:391-428`) writes the words `a * gpuCount + b` of both and no
+/// other one. `busPeerIds` holds the peer id that GPU `a` uses for GPU `b` now (`kbusGetPeerId_GP100`, `_GM107`):
+/// `INVALID_PEER` until a P2P object has made the link, whatever `p2pCaps` says. `peer_id` gives that id.
+/// `busEgmPeerIds` holds 0 on every chip before GH100 (`kbusGetEgmPeerId_56cd7a`); on the later ones it is a lookup, and
+/// nvdriver makes no such link.
+pub fn p2p_peer_id_tables<S: SystemView>(
+    system: &S,
+    params: &mut [u8],
+    peer_id: impl Fn(u32, u32) -> Option<u8>,
+) {
+    if params.len() < 8348 {
+        return;
+    }
+    let mut count = (get(params, 0x80) as usize).min(MAX_GPUS);
+    // One GPU named twice asks for its loopback, which stock answers as one GPU.
+    if count == 2 && get(params, 0) == get(params, 4) {
+        count = 1;
+    }
+    for a in 0..count {
+        let local = get(params, 4 * a);
+        let egm = if system.has_egm_peer_ids(local) {
+            INVALID_ID
+        } else {
+            0
+        };
+        for b in 0..count {
+            let id = peer_id(local, get(params, 4 * b)).map_or(INVALID_ID, u32::from);
+            let word = 4 * (a * count + b);
+            put(params, 0x9c + word, id);
+            put(params, 0x109c + word, egm);
         }
     }
-    status::OK
 }
 
 /// 0x201 `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (128 bytes).
@@ -2472,16 +2490,6 @@ pub(crate) mod tests {
             &[0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0]
         );
 
-        // 0x12b packs the peer IDs by gpuCount. Both directions must be in the
-        // first four slots, with no extra IDs in the unused tail or EGM table.
-        let mut ext = [0u8; 8348];
-        ext[..0x84].copy_from_slice(&buf[..0x84]);
-        assert_eq!(p2p_get_caps_v2(&TwoGpus, &mut ext), status::OK);
-        assert_eq!(get(&ext, 0x9c), INVALID_ID);
-        assert_eq!(get(&ext, 0x9c + 4), 0);
-        assert_eq!(get(&ext, 0x9c + 8), 0);
-        assert!(ext[0x9c + 12..].iter().all(|&byte| byte == 0xff));
-
         // Matrix query (0x13a)
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
@@ -2577,8 +2585,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        // Without NVLink and with force_p2p=0 (or translating IOMMU), PCIe P2P reports 0 caps
-        // and INVALID_ID peer slots.
+        // Without NVLink and with force_p2p=0 (or translating IOMMU), PCIe P2P reports 0 caps.
         let mut buf = [0u8; 8348];
         put(&mut buf, 0, 0x0100);
         put(&mut buf, 4, 0x0200);
@@ -2589,8 +2596,6 @@ pub(crate) mod tests {
         );
         assert_eq!(get(&buf, 0x84), 0);
         assert_eq!(buf[0x90], 5);
-        assert_eq!(get(&buf, 0x9c + 4), INVALID_ID);
-        assert_eq!(get(&buf, 0x9c + 8), INVALID_ID);
 
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
@@ -2612,8 +2617,80 @@ pub(crate) mod tests {
             status::OK
         );
         assert_eq!(get(&buf, 0x84), 0x1b);
-        assert_eq!(get(&buf, 0x9c + 4), 0);
-        assert_eq!(get(&buf, 0x9c + 8), 0);
+    }
+
+    /// `CliGetSystemP2pCaps` (580.178.04 `client_resource.c:391-428`): `gpuCount * gpuCount` words of each table, the
+    /// peer id of a link that is there, and nothing else.
+    #[test]
+    fn peer_id_tables_hold_the_links_of_the_gpus_asked_for() {
+        struct Chips {
+            egm: &'static [u32],
+        }
+        impl SystemView for Chips {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, _: usize) -> Option<AttachedGpu> {
+                None
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
+                self.egm.contains(&gpu_id)
+            }
+        }
+        const SENT: u32 = 0xa5a5_a5a5;
+        const NO: u32 = INVALID_ID;
+        // GPU 0x100 uses id 3 for 0x200, which uses id 5 for it; 0x300 has no link.
+        let link = |local: u32, remote: u32| match (local, remote) {
+            (0x100, 0x200) => Some(3),
+            (0x200, 0x100) => Some(5),
+            _ => None,
+        };
+        let check = |ids: &[u32], egm: &'static [u32], bus: &[u32], egm_ids: &[u32]| {
+            let mut params = [0xa5u8; 8348];
+            for (i, &id) in ids.iter().enumerate() {
+                put(&mut params, 4 * i, id);
+            }
+            put(&mut params, 0x80, ids.len() as u32);
+            let sent = params;
+            p2p_peer_id_tables(&Chips { egm }, &mut params, link);
+            assert_eq!(params[..0x9c], sent[..0x9c], "{ids:x?}");
+            for (table, expected) in [(0x9c, bus), (0x109c, egm_ids)] {
+                for word in 0..1024 {
+                    assert_eq!(
+                        get(&params, table + 4 * word),
+                        expected.get(word).copied().unwrap_or(SENT),
+                        "{ids:x?} table {table:#x} word {word}"
+                    );
+                }
+            }
+        };
+        check(&[0x100, 0x200], &[], &[NO, 3, 5, NO], &[0; 4]);
+        check(&[0x200, 0x100], &[], &[NO, 5, 3, NO], &[0; 4]);
+        check(&[0x100, 0x300], &[], &[NO; 4], &[0; 4]);
+        check(
+            &[0x100, 0x300, 0x200],
+            &[],
+            &[NO, NO, 3, NO, NO, NO, 5, NO, NO],
+            &[0; 9],
+        );
+        // One GPU, alone or named twice, is one word.
+        check(&[0x100], &[], &[NO], &[0]);
+        check(&[0x100, 0x100], &[], &[NO], &[0]);
+        // GH100 and later look the second table up, per local GPU.
+        check(&[0x100, 0x200], &[0x200], &[NO, 3, 5, NO], &[0, 0, NO, NO]);
+        // All 32 GPUs fill both tables.
+        let ids: [u32; MAX_GPUS] = core::array::from_fn(|i| 0x1000 + i as u32);
+        check(&ids, &[], &[NO; 1024], &[0; 1024]);
+
+        // 0x127 has no tables.
+        let mut short = [0xa5u8; 176];
+        put(&mut short, 0x80, 1);
+        let sent = short;
+        p2p_peer_id_tables(&Chips { egm: &[] }, &mut short, link);
+        assert_eq!(short, sent);
     }
 
     #[test]

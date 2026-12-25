@@ -5419,7 +5419,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     || self.gpus.external_kernel_clients(gpu_id) > 0;
                 self.gpus.set_in_use(gpu_id, in_use);
             }
-            self.server.control_with_version(
+            let result = self.server.control_with_version(
                 caller,
                 request,
                 params,
@@ -5428,7 +5428,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 writes,
                 store,
                 neg_slice,
-            )
+            );
+            if result == status::OK && request.cmd == client::CMD_P2P_GET_CAPS_V2_EXT {
+                // The peer ids are the engine's: a link is there from its P2P object on.
+                client::p2p_peer_id_tables(&self.gpus, params, |local, remote| {
+                    engine.p2p_peer_id(local, remote)
+                });
+            }
+            result
         } else if request.cmd == 0x00da_0001 {
             self.handle_semsurf_ref_memory(caller, request, params)
         } else if matches!(request.cmd, 0x00da_0003..=0x00da_0005) {

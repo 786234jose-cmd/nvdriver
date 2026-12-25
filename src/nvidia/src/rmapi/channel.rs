@@ -941,6 +941,11 @@ pub trait Engine {
     /// `0x139064 = 0x7ffff` (`_nv018452rm`) when the refcount reaches 0.
     fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32) {}
 
+    /// The peer id that `local` uses for `remote`, `None` while the two have no P2P link (0x12b).
+    fn p2p_peer_id(&self, _local: u32, _remote: u32) -> Option<u8> {
+        None
+    }
+
     /// Returns (lazily allocating) the GV100 MMU v2 root page directory (`PDE3`) for the
     /// GPU's RM-managed default VA space. Defaults to `self.dummy_page(gpu)` for offline mocks.
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {

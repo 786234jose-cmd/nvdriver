@@ -14138,6 +14138,12 @@ impl Engine for LiveEnginePool {
         self.teardown_p2p_mailbox(gpu_a, gpu_b);
     }
 
+    fn p2p_peer_id(&self, local: u32, remote: u32) -> Option<u8> {
+        // Both ends must still have the link: a GPU that stopped cleared only its own slot.
+        self.peer_id_for(remote, local)?;
+        self.peer_id_for(local, remote)
+    }
+
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
     }
@@ -15243,6 +15249,36 @@ mod tests {
         assert_eq!(mock.with(|m| (m.bar1_block, m.read64(root), m.win, m.sysmem_flush_addr)), (0x100, 0, 7, 0x1234));
         assert!(mock.with(|m| m.tlb_commands.contains(&(((root >> 12) as u32) << 4, 0, 0x8000_00c5))));
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// The peer ids of 0x12b are those of a link that both GPUs still have.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_peer_id_is_named_while_both_gpus_have_the_link() {
+        const A: u32 = 0x100;
+        const B: u32 = 0x200;
+        let mut pool = LiveEnginePool::new();
+        for (engine, gpu, remote, id, remote_id) in [(0, A, B, 3, 5), (1, B, A, 5, 3)] {
+            let engine = &mut pool.engines[engine];
+            engine.active = true;
+            engine.gpu_id = gpu;
+            engine.p2p_peers[id] = P2pPeerSlot {
+                remote_gpu_id: remote,
+                remote_peer_id: remote_id,
+                refcount: 1,
+                is_nvlink: false,
+            };
+        }
+        let ids = |pool: &LiveEnginePool| {
+            [(A, B), (B, A), (A, A), (A, 0x300)].map(|(l, r)| Engine::p2p_peer_id(pool, l, r))
+        };
+        assert_eq!(ids(&pool), [Some(3), Some(5), None, None]);
+        // B stops and clears its own slots; the slot of A stays behind.
+        pool.engines[1].p2p_peers[5] = P2pPeerSlot::empty();
+        assert_eq!(pool.peer_id_for(A, B), Some(3));
+        assert_eq!(ids(&pool), [None; 4]);
+        pool.engines[1].active = false;
+        assert_eq!(ids(&pool), [None; 4]);
     }
 
     /// A mock PCI lease whose `NV_UFLUSH_*` registers (0x70000, 0x70010, 0x70004) read

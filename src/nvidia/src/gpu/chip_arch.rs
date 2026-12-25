@@ -215,6 +215,14 @@ impl ArchFamily {
         )
     }
 
+    /// Returns `true` for GH100 and every later family. Ada came before it.
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self,
+            Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin
+        )
+    }
+
     /// Returns `true` for GSP-RM architectures (Turing, Ampere, Ada, Hopper, Blackwell).
     pub const fn uses_gsp_rm(self) -> bool {
         !self.is_pre_gsp()
@@ -705,13 +713,7 @@ impl ChipProfile {
 
     /// GH100+ base RM size (`fwHeapParamBaseSize` Hopper+ arm).
     pub const fn hopper_plus(self) -> bool {
-        matches!(
-            self.family,
-            ArchFamily::Hopper
-                | ArchFamily::Blackwell1
-                | ArchFamily::Blackwell2
-                | ArchFamily::Rubin
-        )
+        self.family.hopper_plus()
     }
 }
 

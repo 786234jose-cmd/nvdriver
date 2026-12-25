@@ -3122,9 +3122,137 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     }
 }
 
+/// 0x12b answers with the peer ids of the link that a P2P object made, and with none before and after it. NVIDIA's
+/// driver 580.178.04 with two Tesla P100 and no P2P object was observed to answer `INVALID_PEER` for every pair, 0 in
+/// the second table, and to leave the rest of the block alone.
+#[test]
+fn p2p_caps_name_the_peer_ids_while_the_p2p_object_lives() {
+    use super::{channel_tests::RecordingEngine, client, memory::NoOs};
+    const IDS: [u32; 2] = [0x0500, 0x0600];
+    const NO: u32 = client::INVALID_ID;
+    let mut node = Box::new(Node::new());
+    for (i, id) in IDS.into_iter().enumerate() {
+        let mut gpu = v100(i as u32);
+        gpu.card.gpu_id = id;
+        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(i as u32).unwrap();
+    }
+    let who = caller(0, false, 0b11);
+    let owner = root(&mut node, &who);
+    let mut subdevices = [0u32; 2];
+    for (i, subdevice) in subdevices.iter_mut().enumerate() {
+        let mut block = [0u8; 56];
+        block[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+        let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &block);
+        assert_eq!(rc, 0);
+        let (rc, handle) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        *subdevice = handle;
+    }
+    let call = |escape: u32| Call {
+        caller: who,
+        escape,
+        control_node: true,
+    };
+    let mut engine = RecordingEngine::default();
+    engine.peer_ids = Some((2, 6));
+    // The words of both tables that belong to the two GPUs; the rest has to come back as sent.
+    let tables = |node: &mut Node, engine: &mut RecordingEngine, cmd: u32, len: usize| {
+        let mut params = std::vec![0xa5u8; len];
+        params[0..4].copy_from_slice(&IDS[0].to_le_bytes());
+        params[4..8].copy_from_slice(&IDS[1].to_le_bytes());
+        params[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            capability_control(
+                node,
+                engine,
+                &call(escape::RM_CONTROL),
+                [owner, owner],
+                cmd,
+                &mut params,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(word(&params, 0x84), 0x47);
+        if len < 8348 {
+            assert!(params[0x9c..].iter().all(|&byte| byte == 0xa5));
+            return [0; 8];
+        }
+        assert!(params[0x9c + 16..0x109c].iter().all(|&byte| byte == 0xa5));
+        assert!(params[0x109c + 16..].iter().all(|&byte| byte == 0xa5));
+        core::array::from_fn(|i| word(&params, [0x9c, 0x109c][i / 4] + 4 * (i % 4)))
+    };
+    const NO_LINK: [u32; 8] = [NO, NO, NO, NO, 0, 0, 0, 0];
+    let ext = client::CMD_P2P_GET_CAPS_V2_EXT;
+    assert_eq!(tables(&mut node, &mut engine, ext, 8348), NO_LINK);
+    tables(&mut node, &mut engine, client::CMD_P2P_GET_CAPS_V2, 176);
+
+    const P2P: u32 = 0x5001;
+    let mut top = [0u8; 0x30];
+    for (at, value) in [
+        (0, owner),
+        (4, owner),
+        (8, P2P),
+        (12, CLASS_P2P),
+        (16, 0x1000),
+    ] {
+        top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut params = [0u8; 72];
+    params[0..4].copy_from_slice(&subdevices[0].to_le_bytes());
+    params[4..8].copy_from_slice(&subdevices[1].to_le_bytes());
+    let mut writes = UserWrites::default();
+    assert_eq!(
+        node.execute_full(
+            &mut NoOs,
+            &mut engine,
+            &call(escape::RM_ALLOC),
+            &mut top,
+            &mut params,
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&top, 40), 0);
+    // The object's peer id masks and the table name the same ids.
+    assert_eq!([word(&params, 8), word(&params, 12)], [1 << 2, 1 << 6]);
+    assert_eq!(
+        tables(&mut node, &mut engine, ext, 8348),
+        [NO, 2, 6, NO, 0, 0, 0, 0]
+    );
+
+    let mut top = [0u8; 0x10];
+    for (at, value) in [(0, owner), (4, owner), (8, P2P)] {
+        top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(
+        node.execute_full(
+            &mut NoOs,
+            &mut engine,
+            &call(escape::RM_FREE),
+            &mut top,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&top, 12), 0);
+    assert_eq!(tables(&mut node, &mut engine, ext, 8348), NO_LINK);
+
+    // GH100 looks the second table up, and nvdriver has no link in it.
+    for id in IDS {
+        node.gpus.facts_mut(id).unwrap().boot0 = 0x1800_00a1;
+    }
+    assert_eq!(tables(&mut node, &mut engine, ext, 8348), [NO; 8]);
+}
+
 #[test]
 fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
-    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2, INVALID_ID};
+    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2};
     const IDS: [u32; 2] = [0x0500, 0x0600];
     const GM107: u32 = 0x1170_00a2;
     const GM108: u32 = 0x1180_00a2;
@@ -3133,7 +3261,7 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
     const GP107: u32 = 0x1370_00a1;
     const GP108: u32 = 0x1380_00a1;
     const GV100: u32 = 0x1400_00a1;
-    // (caps, first peer id) from 0x127, and the pair's caps from the matrix control.
+    // The pair's caps from 0x127 and from the matrix control.
     let answers = |boots: [u32; 2], nvlink: bool| {
         let mut node = Box::new(Node::new());
         for (i, boot0) in boots.into_iter().enumerate() {
@@ -3146,7 +3274,7 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
             node.gpus.add(gpu).unwrap();
             node.gpu_open(i as u32).unwrap();
         }
-        let mut caps = [0u8; 8348];
+        let mut caps = [0u8; 176];
         caps[0..4].copy_from_slice(&IDS[0].to_le_bytes());
         caps[4..8].copy_from_slice(&IDS[1].to_le_bytes());
         caps[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
@@ -3166,16 +3294,12 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
             };
             assert_eq!(word(&matrix, entry), expected, "{boots:x?}");
         }
-        (
-            word(&caps, 0x84),
-            word(&caps, 0x9c + 4),
-            word(&matrix, 72 + 4),
-        )
+        (word(&caps, 0x84), word(&matrix, 72 + 4))
     };
     // One chip without a mailbox is enough to refuse the pair, on either side.
     for chip in [GM107, GM108, GP107, GP108] {
         for boots in [[chip, chip], [chip, GV100], [GV100, chip], [chip, GM200]] {
-            assert_eq!(answers(boots, false), (0, INVALID_ID, 0), "{boots:x?}");
+            assert_eq!(answers(boots, false), (0, 0), "{boots:x?}");
         }
     }
     // Chips that have one are answered as before, and so is an NVLink pair.
@@ -3185,9 +3309,9 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
         [GV100, GV100],
         [GM200, GP104],
     ] {
-        assert_eq!(answers(boots, false), (0x47, 0, 0x47), "{boots:x?}");
+        assert_eq!(answers(boots, false), (0x47, 0x47), "{boots:x?}");
     }
-    assert_eq!(answers([GV100, GV100], true), (0x1b, 0, 0x1b));
+    assert_eq!(answers([GV100, GV100], true), (0x1b, 0x1b));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! escapes the original's open kernel interface layer answers itself
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
+use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
@@ -808,6 +809,14 @@ impl SystemView for GpuTable {
     }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+    }
+    fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| ArchFamily::from_boot0_arch(gpu.facts.as_ref()?.arch()[0]))
+            .is_some_and(ArchFamily::hopper_plus)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self

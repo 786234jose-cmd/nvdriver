@@ -1953,64 +1953,72 @@ fn gp10x_class_lists_match_stock_attach() {
     assert_eq!(lines, 4 * 21);
 }
 
-/// Why a GP100 lists `0xc3e0`/`0xc3e1` and not stock's ECC classes (SD-117): NVML would take
-/// `0xc0e0`/`0xc0e1`, but `0xc0e0` cannot be made here, and with ECC on `0xc0e10101` is refused
-/// (SD-148). The listed pair gives the live DRAM counts.
+/// A GP100 lists `0xc0e1` for its ECC counts, and not `0xc0e0`, which cannot be made here (SD-117). The replies have
+/// the DRAM counts and say that they have no L2 count, because nothing reads one (SD-148).
 #[test]
-fn gp100_ecc_counts_come_from_the_listed_pair_only() {
+fn gp100_ecc_counts_come_from_c0e1_without_the_l2_counts() {
     use super::{channel::NoEngine, ctrl_ext10};
-    let mut node = Box::new(Node::new());
-    let mut gpu = v100(0);
-    gpu.card.pci_info.device_id = 0x15f8;
-    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
-    facts.ecc_enabled = true;
-    facts.live_ecc.per_fbpa_sbe[3] = 7;
-    facts.live_ecc.per_subp_sbe[3][0] = 7;
-    facts.live_ecc.valid = true;
-    gpu.facts = Some(facts);
-    node.gpus.add(gpu).unwrap();
-    node.gpu_open(0).unwrap();
-    let who = caller(0, false, 1);
-    let client = root(&mut node, &who);
-    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
-    assert_eq!(rc, 0);
-    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
-    assert_eq!(rc, 0);
-    for class in [0xa0e0, 0xa0e1, 0xc0e0] {
-        let status = alloc(&mut node, &who, subdevice, class, &[]).0;
-        assert_eq!(status, status::NOT_SUPPORTED.0, "{class:#x}");
-    }
-    let call = Call {
-        caller: who,
-        escape: escape::RM_CONTROL,
-        control_node: true,
-    };
-    let mut counts = |class: u32, cmd: u32, size: usize| {
-        let (rc, object) = alloc(&mut node, &who, subdevice, class, &[]);
-        assert_eq!(rc, 0, "{class:#x}");
-        let mut params = std::vec![0; size];
-        // Slices, subpartitions and partitions: input of `0xc0e10101`, output of `0xc3e10101`.
-        for (index, count) in [2u32, 2, 16].into_iter().enumerate() {
-            params[4 * index..4 * index + 4].copy_from_slice(&count.to_le_bytes());
+    const REFUSED: u32 = status::NOT_SUPPORTED.0;
+    // ECC, valid live sample; mask of `0xc0e10108`; status, slices, corrected and uncorrected count of `0xc0e10101`.
+    for (ecc, live, mask, status, slices, sbe, dbe) in [
+        (true, true, 1, 0, 0, 7, 1),
+        (true, false, 1, REFUSED, 2, 0, 0),
+        (false, false, 0, 0, 2, 0, 0),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = 0x15f8;
+        let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        facts.ecc_enabled = ecc;
+        facts.live_ecc.per_subp_sbe[3][0] = 7;
+        facts.live_ecc.per_subp_dbe[3][1] = 1;
+        facts.live_ecc.valid = live;
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        for class in [0xa0e0, 0xa0e1, 0xc0e0] {
+            let status = alloc(&mut node, &who, subdevice, class, &[]).0;
+            assert_eq!(status, REFUSED, "{class:#x}");
         }
-        let handles = [client, object];
-        let status = capability_control(
-            &mut node,
-            &mut NoEngine,
-            &call,
-            handles,
-            cmd,
-            &mut params,
-            &mut [],
-        );
-        (status, params)
-    };
-    let (status, _) = counts(0xc0e1, ctrl_ext10::CMD_CLS_C0E1_0101, 0x410);
-    assert_eq!(status, status::NOT_SUPPORTED.0);
-    let (status, params) = counts(0xc3e1, CMD_FB_ECC_GET_ERRORS, 0x610);
-    assert_eq!(status, 0);
-    // Partition 3, corrected errors.
-    assert_eq!(word(&params, (5 + 3 * 6) * 16 + 8), 7);
+        let (rc, object) = alloc(&mut node, &who, subdevice, 0xc0e1, &[]);
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut ask = |cmd: u32, params: &mut [u8]| {
+            let (engine, at) = (&mut NoEngine, [client, object]);
+            capability_control(&mut node, engine, &call, at, cmd, params, &mut [])
+        };
+
+        let mut enabled = [0xa5; 4];
+        assert_eq!(ask(ctrl_ext10::CMD_CLS_C0E1_0108, &mut enabled), 0);
+        assert_eq!(word(&enabled, 0), mask);
+
+        // The request says for how many slices, subpartitions and partitions the client has room.
+        let mut counts = [0; 0x410];
+        for (index, room) in [2u32, 2, 16].into_iter().enumerate() {
+            counts[4 * index..4 * index + 4].copy_from_slice(&room.to_le_bytes());
+        }
+        assert_eq!(ask(ctrl_ext10::CMD_CLS_C0E1_0101, &mut counts), status);
+        assert_eq!([0, 4, 8].map(|at| word(&counts, at)), [slices, 2, 16]);
+        // Partition 3: corrected errors of subpartition 0, uncorrected of subpartition 1. Every other count is 0.
+        let part = 0x10 + 3 * 0x40;
+        assert_eq!([0x20, 0x38].map(|at| word(&counts, part + at)), [sbe, dbe]);
+        counts[part + 0x20] = 0;
+        counts[part + 0x38] = 0;
+        assert!(counts[0x10..].iter().all(|&byte| byte == 0));
+
+        // The volatile L2 counts alone.
+        assert_eq!(ask(ctrl_ext10::CMD_CLS_C0E1_010A, &mut [0; 520]), REFUSED);
+    }
 }
 
 /// `cliresCtrlCmdGpuGetUuidFromGpuId_IMPL` (620.85.02 `client_resource.c:5213-5229`): an unknown GPU is
@@ -38621,9 +38629,9 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     let p1_entry = 0x10 + 0x40;
     assert_eq!(word(&counts, p1_entry + 0x20), 5);
     assert_eq!(word(&counts, p1_entry + 0x30), 65335);
-    // GP100 (`_nv044860rm` / `_nv045005rm`): returns OK when live DRAM sample is valid (0 LTC errors)
+    // GP100 (`_nv044860rm` / `_nv045005rm`): returns OK when live DRAM sample is valid
     // and NOT_SUPPORTED when live_ecc_valid is false.
-    // 1. GP100 volatile 0xc0e10101 / 0xc0e1010a with live LTC ECC enabled fail closed (SD-91);
+    // 1. With LTC ECC enabled, GP100 volatile 0xc0e10101 has 0 slices and 0xc0e1010a fails closed (SD-148);
     // DRAM-only geometry succeeds when live DRAM counts are valid.
     let gp100_geo = crate::rmapi::nvml_ctrl::C0e1EccGeometry {
         partition_count: 16,
@@ -38649,8 +38657,10 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             &[[0; 2]; 16],
             &mut gp100_counts,
         ),
-        status::NOT_SUPPORTED
+        status::OK
     );
+    assert_eq!([0, 4, 8].map(|at| word(&gp100_counts, at)), [0, 2, 16]);
+    assert_eq!(word(&gp100_counts, 0x10 + 0x40 + 0x20), 7);
     let mut gp100_dram_only = gp100_geo;
     gp100_dram_only.ltc_ecc_enabled = false;
     assert_eq!(
@@ -39172,7 +39182,7 @@ fn c0e1_geometry_and_active_mask_agree_when_fb_geo_lacks_subp_mask() {
     }
 }
 
-/// Pascal GPUs other than GP104 list `0xc3e0` and `0xc3e1` (SD-117), and nvidia-smi then asks `0xc3e00101`,
+/// Pascal GPUs but GP100 and GP104 list `0xc3e0` and `0xc3e1` (SD-117), and nvidia-smi then asks `0xc3e00101`,
 /// `0xc3e10101`, `0x2080b400` and `0x2080b402` (seen on a Tesla P40). Only the FBPA counters are read there, so no reply
 /// may call the count of another unit valid. A GV100 answers as before, also with zeros that nobody read (SD-148).
 #[test]
@@ -39210,7 +39220,13 @@ fn pascal_ecc_replies_have_no_count_that_nobody_read() {
             .filter(|class| matches!(class, 0xa0e0 | 0xa0e1 | 0xc0e0 | 0xc0e1 | 0xc3e0 | 0xc3e1))
             .collect();
         ecc.sort_unstable();
-        assert_eq!(ecc, [0xc3e0, 0xc3e1], "{boot0:#x}");
+        // A GP100 lists the classes of a GP104. The pair can still be made there.
+        let listed: &[u32] = if boot0 == 0x1300_00a1 {
+            &[0xa0e0, 0xa0e1, 0xc0e1]
+        } else {
+            &[0xc3e0, 0xc3e1]
+        };
+        assert_eq!(ecc, listed, "{boot0:#x}");
 
         let mut totals = [0xa5u8; 1440];
         assert_eq!(

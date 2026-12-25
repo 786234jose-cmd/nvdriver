@@ -2349,31 +2349,34 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`Server::share_callback`, comment `stock divergence SD-115`).
 - **Status:** open.
 
-### SD-117: GM107, GP100, GP102, GP106, GP107 and GP108 list some classes that their stock list does not have
+### SD-117: the class lists of GM107, GP100, GP102, GP106, GP107 and GP108 differ from stock
 - **Stock:** lists `0xa0e0` and `0xa0e1` on these chips, and `0xc0e1` on GP102 too (`_nv030504rm`, `_nv030505rm`,
   `_nv030506rm`), and `0xa0e0`, `0xa0e1`, `0xc0e0` and `0xc0e1` on GP100 (recorded on two Tesla P100). `0xc3e0` and
   `0xc3e1` are only in the tables of later chips. GM107 has none of these six (`_nv030499rm`). It lists the channel
   classes `0xa06f` and `0xa16f`, and with a display `0x9470`, `0x9471`, `0x947d`, `0x917a`, `0x917b`, `0x917e` and
   `0x927c`.
-- **nvdriver:** these five Pascal chips list `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leave out
-  `0xc0e0` and `0xc0e1`. All other classes in the list are those of stock; for a GP100 with a display engine the display
+- **nvdriver:** GP102, GP106, GP107 and GP108 list `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leave
+  out `0xc0e1`. GP100 leaves out `0xc0e0` only, so of these six it lists the same three as GP104.
+  All other classes in the list are those of stock; for a GP100 with a display engine the display
   classes are not known, and it lists GV100's. `0xa083` is not listed either: stock's PreInit
   deletes it on boards without virtual heads (`_nv030928rm`). GP104 has the stock list, also for these classes. GM107 lists
   `0xc3e0` and `0xc3e1` too, `0xb06f` as the only channel class, and of the display classes only `0x73`. A Tesla M10 lists `0xa083`;
   whether stock lists it there is not settled.
 - **Why:** NVML picks its ECC code from the class list and takes the first of `0xc3e0`/`0xc3e1`, `0xc0e0`/`0xc0e1` and
   `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair,
-  and `0xc0e1` alone of the second. With stock's list NVML would take the second pair on GP100: `0xc0e0` cannot be made,
-  and with ECC on `0xc0e10101` is refused (SD-148), while `0xc3e10101` answers with the live DRAM counts.
+  and `0xc0e1` alone of the second. That is enough for the DRAM counts of a GP100: `0xc0e10101` has those since the
+  driver loaded, and `0xc0e10105` those of the life of the card, from the InfoROM. The replies that NVML asks for with the
+  first pair have only the counts since the driver loaded.
   After these NVML takes `0x90e0`/`0x90e1`, which stock GM107 has; ours accepts them, but not their counter controls.
   CUDA takes the channel class from the list, and our allocator has no `0xa06f` or `0xa16f`. The display classes would
   be accepted without display hardware behind them.
 - **Stock's likely reason:** not applicable: its allocator has the classes that it lists.
 - **Suspect it when:** a client that knows only the Pascal ECC classes finds none on these chips, ECC counters on GP104
-  are missing where another GP10x shows them, or a client finds no display or no known channel class on a GM107.
+  are missing where another GP10x shows them, `nvidia-smi -q -d ECC` on a GP100 has no register file count, or a client
+  finds no display or no known channel class on a GM107.
 - **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`listed_ecc_class`, `map_class_for_arch`),
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
-- **Status:** open, until the allocator has the stock classes and, for GP100, `0xc0e10101` answers with ECC on.
+- **Status:** open, until the allocator has the stock classes.
 
 ### SD-253: `GPU_GET_PIDS` lists the processes in the order of nvdriver's object tables, not of the clients
 
@@ -3834,9 +3837,9 @@ a new entry starts at SD-26.
 ### SD-148 — Volatile GP100 LTC ECC counts, nonzero ECC fault-address logs, and on Pascal the ECC counts of every memory but DRAM fail closed (`NV_ERR_NOT_SUPPORTED`)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary`: `_nv044860rm` (`0xc0e10101`), `_nv045005rm` (`0xc0e1010a` on GP100), `_nv045111rm`/`_nv044836rm` (`0xc0e10103`/`0xc0e10104`), and `_nv044983rm` (`0xc0e10106`) report volatile GP100 LTC ECC counts and return tracked DRAM ECC fault addresses (`addressCount`, address list) even after SBE/DBE counters become nonzero. What stock answers to `0x2080b400`, `0x2080b402` and `0xc3e00101` on a Pascal GPU was never seen: its class lists there have no `0xc3e0` or `0xc3e1` (SD-117), and on a Tesla P40 nvidia-smi sent it `0xc0e10101`, `0xc0e10108` and `0xc0e10105` instead (issue 141).
-- **nvdriver**: `fb_c0e1_get_ltc_ecc_counts` (`0xc0e1010a`) returns `NV_ERR_NOT_SUPPORTED` for all volatile queries (including GP100) and `fb_c0e1_get_ecc_counts` (`0xc0e10101`) returns `NV_ERR_NOT_SUPPORTED` when `ltc_ecc_enabled` is true; `fb_c0e1_get_ecc_addresses` (`0xc0e10103`/`0xc0e10104`) and `fb_c0e1_get_latest_ecc_addresses` (`0xc0e10106`) return empty `status::OK` only while live ECC is valid and relevant subpartition SBE/DBE counts are `0`, failing closed with `NV_ERR_NOT_SUPPORTED` when any relevant count is nonzero. With ECC on, these controls follow the same rule on every Pascal GPU (nvidia-smi asks them where `0xc3e0`/`0xc3e1` are listed, so on all but GP104, SD-117): `0x2080b400` flags only DRAM (unit 9) as valid, and `0x2080b402` for every other unit and `0xc3e00101` return `NV_ERR_NOT_SUPPORTED`. `0xc3e10101` still answers with the DRAM counts; its L2 entries stay 0, as that reply has no flag for them. A GV100 still gets valid zeros for the same units, although nothing reads those counts there either.
-- **Why**: Live GP100 LTC ECC registers and per-page ECC fault-address FIFOs are not yet wired in the kernel runtime, so returning `NV_ERR_NOT_SUPPORTED` avoids fabricating stale zero volatile LTC counts or zero `addressCount` responses once errors occur.
+- **nvdriver**: `fb_c0e1_get_ltc_ecc_counts` (`0xc0e1010a`) returns `NV_ERR_NOT_SUPPORTED` for all volatile queries (including GP100) and `fb_c0e1_get_ecc_counts` (`0xc0e10101`) answers with the DRAM counts and 0 LTC slices when `ltc_ecc_enabled` is true; `fb_c0e1_get_ecc_enabled_mask` (`0xc0e10108`) never sets bit 1 (LTC ECC on), which stock sets on GP100 with ECC, because nvidia-smi shows `N/A` for L2 only without it (the L2 counts of the InfoROM in `0xc0e10105` are not shown then either); `fb_c0e1_get_ecc_addresses` (`0xc0e10103`/`0xc0e10104`) and `fb_c0e1_get_latest_ecc_addresses` (`0xc0e10106`) return empty `status::OK` only while live ECC is valid and relevant subpartition SBE/DBE counts are `0`, failing closed with `NV_ERR_NOT_SUPPORTED` when any relevant count is nonzero. With ECC on, these controls follow the same rule on every Pascal GPU (nvidia-smi asks them where `0xc3e0`/`0xc3e1` are listed, so on all but GP100 and GP104, SD-117): `0x2080b400` flags only DRAM (unit 9) as valid, and `0x2080b402` for every other unit and `0xc3e00101` return `NV_ERR_NOT_SUPPORTED`. `0xc3e10101` still answers with the DRAM counts, 4 L2 slices in its header and 0 in their entries: it has no flag for a count that is not known, and what NVML does with 0 slices there was not seen (with stock on a Tesla P100, 0 slices in `0xc0e10101` changed no row of `nvidia-smi -q -d ECC`). A GV100 still gets valid zeros for the same units, although nothing reads those counts there either.
+- **Why**: Live GP100 LTC ECC registers and per-page ECC fault-address FIFOs are not yet wired in the kernel runtime, so returning `NV_ERR_NOT_SUPPORTED`, or 0 LTC slices and a clear LTC bit, avoids fabricating stale zero volatile LTC counts or zero `addressCount` responses once errors occur.
 - **Stock's likely reason**: Guess: stock attaches IRQ-driven LTC ECC and fault-address tracking objects inside `OBJFB` on capable GPUs.
-- **Suspect it when**: A GP100 query hits `0xc0e10101`/`0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`. Or `nvidia-smi -q -d ECC` on a Tesla P100 shows `N/A` for the register file, or `N/A` or 0 for L2, where stock shows a count.
-- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`).
+- **Suspect it when**: A GP100 query hits `0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`. Or `nvidia-smi -q -d ECC` on a Tesla P100 shows `N/A` for the register file or L2, where stock shows a count.
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ecc_enabled_mask`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`).
 - **Status**: Open.

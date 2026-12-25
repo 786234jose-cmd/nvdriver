@@ -220,16 +220,18 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     stage_records([0x140, 0, 0], stage)
 }
 
-/// The ECC counter classes of GP100, GP102, GP106, GP107 and GP108 differ from stock on purpose. NVML
-/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e0. It has 0xc0e1, but
-/// with ECC on a GP100 refuses the volatile counts of that class (SD-148). The GV100 pair 0xc3e0/0xc3e1
-/// can be made and gives those counts, so these chips list that pair instead (SD-117).
-const fn listed_ecc_class(class: u32) -> Option<u32> {
-    match class {
-        0xa0e0 => Some(0xc3e0),
-        0xa0e1 => Some(0xc3e1),
-        0xc0e0 | 0xc0e1 => None,
-        other => Some(other),
+/// The ECC counter classes that a GP10x lists; `chip` is its number in the family (`arch[1]`). NVML
+/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e0 (SD-117). GP104
+/// has the stock list. GP100 has it without 0xc0e0, so that NVML takes the DRAM counts from 0xc0e1 as
+/// on a GP104. The others list the GV100 pair 0xc3e0/0xc3e1, which can be made.
+const fn listed_ecc_class(chip: u32, class: u32) -> Option<u32> {
+    match (chip, class) {
+        (0, 0xc0e0) => None,
+        (0 | 4, _) => Some(class),
+        (_, 0xa0e0) => Some(0xc3e0),
+        (_, 0xa0e1) => Some(0xc3e1),
+        (_, 0xc0e1) => None,
+        _ => Some(class),
     }
 }
 
@@ -237,10 +239,8 @@ const fn listed_ecc_class(class: u32) -> Option<u32> {
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     let own_table = own_table(arch).is_some();
     stage_records(arch, stage).filter_map(move |(class, engine)| {
-        let mapped = if own_table && arch[1] != 4 {
-            listed_ecc_class(class)?
-        } else if own_table {
-            class
+        let mapped = if own_table {
+            listed_ecc_class(arch[1], class)?
         } else {
             map_class_for_arch(arch, class)?
         };
@@ -348,9 +348,9 @@ mod tests {
         );
     }
 
-    /// Only the ECC classes differ from the recorded list (SD-117).
+    /// Only 0xc0e0 is missing from the recorded list (SD-117).
     #[test]
-    fn gp100_class_list_is_the_recorded_one_but_for_the_ecc_classes() {
+    fn gp100_class_list_is_the_recorded_one_without_c0e0() {
         let fixture = include_str!("../../../../../tests/oracles/gp100-class-list.txt");
         let stock: Vec<u32> = fixture
             .lines()
@@ -359,15 +359,9 @@ mod tests {
             .map(|word| u32::from_str_radix(word, 16).unwrap())
             .collect();
         assert_eq!(stock.len(), 97);
-        let expected: Vec<u32> = stock
-            .into_iter()
-            .filter(|class| !matches!(class, 0xc0e0 | 0xc0e1))
-            .map(|class| match class {
-                0xa0e0 => 0xc3e0,
-                0xa0e1 => 0xc3e1,
-                other => other,
-            })
-            .collect();
+        let mut expected = stock;
+        expected.retain(|&class| class != 0xc0e0);
+        assert_eq!(expected.len(), 96);
         // After the sweep, and with the copy engines 3 to 8 stubbed as on a P100 PCIe.
         for stage in [Stage::Swept(ABSENT), Stage::Loaded(ABSENT, 0x1f8)] {
             let mut list = [0u8; 800];
@@ -384,8 +378,9 @@ mod tests {
     #[test]
     fn gp100_table_keeps_the_engines_of_the_translated_gv100_table() {
         let arch = [0x130, 0, 0xa1];
-        let gone = [0xc365, 0xb6b9, 0xa083, 0xc3b0, 0xc3b7];
-        let new = [0xc1b0, 0xc1b7];
+        let gone = [0xc365, 0xb6b9, 0xa083, 0xc3b0, 0xc3b7, 0xc3e0, 0xc3e1];
+        let media = [0xc1b0, 0xc1b7];
+        let ecc = [0xa0e0, 0xa0e1, 0xc0e1];
         for stage in [
             Stage::Constructed,
             Stage::Swept(PRESENT),
@@ -396,22 +391,32 @@ mod tests {
                 .filter(|(class, _)| !gone.contains(class))
                 .collect();
             let mut own: Vec<_> = records_for_arch(arch, stage)
-                .filter(|(class, _)| !new.contains(class))
+                .filter(|(class, _)| !media.contains(class) && !ecc.contains(class))
                 .collect();
             translated.sort_unstable();
             own.sort_unstable();
             assert_eq!(own, translated, "{stage:?}");
         }
-        let media: Vec<_> = records_for_arch(arch, Stage::Swept(ABSENT))
-            .filter(|(class, _)| new.contains(class))
-            .collect();
+        let engines = |classes: &[u32]| -> Vec<(u32, u32)> {
+            records_for_arch(arch, Stage::Swept(ABSENT))
+                .filter(|(class, _)| classes.contains(class))
+                .collect()
+        };
         assert_eq!(
-            media,
+            engines(&media),
             [
                 (0xc1b0, 0x8f99_e100),
                 (0xc1b7, ENGINE_NVENC),
                 (0xc1b7, ENGINE_NVENC + 1),
                 (0xc1b7, ENGINE_NVENC + 2),
+            ]
+        );
+        assert_eq!(
+            engines(&ecc),
+            [
+                (0xa0e1, 0x7faf_f100),
+                (0xa0e0, 0x7ef3_cb00),
+                (0xc0e1, 0x7faf_f100),
             ]
         );
     }

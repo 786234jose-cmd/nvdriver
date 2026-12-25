@@ -30,6 +30,15 @@ impl Window {
     pub fn recovery_required(&self) -> bool {
         self.restore.is_some()
     }
+    pub fn pending_restore(&self) -> Option<u64> {
+        self.restore
+    }
+    pub fn set_pending_restore(&mut self, base: Option<u64>) {
+        self.restore = base;
+        if base.is_some() {
+            self.cached_base = 0;
+        }
+    }
     /// Refresh from an actual serialized1700 read before another owner uses
     /// this software cache. Non-VID windows are refused, never repurposed as an
     /// unowned SYS mapping. Pending recovery must be completed first.

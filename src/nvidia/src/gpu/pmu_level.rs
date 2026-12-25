@@ -81,29 +81,43 @@ const INPUTS_NOT_REPRODUCED: [usize; 3] = [3, 0xb, 0xd];
 /// input the schematic leaves empty gives status 0x40; a word no pair
 /// matches gives frequency 0 with status 0.
 ///
-/// The inner value is what `_nv051947rm` receives: the status, or the
-/// frequency in kHz (it refuses 0 itself). Inputs 3, 0xb and 0xd are outer
-/// refusals after the register read.
-pub fn clock_domain_13_khz<S: RegisterIo>(
+/// Outcome of reading clock domain 0x13 before `_nv051947rm` applies its own
+/// zero-frequency refusal. Callers that substitute a fallback source need the
+/// distinction between an unconfigured selection and an invalid PLL, which the
+/// original status `0x40` folds together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockDomain13 {
+    /// The frequency in kHz; zero when the multiplexer word matched no table pair.
+    Khz(u32),
+    /// The multiplexer selects an input the schematic leaves empty.
+    AlternateMux,
+    /// The divider's PLL configuration or divider/multiplier coefficients are invalid.
+    InvalidPll,
+}
+
+/// Classified form of `clock_domain_13_khz`: identical register accesses and
+/// outer refusals, but it separates an alternate multiplexer input from an
+/// invalid PLL so only the former may use a fallback clock source.
+pub fn clock_domain_13_classified<S: RegisterIo>(
     io: &mut S,
     gpu_90e: bool,
     gpu_4de2: bool,
-) -> Result<Result<u32, NvStatus>, NvStatus> {
+) -> Result<ClockDomain13, NvStatus> {
     let word = io.read32(CLOCK_MUX)?;
     let Some(input) = CLOCK_MUX_TABLE
         .iter()
         .position(|&(mask, value)| word & mask == value)
     else {
-        return Ok(Ok(0));
+        return Ok(ClockDomain13::Khz(0));
     };
     if input == INPUT_SOURCE {
-        return Ok(Ok(CLOCK_SOURCE_KHZ));
+        return Ok(ClockDomain13::Khz(CLOCK_SOURCE_KHZ));
     }
     if INPUTS_NOT_REPRODUCED.contains(&input) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     if input != INPUT_DIVIDER {
-        return Ok(Err(INVALID_STATE));
+        return Ok(ClockDomain13::AlternateMux);
     }
     let divider = io.read32(CLOCK_DIVIDER)?;
     let config = io.read32(CLOCK_PLL_CONFIG)?;
@@ -119,12 +133,26 @@ pub fn clock_domain_13_khz<S: RegisterIo>(
             status = INVALID_STATE;
         }
         if status != NvStatus::OK {
-            return Ok(Err(status));
+            return Ok(ClockDomain13::InvalidPll);
         }
         pll = n.wrapping_mul(CLOCK_SOURCE_KHZ) / m;
     }
     let steps = (divider & 0x3f) + 2;
-    Ok(Ok(pll.wrapping_mul(2) / steps))
+    Ok(ClockDomain13::Khz(pll.wrapping_mul(2) / steps))
+}
+
+/// The inner value is what `_nv051947rm` receives: the status, or the
+/// frequency in kHz (it refuses 0 itself). Inputs 3, 0xb and 0xd are outer
+/// refusals after the register read.
+pub fn clock_domain_13_khz<S: RegisterIo>(
+    io: &mut S,
+    gpu_90e: bool,
+    gpu_4de2: bool,
+) -> Result<Result<u32, NvStatus>, NvStatus> {
+    Ok(match clock_domain_13_classified(io, gpu_90e, gpu_4de2)? {
+        ClockDomain13::Khz(khz) => Ok(khz),
+        ClockDomain13::AlternateMux | ClockDomain13::InvalidPll => Err(INVALID_STATE),
+    })
 }
 
 /// Fuse word of id 0xff00003b in OBJFUSE+118 `_nv029006rm`; bit 0 is the field.

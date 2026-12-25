@@ -160,8 +160,8 @@ impl Drop for HeapBuf {
     }
 }
 
-struct DevinitIo<'a, R = LockedGpuRegisters> {
-    guard: &'a mut R,
+pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
+    pub(crate) guard: &'a mut R,
 }
 
 impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
@@ -386,7 +386,7 @@ impl<R: RegisterIo> acr_unload::Services for DevinitIo<'_, R> {
     }
 }
 
-fn gp104_devinit_inputs() -> acr_unload::Inputs {
+pub(crate) fn gp104_devinit_inputs() -> acr_unload::Inputs {
     acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
         gpu: GpuFlags {
@@ -660,6 +660,7 @@ pub(crate) fn cold_post_if_needed(
         word_f60: acr_unload::NO_IMAGE,
         dma_addresses_published: false,
         stop_confirmed: false,
+        descriptor_written: false,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
@@ -1211,6 +1212,9 @@ fn gp104_cold_post(
             }
         }
         if dma.close_in_place().is_ok() {
+            if result.is_ok() {
+                guard.record_gp104_devinit_posted(true);
+            }
             return result;
         }
     }
@@ -2036,6 +2040,10 @@ pub(crate) fn gp104_runtime_vram(
         let prom = capture_gp104_prom(guard)?;
         gp104_cold_post(guard, firmware, &prom, chip)?;
     } else {
+        // The POST marker is already complete: refresh the baseline even when
+        // the earlier cold POST failed in bus completion and this call only
+        // reconciles the bus. Existing recovery records keep their own flag.
+        guard.record_gp104_devinit_posted(true);
         reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard)

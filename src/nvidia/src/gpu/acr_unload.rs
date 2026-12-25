@@ -152,6 +152,8 @@ pub struct PmuState {
     pub dma_addresses_published: bool,
     /// This ACR image observed a reset and halted after launch.
     pub stop_confirmed: bool,
+    /// Set right before writing the DMA boot descriptor into PMU DMEM.
+    pub descriptor_written: bool,
 }
 
 /// OBJACR bytes.
@@ -638,6 +640,34 @@ pub fn loader_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
         .ok_or(Error::Buffer)
 }
 
+/// Unpack, decode, and bounds-check the PMU generic bootloader used by `launch_hs`.
+pub fn validate_loader<'a>(
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &'a mut [u8],
+    max_imem_words: u32,
+) -> Result<Result<(&'a [u8], u32, u32), NvStatus>, Error> {
+    let header = pack.descriptor(LOADER_HEADER).ok_or(Error::Layout)?;
+    let code = pack.descriptor(LOADER_CODE).ok_or(Error::Layout)?;
+    let code_bytes = code.header.decoded_size as usize;
+    let (code_area, rest) = scratch
+        .split_at_mut_checked(code_bytes)
+        .ok_or(Error::Buffer)?;
+    let small = rest
+        .get_mut(..flcn::SMALL_RECORD_BYTES)
+        .ok_or(Error::Buffer)?;
+    let words: [u32; 4] = flcn::words(flcn::small::<16>(&header, workspace, small)?);
+    flcn::decode(&code, code_area, code_bytes, workspace)?;
+    let (entry, bytes) = (words[0], words[3]);
+    if bytes & 0xff != 0 {
+        return Ok(Err(NvStatus(0x40)));
+    }
+    if bytes as usize > code_bytes || bytes >> 2 > max_imem_words {
+        return Err(Error::Buffer);
+    }
+    Ok(Ok((code_area, entry, bytes)))
+}
+
 /// _nv000286rm on a cold GP104 with both Devinit mappings present. The local
 /// Falcon configuration is the one used with Falcon+650 set to one.
 #[allow(clippy::too_many_arguments)]
@@ -800,6 +830,7 @@ fn launch<S: Services>(
     wait_for_halt: bool,
 ) -> Result<NvStatus, Error> {
     pmu_state.dma_addresses_published = false;
+    pmu_state.descriptor_written = false;
     let falcon = pmu();
     if !inputs.mc_present {
         return Ok(NvStatus::NOT_SUPPORTED);
@@ -812,24 +843,11 @@ fn launch<S: Services>(
         pmu_state.saved_mailbox = Some(flcn::rd(io, &falcon, flcn::MAILBOX0)?);
     }
     // The records the constructor part _nv051982rm unpacked.
-    let header = pack.descriptor(LOADER_HEADER).ok_or(Error::Layout)?;
-    let code = pack.descriptor(LOADER_CODE).ok_or(Error::Layout)?;
-    let code_bytes = code.header.decoded_size as usize;
-    let (code_area, rest) = scratch
-        .split_at_mut_checked(code_bytes)
-        .ok_or(Error::Buffer)?;
-    let small = rest
-        .get_mut(..flcn::SMALL_RECORD_BYTES)
-        .ok_or(Error::Buffer)?;
-    let words: [u32; 4] = flcn::words(flcn::small::<16>(&header, workspace, small)?);
-    flcn::decode(&code, code_area, code_bytes, workspace)?;
-    let (entry, bytes) = (words[0], words[3]);
-    if bytes & 0xff != 0 {
-        return Ok(NvStatus(0x40));
-    }
-    if bytes as usize > code_bytes || bytes >> 2 > inputs.max_imem_words {
-        return Err(Error::Buffer);
-    }
+    let (code_area, entry, bytes) =
+        match validate_loader(pack, workspace, scratch, inputs.max_imem_words)? {
+            Ok(parsed) => parsed,
+            Err(status) => return Ok(status),
+        };
     // Stock clears both for the run (a1b27c, a1b28d) and restores them on every exit after that
     // (a1b5d6-a1b5e4). A copy does the same, also when a register access fails.
     let state = &PmuFalcon {
@@ -855,6 +873,7 @@ fn launch<S: Services>(
     // Set first: a transfer that fails part-way may have sent an address.
     pmu_state.dma_addresses_published = true;
     // The status of the descriptor transfer is only logged.
+    pmu_state.descriptor_written = true;
     acr_load::dmem(io, &falcon, 0, descriptor)?;
     let hardware = flcn::rd(io, &falcon, HWCFG)?;
     flcn::imem(

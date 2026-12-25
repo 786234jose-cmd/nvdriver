@@ -109,7 +109,7 @@ fn detach<S: Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus
     let status = transport.execute_on(io, Queue::High, &mut request)?;
     if status == pmu_fbq::TIMEOUT {
         // The teardown releases the request that is still waiting.
-        io.read32(Queue::High.head())?;
+        io.read32(transport.command_head(Queue::High))?;
     }
     if status != NvStatus::OK {
         return Ok(false);

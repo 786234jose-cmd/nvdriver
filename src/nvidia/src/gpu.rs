@@ -207,6 +207,7 @@ pub mod pmu_deferred;
 pub mod pmu_dmem;
 pub mod pmu_events;
 pub mod pmu_fbq;
+pub mod pmu_i2c;
 pub mod pmu_init;
 pub mod pmu_irq;
 pub mod pmu_irq_service;

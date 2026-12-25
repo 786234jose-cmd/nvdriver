@@ -85,6 +85,7 @@ case "${1:-}" in
         ;;
     acr)
         "${REA_PYTHON:-python3}" tools/gp106/acr_firmware.py
+        "${REA_PYTHON:-python3}" tools/gp106/pmu_i2c_bundles.py
         NV_RS_GP106_ACR_ORACLE=target/gp106-acr \
             cargo test -p nv-rs-core --lib gpu::gp106_acr:: -- --include-ignored --skip gp106_hs_wpr
         ;;

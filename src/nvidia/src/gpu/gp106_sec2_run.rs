@@ -80,12 +80,28 @@ impl State {
     }
 
     /// Retry a submitted halt/teardown and restore the interrupt mask again,
-    /// including when an earlier attempt retired only some of the resources.
+    /// including when an earlier attempt retired only some of the resources or
+    /// failed before CPU start.
     pub fn finish<I: control::Retire>(&mut self, io: &mut I) -> Result<NvStatus, Error> {
         if !self.resources.running {
-            let status = self.completion.ok_or(Error::State)?;
-            self.restore_irq(io)?;
-            return Ok(status);
+            if let Some(status) = self.completion {
+                self.restore_irq(io)?;
+                return Ok(status);
+            }
+            if self.resources.mapped
+                || self.resources.pinned
+                || self.resources.space
+                || self.resources.instance
+            {
+                control::retire_resources(io, &mut self.resources)?;
+                self.restore_irq(io)?;
+                return Ok(NvStatus::OK);
+            }
+            if self.saved_irq.is_some() && !self.irq_restored {
+                self.restore_irq(io)?;
+                return Ok(NvStatus::OK);
+            }
+            return Err(Error::State);
         }
         self.irq_restored = false;
         let outcome = self.poll_and_retire(io);

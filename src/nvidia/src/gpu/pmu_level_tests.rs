@@ -147,6 +147,78 @@ fn traced_clock_registers_give_540_mhz() {
 }
 
 #[test]
+fn clock_domain_classifies_invalid_pll_and_alternate_mux_separately() {
+    // Divider selected; PLL enabled with m == 0 or n == 0 is an invalid PLL,
+    // not an unconfigured multiplexer input.
+    for coefficient in [0x0000_3c00u32, 0x0000_0001] {
+        let mut model = Model::with(&[
+            (CLOCK_MUX, 3),
+            (CLOCK_DIVIDER, 0x8710_0004),
+            (CLOCK_PLL_CONFIG, 0x202_0015),
+            (CLOCK_PLL_COEFFICIENT, coefficient),
+        ]);
+        assert_eq!(
+            clock_domain_13_classified(&mut model, false, false),
+            Ok(ClockDomain13::InvalidPll)
+        );
+        assert_eq!(
+            clock_domain_13_khz(&mut model, false, false),
+            Ok(Err(INVALID_STATE))
+        );
+    }
+    // Divider selected; PLL config bit 1 refused without the GPU gates.
+    let mut refused_gate = Model::with(&[
+        (CLOCK_MUX, 3),
+        (CLOCK_DIVIDER, 0x8710_0004),
+        (CLOCK_PLL_CONFIG, 0x202_0017),
+        (CLOCK_PLL_COEFFICIENT, 0x6_3c01),
+    ]);
+    assert_eq!(
+        clock_domain_13_classified(&mut refused_gate, false, false),
+        Ok(ClockDomain13::InvalidPll)
+    );
+    // Multiplexer input 0 has no schematic source: fallback candidate.
+    let mut alternate = Model::with(&[(CLOCK_MUX, 2)]);
+    assert_eq!(
+        clock_domain_13_classified(&mut alternate, false, false),
+        Ok(ClockDomain13::AlternateMux)
+    );
+    assert_eq!(
+        clock_domain_13_khz(&mut alternate, false, false),
+        Ok(Err(INVALID_STATE))
+    );
+    // A word matching no table pair reports frequency 0 with status OK.
+    let mut unmatched = Model::with(&[(CLOCK_MUX, 1)]);
+    assert_eq!(
+        clock_domain_13_classified(&mut unmatched, false, false),
+        Ok(ClockDomain13::Khz(0))
+    );
+    assert_eq!(clock_domain_13_khz(&mut unmatched, false, false), Ok(Ok(0)));
+    // A divider input with the PLL enable bit clear also reports Khz(0);
+    // callers must refuse it instead of substituting a fallback clock.
+    let mut disabled_pll = Model::with(&[
+        (CLOCK_MUX, 3),
+        (CLOCK_DIVIDER, 0x8710_0004),
+        (CLOCK_PLL_CONFIG, 0x202_0014),
+        (CLOCK_PLL_COEFFICIENT, 0x6_3c01),
+    ]);
+    assert_eq!(
+        clock_domain_13_classified(&mut disabled_pll, false, false),
+        Ok(ClockDomain13::Khz(0))
+    );
+    assert_eq!(
+        clock_domain_13_khz(&mut disabled_pll, false, false),
+        Ok(Ok(0))
+    );
+    // Input 8 is the fixed 27 MHz source itself.
+    let mut source = Model::with(&[(CLOCK_MUX, 8)]);
+    assert_eq!(
+        clock_domain_13_classified(&mut source, false, false),
+        Ok(ClockDomain13::Khz(CLOCK_SOURCE_KHZ))
+    );
+}
+
+#[test]
 fn clock_and_fuse_reads_equal_the_transcript() {
     if !transcript_present() {
         return;

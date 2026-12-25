@@ -2695,6 +2695,23 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// Pre-GSP Pascal chips that run the LS PMU board-power session (`gp104_pmu_i2c`).
+///
+/// GP104 and GP106 share the GP10x ACR/SEC2/PMU HAL: the GP106 getter slots
+/// (`tools/gp106/pmu_i2c_bundles.py`, chip HAL 0x20) return the same bundles
+/// the `gp104-runtime.fw` container carries - ACR HS `0x1143150`, ACR unload
+/// image `0x11413c0` with signatures `0x11410e8`, PMU LS `0x1143768`, PMU boot
+/// loader `0x11432e0` and SEC2 boot loader `0x11401d8`. The PMU super-surface
+/// size for chip word 0x20 is `0x20_7a00`, as for GP104.
+#[cfg(not(nv_rs_edu_guest))]
+const fn pascal_pmu_i2c_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
+    match id {
+        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+        | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 => true,
+        _ => false,
+    }
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2750,6 +2767,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+    #[cfg(not(nv_rs_edu_guest))]
+    let gp104_runtime_fw = if runtime && pascal_pmu_i2c_chip(profile.id) {
+        // SAFETY: called in sleepable first-open context with no register lock held and a valid `pci` token.
+        Some(unsafe { LoadedPack::request_gp104_runtime(pci) })
+    } else {
+        None
+    };
     match &legacy_fw {
         Ok(loaded) => {
             let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
@@ -2768,6 +2792,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 nv_rs_legacy_fw_log(pci, what.as_ptr(), errno);
             }
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    if pascal_pmu_i2c_chip(profile.id) {
+        crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
@@ -3075,69 +3104,111 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 userd_eligible,
             )?;
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
-            let init_power_mw = match legacy_ina3221 {
-                None => {
-                    nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
-                    None
-                }
-                Some(cfg) => {
-                    let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
-                    match poll_legacy_ina3221(lease, cfg, true) {
-                        LegacyIna3221Poll::Identified(mw) => {
-                            nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, hdr);
-                            mw
-                        }
-                        LegacyIna3221Poll::Unavailable {
-                            code,
-                            override_rb,
-                            retryable,
-                        } => {
+            let mut pmu_i2c_err: Option<i32> = None;
+            let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
+                (Some(_), Some(fw)) => match crate::gp104_pmu_i2c::Session::start(
+                    lease,
+                    fw,
+                    probed_vram_bytes,
+                    vram_bytes,
+                ) {
+                    Ok(session) => Some(session),
+                    Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
+                    Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
+                        pmu_i2c_err = Some(err);
+                        None
+                    }
+                },
+                _ => None,
+            };
+            let mut park_err: Option<i32> = pmu_i2c_err;
+            if park_err.is_none() {
+                let init_power_mw = match legacy_ina3221 {
+                    None => {
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
+                        None
+                    }
+                    Some(cfg) => {
+                        let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
+                        if let Some(session) = pmu_i2c.as_mut() {
+                            let mw = session.poll_power_mw(lease, cfg);
                             nv_rs_bringup_note(
                                 pci,
                                 NOTE_LEGACY_INA3221,
-                                hdr | (u32::from(code) << 8) | u32::from(override_rb),
+                                hdr | if mw.is_some() { 0 } else { 0x0500 },
                             );
-                            if !retryable {
-                                legacy_ina3221 = None;
+                            mw
+                        } else {
+                            match poll_legacy_ina3221(lease, cfg, true) {
+                                LegacyIna3221Poll::Identified(mw) => {
+                                    nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, hdr);
+                                    mw
+                                }
+                                LegacyIna3221Poll::Unavailable {
+                                    code,
+                                    override_rb,
+                                    retryable,
+                                } => {
+                                    nv_rs_bringup_note(
+                                        pci,
+                                        NOTE_LEGACY_INA3221,
+                                        hdr | (u32::from(code) << 8) | u32::from(override_rb),
+                                    );
+                                    if !retryable {
+                                        legacy_ina3221 = None;
+                                    }
+                                    None
+                                }
                             }
-                            None
+                        }
+                    }
+                };
+                crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+                if let Some(what) = profile.id.no_compute_log() {
+                    nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
+                }
+                loop {
+                    match nv_rs_runtime_park_wait(pci) {
+                        0 => break,
+                        1 => {
+                            nv_rs_runtime_gr_reset_complete(pci, -95);
+                            crate::rmapi_engine::notify_gr_reset_complete(pci);
+                        }
+                        2 => {
+                            let hw_power_mw = legacy_ina3221.and_then(|cfg| {
+                                if let Some(session) = pmu_i2c.as_mut() {
+                                    session.poll_power_mw(lease, cfg)
+                                } else {
+                                    match poll_legacy_ina3221(lease, cfg, false) {
+                                        LegacyIna3221Poll::Identified(mw) => mw,
+                                        LegacyIna3221Poll::Unavailable { .. } => None,
+                                    }
+                                }
+                            });
+                            crate::rmapi_node::update_live_telemetry(
+                                pci, 0, None, hw_power_mw, None, false,
+                            );
+                        }
+                        3 => nv_rs_runtime_hshub_complete(pci, -95),
+                        rc => {
+                            if rc < 0 {
+                                park_err = Some(rc);
+                            }
+                            break;
                         }
                     }
                 }
+            }
+            let stop_err = if let Some(session) = pmu_i2c.take() {
+                let pack_ref = gp104_runtime_fw
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|l| l.pack().ok());
+                session.stop(lease, pack_ref.as_ref()).err()
+            } else {
+                None
             };
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
-            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            if let Some(what) = profile.id.no_compute_log() {
-                nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
-            }
-            let mut park_err: Option<i32> = None;
-            loop {
-                match nv_rs_runtime_park_wait(pci) {
-                    0 => break,
-                    1 => {
-                        nv_rs_runtime_gr_reset_complete(pci, -95);
-                        crate::rmapi_engine::notify_gr_reset_complete(pci);
-                    }
-                    2 => {
-                        let hw_power_mw = legacy_ina3221.and_then(|cfg| {
-                            match poll_legacy_ina3221(lease, cfg, false) {
-                                LegacyIna3221Poll::Identified(mw) => mw,
-                                LegacyIna3221Poll::Unavailable { .. } => None,
-                            }
-                        });
-                        crate::rmapi_node::update_live_telemetry(
-                            pci, 0, None, hw_power_mw, None, false,
-                        );
-                    }
-                    3 => nv_rs_runtime_hshub_complete(pci, -95),
-                    rc => {
-                        if rc < 0 {
-                            park_err = Some(rc);
-                        }
-                        break;
-                    }
-                }
-            }
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
@@ -3180,7 +3251,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
-            return restore_err.or(park_err).map_or(retired, Err);
+            return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
         }
     }
 
@@ -4189,5 +4260,27 @@ mod pm_verify_tests {
             Err(-5)
         );
         assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pmu_i2c_session_admits_only_the_two_gp10x_chips_with_shared_bundles() {
+        use super::pascal_pmu_i2c_chip;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        assert!(pascal_pmu_i2c_chip(ChipId::Gp104));
+        assert!(pascal_pmu_i2c_chip(ChipId::Gp106));
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm108,
+            ChipId::Gm200,
+            ChipId::Gm204,
+            ChipId::Gm206,
+            ChipId::Gp100,
+            ChipId::Gp102,
+            ChipId::Gp107,
+            ChipId::Gp108,
+        ] {
+            assert!(!pascal_pmu_i2c_chip(chip), "{chip:?}");
+        }
     }
 }

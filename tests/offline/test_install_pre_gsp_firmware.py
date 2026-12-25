@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw")
+PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw", "gp104-runtime.fw")
 FIRMWARE = Path("nvidia-rs/580.178.04")
 STAGED = Path("target/firmware") / FIRMWARE
 RM_OBJECT = Path("nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -155,7 +155,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 )
 
     def test_extracts_maxwell_and_pascal_when_only_volta_is_staged(self):
-        self.assert_extracts_missing_packs(["gv100.fw"], ["gm20x", "gp100", "gp10x"])
+        self.assert_extracts_missing_packs(["gv100.fw"], ["gm20x", "gp100", "gp10x", "gp104-runtime"])
 
     def test_extracts_with_no_staging_directory(self):
         self.assert_extracts_missing_packs([], ["all"])

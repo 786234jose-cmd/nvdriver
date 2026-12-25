@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn fixture_dma_close_count() -> u32;
     fn fixture_prom_set(bytes: *const u8, size: usize);
     fn fixture_firmware_set(bytes: *const u8, size: usize);
+    fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
 }
 
 struct Owner {
@@ -499,6 +500,100 @@ fn cold_post_real_halted_launch_requires_zero_status_and_valid_set_post() {
             fixture_firmware_set(core::ptr::null(), 0);
             fixture_prom_set(core::ptr::null(), 0);
         }
+    }
+}
+
+#[test]
+fn gp104_cold_post_success_refreshes_devinit_posted_observation() {
+    let firmware = synthetic_gv100_firmware(true);
+    let prom = synthetic_gv100_prom();
+    // SAFETY: both fixture pointers remain valid for this test.
+    unsafe {
+        fixture_firmware_set(firmware.as_ptr(), firmware.len());
+        fixture_prom_set(prom.as_ptr(), prom.len());
+    }
+    // Cold-reset Devinit word: clear before the session observes it.
+    let fixture = Fixture::new(0x1bb3, DevinitProgress::Fresh, 0, false);
+    for (offset, value) in [
+        (0x88004, 4),
+        (0x1728, 0),
+        (0x1724, 0x4000_0000),
+        (0x1594, 0x5000),
+        (0x1598, 0x1000),
+        (0x1584, 0),
+        (0x10a100, 0),
+        (0x100ce0, 0x209),
+    ] {
+        mmio_set(offset, value);
+    }
+    let cpuctl = acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64;
+    let posted = vbios_devinit::REG_DEVINIT_COMPLETED as u64;
+    // SAFETY: fixture controls only this test's MMIO map.
+    unsafe {
+        fixture_mmio_halt_on_write(cpuctl, flcn::CPUCTL_HALTED);
+        fixture_mmio_after_reads(posted, 3, 2);
+        fixture_mmio_after_reads_second(posted, 5, 2);
+    }
+    // Pre-session recovery observation latches the clear POST bit.
+    // SAFETY: the fixture owns this GPU and serializes this observation.
+    unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
+    }
+    // SAFETY: fixture owns the live PCI object for the firmware request.
+    assert_eq!(unsafe { nv_rs_pci_bus_master(fixture.pci, true) }, 0);
+    let loaded = unsafe { LoadedPack::request_gp104_runtime(fixture.pci) };
+    // SAFETY: the fixture retains the GPU and serializes the production call.
+    let result = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        gp104_runtime_vram(&mut guard, 0x1bb3, true, &loaded)
+    };
+    assert_eq!(result, Ok(Some(16u64 << 30)));
+    // A recovery record created after the successful cold POST must not
+    // inherit the pre-session clear observation.
+    // SAFETY: the fixture retains the GPU and serializes register access.
+    unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let guard = lease.lock_register_io().unwrap();
+        let mut rec = gpu::Gp104PmuI2cRecovery::default();
+        rec.set_pramin_restore(Some(0x0010_0000));
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        assert!(!guard.gp104_pmu_i2c_recovery().requires_reset_evidence());
+    }
+    // SAFETY: remove pointers before their backing Vec values leave scope.
+    unsafe {
+        fixture_firmware_set(core::ptr::null(), 0);
+        fixture_prom_set(core::ptr::null(), 0);
+    }
+}
+
+#[test]
+fn gp104_bus_retry_refreshes_cold_post_baseline() {
+    let fixture = Fixture::new(0x1bb3, DevinitProgress::BusPending, 0, false);
+    // Latch the pre-POST baseline while the completion marker is still clear.
+    // SAFETY: the fixture retains the GPU and serializes register access.
+    unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
+    }
+    // Simulate a cold POST that completed in hardware while the earlier call
+    // failed in bus completion and left the bus pending.
+    mmio_set(vbios_devinit::REG_DEVINIT_COMPLETED as u64, 2);
+    let result = fixture.run(0x1bb3, true);
+    assert!(result.is_ok(), "bus reconcile retry must succeed: {result:?}");
+    assert!(fixture.progress() == DevinitProgress::Idle);
+    // A recovery record created after the retry sees the refreshed baseline.
+    // SAFETY: the fixture retains the GPU and serializes register access.
+    unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let guard = lease.lock_register_io().unwrap();
+        let mut rec = gpu::Gp104PmuI2cRecovery::default();
+        rec.set_pramin_restore(Some(0x0010_0000));
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        assert!(!guard.gp104_pmu_i2c_recovery().requires_reset_evidence());
     }
 }
 

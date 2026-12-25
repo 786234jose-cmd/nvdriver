@@ -236,18 +236,9 @@ pub struct RunState {
     pub space: bool,
     pub instance: bool,
 }
-/// _nv028781rm's single-mapping path with successful teardown services.
-/// A nonzero final halt status retains all resources. Completed service
-/// stages are tracked separately so recovery can resume at the failed release.
-pub fn finish<I: Retire>(io: &mut I, state: &mut RunState) -> Result<NvStatus, NvStatus> {
-    if !state.running {
-        return Ok(NvStatus::OK);
-    }
-    let status = wait_halt(io)?;
-    if status != NvStatus::OK {
-        return Ok(status);
-    }
-    io.write32(BASE + 4, 0)?;
+/// Retire mapped/pinned/space/instance resources in reverse acquisition order
+/// without polling Falcon halt or modifying IRQ registers.
+pub fn retire_resources<I: Retire>(io: &mut I, state: &mut RunState) -> Result<(), NvStatus> {
     if state.mapped {
         io.unmap_image()?;
         state.mapped = false;
@@ -264,6 +255,22 @@ pub fn finish<I: Retire>(io: &mut I, state: &mut RunState) -> Result<NvStatus, N
         io.release_instance()?;
         state.instance = false;
     }
+    Ok(())
+}
+
+/// _nv028781rm's single-mapping path with successful teardown services.
+/// A nonzero final halt status retains all resources. Completed service
+/// stages are tracked separately so recovery can resume at the failed release.
+pub fn finish<I: Retire>(io: &mut I, state: &mut RunState) -> Result<NvStatus, NvStatus> {
+    if !state.running {
+        return Ok(NvStatus::OK);
+    }
+    let status = wait_halt(io)?;
+    if status != NvStatus::OK {
+        return Ok(status);
+    }
+    io.write32(BASE + 4, 0)?;
+    retire_resources(io, state)?;
     state.running = false;
     Ok(status)
 }

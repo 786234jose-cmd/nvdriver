@@ -5047,3 +5047,88 @@ mod fan_session_tests {
         assert_eq!(session_tuple(&s, &t, &io), FREE_PASSIVE);
     }
 }
+
+#[test]
+fn consumed_reply_head_read_failure_retires_command_memory() {
+    struct FailCommandHead {
+        inner: Model,
+        cmd_head_reg: u32,
+        reads: u32,
+    }
+    impl Io for FailCommandHead {
+        type Timeout = ();
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == self.cmd_head_reg {
+                self.reads += 1;
+                if self.reads == 4 {
+                    return Err(NvStatus(0xffff));
+                }
+            }
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+        fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+            self.inner.surface_read(offset, out)
+        }
+        fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            self.inner.surface_write(offset, bytes)
+        }
+        fn bus_flush(&mut self) -> Result<(), NvStatus> {
+            self.inner.bus_flush()
+        }
+        fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+            self.inner.timeout_start()
+        }
+        fn timeout_check(
+            &mut self,
+            timeout: &mut Self::Timeout,
+            line: u32,
+        ) -> Result<NvStatus, NvStatus> {
+            self.inner.timeout_check(timeout, line)
+        }
+        fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+            self.inner.interrupt_pass()
+        }
+        fn init_done(&mut self) -> Result<(), NvStatus> {
+            self.inner.init_done()
+        }
+        fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+            self.inner.gpu_section(begin)
+        }
+        fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+            self.inner.falcon_lookup(falcon)
+        }
+    }
+
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    let mut io = FailCommandHead {
+        inner: model,
+        cmd_head_reg: transport.command_head(Queue::Low),
+        reads: 0,
+    };
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut io, &mut rpc), Err(NvStatus(0xffff)));
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.cancelled_mask, 0);
+}
+
+#[test]
+fn completed_commands_advance_sequence_cursor() {
+    let (mut model, mut transport) = ready();
+    model.replies = vec![
+        (1, 1, 1, 0, 0, 0, 4),
+        (2, 2, 2, 0, 0, 0, 4),
+        (3, 3, 3, 0, 0, 0, 4),
+    ];
+    for expected_seq in [1u8, 2, 3] {
+        let mut rpc = hshub_update();
+        assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+        let slot = (model.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
+        assert_eq!(model.element(slot)[0xb], expected_seq);
+        assert_eq!(transport.last_sequence, expected_seq);
+    }
+}

@@ -3585,6 +3585,25 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`sampled_thermal_channel_mask`, `resolve_channel_offset_sw_fxp`).
 - **Status:** open.
 
+### SD-250: R620's `FB_GET_REMAPPED_BANKS` on 580 GSP-RM is NOT_SUPPORTED on every GPU
+- **Stock:** 620.85.02 exports `0x20801361` as `NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS` (8,208 B, flags 0x58:
+  NON_PRIVILEGED, ROUTE_TO_PHYSICAL; `g_subdevice_nvoc.c:10622-10635`) and CPU-RM sends it to 620 GSP-RM. Its handler
+  (620 `gsp_ga10x.bin` task image VA `0x126f24c`) answers NOT_SUPPORTED when a GPU-level state it checks first is set or
+  the GPU object it asks has no instance, and otherwise returns that object's per-chip method, which was not
+  resolved. A GA102 answered NOT_SUPPORTED. 580.178.04 has no such control: its `0x20801361` is the 16-byte,
+  PRIVILEGED `FB_GET_CPU_COHERENT_RANGE`.
+- **nvdriver:** on the 580 firmware (`ga10x_gsp=1`), an 8,208-byte request is answered NOT_SUPPORTED without a GSP-RM
+  control (`r620_translate::is_unsupported_r620_control_on_580`); for a caller served R620 or later, whatever its
+  privilege (`gsp_route::remapped_banks_r620_on_580`). An R580 caller's request of that size is held to the 580
+  control's PRIVILEGED flag first.
+- **Why:** 580 GSP-RM cannot answer the 620 control, and its own `0x20801361` is privileged and a different control.
+- **Stock's likely reason:** not applicable (the 620 firmware has the control).
+- **Suspect it when:** `nvidia-smi -q` of R620 userspace on a Hopper, Ada or Blackwell GPU booted on 580 GSP-RM shows
+  no bank remapping information where stock shows some.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`remapped_banks_r620_on_580`), `src/nvidia/src/rmapi/r620_translate.rs`
+  (`is_unsupported_r620_control_on_580`).
+- **Status:** open.
+
 ### SD-206: `PCIE_GEN_INFO` on GM107..GV100 does not apply every input that lowers the configured generation
 
 - **Stock:** `_nv017456rm` (`0x2d`) takes GEN (15:12) from two OBJBIF flags and limits CURR_LEVEL (19:16) to it.

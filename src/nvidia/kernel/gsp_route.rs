@@ -3406,6 +3406,37 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
                 || cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_CE_2A02))
 }
 
+/// The status a request of `cmd` with `len` parameter bytes gets on the 580 firmware before the 580 table's checks, when
+/// it is R620's `NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS` sent by a caller whose release (`userspace_major`: the issuing
+/// file's negotiated version, else the driver's, as `0x101` reports) is R620 or later: NOT_SUPPORTED, whatever its
+/// privilege. `None` for every other request, and for an R580 caller, whose `0x2080_1361` is another control.
+///
+/// 620.85.02 exports `0x2080_1361` as REMAPPED_BANKS (8,208 B, `ctrl2080fb.h:2992`) with flags 0x58: NON_PRIVILEGED,
+/// ROUTE_TO_PHYSICAL (`g_subdevice_nvoc.c:10622-10635`). CPU-RM sends it to 620 GSP-RM for any caller. The GSP-RM
+/// handler (620 `gsp_ga10x.bin` task image VA `0x126f24c`, the export entry of `0x2080_1361`) returns NOT_SUPPORTED
+/// when a GPU-level state it checks first is set or when the GPU object it asks has no instance, and otherwise
+/// tail-calls that object's method with the block; neither of its own exits reads the block. Stock 620.85.02 answered
+/// NOT_SUPPORTED on a GA102 for an unprivileged caller's all-0xa5 block, with the block untouched.
+///
+/// 580.178.04 exports `0x2080_1361` as FB_GET_CPU_COHERENT_RANGE (16 B, flags 0x514: PRIVILEGED;
+/// `g_subdevice_nvoc.c:6340-6355`), which nvdriver's table lists. The 8,208-byte request was refused as privileged to
+/// a caller without administrator rights before the existing answer (`r620_translate::is_unsupported_r620_control_on_580`);
+/// nothing goes to 580 GSP-RM either way. On chips other than GA10x, 620 GSP-RM's answer was not established
+/// (stock divergence SD-250).
+fn remapped_banks_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    cmd: u32,
+    len: usize,
+) -> Option<u32> {
+    use nv_rs_core::rmapi::r620_translate as r620;
+    if cmd != r620::CMD_FB_GET_REMAPPED_BANKS || len != r620::SIZE_620_FB_REMAPPED_BANKS {
+        return None;
+    }
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(ST_NOT_SUPPORTED)
+}
+
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
 #[inline(never)]
 fn validate(
@@ -3765,6 +3796,15 @@ pub(crate) fn pre_for_file(
     // GSP-RM refuses it with `0x57`, and cuInit then returns 100.
     if nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         return None;
+    }
+    // R620's FB_GET_REMAPPED_BANKS, which is NON_PRIVILEGED, shares its command with 580's privileged
+    // FB_GET_CPU_COHERENT_RANGE: the 580 table's flags do not apply to it
+    if !g.gmc()
+        && let Some(st) =
+            remapped_banks_r620_on_580(|| node.negotiated_major(file_owner), cmd, params.len())
+    {
+        wr(top, 28, st);
+        return Some(0);
     }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;
     let has_nice_cap = unsafe { nv_rs_os_capable_admin() || nv_rs_os_capable_nice() };
@@ -16204,6 +16244,57 @@ mod tests {
                 }
                 drop_client(gpu, client);
             });
+        });
+    }
+
+    /// R620's `FB_GET_REMAPPED_BANKS` (8,208 B) on the 580 firmware: a caller served R620 or later gets NOT_SUPPORTED, as
+    /// stock 620.85.02 on a GA102, without administrator rights and without a GSP-RM control; an R580 caller's request
+    /// of that size is still held to 580's PRIVILEGED `FB_GET_CPU_COHERENT_RANGE` at the same command.
+    #[test]
+    fn remapped_banks_is_not_supported_to_unprivileged_r620_callers_on_580_gsp_rm() {
+        use nv_rs_core::rmapi::r620_translate::{CMD_FB_GET_REMAPPED_BANKS as BANKS, SIZE_620_FB_REMAPPED_BANKS};
+        assert_eq!(remapped_banks_r620_on_580(|| Some(620), BANKS, SIZE_620_FB_REMAPPED_BANKS), Some(0x56));
+        assert_eq!(remapped_banks_r620_on_580(|| Some(630), BANKS, SIZE_620_FB_REMAPPED_BANKS), Some(0x56));
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(remapped_banks_r620_on_580(|| major, BANKS, SIZE_620_FB_REMAPPED_BANKS), None);
+        }
+        // 580's 16-byte control and other commands: the release is not asked
+        assert_eq!(remapped_banks_r620_on_580(|| panic!("release asked"), BANKS, 16), None);
+        assert_eq!(remapped_banks_r620_on_580(|| panic!("release asked"), 0x2080_1362, 8_208), None);
+
+        // through `pre` (kernel-unit callers have no administrator rights); the transport fails the test when a
+        // control is sent
+        let (gpu, client, subdev) = (0x0007_1361u32, 0xc1e0_1361u32, 0x2080_1361u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x7136_0620u64, &b"620.85.02"[..], 0x56),
+                    (0x7136_0580u64, &b"580.178.04"[..], ST_INSUFFICIENT_PERMISSIONS),
+                ] {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = std::vec![0xa5u8; SIZE_620_FB_REMAPPED_BANKS];
+                    let got = control_through_pre(&mut node, (client, owner), subdev, BANKS, &mut p, &mut []);
+                    assert_eq!(got, (Some(0), expected), "{}", core::str::from_utf8(version).unwrap());
+                    assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    drop_client(gpu, client);
+                }
+            })
         });
     }
 

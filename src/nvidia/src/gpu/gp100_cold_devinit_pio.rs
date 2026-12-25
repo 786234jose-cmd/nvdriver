@@ -16,6 +16,7 @@
 //! The read-back checks on IMEMC, IMEMT, DMEMC (upload streams), MAILBOX0, BOOTVEC and
 //! DMACTL are PR 453's; per its README they ran on a physical P100. They only read.
 
+use super::bar0_poll::is_pri_fault_word;
 use super::gp100_cold_devinit::{Phase, Transport};
 use super::gp100_cold_post::note;
 
@@ -140,7 +141,9 @@ impl<'a, I: Io> Backend<'a, I> {
             .io
             .read32(register)
             .map_err(|errno| Error::Io { register, errno })?;
-        if value == u32::MAX || value >> 16 == 0xbadf {
+        // The whole `0xbad0_0000..=0xbadf_ffff` family: `0xbad0_2000` has the DEVINIT done bit
+        // (`0x2000`) set, and taking it for "done" would reset the PMU during memory training.
+        if is_pri_fault_word(value) {
             return Err(Error::Sentinel { register, value });
         }
         Ok(value)

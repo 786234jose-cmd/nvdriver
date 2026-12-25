@@ -2982,7 +2982,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Opt-in cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
     // on the PMU (module parameter `gp100_cold_post`, default off), before the VRAM-size
     // read below sees a cold card's `0x100ce0` at or below 512 MiB. Off: no call, no
-    // register access.
+    // register access, and a cold card is refused below (stock divergence SD-130).
     #[cfg(not(nv_rs_edu_guest))]
     if runtime
         && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
@@ -3058,12 +3058,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 .read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)
                 .unwrap_or(u32::MAX);
             // SAFETY: `pci` is the live token of `lease`, the text is static and NUL-terminated, and
-            // the option is a read-only module parameter.
+            // the options are read-only module parameters.
             unsafe {
+                let cold_post_option =
+                    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                        nv_rs_gp100_cold_post()
+                    } else {
+                        nv_rs_pascal_cold_post_unverified()
+                    };
                 let what = nv_rs_core::mmu::vram::no_vram_size_log(
                     profile.id,
                     pci_device,
-                    nv_rs_pascal_cold_post_unverified(),
+                    cold_post_option,
                 );
                 nv_rs_bringup_note(pci, NOTE_LEGACY_NO_VRAM, raw);
                 nv_rs_legacy_fw_log(pci, what.as_ptr(), errno);

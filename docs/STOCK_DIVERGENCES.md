@@ -356,14 +356,16 @@ a new entry starts at SD-26.
 - **Stock:** the first open runs the VBIOS start program (devinit) when the system firmware did not, and then reads the
   memory size. When the start fails, the open fails with `-EIO` (`rm_init_adapter failed` in `nv.c`).
 - **nvdriver:** runs devinit by default only on the GTX 1070, Tesla P4 and Quadro P400, and with
-  `pascal_cold_post_unverified=1` on other GP104 (not GTX 1080), GP106, GP107 and GP108 cards. On any other card
+  `pascal_cold_post_unverified=1` on other GP104 (not GTX 1080), GP106, GP107 and GP108 cards. With
+  `gp100_cold_post=1` it runs devinit on a Tesla P100 PCIe 16 GB (`10de:15f8`) too, only from the exact power-on
+  state and once per card and module load; a refusal there fails the open with `-ENODEV`. On any other card
   without a measured size the open fails with `-EIO`, a log line and note `4c470020`. It does not choose a size.
   The start after system sleep, or after D3cold with `rtd3_enable=1`, follows the same rule.
 - **Why:** devinit is not proven on the other cards, and a chosen size (16 GiB before) offers memory that does not exist.
 - **Stock's likely reason:** guess: a second card is often not initialized by the system firmware, and must work too.
 - **Suspect it when:** the kernel log says "its memory size cannot be measured", and `nvidia-smi` does not list the card.
 - **Code:** `legacy_runtime_capacity` in `src/nvidia/src/mmu/vram.rs`, `boot_maxwell_pascal_pre_gsp_inner` in
-  `src/nvidia/kernel/adapter_start.rs`.
+  `src/nvidia/kernel/adapter_start.rs`, `src/nvidia/src/gpu/gp100_cold_post.rs`.
 - **Status:** open.
 
 ### SD-31 — GV100 automatic internal VRAM reserve rounds to 2 MiB (`212 MiB + FB / 512`) instead of stock's exact per-heap split

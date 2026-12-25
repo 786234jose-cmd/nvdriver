@@ -678,6 +678,31 @@ fn post_check_requires_cstatus_and_fbpa_agreement() {
     assert_eq!(r.code(), reason::POST_CLEAR);
 }
 
+/// Each refused open names its reason in the kernel log, and only a start that wrote to the PMU
+/// asks for a power cut.
+#[test]
+fn a_refused_open_says_whether_the_power_must_be_cut() {
+    let says = |refusal: Refusal, part: &str| {
+        let text = refusal.log();
+        assert_eq!(text.iter().position(|&b| b == 0), Some(text.len() - 1));
+        let text = core::str::from_utf8(&text[..text.len() - 1]).unwrap();
+        assert!(text.contains("4c470351") && text.contains("gp100_cold_post"));
+        text.contains(part)
+    };
+    let mut m = Model::cold();
+    m.regs.insert(POST, 2);
+    let refused = run(&mut m, &mut FakeLatch::default()).unwrap_err();
+    assert!(says(refused, "refused before anything was started"));
+    assert!(!says(refused, "cut the power"));
+    let mut m = Model::cold();
+    m.done_after = None;
+    let mut latch = FakeLatch::default();
+    let failed = run(&mut m, &mut latch).unwrap_err();
+    assert!(says(failed, "cut the power before another attempt"));
+    let spent = run(&mut m, &mut latch).unwrap_err();
+    assert!(says(spent, "one attempt per card and module load"));
+}
+
 #[test]
 fn allowlists_exclude_the_fbpa_broadcast_window() {
     for register in [0x009a_0000, 0x009a_02f0, 0x009a_065c, 0x009a_0ffc] {

@@ -476,6 +476,32 @@ If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_u
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
 
+### Starting a Tesla P100 that no firmware initialized
+
+A Tesla P100 stays uninitialized when no firmware runs its option ROM, for example in a VM without the ROM or on a host whose UEFI skips the slot. Its memory then has no size, and the kernel log says `GPU not started: its memory size cannot be measured`. Load the module with `gp100_cold_post=1`, and the first open starts the card from its own VBIOS, the way nouveau does. Only the Tesla P100 PCIe 16 GB (`10de:15f8`) is supported.
+
+The kernel log has one `bringup note` per step. `4c47035d` is the result:
+
+| `4c47035d` | Meaning |
+| :--- | :--- |
+| `00000000` | The card was cold and was started. All 16 memory partitions are there and add up to the size the card reports. |
+| `00000001` | The card was already initialized. Nothing was written. |
+| `800000xx` | Refused or failed; `4c470351` holds `xx` again in its top byte, then a detail. |
+
+| `xx` | Reason |
+| :--- | :--- |
+| `01`, `02`, `07` | A register was unstable, read as a PRI error, or could not be read. `07` can also come after the start, when the result is checked. |
+| `03` | Not a GP100 A1. |
+| `04`, `05` | Neither initialized nor in the power-on state, for example because something else used the PMU since power-on, or not a `10de:15f8` (detail `088000`). |
+| `06` | The card already had its attempt since the module was loaded. |
+| `10` to `15` | The VBIOS could not be read twice with the same content, has a layout this code does not know, or there was no memory to hold it. Nothing was written to the PMU. |
+| `20` to `23` | The PMU upload, the VBIOS program or the start of the second VBIOS program failed. |
+| `30` to `34` | The VBIOS program finished, but the memory is not complete. |
+
+The power-on state was measured after the power had been cut. A card that was reset in another way, for example by VFIO between two guests, may not match it and is then refused with `05`.
+
+When the kernel log says `Tesla P100 cold start failed after it began`, shut the machine down and cut its power before the next attempt. Go by this line, not by the number: it comes with every reason from `20` up, and with a late `07`. Later opens log another line, for example that the start is not repeated (`06`); the advice still holds. A reboot may leave the card as it is, and after a module reload a card whose start failed late can pass for an initialized one.
+
 ### `nvidia_rs` stays in use after `GSP-RM not confirmed stopped`
 
 When a teardown cannot prove that GSP-RM stopped, the driver keeps the memory the firmware may still write, logs `quarantined DMA context retaining N allocations`, and refuses to use the GPU again. The kept memory pins the module, so `rmmod nvidia_rs` says it is in use although nothing is. The driver can reset the GPU with a function-level reset (FLR) and then free the memory. It never does that by itself. **Do not do this on a machine whose rules forbid GPU resets, such as geodd03 (AGENTS.md section 2).**

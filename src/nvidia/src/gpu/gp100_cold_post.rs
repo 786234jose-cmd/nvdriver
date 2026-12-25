@@ -218,6 +218,18 @@ impl Refusal {
     pub const fn code(self) -> u32 {
         self.reason >> 24
     }
+
+    /// NUL-terminated `dev_err` text for the open that this refusal ends. A start that failed
+    /// after it began is told apart: only cutting the power is known to bring such a card back.
+    pub const fn log(self) -> &'static [u8] {
+        if self.wrote_pmu {
+            b"Tesla P100 cold start failed after it began; shut down and cut the power before another attempt (reason: bringup note 4c470351, see gp100_cold_post in docs/MODULE_PARAMETERS.md)\0"
+        } else if matches!(self.class, Class::Spent) {
+            b"Tesla P100 cold start not repeated: one attempt per card and module load (reason: bringup note 4c470351, see gp100_cold_post in docs/MODULE_PARAMETERS.md)\0"
+        } else {
+            b"Tesla P100 cold start refused before anything was started (reason: bringup note 4c470351, see gp100_cold_post in docs/MODULE_PARAMETERS.md)\0"
+        }
+    }
 }
 
 const fn why(code: u32, detail: u32) -> u32 {

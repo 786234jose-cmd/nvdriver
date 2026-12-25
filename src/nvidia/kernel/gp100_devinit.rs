@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_gp100_cold_fb() -> u32;
+    fn nv_rs_legacy_fw_log(pci: *mut c_void, what: *const u8, err: i32);
 }
 
 /// Errno for every refusal: the same `-ENODEV` the runtime returns today when it finds a
@@ -149,6 +150,10 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
             let _ = cold_fb::apply(&mut io, unsafe { nv_rs_gp100_cold_fb() });
             Ok(())
         }
-        Err(_) => Err(REFUSED),
+        Err(refusal) => {
+            // SAFETY: `pci` is the live token of `guard`, the text is static and NUL-terminated.
+            unsafe { nv_rs_legacy_fw_log(pci, refusal.log().as_ptr(), REFUSED) };
+            Err(REFUSED)
+        }
     }
 }

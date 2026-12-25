@@ -4,8 +4,7 @@
 //! * `nvkm/subdev/devinit/gm200.c` for DEVINIT/PRE_OS upload and execution
 //!   (`pmu_code`, `pmu_data`, `pmu_args`, `pmu_exec`);
 //! * `nvkm/falcon/gm200.c` + `nvkm/subdev/pmu/gm200.c` for the PMU reset, which the
-//!   caller supplies through [`Io::reset_pmu`] (the kernel uses the GP100 runtime's own
-//!   `gm200_reset_pmu`, already hardware-tested for the ACR load).
+//!   caller supplies through [`Io::reset_pmu`] (`gp100_pmu_reset::reset_pmu` in the kernel).
 //!
 //! Imported from upstream PR 453 (Selten23) and adapted:
 //! * the reset moved to the caller (see above);

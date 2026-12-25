@@ -103,9 +103,20 @@ static u64 fixture_host_ns(void)
 /* For a test that measures its waits: while host time is stopped, a pause of the host does not count. */
 static u64 fixture_host_stopped_at;
 void fixture_clock_stop_host_time(bool stop) { fixture_host_stopped_at = stop ? fixture_host_ns() : 0; }
+/* A DMA revocation due at a time of this clock (TestDmaRevoked::from in ga10x_gsp.rs): it takes effect when the clock
+ * is read at or past that time. A host thread that revokes after some host time cannot stand in for it, as the waits
+ * above make this clock run far ahead of the host's: a 20 ms host sleep came to seconds of a polling wait. */
+void fixture_suspend_dma_revoke(bool revoked); /* tests/dma-mock/ffi.c */
+static u64 fixture_dma_revoke_at;
+void fixture_clock_revoke_dma_at(u64 at) { fixture_dma_revoke_at = at; }
 u64 nv_rs_clock_monotonic_ns(void)
 {
-    return (fixture_host_stopped_at ? fixture_host_stopped_at : fixture_host_ns()) + fixture_waited_ns;
+    u64 now = (fixture_host_stopped_at ? fixture_host_stopped_at : fixture_host_ns()) + fixture_waited_ns;
+    if (fixture_dma_revoke_at && now >= fixture_dma_revoke_at) {
+        fixture_dma_revoke_at = 0;
+        fixture_suspend_dma_revoke(true);
+    }
+    return now;
 }
 /* Host stand-in for clock_adapter.c: one 4 ms tick (HZ=250), the same order as a kernel jiffy. */
 u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }

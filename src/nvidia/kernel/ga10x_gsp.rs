@@ -7513,45 +7513,51 @@ fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp)
     // SAFETY: a switch of the single-threaded test adapter; nothing reads a register once `pci` is closed below
     unsafe { fixture_gsp_regs_of(pci) };
     gsp.pci = pci;
-    let result = run(gsp);
+    // A failing `run` still gives back the queue memory and the handle: a DMA allocation left live makes every later
+    // `fixture_pci_close` of the test binary fail, and so every later test that closes one.
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| run(gsp)));
     gsp.pci = ptr::null_mut();
     gsp.shm.free(&mut gsp.dma);
-    assert!(gsp.dma.close_in_place().is_ok());
+    let dma_closed = gsp.dma.close_in_place().is_ok();
     drop(state);
-    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    let pci_closed = unsafe { fixture_pci_close(pci) };
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(dma_closed);
+    assert_eq!(pci_closed, 0);
     result
 }
 
-/// While this lives, the DMA of every PCI handle of the test adapter is revoked, at once or from `after_ms` on.
+/// While this lives, the DMA of every PCI handle of the test adapter is revoked, at once or from `after_ms` on. The
+/// time is that of the test clock, which the waits of the code under test advance without sleeping
+/// (tests/kernel-unit/ffi.c).
 #[cfg(test)]
-struct TestDmaRevoked(Option<std::thread::JoinHandle<()>>);
+struct TestDmaRevoked;
+#[cfg(test)]
+unsafe extern "C" {
+    fn fixture_suspend_dma_revoke(revoked: bool);
+    fn fixture_clock_revoke_dma_at(at_ns: u64);
+}
 #[cfg(test)]
 impl TestDmaRevoked {
-    fn set(revoked: bool) {
-        unsafe extern "C" {
-            fn fixture_suspend_dma_revoke(revoked: bool);
-        }
-        // SAFETY: an atomic switch of the test adapter
-        unsafe { fixture_suspend_dma_revoke(revoked) };
-    }
     fn now() -> Self {
-        Self::set(true);
-        Self(None)
+        // SAFETY: an atomic switch of the test adapter
+        unsafe { fixture_suspend_dma_revoke(true) };
+        Self
     }
     fn from(after_ms: u64) -> Self {
-        Self(Some(std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(after_ms));
-            Self::set(true);
-        })))
+        // SAFETY: a store of the single-threaded test clock
+        unsafe { fixture_clock_revoke_dma_at(now_ns() + after_ms * 1_000_000) };
+        Self
     }
 }
 #[cfg(test)]
 impl Drop for TestDmaRevoked {
     fn drop(&mut self) {
-        if let Some(thread) = self.0.take() {
-            thread.join().unwrap();
+        // SAFETY: as in `from` and `now`
+        unsafe {
+            fixture_clock_revoke_dma_at(0);
+            fixture_suspend_dma_revoke(false);
         }
-        Self::set(false);
     }
 }
 

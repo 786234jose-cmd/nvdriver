@@ -36,7 +36,8 @@ pub const BLCG_MAX_SAVED: usize = 96;
 pub const ELCG_SLOT_BASE: u32 = 0x02_0200;
 /// Number of ELCG slot registers initialized by stock `_nv019186rm`.
 pub const ELCG_SLOT_COUNT: usize = 24;
-/// Number of leading slots enabled by default in `ElcgMode::StockFirstEight`.
+/// Number of leading slots enabled in `ElcgMode::StockFirstEight` (stock divergence SD-279:
+/// stock derives active engine slots from `NV_PTOP_DEVICE_INFO` `0x22700` bits 29:26).
 pub const ELCG_STOCK_ENABLED_SLOTS: usize = 8;
 /// Idle filter registers cleared to `0` by stock `_nv019186rm`.
 pub const ELCG_IDLE_FILTER_0: u32 = 0x02_0288;
@@ -427,11 +428,27 @@ mod tests {
         let mut saved = BlcgSaved::zeroed();
         let w = apply_blcg_slcg(&mut io, CgMode::AllPoweredBoth, &mut saved);
         assert!(w > 0);
+        assert!(
+            saved.count > 0,
+            "must have written and saved BLCG registers"
+        );
         assert_eq!(io.regs[&fault_reg], 0xbadf_5040);
         assert!(!saved.regs[..saved.count].contains(&fault_reg));
+        // Verify at least one BLCG register actually changed from its original baseline.
+        let sample_reg = saved.regs[0];
+        assert_ne!(io.regs[&sample_reg], expected_orig[&sample_reg]);
 
+        io.writes.clear();
         let (rw, failed) = restore_blcg_slcg(&mut io, &saved);
         assert!(!failed && rw > 0);
+        // Verify BLCG registers are restored at the tail in exact reverse order of `saved`.
+        let tail_start = io.writes.len() - saved.count;
+        let restored_regs: Vec<u32> = io.writes[tail_start..].iter().map(|&(r, _)| r).collect();
+        let expected_rev: Vec<u32> = saved.regs[..saved.count].iter().rev().copied().collect();
+        assert_eq!(
+            restored_regs, expected_rev,
+            "BLCG restore must run in reverse order"
+        );
         for (&reg, &orig) in &expected_orig {
             if reg == fault_reg {
                 assert_eq!(io.regs[&reg], 0xbadf_5040);

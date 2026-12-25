@@ -748,7 +748,7 @@ MODULE_PARM_DESC(gm200_cg, "Opt-in GM200 BLCG/SLCG from clock_gating_gm200_table
 u32 nv_rs_gm200_cg(void) { return gm200_cg; }
 static unsigned int gm200_elcg = 0;
 module_param(gm200_elcg, uint, 0444);
-MODULE_PARM_DESC(gm200_elcg, "Opt-in GM200 ELCG (0x20200..0x2025c + 0x20288/8c) per 580 _nv019186rm/_nv019184rm (0=off default, 1=enable all 24 slots, 2=no-op/dump, 3=init only, 4=stock match: enable 0..7 + init 8..23; restored on teardown, #1750)");
+MODULE_PARM_DESC(gm200_elcg, "Opt-in GM200 ELCG (0x20200..0x2025c + 0x20288/8c) per 580 _nv019186rm/_nv019184rm (0=off default, 1=enable all 24 slots, 2=no-op/dump, 3=init only, 4=enable slots 0..7 + init 8..23; restored on teardown, #1750)");
 u32 nv_rs_gm200_elcg(void) { return gm200_elcg; }
 static char gddr5x_timing_map[256] = "";
 module_param_string(gddr5x_timing_map, gddr5x_timing_map, sizeof(gddr5x_timing_map), 0644);

@@ -13208,8 +13208,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
 #[cfg(not(nv_rs_edu_guest))]
 fn client_device_pinned(gpu: u32, client: u32, owner: Option<u64>) -> bool {
     owner == Some(RETAINED_GSP_CLOSE_OWNER)
-        || crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
-            != crate::gsp_bringup::PM_QUARANTINE_NONE
+        || crate::gsp_bringup::dma_quarantined(gpu)
         || crate::ga10x::get(gpu)
             .is_some_and(|g| crate::ga10x_objects::has_retained_channel_memory(g, client))
 }

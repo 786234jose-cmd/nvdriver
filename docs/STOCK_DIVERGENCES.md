@@ -1993,6 +1993,8 @@ a new entry starts at SD-26.
   Another client of the same program that has not used it goes on as before. The client's memory stays allocated, also
   after the program has ended, until the stop of the GPU is confirmed. Nothing confirms it later for a GPU that stays
   quarantined, so then it takes a reboot.
+  Pages whose unmap on such a GPU was not confirmed before it ended stay allocated in the same way, whoever owned them.
+  Each later free of any program tries their unmap again.
   Not covered: the display module's own client, whose frees go on as before, so a buffer that the display writes to can
   be handed out again; and the program's memory on a second GPU, if the last close of that GPU's node comes before the
   close of its control node.
@@ -2001,7 +2003,8 @@ a new entry starts at SD-26.
 - **Suspect it when:** after a GPU was lost or `GSP-RM not confirmed stopped`, a program gets `NV_ERR_INVALID_STATE`
   (`0x40`) from every free in one of its clients, also for objects on its other GPUs, and that memory stays in use after
   it has ended.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`).
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`),
+  `src/nvidia/kernel/gsp_route.rs` (`ended_gpu_may_dma`).
 - **Status:** open. Tested on the host only.
 
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap

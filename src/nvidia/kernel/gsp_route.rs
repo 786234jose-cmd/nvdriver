@@ -2167,9 +2167,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
     match gpu_nice {
         Some(tbl) => tbl.clear_gpu_scheduling(gpu),
         None => unsafe {
-            let dma_quiesced = crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
-                == crate::gsp_bringup::PM_QUARANTINE_NONE;
-            crate::rmapi_node::on_gsp_gpu_teardown(gpu, dma_quiesced);
+            crate::rmapi_node::on_gsp_gpu_teardown(gpu, !crate::gsp_bringup::dma_quarantined(gpu));
         },
     }
 }
@@ -13583,13 +13581,19 @@ pub(crate) fn ga10x_has_vas_root(gpu: u32, root: u64) -> bool {
     ga10x::get(gpu).is_some_and(|g| objs::has_vas_root(g, root))
 }
 
+/// Whether `gpu`, which is not a running GA10x GPU, may still walk its page tables: it has a session of `gsp_bringup`,
+/// or its GSP-RM ended without a confirmed stop (stock divergence SD-182).
+fn ended_gpu_may_dma(gpu: u32) -> bool {
+    crate::gsp_bringup::has_active_session(gpu) || crate::gsp_bringup::dma_quarantined(gpu)
+}
+
 /// True when the specific GA10x address space `(gpu, root, space_id)` may still have active
 /// page-table entries or unretired TLB state. Returns `false` once the owning VA space has been
 /// confirmed torn down and flushed/invalidated by `vas_release` (even if `root` was later
-/// recycled for another client under a new `space_id`).
+/// recycled for another client under a new `space_id`), or the GPU was confirmed stopped.
 pub(crate) fn ga10x_space_active(gpu: u32, root: u64, space_id: u64) -> bool {
     let Some(g) = ga10x::get(gpu) else {
-        return crate::gsp_bringup::has_active_session(gpu);
+        return ended_gpu_may_dma(gpu);
     };
     if root == 0 {
         return objs::has_any_device_default_vas(g);
@@ -13668,10 +13672,7 @@ pub(crate) fn ga10x_unmap_default_root(
         return Some(nv_rs_core::rmapi::status::OK);
     }
     let Some(g) = ga10x::get(gpu) else {
-        if !crate::gsp_bringup::has_active_session(gpu) {
-            return Some(nv_rs_core::rmapi::status::OK);
-        }
-        return None;
+        return (!ended_gpu_may_dma(gpu)).then_some(nv_rs_core::rmapi::status::OK);
     };
     if !objs::has_any_device_default_vas(g) {
         return Some(nv_rs_core::rmapi::status::OK);
@@ -20638,6 +20639,62 @@ mod tests {
 
     fn take_events_later_calls() -> u32 {
         EVENTS_LATER_CALLS.with(|n| n.replace(0))
+    }
+
+    /// A mapping whose unmap was not confirmed keeps its pages, and its address, when its GPU then ends without a
+    /// confirmed stop. The free of any object retries all such unmaps, also one of a client that never used that GPU.
+    #[test]
+    fn a_quarantined_gpu_keeps_the_mappings_whose_unmap_was_not_confirmed() {
+        use crate::gsp_bringup::{
+            mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock,
+        };
+        let _guard = test_quarantine_lock();
+        let (gpu, other) = (0xd31, 0xd32);
+        for (space_pdb, space_id) in [(0x10_0000, 5), (0, 0)] {
+            for quarantined in [other, gpu] {
+                reset_native_quarantine_for_test();
+                mark_native_quarantine_for_test(quarantined);
+                let mut node = Node::new();
+                let unconfirmed = nv_rs_core::rmapi::gpu::DmaMapRecord {
+                    client: 0,
+                    dma: 0,
+                    memory: 0,
+                    resolved_mem: 0,
+                    gpu,
+                    space_pdb,
+                    space_id,
+                    va: 0x20_0000,
+                    size: 0x1000,
+                    phys_gpu: gpu,
+                    phys_size: 0x1000,
+                    phys_backing: None,
+                    pending_cleanup: true,
+                    hw_mapped: true,
+                    mem_mapper_cleanup: false,
+                    dma_sparse: false,
+                };
+                node.classes.record_dma_map(unconfirmed).unwrap();
+                nv_rs_core::rmapi::gpu::Bound {
+                    classes: &mut node.classes,
+                    gpus: &mut node.gpus,
+                    os: &mut nv_rs_core::rmapi::memory::NoOs,
+                    engine: &mut crate::rmapi_engine::LiveEnginePool::new(),
+                    nested: &mut [],
+                }
+                .drain_pending_unmap_cleanups();
+                // a new mapping at the address shows whether the old one is still held
+                let new = nv_rs_core::rmapi::gpu::DmaMapRecord {
+                    client: 0xc1d0_0031,
+                    dma: 0x50a0_0031,
+                    memory: 0x0040_0031,
+                    resolved_mem: 0x0040_0031,
+                    pending_cleanup: false,
+                    ..unconfirmed
+                };
+                assert_eq!(node.classes.record_dma_map(new).is_err(), quarantined == gpu, "{space_pdb:x}");
+            }
+        }
+        reset_native_quarantine_for_test();
     }
 
     /// A native free whose dependants included context DMAs (a memory object's) clears their display

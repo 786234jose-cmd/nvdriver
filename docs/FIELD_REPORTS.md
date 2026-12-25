@@ -5,6 +5,10 @@ Summaries of independent installs on real hardware. Each heading links the full 
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce RTX 2060 Mobile (TU106M, 6 GiB, 256 MiB BAR1), bare-metal hybrid Optimus laptop, Omarchy kernel 7.3.10 (`580.178.04` GSP-RM) — [full report](FIELD-REPORT-rtx2060m-tu106m-optimus.md)
+
+Bare `master` `2442263b` on an Acer Nitro AN515 in Optimus hybrid mode; the Intel UHD 630 iGPU drives the eDP desktop and `nvidia_rs.ko` drives the NVIDIA GPU for compute/render only. Cold GSP-RM `580.178.04` bring-up completes in 0x398 = 920 ms with no #1252 `mbox0 = 0xb` (first bare-metal **mobile** TU106M result); CUDA parity suite passes 37/37 (two identical runs), NVENC/NVDEC functional passes for H.264 and HEVC, 10/10 warm reloads via `tools/dev_reload.sh` (GSP-RM up 0x38e–0x396 = 910–918 ms each), `nvidia-smi`/NVML and hwmon work (5 telemetry fields answer `Invalid Argument` — the documented 620-userspace-vs-580-GSP mismatch), and **S3 suspend/resume works** (full re-init after resume, first mobile-Turing S3 result). The Vulkan probe passes through the 195 compat nodes. A real Proton/DXVK game (Cuphead) shows GPU activity at 40% load, but its window stays black and its frames were not verified: there is no NVIDIA DRM render node (Optimus Stage 1/2 not enabled; Turing display untested on silicon). Stock 620.85.02 userspace coexists with the 580 GSP-RM for all of the above.
+
 ## Quadro RTX 4000 Mobile (TU104GLM, 8 GiB), bare-metal hybrid laptop, NixOS 27.05 kernel 7.3.9-xanmod1 (`580.196.07` GSP-RM) — [full report](FIELD-REPORT-quadro-rtx4000-tu104glm-nixos.md)
 
 Bare `master` `f691271c` on a ThinkPad P53 in hybrid mode; the Intel iGPU drives the eDP desktop and

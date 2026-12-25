@@ -93,6 +93,7 @@ pub enum I2cError {
     NoAck,
     Timeout,
     BusBusy,
+    InvalidSample,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -569,6 +570,18 @@ pub fn ina3221_read_board_power<R: RegisterIo, D: FnMut(u32)>(
     )
 }
 
+/// Returns whether `(mfg_id, die_id)` matches a Texas Instruments INA3221 power monitor.
+pub const fn is_ina3221_id(mfg_id: u16, die_id: u16) -> bool {
+    mfg_id == INA3221_MFG_ID_TI && die_id == INA3221_DIE_ID_3221
+}
+
+impl Ina3221Reading {
+    /// Returns whether this reading's ID registers match a TI INA3221.
+    pub const fn is_ti_3221(&self) -> bool {
+        is_ina3221_id(self.mfg_id, self.die_id)
+    }
+}
+
 /// Shared INA3221 probe and 3-channel power summation over an arbitrary 16-bit register reader.
 pub fn ina3221_read_board_power_with<F>(
     shunt_fxp8_8: [u32; 3],
@@ -579,6 +592,14 @@ where
 {
     let mfg_id = read_reg16(INA3221_REG_MFG_ID)?;
     let die_id = read_reg16(INA3221_REG_DIE_ID)?;
+    if !is_ina3221_id(mfg_id, die_id) {
+        return Ok(Ina3221Reading {
+            mfg_id,
+            die_id,
+            ch_mw: [0; 3],
+            total_mw: 0,
+        });
+    }
     let mut ch_mw = [0u32; 3];
     let mut total_mw = 0u32;
     let regs_pair = [
@@ -591,7 +612,13 @@ where
             continue;
         }
         let shunt = read_reg16(regs_pair[i].0)?;
+        if shunt == 0xffff {
+            return Err(I2cError::InvalidSample);
+        }
         let bus = read_reg16(regs_pair[i].1)?;
+        if bus == 0xffff {
+            return Err(I2cError::InvalidSample);
+        }
         let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
         ch_mw[i] = mw;
         total_mw = total_mw.saturating_add(mw);
@@ -688,6 +715,80 @@ mod tests {
             ina3221_channel_mw_fxp8_8(shunt_raw, bus_raw, 0x0280),
             192_000
         );
+    }
+
+    #[test]
+    fn ina3221_rejects_ffff_on_any_enabled_channel_and_skips_disabled() {
+        let mut regs_seen = std::vec::Vec::new();
+        let valid_shunt = 0x07d0u16; // 5 mOhm -> 24,000 mW with bus 0x2ee0
+        let valid_bus = 0x2ee0u16;
+        let channels = [
+            (INA3221_REG_CH1_SHUNT, INA3221_REG_CH1_BUS),
+            (INA3221_REG_CH2_SHUNT, INA3221_REG_CH2_BUS),
+            (INA3221_REG_CH3_SHUNT, INA3221_REG_CH3_BUS),
+        ];
+        for (ch_idx, (shunt_reg, bus_reg)) in channels.iter().copied().enumerate() {
+            for bad_reg in [shunt_reg, bus_reg] {
+                regs_seen.clear();
+                let mut shunts = [0x0500u32; 3];
+                let disabled_idx = (ch_idx + 2) % 3;
+                shunts[disabled_idx] = 0;
+                let res = ina3221_read_board_power_with(shunts, |reg| {
+                    regs_seen.push(reg);
+                    Ok(match reg {
+                        INA3221_REG_MFG_ID => INA3221_MFG_ID_TI,
+                        INA3221_REG_DIE_ID => INA3221_DIE_ID_3221,
+                        r if r == bad_reg => 0xffff,
+                        INA3221_REG_CH1_SHUNT | INA3221_REG_CH2_SHUNT | INA3221_REG_CH3_SHUNT => {
+                            valid_shunt
+                        }
+                        INA3221_REG_CH1_BUS | INA3221_REG_CH2_BUS | INA3221_REG_CH3_BUS => {
+                            valid_bus
+                        }
+                        other => panic!("unexpected reg 0x{other:02x}"),
+                    })
+                });
+                assert_eq!(res, Err(I2cError::InvalidSample));
+                assert!(!regs_seen.contains(&channels[disabled_idx].0));
+                assert!(!regs_seen.contains(&channels[disabled_idx].1));
+            }
+        }
+
+        // Disabled channel returning 0xffff if ignored does not affect valid enabled channels.
+        let reading = ina3221_read_board_power_with([0x0500, 0, 0x0500], |reg| match reg {
+            INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+            INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+            INA3221_REG_CH1_SHUNT | INA3221_REG_CH3_SHUNT => Ok(valid_shunt),
+            INA3221_REG_CH1_BUS | INA3221_REG_CH3_BUS => Ok(valid_bus),
+            INA3221_REG_CH2_SHUNT | INA3221_REG_CH2_BUS => {
+                panic!("disabled CH2 must not be polled")
+            }
+            other => panic!("unexpected reg 0x{other:02x}"),
+        })
+        .unwrap();
+        assert_eq!(reading.ch_mw, [24_000, 0, 24_000]);
+        assert_eq!(reading.total_mw, 48_000);
+    }
+
+    #[test]
+    fn ina3221_preserves_unrecognized_ids_before_channel_sample_check() {
+        for (bad_mfg, bad_die) in [(0x1234, INA3221_DIE_ID_3221), (INA3221_MFG_ID_TI, 0x9999)] {
+            let mut regs_seen = std::vec::Vec::new();
+            let reading = ina3221_read_board_power_with([0x0500, 0x0500, 0x0500], |reg| {
+                regs_seen.push(reg);
+                Ok(match reg {
+                    INA3221_REG_MFG_ID => bad_mfg,
+                    INA3221_REG_DIE_ID => bad_die,
+                    _ => 0xffff,
+                })
+            })
+            .expect("wrong IDs must return Ok(reading) for non-retryable ID classification");
+            assert_eq!(reading.mfg_id, bad_mfg);
+            assert_eq!(reading.die_id, bad_die);
+            assert_eq!(reading.ch_mw, [0, 0, 0]);
+            assert_eq!(reading.total_mw, 0);
+            assert_eq!(regs_seen, [INA3221_REG_MFG_ID, INA3221_REG_DIE_ID]);
+        }
     }
 
     #[test]
@@ -1004,5 +1105,26 @@ mod tests {
             Err(I2cError::NoAck)
         );
         assert_eq!(bus.release_attempts, 3);
+    }
+
+    #[test]
+    fn ina3221_shunt_0xffff_returns_invalid_sample_before_bus_read_error() {
+        let mut bus_read = false;
+        let err = ina3221_read_board_power_with([0x0500, 0, 0], |reg| match reg {
+            INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+            INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+            INA3221_REG_CH1_SHUNT => Ok(0xffff),
+            INA3221_REG_CH1_BUS => {
+                bus_read = true;
+                Err(I2cError::Timeout)
+            }
+            _ => Err(I2cError::BusError),
+        })
+        .unwrap_err();
+        assert_eq!(err, I2cError::InvalidSample);
+        assert!(
+            !bus_read,
+            "bus register must not be read after shunt == 0xffff"
+        );
     }
 }

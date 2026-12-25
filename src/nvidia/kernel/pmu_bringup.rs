@@ -6482,6 +6482,63 @@ fn with_pmgr_i2c_lock<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+fn classify_ina3221_discovery(
+    res: Result<pmgr_i2c::Ina3221Reading, pmgr_i2c::I2cError>,
+) -> Option<(bool, u32, u32, u32)> {
+    match res {
+        Ok(r) => {
+            let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+            Some((r.is_ti_3221(), id_word, r.ch_mw[0], r.ch_mw[2]))
+        }
+        Err(pmgr_i2c::I2cError::InvalidSample) => {
+            // `ina3221_read_board_power_with` only returns `InvalidSample` after
+            // confirming `INA3221_MFG_ID_TI` / `INA3221_DIE_ID_3221`; preserve sensor
+            // discovery so subsequent polls can retry once the sample settles.
+            let id_word = (u32::from(pmgr_i2c::INA3221_MFG_ID_TI) << 16)
+                | u32::from(pmgr_i2c::INA3221_DIE_ID_3221);
+            Some((true, id_word, 0, 0))
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ina3221_discovery_preserves_valid_id_across_transient_invalid_sample() {
+    use pmgr_i2c::{
+        INA3221_DIE_ID_3221, INA3221_MFG_ID_TI, INA3221_REG_CH1_BUS, INA3221_REG_CH1_SHUNT,
+        INA3221_REG_DIE_ID, INA3221_REG_MFG_ID, I2cError, ina3221_read_board_power_with,
+    };
+
+    let first = ina3221_read_board_power_with([256, 0, 0], |reg| match reg {
+        INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+        INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+        INA3221_REG_CH1_SHUNT => Ok(0xffff),
+        INA3221_REG_CH1_BUS => Ok(0x2ee0),
+        _ => Ok(0),
+    });
+    assert_eq!(first, Err(I2cError::InvalidSample));
+    let (discovered, id_word, ch0, ch2) =
+        classify_ina3221_discovery(first).expect("valid-ID InvalidSample must preserve discovery");
+    assert!(discovered);
+    assert_eq!(
+        id_word,
+        (u32::from(INA3221_MFG_ID_TI) << 16) | u32::from(INA3221_DIE_ID_3221)
+    );
+    assert_eq!((ch0, ch2), (0, 0));
+
+    let second = ina3221_read_board_power_with([256, 0, 0], |reg| match reg {
+        INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+        INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+        INA3221_REG_CH1_SHUNT => Ok(0x0100),
+        INA3221_REG_CH1_BUS => Ok(0x2ee0),
+        _ => Ok(0),
+    })
+    .expect("settled telemetry poll must succeed");
+    assert!(second.is_ti_3221());
+    assert!(second.total_mw > 0);
+}
+
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
     with_pmgr_i2c_lock(|| {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
@@ -6498,19 +6555,17 @@ fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
                 }
             }
             for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
-                if let Ok(r) =
-                    pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
-                        nv_rs_os_busy_us(us)
-                    })
-                {
-                    let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+                let res = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| {
+                    // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+                    unsafe { nv_rs_os_busy_us(us) }
+                });
+                if let Some((found, id_word, ch0, ch2)) = classify_ina3221_discovery(res) {
                     let loc_word = (port << 8) | u32::from(addr);
+                    // SAFETY: `nv_rs_pmgr_power_log` logs scalar telemetry words only.
                     unsafe {
-                        nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+                        nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, ch0, ch2);
                     }
-                    if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
-                        && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
-                    {
+                    if found {
                         return Some((port, addr));
                     }
                 }

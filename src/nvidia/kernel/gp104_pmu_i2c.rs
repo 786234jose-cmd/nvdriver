@@ -24,7 +24,9 @@ use nv_rs_core::{
         firmware_unpack::{self, Limits, Workspace},
         gp106_acr, gp106_acr_verify, gp106_sec2_boot, gp106_sec2_control, gp106_sec2_inputs,
         gp106_sec2_run, gp106_upload, gp106_wpr, nvdec_hs_run as flcn, pmu_bar2,
-        pmu_events, pmu_fbq, pmu_i2c, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload,
+        pmu_events, pmu_fbq,
+        pmu_i2c::{self, CarveLayout, PMU_PT_PAGES, WPR_BYTES},
+        pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload,
         registers::RegisterIo,
         wpr_blob,
     },
@@ -48,16 +50,8 @@ unsafe extern "C" {
 const NOTE_PMU_I2C_STAGE: u32 = 0x5049_0001;
 const NOTE_PMU_I2C_DETAIL: u32 = 0x5049_0002;
 
-/// Size carved from the unused top `[vram_bytes - 48 MiB .. vram_bytes)` band.
-const CARVE_BYTES: u64 = 0x40_0000;
-const WPR_BYTES: u64 = 0x0a_0000;
-const SEC2_HS_OFFSET: u64 = 0x14_0000;
-const SEC2_PT_OFFSET: u64 = 0x16_0000;
-const PMU_SURF_OFFSET: u64 = 0x18_0000;
 const PMU_SURF_BYTES: u32 = 0x20_7a00;
 const PMU_SURF_ALLOC_BYTES: u64 = 0x20_8000;
-const PMU_PT_OFFSET: u64 = 0x38_8000;
-const PMU_PT_PAGES: usize = 7;
 
 const PMU_BOOT_VECTOR: u32 = 0x5e00;
 const PMU_OS_WORD: u32 = 0x0249_8436;
@@ -75,50 +69,6 @@ const MMU_INVALIDATE: u32 = 0x10_0cbc;
 const POLL_STEP_US: u32 = 10;
 const TIMEOUT_POLLS: u32 = 200_000;
 const INIT_TIMEOUT_POLLS: u32 = 100_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CarveLayout {
-    base: u64,
-    wpr_shadow: u64,
-    wpr_primary: u64,
-    sec2_hs: u64,
-    sec2_pages: [u64; gp106_sec2::PAGES],
-    pmu_surface: u64,
-    pmu_pages: [u64; PMU_PT_PAGES],
-}
-
-impl CarveLayout {
-    fn from_vram(probed_vram: Option<u64>, vram_bytes: u64) -> Option<Self> {
-        let probed = probed_vram?;
-        if probed < vram_bytes || vram_bytes < 512 * 1024 * 1024 {
-            return None;
-        }
-        // Place inside the upper [vram_bytes - 48 MiB .. vram_bytes) tail reserved above the
-        // RM `legacy_vram_window` cursor and below `probed`, aligned to 2 MiB (128 KiB WPR safe).
-        let aligned_top = vram_bytes & !0x1f_ffff;
-        let base = aligned_top.checked_sub(CARVE_BYTES)?;
-        if base < vram_bytes.saturating_sub(48 * 1024 * 1024) {
-            return None;
-        }
-        let mut sec2_pages = [0u64; gp106_sec2::PAGES];
-        for (i, slot) in sec2_pages.iter_mut().enumerate() {
-            *slot = base + SEC2_PT_OFFSET + (i as u64) * K4;
-        }
-        let mut pmu_pages = [0u64; PMU_PT_PAGES];
-        for (i, slot) in pmu_pages.iter_mut().enumerate() {
-            *slot = base + PMU_PT_OFFSET + (i as u64) * K4;
-        }
-        Some(Self {
-            base,
-            wpr_shadow: base,
-            wpr_primary: base + WPR_BYTES,
-            sec2_hs: base + SEC2_HS_OFFSET,
-            sec2_pages,
-            pmu_surface: base + PMU_SURF_OFFSET,
-            pmu_pages,
-        })
-    }
-}
 
 struct Bus<'a>(&'a mut LockedGpuRegisters);
 
@@ -261,12 +211,12 @@ fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), 
     for b in pages.iter_mut() {
         *b = black_box(0);
     }
-    let inst_root = layout.pmu_pages[1];
-    let pd2 = layout.pmu_pages[2];
-    let pd1 = layout.pmu_pages[3];
-    let pd0 = layout.pmu_pages[4];
-    let pt0 = layout.pmu_pages[5];
-    let pt1 = layout.pmu_pages[6];
+    let inst_root = layout.pmu_page(1);
+    let pd2 = layout.pmu_page(2);
+    let pd1 = layout.pmu_page(3);
+    let pd0 = layout.pmu_page(4);
+    let pt0 = layout.pmu_page(5);
+    let pt1 = layout.pmu_page(6);
 
     let put64 = |buf: &mut [u8], page_idx: usize, offset: usize, val: u64| {
         let base = page_idx * page_bytes + offset;
@@ -314,7 +264,7 @@ fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), 
         let entry = nv_rs_core::mmu::encode_pte(
             Architecture::Pascal,
             Pte {
-                address: layout.pmu_surface + p * K4,
+                address: layout.pmu_surface() + p * K4,
                 aperture: Aperture::Video,
                 protection: Protection::ReadWriteAtomic,
                 cached: true,
@@ -441,7 +391,7 @@ impl pmu_ls_start::Io for PmuIo<'_> {
         let _ = self.guard.read(pmu_level::PRAMIN);
         invalidate_mmu_space(
             self.guard,
-            self.layout.pmu_pages[1],
+            self.layout.pmu_page(1),
             pmu_bar2::INVALIDATE_SPACE,
         )?;
         Ok(())
@@ -453,7 +403,7 @@ impl pmu_ls_start::Io for PmuIo<'_> {
         self.win
             .write(
                 &mut bus,
-                self.layout.pmu_surface + pmu_ls_start::SURFACE_ADDRESS_OFFSET,
+                self.layout.pmu_surface() + pmu_ls_start::SURFACE_ADDRESS_OFFSET,
                 &bytes,
             )
             .map_err(|_| NvStatus(0xffff))?;
@@ -504,7 +454,7 @@ impl pmu_fbq::Io for PmuIo<'_> {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let mut bus = Bus(self.guard);
-        let addr = self.layout.pmu_surface + u64::from(offset);
+        let addr = self.layout.pmu_surface() + u64::from(offset);
         if addr & 3 == 0 && out.len() & 3 == 0 {
             return self.win.read(&mut bus, addr, out).map_err(|_| NvStatus(0xffff));
         }
@@ -532,7 +482,7 @@ impl pmu_fbq::Io for PmuIo<'_> {
         }
         let mut bus = Bus(self.guard);
         self.win
-            .write(&mut bus, self.layout.pmu_surface + u64::from(offset), bytes)
+            .write(&mut bus, self.layout.pmu_surface() + u64::from(offset), bytes)
             .map_err(|_| NvStatus(0xffff))
     }
     fn surface_write_command(
@@ -564,7 +514,7 @@ impl pmu_fbq::Io for PmuIo<'_> {
         self.win
             .write(
                 &mut bus,
-                self.layout.pmu_surface + u64::from(offset),
+                self.layout.pmu_surface() + u64::from(offset),
                 &self.cmd_buf[..elem],
             )
             .map_err(|_| NvStatus(0xffff))
@@ -1075,12 +1025,16 @@ impl Session {
     }
 
     /// Boots GP104 ACR + LS PMU inside the top VRAM carve and waits for `INIT`.
+    /// Fails closed when `retired_pages` is `None` (retired-page availability unknown) or when
+    /// any retired page or reserved range overlaps the top-VRAM carve.
     #[inline(never)]
     pub fn start(
         lease: &GpuLease,
         fw_pack: &Result<LoadedPack, crate::firmware_pack::Error>,
         probed_vram: Option<u64>,
         vram_bytes: u64,
+        retired_pages: Option<&[u64]>,
+        reserved_ranges: &[pmu_i2c::ReservedRange],
     ) -> Result<Self, StartError> {
         let pci = lease.pci_token();
         let prior_unresolved = has_prior_unresolved(lease);
@@ -1100,7 +1054,14 @@ impl Session {
                 StartError::Clean(-22)
             }
         })?;
-        Self::start_with_pack(lease, &pack, probed_vram, vram_bytes)
+        Self::start_with_pack(
+            lease,
+            &pack,
+            probed_vram,
+            vram_bytes,
+            retired_pages,
+            reserved_ranges,
+        )
     }
 
     #[inline(never)]
@@ -1109,6 +1070,8 @@ impl Session {
         pack: &Pack<'_>,
         probed_vram: Option<u64>,
         vram_bytes: u64,
+        retired_pages: Option<&[u64]>,
+        reserved_ranges: &[pmu_i2c::ReservedRange],
     ) -> Result<Self, StartError> {
         let pci = lease.pci_token();
         let prior_unresolved = has_prior_unresolved(lease);
@@ -1130,7 +1093,9 @@ impl Session {
                 StartError::Clean(err)
             });
         }
-        let Some(layout) = CarveLayout::from_vram(probed_vram, vram_bytes) else {
+        let Some(layout) = retired_pages
+            .and_then(|pages| CarveLayout::from_vram(probed_vram, vram_bytes, pages, reserved_ranges))
+        else {
             // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x12) };
             return Err(if prior_unresolved {
@@ -1232,7 +1197,7 @@ impl Session {
                 return Err(StartError::Unresolved(-5));
             }
             reconcile_non_wpr_under_guard(&mut guard).map_err(StartError::Unresolved)?;
-            let sec2_root = self.inner_mut().layout.sec2_pages[1];
+            let sec2_root = self.inner_mut().layout.sec2_page(1);
             let mut rec = guard.gp104_pmu_i2c_recovery();
             let imported = guard.reserve_gp104_recovery_slot().map_err(|e| {
                 if e == -5
@@ -1377,8 +1342,7 @@ impl Session {
         }
         match res {
             Ok(reading) => {
-                use nv_rs_core::gpu::pmgr_i2c::{INA3221_DIE_ID_3221, INA3221_MFG_ID_TI};
-                if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+                if !reading.is_ti_3221() {
                     // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                     unsafe {
                         nv_rs_bringup_note(
@@ -1415,7 +1379,7 @@ impl Session {
                 let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
                 let sec2 = inner.sec2_state.take();
                 rec.set_sec2_state(sec2.as_ref());
-                rec.sec2_root = inner.layout.sec2_pages[1];
+                rec.sec2_root = inner.layout.sec2_page(1);
                 rec.set_wpr_obligation(inner.wpr_loaded);
                 rec.set_pmu_unresolved(inner.pmu_started);
                 rec.set_pramin_restore(inner.pramin.pending_restore());
@@ -1447,13 +1411,13 @@ impl Session {
             if let Some(mut st) = sec2_state.take() {
                 let mut acr_io = AcrIo {
                     guard: &mut guard,
-                    sec2_root: layout.sec2_pages[1],
+                    sec2_root: layout.sec2_page(1),
                 };
                 let fin = st.finish(&mut acr_io);
                 if fin.is_err() || sec2_recovery_pending(&st) {
                     let mut rec = guard.gp104_pmu_i2c_recovery();
                     rec.set_sec2_state(Some(&st));
-                    rec.sec2_root = layout.sec2_pages[1];
+                    rec.sec2_root = layout.sec2_page(1);
                     if *wpr_loaded {
                         rec.set_wpr_obligation(true);
                     }
@@ -1548,7 +1512,7 @@ impl Session {
             } else {
                 0
             };
-            (*wpr_loaded, pmu_unresolved, layout.sec2_pages[1], fuse)
+            (*wpr_loaded, pmu_unresolved, layout.sec2_page(1), fuse)
         };
         drop(guard);
 
@@ -1658,6 +1622,23 @@ impl Session {
 }
 
 #[inline(never)]
+fn build_sec2_mapping(layout: &CarveLayout, hs_len: u32) -> Result<gp106_sec2::Mapping, i32> {
+    gp106_sec2::Mapping::new(
+        [
+            layout.sec2_page(0),
+            layout.sec2_page(1),
+            layout.sec2_page(2),
+            layout.sec2_page(3),
+            layout.sec2_page(4),
+            layout.sec2_page(5),
+        ],
+        layout.sec2_hs(),
+        hs_len,
+    )
+    .map_err(|_| -22)
+}
+
+#[inline(never)]
 fn prepare_wpr_and_upload(
     guard: &mut LockedGpuRegisters,
     layout: &CarveLayout,
@@ -1702,7 +1683,7 @@ fn prepare_wpr_and_upload(
     gp106_wpr::compose_into(
         pack,
         &gp106_wpr::Inputs {
-            region_base: layout.wpr_primary,
+            region_base: layout.wpr_primary(),
             debug_word,
             pmu_hwcfg,
             sec2_hwcfg,
@@ -1721,7 +1702,7 @@ fn prepare_wpr_and_upload(
     let hs = {
         let mut acr_io = AcrIo {
             guard,
-            sec2_root: layout.sec2_pages[1],
+            sec2_root: layout.sec2_page(1),
         };
         match gp106_acr::prepare(&mut acr_io, pack, ws, acr_scratch.as_mut_slice()) {
             Ok(Ok(img)) => img,
@@ -1734,27 +1715,15 @@ fn prepare_wpr_and_upload(
         }
     };
     let wpr_region = gp106_acr::WprRegion {
-        primary: layout.wpr_primary,
-        shadow: layout.wpr_shadow,
+        primary: layout.wpr_primary(),
+        shadow: layout.wpr_shadow(),
         bytes: wpr_req.allocation_bytes,
         attributes: wpr_req.attributes,
     };
     gp106_acr::patch_wpr(hs.bytes, hs.layout, wpr_region).map_err(|_| -22)?;
 
     let hs_len = hs.bytes.len() as u32;
-    let mapping = gp106_sec2::Mapping::new(
-        [
-            black_box(layout.sec2_pages[0]),
-            black_box(layout.sec2_pages[1]),
-            black_box(layout.sec2_pages[2]),
-            black_box(layout.sec2_pages[3]),
-            black_box(layout.sec2_pages[4]),
-            black_box(layout.sec2_pages[5]),
-        ],
-        layout.sec2_hs,
-        hs_len,
-    )
-    .map_err(|_| -22)?;
+    let mapping = build_sec2_mapping(layout, hs_len)?;
     mapping
         .prepare(sec2_pages.as_mut_slice())
         .map_err(|_| -22)?;
@@ -1767,13 +1736,13 @@ fn prepare_wpr_and_upload(
         guard,
         win,
         zero_page.as_slice(),
-        layout.pmu_surface,
+        layout.pmu_surface(),
         PMU_SURF_ALLOC_BYTES,
     )
     .map_err(|_| -5)?;
     {
         let mut bus = Bus(guard);
-        win.write(&mut bus, layout.pmu_pages[0], pmu_pages.as_slice())
+        win.write(&mut bus, layout.pmu_page(0), pmu_pages.as_slice())
             .map_err(|_| -5)?;
     }
 
@@ -1812,7 +1781,7 @@ fn boot_acr(
     let sec2 = {
         let mut acr_io = AcrIo {
             guard,
-            sec2_root: layout.sec2_pages[1],
+            sec2_root: layout.sec2_page(1),
         };
         gp106_sec2_inputs::read(&mut acr_io).map_err(|e| {
             // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -1829,19 +1798,7 @@ fn boot_acr(
         .map_err(|_| -22)?;
     let (hs_len, wpr_bytes, wpr_attr1) =
         prepare_wpr_and_upload(guard, layout, pack, ws, win, descriptor)?;
-    let mapping = gp106_sec2::Mapping::new(
-        [
-            black_box(layout.sec2_pages[0]),
-            black_box(layout.sec2_pages[1]),
-            black_box(layout.sec2_pages[2]),
-            black_box(layout.sec2_pages[3]),
-            black_box(layout.sec2_pages[4]),
-            black_box(layout.sec2_pages[5]),
-        ],
-        layout.sec2_hs,
-        hs_len,
-    )
-    .map_err(|_| -22)?;
+    let mapping = build_sec2_mapping(layout, hs_len)?;
 
     let loader_scratch_sz = gp106_acr::loader_scratch_bytes(pack).map_err(|_| -22)?;
     let mut loader_scratch = HeapBuf::alloc(loader_scratch_sz).ok_or(-12)?;
@@ -1859,7 +1816,7 @@ fn boot_acr(
 
     let mut acr_io = AcrIo {
         guard,
-        sec2_root: layout.sec2_pages[1],
+        sec2_root: layout.sec2_page(1),
     };
     let mut run_state = gp106_sec2_run::State::new();
     let mut reset_fields = gp106_sec2_control::ResetFields::default();
@@ -1946,7 +1903,7 @@ fn boot_acr(
         return Err(-5);
     }
     let expect = gp106_acr_verify::WprExpectation {
-        primary: layout.wpr_primary,
+        primary: layout.wpr_primary(),
         allocation_bytes: wpr_bytes,
         write_mask: wpr_attr1,
     };
@@ -1955,8 +1912,8 @@ fn boot_acr(
             let r1 = acr_wpr_region::read_region(&mut acr_io, 1)
                 .map_err(|_| -5)?
                 .map_err(|_| -5)?;
-            let r1_ok = r1.start == layout.wpr_primary
-                && r1.end == layout.wpr_primary + u64::from(wpr_bytes) - 1
+            let r1_ok = r1.start == layout.wpr_primary()
+                && r1.end == layout.wpr_primary() + u64::from(wpr_bytes) - 1
                 && r1.fourth == wpr_attr1;
             if !r1_ok {
                 // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -1994,8 +1951,8 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
         pmu_ls_start::load(
             &mut pmu_io,
             &pmu_ls_start::Inputs {
-                instance_address: layout.pmu_pages[0],
-                surface_address: layout.pmu_surface,
+                instance_address: layout.pmu_page(0),
+                surface_address: layout.pmu_surface(),
                 surface_bytes: PMU_SURF_BYTES,
                 buffer: false,
                 boot_vector: PMU_BOOT_VECTOR,
@@ -2290,6 +2247,7 @@ fn i2c_err_code(e: nv_rs_core::gpu::pmgr_i2c::I2cError) -> u32 {
         I2cError::NoAck => 0x4003,
         I2cError::Timeout => 0x4004,
         I2cError::BusBusy => 0x4005,
+        I2cError::InvalidSample => 0x4006,
     }
 }
 
@@ -2299,20 +2257,20 @@ mod tests {
 
     #[test]
     fn carve_layout_is_aligned_and_disjoint_inside_top_band() {
-        let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+        let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
         assert_eq!(layout.base, 0x1_ffc0_0000);
-        assert_eq!(layout.wpr_shadow & 0x1_ffff, 0);
-        assert_eq!(layout.wpr_primary & 0x1_ffff, 0);
-        assert_eq!(layout.wpr_primary - layout.wpr_shadow, WPR_BYTES);
-        assert!(layout.pmu_pages[PMU_PT_PAGES - 1] + K4 <= layout.base + CARVE_BYTES);
-        assert!(CarveLayout::from_vram(None, 8u64 << 30).is_none());
-        assert!(CarveLayout::from_vram(Some(256 << 20), 256 << 20).is_none());
+        assert_eq!(layout.wpr_shadow() & 0x1_ffff, 0);
+        assert_eq!(layout.wpr_primary() & 0x1_ffff, 0);
+        assert_eq!(layout.wpr_primary() - layout.wpr_shadow(), WPR_BYTES);
+        assert!(layout.pmu_page(PMU_PT_PAGES - 1) + K4 <= layout.base + pmu_i2c::CARVE_BYTES);
+        assert!(CarveLayout::from_vram(None, 8u64 << 30, &[], &[]).is_none());
+        assert!(CarveLayout::from_vram(Some(256 << 20), 256 << 20, &[], &[]).is_none());
     }
 
     #[test]
     fn encode_pmu_page_tables_populates_pascal_pdb_and_ptes() {
         extern crate std;
-        let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+        let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
         let mut buf = std::vec![0u8; PMU_PT_PAGES * K4 as usize];
         encode_pmu_page_tables(&mut buf, &layout).unwrap();
         let slice = buf.as_slice();
@@ -2320,10 +2278,10 @@ mod tests {
         assert_eq!(va_lim, pmu_bar2::VA_LIMIT);
         let pde0 = u64::from_le_bytes(slice[4 * K4 as usize + 512 + 8..4 * K4 as usize + 512 + 16].try_into().unwrap());
         assert_eq!(pde0 & 3, 2);
-        assert_eq!((pde0 >> 8) << 12, layout.pmu_pages[5]);
+        assert_eq!((pde0 >> 8) << 12, layout.pmu_page(5));
         let pte0 = u64::from_le_bytes(slice[5 * K4 as usize..5 * K4 as usize + 8].try_into().unwrap());
         assert_eq!(pte0 & 1, 1);
-        assert_eq!((pte0 >> 8) << 12, layout.pmu_surface);
+        assert_eq!((pte0 >> 8) << 12, layout.pmu_surface());
     }
 
     #[test]
@@ -2696,9 +2654,44 @@ mod tests {
                 drop(acr_io);
                 drop(guard);
                 assert!(matches!(
-                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30),
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]),
                     Err(StartError::Clean(-5))
                 ));
+                // Startup-level carve constraint checks: reject a retired page inside the carve
+                // (0x1_ffc0_0000), a reserved range overlapping the carve, or unknown (`None`)
+                // retired-page availability with `-ENOSPC` (`-28`) before touching VRAM or WPR.
+                fixture_gp104_reset_counters();
+                assert!(matches!(
+                    Session::start_with_pack(
+                        &lease,
+                        &pack,
+                        Some(8u64 << 30),
+                        8u64 << 30,
+                        Some(&[0x1_ffc0_0000]),
+                        &[],
+                    ),
+                    Err(StartError::Clean(-28))
+                ));
+                assert!(matches!(
+                    Session::start_with_pack(
+                        &lease,
+                        &pack,
+                        Some(8u64 << 30),
+                        8u64 << 30,
+                        Some(&[]),
+                        &[pmu_i2c::ReservedRange {
+                            base: 0x1_ffc0_0000,
+                            bytes: 0x1000,
+                        }],
+                    ),
+                    Err(StartError::Clean(-28))
+                ));
+                assert!(matches!(
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, None, &[]),
+                    Err(StartError::Clean(-28))
+                ));
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                assert_eq!(fixture_gp104_unmaps_count(), 0);
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);
@@ -2746,7 +2739,7 @@ mod tests {
                     assert!(acr_wpr_region::read_region(&mut acr_io, 1).is_err());
                 }
                 assert_eq!(
-                    Session::start_with_pack(&lease, &pack, Some(6u64 << 30), 6u64 << 30).err(),
+                    Session::start_with_pack(&lease, &pack, Some(6u64 << 30), 6u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Clean(-5))
                 );
                 drop(lease);
@@ -2797,7 +2790,7 @@ mod tests {
                     // A clean record and a locked, readable WPR1 mean the region
                     // is pre-existing/foreign: refuse cleanly without unload.
                     assert_eq!(
-                        Session::start_with_pack(&lease, &pack, Some(vram), vram).err(),
+                        Session::start_with_pack(&lease, &pack, Some(vram), vram, Some(&[]), &[]).err(),
                         Some(StartError::Clean(-16))
                     );
                     {
@@ -2869,7 +2862,7 @@ mod tests {
                 // unload. The mock unload launch fails, so the obligation must
                 // stay retained as Unresolved instead of being dropped.
                 assert_eq!(
-                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-5))
                 );
                 let rec = lease.gp104_pmu_i2c_recovery();
@@ -2987,7 +2980,7 @@ mod tests {
                 LOCK_CALLS.store(0, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(true, AtomicOrdering::Release);
                 assert_eq!(
-                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-16))
                 );
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
@@ -3011,7 +3004,7 @@ mod tests {
         fn stop_final_pramin_retry_clears_retained_pramin_target_only() {
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
-            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
@@ -3071,7 +3064,7 @@ mod tests {
         fn stop_final_pramin_retry_releases_clean_slot_and_reports_success() {
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
-            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
@@ -3121,7 +3114,7 @@ mod tests {
         fn stop_submitted_sec2_finish_retains_wpr_cleanup_obligation() {
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
-            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
@@ -3180,7 +3173,7 @@ mod tests {
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let info = gp104_probe_info();
-            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
 
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
@@ -3291,7 +3284,7 @@ mod tests {
                 fixture_gp104_reset_counters();
                 assert_eq!(reconcile_recovery(&lease_b, None), Err(-16));
                 assert_eq!(
-                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-16))
                 );
                 assert_eq!(fixture_gp104_carve_writes_count(), 0);
@@ -3303,11 +3296,11 @@ mod tests {
                 assert_eq!(fixture_gp104_unmaps_count(), 1);
                 assert_eq!(
                     fixture_gp104_mmu_pdb_lo_value(),
-                    ((layout.sec2_pages[1] >> 12) as u32) | 0x4
+                    ((layout.sec2_page(1) >> 12) as u32) | 0x4
                 );
                 assert_eq!(
                     fixture_gp104_mmu_pdb_hi_value(),
-                    (layout.sec2_pages[1] >> 44) as u32
+                    (layout.sec2_page(1) >> 44) as u32
                 );
                 assert_eq!(fixture_gp104_sec2_irq_value(), 0x200);
                 assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
@@ -3451,7 +3444,7 @@ mod tests {
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let info = gp104_probe_info();
-            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
 
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
@@ -3522,7 +3515,7 @@ mod tests {
                 let lease_b = GpuLease::acquire_pinned(gpu_b).unwrap();
                 assert_eq!(reconcile_recovery(&lease_b, None), Err(-16));
                 assert_eq!(
-                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-16))
                 );
 
@@ -3872,7 +3865,7 @@ mod tests {
                 assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
                 let lease = GpuLease::acquire_pinned(gpu).unwrap();
                 assert_eq!(
-                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-5))
                 );
                 fixture_gp104_set_fail_uuid(false);

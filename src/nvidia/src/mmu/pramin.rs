@@ -326,4 +326,24 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn pending_restore_import_clears_cache_and_recovers_before_access() {
+        let mut io = io();
+        let mut window = Window::new();
+        assert_eq!(window.base(&mut io).unwrap(), 0x20_0000);
+        assert_eq!(window.pending_restore(), None);
+
+        window.set_pending_restore(Some(0x5678_0000));
+        assert!(window.recovery_required());
+        assert_eq!(window.pending_restore(), Some(0x5678_0000));
+        assert_eq!(window.base(&mut io), Err(Error::Busy));
+        assert_eq!(window.observe_window(0x0000_1234), Err(Error::Busy));
+
+        window.recover(&mut io).unwrap();
+        assert!(!window.recovery_required());
+        assert_eq!(window.pending_restore(), None);
+        assert_eq!(io.raw & 0x00ff_ffff, 0x0000_5678);
+        assert_eq!(window.base(&mut io).unwrap(), 0x5678_0000);
+    }
 }

@@ -94,11 +94,13 @@ impl State {
                 || self.resources.instance
             {
                 control::retire_resources(io, &mut self.resources)?;
+                self.completion = Some(NvStatus::OK);
                 self.restore_irq(io)?;
                 return Ok(NvStatus::OK);
             }
             if self.saved_irq.is_some() && !self.irq_restored {
                 self.restore_irq(io)?;
+                self.completion = Some(NvStatus::OK);
                 return Ok(NvStatus::OK);
             }
             return Err(Error::State);

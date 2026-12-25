@@ -2627,9 +2627,8 @@ fn poll_legacy_ina3221(
     probe_override: bool,
 ) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
-        ina3221_read_board_power_fxp8_8, port_reg, I2cError, INA3221_DIE_ID_3221,
-        INA3221_MFG_ID_TI, OFF_OVERRIDE, OVERRIDE_SCL_OUT, OVERRIDE_SDA_OUT,
-        OVERRIDE_SIGNALS_ENABLE,
+        ina3221_read_board_power_fxp8_8, port_reg, I2cError, OFF_OVERRIDE, OVERRIDE_SCL_OUT,
+        OVERRIDE_SDA_OUT, OVERRIDE_SIGNALS_ENABLE,
     };
     use nv_rs_core::gpu::registers::RegisterIo;
 
@@ -2652,7 +2651,7 @@ fn poll_legacy_ina3221(
         |us| unsafe { nv_rs_os_busy_us(us) },
     ) {
         Ok(reading) => {
-            if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+            if !reading.is_ti_3221() {
                 return LegacyIna3221Poll::Unavailable {
                     code: 7,
                     override_rb: 0,
@@ -2671,8 +2670,9 @@ fn poll_legacy_ina3221(
                 I2cError::NoAck => (4, true),
                 I2cError::Timeout => (5, true),
                 I2cError::BusBusy => (6, true),
+                I2cError::InvalidSample => (8, true),
             };
-            let override_rb = if probe_override {
+            let override_rb = if probe_override && !matches!(err, I2cError::InvalidSample) {
                 if let Some(ov_reg) = port_reg(u32::from(cfg.port), OFF_OVERRIDE) {
                     if let Ok(prev) = regs.read32(ov_reg) {
                         let _ = regs.write32(
@@ -3283,19 +3283,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
-                (Some(_), Some(fw)) => match crate::gp104_pmu_i2c::Session::start(
-                    lease,
-                    fw,
-                    probed_vram_bytes,
-                    vram_bytes,
-                ) {
-                    Ok(session) => Some(session),
-                    Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
-                    Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
-                        pmu_i2c_err = Some(err);
-                        None
+                (Some(_), Some(fw)) => {
+                    let mut retired_pages =
+                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+                    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
+                        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+                    );
+                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+                        pci,
+                        &mut retired_pages.0,
+                        &mut reserved_ranges.0,
+                    );
+                    let res = crate::gp104_pmu_i2c::Session::start(
+                        lease,
+                        fw,
+                        probed_vram_bytes,
+                        vram_bytes,
+                        constraints_ok.then_some(retired_pages.0.as_slice()),
+                        reserved_ranges.0.as_slice(),
+                    );
+                    match res {
+                        Ok(session) => Some(session),
+                        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
+                        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
+                            pmu_i2c_err = Some(err);
+                            None
+                        }
                     }
-                },
+                }
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;

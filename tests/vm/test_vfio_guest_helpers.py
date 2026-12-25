@@ -1076,7 +1076,7 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             try:
                 self.assertEqual(vfio.stage_stock_modules(src, "x", p / "d")["version"], "580.178.04")
                 (p / "bin/modinfo").write_text("#!/bin/sh\nexit 1\n")
-                self.assertIsNone(vfio.stage_stock_modules(src, "x", p / "d2")["version"])  # an error only with --expect-stock-version
+                self.assertIsNone(vfio.stage_stock_modules(src, "x", p / "d2")["version"])  # the runner enforces the version policy
             finally:
                 os.environ["PATH"] = old
     def test_streaming_log_refuses_a_symlink(self) -> None:
@@ -2677,7 +2677,7 @@ class MainEndToEndTests(unittest.TestCase):
     STUB_OK = STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
-             signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
+             signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False, stock_version="580.1",
              ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
              taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = "",
@@ -2741,7 +2741,7 @@ class MainEndToEndTests(unittest.TestCase):
                 (td / "taint").write_text(taint_after_build + "\n")
             if driver == "rust" and not (rust_ko is not None and rust_ko.read_bytes() == b"KO"):
                 raise AssertionError("the Rust driver must be staged from the copied module")  # not `assert`: survives -O
-            return {"source": "default", "dir": "d", "modules": {}, "uvm_loaded": True, "version": "580.1"} if driver == "stock" else None
+            return {"source": "default", "dir": "d", "modules": {}, "uvm_loaded": True, "version": stock_version} if driver == "stock" else None
 
         stub = stub or self.STUB_OK
         if taint_after_qemu:  # the guest's run is over and the host has oopsed meanwhile
@@ -3160,6 +3160,15 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(steps, [])
         self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
         lock.assert_not_called()
+
+    def test_unknown_stock_version_refused_when_parity_allows_other_versions(self) -> None:
+        rc, report, drivers, ran, steps = self._run(through_main=True, stock_module=True, stock_version=None,
+            extra_argv=("--driver", "stock", "--require-stock-version"))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(report["phase"], "prepare")
+        self.assertIn("cannot determine stock", report["error"])
+        self.assertEqual((ran, steps, self.calls["host_fds"]), (False, [], []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
 
     def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
         rc, report, drivers, qemu_ran, steps = self._run(stock_module=True, extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"))

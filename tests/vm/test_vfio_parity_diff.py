@@ -1269,6 +1269,7 @@ class VfioParityDiffTests(unittest.TestCase):
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=Path("/nonexistent/arm"), allow_stock_version=allow)
             self.assertEqual("--expect-stock-version" in seen["cmd"], not allow)
+            self.assertEqual("--require-stock-version" in seen["cmd"], allow)
             self.assertNotIn("--require-uvm", seen["cmd"])  # custom workload: a source without UVM is allowed
             self.assertEqual(seen["cmd"][seen["cmd"].index("--out-dir") + 1], "/nonexistent/arm")
             for gone in ("--run-id", "--report-out", "--log-out"):

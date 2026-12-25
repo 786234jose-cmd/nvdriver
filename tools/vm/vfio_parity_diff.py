@@ -1056,8 +1056,9 @@ def run_vfio_arm(
     # The child publishes "started" before its first unbind and a final state last, each atomically;
     # the parent reads only its own fresh per-arm directory (the runner refuses an existing one), so a stale
     # or foreign report never counts.
-    if driver == "stock" and not allow_stock_version:
-        cmd += ["--expect-stock-version", BASELINE_STOCK_VERSION]  # refused in the runner's host phase
+    if driver == "stock":
+        # Even an overridden baseline must identify the staged module in check_report_binding.
+        cmd += ["--require-stock-version"] if allow_stock_version else ["--expect-stock-version", BASELINE_STOCK_VERSION]
     report_out = arm_dir / "report.json"
     # Own session: a terminal Ctrl-C then reaches only this parent, which forwards the first signal and
     # gives the runner its full stop time (it stops QEMU and publishes its own state); it never KILLs the runner.

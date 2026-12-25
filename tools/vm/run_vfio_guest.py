@@ -3534,6 +3534,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--require-stock-version", action="store_true",
+                    help="require a readable staged stock module version before any lock or unbind")
     ap.add_argument("--expect-stock-version", default=None, metavar="VER",
                     help="refuse (before the lock and any unbind) unless the stock nvidia.ko the guest loads has this version")
     ap.add_argument("--out-dir", default=None, metavar="DIR",
@@ -3732,6 +3734,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if stock and not stock["uvm_loaded"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
               "(recorded as stock.uvm_loaded=false in the report)", flush=True)
+    if args.require_stock_version and not stock_version:
+        ap.error("cannot determine stock nvidia.ko version (host phase: nothing was locked or unbound)")
     if args.expect_stock_version and stock_version != args.expect_stock_version:
         ap.error(f"stock nvidia.ko is {stock_version}, expected {args.expect_stock_version} (host phase: nothing was locked or unbound)")
     flag.check()

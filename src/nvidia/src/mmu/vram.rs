@@ -560,6 +560,12 @@ impl RetiredPages {
     }
 }
 
+/// Top-of-VRAM reservation stock 580.178.04 takes on an 8 GiB ECC-enabled GP104 Tesla P4
+/// (`10de:1bb3`, `LOCAL_MEMORY_RANGE` usable size 7,680 MiB = `0x1_e000_0000` B): stock CUDA
+/// `total_mem` / RM `FB_GET_INFO_V2` `HEAP_SIZE` is 7,968,522,240 B = 7,680 MiB - `0x050a_0000`
+/// (7,781,760 KiB, reported as 7,599 MiB) [O].
+pub const STOCK_GP104_7680M_RESERVED_BYTES: u64 = 0x050a_0000;
+
 /// Top-of-VRAM reservation stock 580.196.11 takes on a 6 GiB GP106 P106-090: stock CUDA
 /// `total_mem` / RM `FB_GET_INFO_V2` `HEAP_SIZE` is 6,362,824,704 B = 6 GiB - 0x04bf_0000 [O].
 pub const STOCK_GP106_6G_RESERVED_BYTES: u64 = 0x04bf_0000;
@@ -593,16 +599,20 @@ pub const LEGACY_INTERNAL_WINDOW_MIN_BYTES: u64 = 48 * 1024 * 1024;
 /// Top-of-VRAM internal reserve for [`legacy_vram_window`] on boards at or above 512 MiB.
 ///
 /// Uses the stock figure where one was measured, so `total_mem` matches stock instead of losing the
-/// 512 MiB heuristic cap: a 6 GiB framebuffer ([`STOCK_GP106_6G_RESERVED_BYTES`]) and a GM107 with
-/// 8, 4 or 2 GiB ([`STOCK_GM107_8G_RESERVED_BYTES`], [`STOCK_GM107_4G_RESERVED_BYTES`],
+/// 512 MiB heuristic cap: a 7,680 MiB ECC-enabled GP104 ([`STOCK_GP104_7680M_RESERVED_BYTES`]), a
+/// 6 GiB framebuffer ([`STOCK_GP106_6G_RESERVED_BYTES`]), and a GM107 with 8, 4 or 2 GiB
+/// ([`STOCK_GM107_8G_RESERVED_BYTES`], [`STOCK_GM107_4G_RESERVED_BYTES`],
 /// [`STOCK_GM107_2G_RESERVED_BYTES`]). The rest keep `min(total / 8, 512 MiB)` until stock
 /// measurements exist for them. Stock's figure follows the chip as well as the size, so a size
 /// measured on one chip says nothing about another.
 #[inline]
 pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     let gm107 = matches!(chip, ChipId::Gm107);
-    if vram_bytes == 6 * GIB {
+    if matches!(chip, ChipId::Gp104) && vram_bytes == 7680 * MIB {
+        STOCK_GP104_7680M_RESERVED_BYTES
+    } else if vram_bytes == 6 * GIB {
         STOCK_GP106_6G_RESERVED_BYTES
     } else if gm107 && vram_bytes == 8 * GIB {
         STOCK_GM107_8G_RESERVED_BYTES
@@ -1588,8 +1598,8 @@ mod tests {
                 (16u64 << 30) - (512 << 20) - 1,
             )
         );
-        for chip in [ChipId::Gm107, ChipId::Gp106] {
-            for mb in [16u64, 64, 128, 256, 512, 2048, 4096, 6144, 8192] {
+        for chip in [ChipId::Gm107, ChipId::Gp104, ChipId::Gp106] {
+            for mb in [16u64, 64, 128, 256, 512, 2048, 4096, 6144, 7680, 8192] {
                 let limit = mb << 20;
                 let (cursor, floor, video_last) = legacy_vram_window(chip, limit);
                 assert!(video_last < floor, "{chip:?} mb={mb}");
@@ -1660,6 +1670,56 @@ mod tests {
     }
 
     #[test]
+    fn legacy_window_matches_stock_tesla_p4_total_mem() {
+        let usable = 7680u64 << 20; // 8 GiB DRAM with ECC enabled (15/16 usable)
+        let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gp104, usable);
+        // Stock 580.178.04 on Tesla P4 (10de:1bb3): total_mem = 7,968,522,240 B
+        // = 7,680 MiB - 0x050a_0000 (7,599.375 MiB).
+        assert_eq!(floor, 7_968_522_240);
+        assert_eq!(video_last, 0x1_daf5_ffff);
+        assert_eq!(video_last + 1, floor);
+        assert!(video_last < floor && floor < cursor && cursor < usable);
+        // FB_GET_INFO_V2 HEAP_SIZE = floor >> 10 = 7,781,760 KiB.
+        assert_eq!(floor >> 10, 7_781_760);
+        assert_eq!(usable - floor, STOCK_GP104_7680M_RESERVED_BYTES);
+        // Internal allocator window stays 48 MiB; top guard shrinks to 0x020a_0000 (32.625 MiB),
+        // leaving >28 MiB above the 4 MiB GP104 PMU/ACR carveout at the top of VRAM.
+        assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
+        assert_eq!(usable - cursor, 0x020a_0000);
+        // Measured on GP104 7,680 MiB only: other chips keep the 512 MiB heuristic.
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm200,
+            ChipId::Gm204,
+            ChipId::Gp100,
+            ChipId::Gp102,
+            ChipId::Gp106,
+            ChipId::Gp107,
+        ] {
+            assert_eq!(
+                legacy_internal_reserve_bytes(chip, usable),
+                512 << 20,
+                "{chip:?}"
+            );
+        }
+        // Unmeasured sizes on GP104 (including non-ECC 8 GiB and clamped neighbours) keep
+        // the heuristic.
+        for (bytes, expected) in [
+            (512u64 << 20, 64 << 20),
+            (4u64 << 30, 512 << 20),
+            (usable - (1 << 20), 512 << 20),
+            (usable + (1 << 20), 512 << 20),
+            (8u64 << 30, 512 << 20),
+        ] {
+            assert_eq!(
+                legacy_internal_reserve_bytes(ChipId::Gp104, bytes),
+                expected,
+                "{bytes:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn legacy_window_matches_stock_p106_090_total_mem() {
         let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gp106, 6u64 << 30);
         // Stock 580.196.11 on 10de:1c09: total_mem = 6,362,824,704 B = 6 GiB - 0x04bf_0000.
@@ -1710,6 +1770,7 @@ mod tests {
             }
         }
         for (chip, bytes) in [
+            (ChipId::Gp104, 7680u64 << 20),
             (ChipId::Gp106, 6u64 << 30),
             (ChipId::Gm107, 8u64 << 30),
             (ChipId::Gm107, 4u64 << 30),

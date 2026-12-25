@@ -920,14 +920,7 @@ impl GspRadix3Layout {
         if page >= total {
             return None;
         }
-        // Zero with 64-bit stores: a `fill` would emit a `memset` call, which the
-        // kernel-module codegen gate rejects.
-        // `black_box` stops the compiler folding this loop into a `memset` call, which the
-        // kernel-module codegen gate rejects.
-        let (words, _) = out.as_chunks_mut::<8>();
-        for word in words {
-            *word = core::hint::black_box(0u64).to_le_bytes();
-        }
+        crate::le::idx::zero(out);
 
         // Each entry in this page points at the next level down; level 2 points at data.
         let (first, count, next_offset) = if level == 2 {

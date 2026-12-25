@@ -5448,7 +5448,7 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<bool, NvStatus> {
         let mut scratch = [0u8; PARAMS];
         let n = block.len().min(PARAMS);
-        // le::idx::copy stores through black_box. A plain loop of 128 bytes became memcpy.
+        // le::idx::copy, because a plain loop of 128 bytes became memcpy.
         crate::le::idx::copy(&mut scratch[..n], &block[..n]);
         match self.video_alloc_for_geom(gpu, &mut scratch, region, turing_plus, geom) {
             Ok(video) => {

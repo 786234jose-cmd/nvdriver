@@ -136,9 +136,7 @@ pub fn write_ring_pages(
         let chunk = rem.len().min(MSG_PAGE_BYTES);
         idx::copy(&mut ring[base..base + chunk], &rem[..chunk]);
         if chunk < MSG_PAGE_BYTES {
-            for b in &mut ring[base + chunk..base + MSG_PAGE_BYTES] {
-                *b = core::hint::black_box(0);
-            }
+            idx::zero(&mut ring[base + chunk..base + MSG_PAGE_BYTES]);
         }
         rem = &rem[chunk..];
         page = (page + 1) % ring_pages;
@@ -1045,7 +1043,7 @@ pub fn write_boot_payloads(
 
     sink.write(GspPayloadBuffer::Radix3Data, 0, fwimage)?;
     let tail = sizes.radix3_total_bytes - layout.data_offset() - sizes.fwimage_bytes;
-    zero_words(&mut scratch[..0x1000]);
+    idx::zero(&mut scratch[..0x1000]);
     if tail != 0 {
         sink.write(
             GspPayloadBuffer::Radix3Data,
@@ -1075,17 +1073,6 @@ pub fn write_boot_payloads(
     }
 
     Ok(sizes)
-}
-
-/// Zeroes a page with 64-bit stores; `fill` would lower to a `memset` call that the
-/// kernel-module codegen gate rejects.
-fn zero_words(buf: &mut [u8]) {
-    // `black_box` stops the compiler folding this loop into a `memset` call, which the
-    // kernel-module codegen gate rejects.
-    let (words, _) = buf.as_chunks_mut::<8>();
-    for word in words {
-        *word = core::hint::black_box(0u64).to_le_bytes();
-    }
 }
 
 const fn align_up(value: u64, align: u64) -> u64 {

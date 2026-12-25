@@ -31,11 +31,10 @@
 #![forbid(unsafe_code)]
 
 use super::r620_faults::{
-    lookup, zero_bytes_u64, Access, Aperture, Batch, DecodeCtx, Fault, FaultHw, FetchEnd,
-    FetchMode, Geometry, InstanceEntry, Lookup, Ring, FAULT_BUFFER_MAX_PAGES,
-    GMMU_REGISTER_FAULT_BUFFER_CMD, GMMU_REGISTER_FAULT_BUFFER_PARAMS,
-    GMMU_UNREGISTER_FAULT_BUFFER_CMD, MAX_BATCH, MAX_BATCHES_PER_SERVICE, PAGE_SIZE,
-    PRF_FILTER_MASK, PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
+    lookup, Access, Aperture, Batch, DecodeCtx, Fault, FaultHw, FetchEnd, FetchMode, Geometry,
+    InstanceEntry, Lookup, Ring, FAULT_BUFFER_MAX_PAGES, GMMU_REGISTER_FAULT_BUFFER_CMD,
+    GMMU_REGISTER_FAULT_BUFFER_PARAMS, GMMU_UNREGISTER_FAULT_BUFFER_CMD, MAX_BATCH,
+    MAX_BATCHES_PER_SERVICE, PAGE_SIZE, PRF_FILTER_MASK, PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
 };
 use crate::le;
 
@@ -225,7 +224,7 @@ pub fn register_params(
         return None;
     }
     let p = &mut p[..GMMU_REGISTER_FAULT_BUFFER_PARAMS];
-    zero_bytes_u64(p);
+    le::idx::zero(p);
     le::idx::put_u32(p, 0, client);
     le::idx::put_u32(p, 4, object);
     le::idx::put_u32(p, 8, size);

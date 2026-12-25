@@ -83,7 +83,7 @@ impl LoadPlan<'_> {
             self.tables_upload,
             self.scripts_upload,
         ]
-        .into_iter()
+        .iter()
         .map(|region| region.physical + region.bytes.len())
         .max()
         .unwrap_or(0)

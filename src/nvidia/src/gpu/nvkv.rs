@@ -74,7 +74,7 @@ impl<'a> Encoder<'a> {
         let at = (word_index * 8) as usize;
         let end = at + (words * 8) as usize;
         let dst = &mut self.buf[at..end];
-        // byte loops, not memcpy/memset: this code runs in the kernel object
+        // not memcpy/memset: this code runs in the kernel object
         crate::gpu::ga10x_gsp::copy(&mut dst[..bytes.len()], bytes);
         crate::gpu::ga10x_gsp::zero(&mut dst[bytes.len()..]);
     }

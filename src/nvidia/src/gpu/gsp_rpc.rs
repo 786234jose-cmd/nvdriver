@@ -423,26 +423,20 @@ pub fn pack_message(
     if frame.len() < total || rpc_len != RPC_HEADER_BYTES + payload.len() {
         return Err(Error::BufferTooSmall);
     }
-    for b in &mut frame[..MSG_ELEM_HEADER_BYTES] {
-        *b = core::hint::black_box(0);
-    }
+    idx::zero(&mut frame[..MSG_ELEM_HEADER_BYTES]);
     let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
     // Offset +0x24 = seq_num, +0x28 = elem_count; +0x20 = checksum (filled after RPC+payload).
     frame[0x24..0x28].copy_from_slice(&seq_num.to_le_bytes());
     frame[0x28..0x2c].copy_from_slice(&elem_count.to_le_bytes());
     rpc.encode(&mut frame[MSG_ELEM_HEADER_BYTES..MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES])?;
-    for (dst, &src) in frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total]
-        .iter_mut()
-        .zip(payload.iter())
-    {
-        *dst = core::hint::black_box(src);
-    }
+    idx::copy(
+        &mut frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
+        payload,
+    );
     // `_nv000343rm` zero-pads any trailing non-8-byte tail and XOR-folds from +0x00..total.
     let aligned_total = (total + 7) & !7;
     if frame.len() >= aligned_total {
-        for b in &mut frame[total..aligned_total] {
-            *b = core::hint::black_box(0);
-        }
+        idx::zero(&mut frame[total..aligned_total]);
     }
     let csum = message_checksum(&frame[0..total]);
     frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
@@ -584,18 +578,14 @@ pub fn pack_message_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    for b in &mut frame[..hdr_bytes] {
-        *b = core::hint::black_box(0);
-    }
+    idx::zero(&mut frame[..hdr_bytes]);
     frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
     frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
     frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
     frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
     if encrypted {
         if let Some(tag) = auth_tag {
-            for (dst, &src) in frame[0x10..0x20].iter_mut().zip(tag.iter()) {
-                *dst = core::hint::black_box(src);
-            }
+            idx::copy(&mut frame[0x10..0x20], tag);
         }
         frame[0x20..0x24].copy_from_slice(&(rpc_len as u32).to_le_bytes());
         frame[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
@@ -604,12 +594,7 @@ pub fn pack_message_620(
         frame[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
-    for (dst, &src) in frame[hdr_bytes + RPC_HEADER_BYTES..total]
-        .iter_mut()
-        .zip(payload.iter())
-    {
-        *dst = core::hint::black_box(src);
-    }
+    idx::copy(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
     Ok((total, elem_count))
 }
 
@@ -728,8 +713,7 @@ pub const FREE_PAYLOAD_BYTES: usize = 0x10;
 pub const DUP_OBJECT_PAYLOAD_BYTES: usize = 0x1c;
 
 /// Encodes a fixed header of little-endian `u32` fields followed by `params`.
-/// The last field is the header's `params_size`. Byte loops keep the kernel
-/// object free of `memcpy`/`memset`.
+/// The last field is the header's `params_size`.
 fn encode_header(
     fields: &[u32],
     params: &[u8],

@@ -523,15 +523,18 @@ impl GspLoadExecGenericBootloaderParams {
         if ctx_dma >= 8 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let mut dmem_desc = [0u8; 84];
-        idx::copy(&mut dmem_desc, &bytes[..84]);
-        Ok(Self {
-            dmem_desc,
+        let mut parsed = Ok(Self {
+            dmem_desc: [0u8; 84],
             ctx_dma,
             dmem_desc_size,
             addr_space: idx::u32(bytes, 88),
             cpu_cache_attrib: idx::u32(bytes, 92),
-        })
+        });
+        // Into the result itself: moving 84 bytes there from a local array is a memcpy.
+        if let Ok(params) = &mut parsed {
+            idx::copy(&mut params.dmem_desc, &bytes[..84]);
+        }
+        parsed
     }
 }
 
@@ -2242,12 +2245,13 @@ mod tests {
             FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
             0x8000_0000,
         );
-        let mut bl_buf = [0u8; 112];
+        let mut bl_buf: [u8; 112] = core::array::from_fn(|i| i as u8 + 1);
         idx::put_u32(&mut bl_buf, 32, 4); // ctxDma = 4
         idx::put_u32(&mut bl_buf, 84, 84); // dmemDescSize
         idx::put_u32(&mut bl_buf, 88, 2); // ADDR_FBMEM
         idx::put_u32(&mut bl_buf, 92, 1); // UNCACHED
         let bl_params = GspLoadExecGenericBootloaderParams::parse(&bl_buf).unwrap();
+        assert_eq!(bl_params.dmem_desc[..], bl_buf[..84]);
         let bl_desc = GenericBlDesc {
             bl_start_tag: 0xfd,
             bl_dmem_desc_load_off: 0,

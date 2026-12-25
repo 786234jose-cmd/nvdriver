@@ -277,7 +277,7 @@ pub fn span_mut(b: &mut [u8], off: usize, len: usize) -> Result<&mut [u8]> {
         .ok_or(Error::Truncated)
 }
 
-// Byte loops instead of `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
+// Not `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
 // which the kernel-module gate refuses. Re-exported so the GSP/FSP/NVKV callers keep their paths.
 pub use crate::le::idx::{copy, zero};
 

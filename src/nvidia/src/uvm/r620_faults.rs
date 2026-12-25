@@ -599,20 +599,6 @@ pub fn probe_with_irq_tree(
     report
 }
 
-/// Zeroes `p` 8 bytes at a time using an opaque `black_box(0u64)` word so LLVM emits a tight
-/// 64-bit store loop instead of a `memset` libcall (`check_kernel_module.py`) or 24 KiB of
-/// byte-by-byte barriers (8x fewer opaque stores than `le::idx::zero` on fault register buffers).
-pub(crate) fn zero_bytes_u64(p: &mut [u8]) {
-    let zero_word = core::hint::black_box(0u64).to_ne_bytes();
-    let (chunks, rem) = p.as_chunks_mut::<8>();
-    for chunk in chunks {
-        *chunk = zero_word;
-    }
-    for b in rem {
-        *b = core::hint::black_box(0u8);
-    }
-}
-
 // ---- the fault packet (uvm_turing_fault_buffer.c, uvm_ampere_fault_buffer.c, uvm_ampere_mmu.c) ----
 
 /// `NV_PFAULT_MMU_ENG_ID_GRAPHICS` (hwref/turing/tu102/dev_fault.h:28, hwref/ampere/ga100/dev_fault.h:29).

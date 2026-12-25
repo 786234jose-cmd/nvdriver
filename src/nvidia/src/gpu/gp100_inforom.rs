@@ -205,7 +205,6 @@ impl Default for Gp100InfoRom {
     }
 }
 
-// Zeroes a buffer byte by byte (no `memset` call in the kernel object).
 use crate::gpu::rom_bit::prom_read32_checked;
 use crate::gpu::vbios_devinit::parse_inforom_sen_with_checksum;
 use crate::le::idx::{copy, put_u32, zero};

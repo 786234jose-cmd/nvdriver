@@ -2385,15 +2385,21 @@ a new entry starts at SD-26.
 - **Stock:** on a GTX 750 Ti `0x2080a0a7` gives version `0x20`. NVML then takes the maximum clocks from `0x2080a06b`
   and the applications clocks from `0x2080a026`, with GPC2CLK and SYS2CLK as the domains of `0x20809064`. It shows Max
   Clocks 1293 (graphics) and 1164 (video), and Max Customer Boost N/A. `0x2080a026` reads one VBIOS row for each of
-  the virtual P-states `0x200`, `0x400` and `0x800`.
+  the virtual P-states `0x200`, `0x400` and `0x800`. `0x2080a06b` cuts the P0 limit of the BOOST table to a step of
+  the CSTEP table, and takes a percentage of the result for SYS2CLK. It can raise the SYS limits to the SYS clock of
+  the P-state table.
 - **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
-  come from the VBIOS. Max Clocks and Max Customer Boost show the boost clock, and the maximum video clock is a
-  constant (1372 MHz). `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different
-  on 5 of 289 GM20x images.
+  come from the VBIOS. Max Customer Boost shows N/A on GM107 when the VBIOS names no virtual P-state for it, and else
+  the boost clock: stock's entry number does not fit our entries. On GM107 the maximum clocks come from the VBIOS as in
+  stock, but the SYS limits are not raised: that changes nothing in the 177 images that have a P0 state. On other
+  chips, and when the tables have another form, Max Clocks shows the boost clock and a constant for video (1372 MHz).
+  `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different on 5 of 289 GM20x
+  images.
 - **Why:** the controls depend on each other. They must change together.
 - **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
 - **Suspect it when:** `nvidia-smi -q` shows other Max Clocks or a Max Customer Boost on a Maxwell board.
-- **Code:** `prom_vpstate_v10_khz` and `perf_pstates_info` in `src/nvidia/src/rmapi/nvml_ctrl.rs`,
+- **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_no_customer_boost` and `perf_pstates_info` in
+  `src/nvidia/src/rmapi/nvml_ctrl.rs`,
   `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 

@@ -3953,8 +3953,8 @@ a new entry starts at SD-26.
 ### SD-209: Pascal `GR_GET_INFO` answers 8 clip rectangles on every board
 
 - **Stock:** index 0 (`MAXCLIPS`) is 8 or 1 by a board property that `_nv030821rm` takes from fuses and the VBIOS
-  (`_nv033663rm` sets the value). Stock 580.178.04, emulated with the public trace and
-  VBIOS of a Tesla P40, answers 1.
+  (`_nv033663rm` sets the value). Stock 580.178.04 answers 1 on two Tesla P100 (`10de:15f8`), and, emulated with
+  the public trace and VBIOS, for a Tesla P40.
 - **nvdriver:** answers 8 on every Pascal GPU.
 - **Why:** nvdriver does not read that board property.
 - **Stock's likely reason:** Guess: the value separates product classes of one chip.

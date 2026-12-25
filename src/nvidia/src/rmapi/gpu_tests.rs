@@ -15712,12 +15712,26 @@ fn gtx_1080_ti_name_strings_match_stock() {
     assert!(short[8..].iter().all(|&b| b == 0));
 }
 
+/// The answer to each index of R580's `NV2080_CTRL_CMD_GR_GET_INFO`, asked in one list.
+fn gr_info_r580(arch: [u32; 3], fs: &GrFloorsweeping) -> [u32; 0x3a] {
+    let mut params = [0u8; 16];
+    params[0] = 0x3a;
+    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 8 * 0x3a];
+    for i in 0..0x3a {
+        nested[8 * i] = i as u8;
+    }
+    assert_eq!(
+        crate::rmapi::gpu::gr_info_for_arch(arch, fs, &params, &mut nested),
+        status::OK
+    );
+    core::array::from_fn(|i| word(&nested, 8 * i + 4))
+}
+
 /// All 58 R580 indices as stock 580.178.04 returns them on a GTX 850M
 /// (GM107, `10de:1391` / `1043:178d`; one GPC with five TPCs).
 #[test]
 fn gr_info_matches_stock_gtx_850m() {
-    use crate::rmapi::gpu::gr_info_for_arch;
-
     #[rustfmt::skip]
     const STOCK: [u32; 0x3a] = [
         0x1, 0x0, 0x0, 0x200, 0x0, 0x10, 0x0, 0x1,
@@ -15734,21 +15748,32 @@ fn gr_info_matches_stock_gtx_850m() {
         gpc_mask: 0x1,
         tpc_masks: [0x1f, 0, 0, 0, 0, 0, 0, 0],
     };
-    let mut params = [0u8; 16];
-    params[0..4].copy_from_slice(&(STOCK.len() as u32).to_le_bytes());
-    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
-    let mut nested = [0u8; 8 * 0x3a];
-    for (i, entry) in nested.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        entry[..4].copy_from_slice(&(i as u32).to_le_bytes());
-    }
-    assert_eq!(
-        gr_info_for_arch([0x110, 7, 0xa2], &fs, &params, &mut nested),
-        status::OK
-    );
-    let got: [u32; 0x3a] = core::array::from_fn(|i| {
-        u32::from_le_bytes(nested[8 * i + 4..8 * i + 8].try_into().unwrap())
-    });
-    assert_eq!(got, STOCK);
+    assert_eq!(gr_info_r580([0x110, 7, 0xa2], &fs), STOCK);
+}
+
+/// Stock 580.178.04 on two Tesla P100-PCIE-16GB (`10de:15f8`), every index asked alone. Index 0 is stock's 1,
+/// where nvdriver answers 8 (stock divergence SD-209).
+#[test]
+fn gr_info_matches_stock_tesla_p100() {
+    #[rustfmt::skip]
+    const STOCK: [u32; 0x3a] = [
+        0x1, 0x0, 0x0, 0x200, 0x0, 0x10, 0x0, 0x6,
+        0x1c, 0x1c, 0x0, 0x0, 0x600, 0x80, 0x20, 0xa0,
+        0xa0, 0x20, 0x20, 0x0, 0x6, 0x8, 0x4, 0x5,
+        0x1, 0x4, 0x1, 0x10, 0x2, 0xe00, 0x3, 0x8,
+        0x1, 0x0, 0x0, 0x0, 0x0, 0x10, 0x0, 0x0,
+        0x0, 0x0, 0x8, 0x0, 0x2, 0x2, 0x2, 0x0,
+        0x0, 0x0, 0x0, 0x0, 0xf, 0x1, 0x0, 0x0,
+        0x0, 0x0,
+    ];
+
+    let fs = GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x1f, 0x1f, 0x1f, 0x1f, 0x0f, 0x0f, 0, 0],
+    };
+    let got = gr_info_r580([0x130, 0, 0xa1], &fs);
+    assert_eq!(got[0], 8);
+    assert_eq!(got[1..], STOCK[1..]);
 }
 
 /// The GPU core count (index 0x1d, what `nvmlDeviceGetNumGpuCores` reads) and the tensor core count (0x23).

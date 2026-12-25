@@ -6306,10 +6306,13 @@ const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
 /// GR info entries where Pascal differs from, or has its own rule beside, the GV100 values in `fill_gr_info`.
 /// Each row is `NV0080_CTRL_GR_INFO_INDEX_*` (`ctrl0080gr.h`) for [GP100; GP102, GP104, GP106; GP107, GP108].
 /// Stock 580.178.04: the unit tables of `_nv030621rm`, `_nv030622rm` and `_nv030623rm` (0 past index 0x2a),
-/// `_nv033076rm` for index 0x20 and `_nv040327rm` for 0x2c and 0x2e. Index 0 (MAXCLIPS) is not here: stock
-/// sets it for each board (stock divergence SD-209).
+/// `_nv033076rm` for index 0x20 and `_nv040327rm` for 0x2c and 0x2e. Index 0x0d: a Tesla P100 (`10de:15f8`)
+/// answers 128, the other chips keep the 64 they had. Index 0 (MAXCLIPS) is not here: stock sets it for each
+/// board (stock divergence SD-209).
 const fn pascal_gr_info(chip: u32, idx: u32) -> Option<u32> {
     let row = match idx {
+        // MAX_WARPS_PER_SM
+        0x0d => [128, 64, 64],
         0x14 => [6, 6, 2],   // LITTER_NUM_GPCS
         0x15 => [8, 6, 2],   // LITTER_NUM_FBPS
         0x17 => [5, 5, 3],   // LITTER_NUM_TPC_PER_GPC

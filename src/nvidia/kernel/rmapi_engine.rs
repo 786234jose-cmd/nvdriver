@@ -7761,12 +7761,25 @@ impl LiveEngine {
         status::OK
     }
 
+    /// Unbinds every tracked channel. On GP100 each one must also read back unbound: a write that
+    /// went out does not show that the hardware let go of the channel. While this is false the
+    /// runtime stays unconfirmed, and `deactivate` keeps its channels and their memory for a retry.
     fn unbind_tracked_channels(&self) -> bool {
         let mut clean = true;
         for &ch in self.tracked_channels.as_slice() {
             clean &= self.pci_write32_checked(CCSR_BASE + 8 * u64::from(ch), 0).is_ok();
         }
         clean
+            && (self.arch_mode != EngineArchMode::Pascal(ChipId::Gp100)
+                || self.tracked_channels_read_unbound())
+    }
+
+    /// A PRI error and a card that does not answer have the bind bit set too.
+    fn tracked_channels_read_unbound(&self) -> bool {
+        self.tracked_channels.as_slice().iter().all(|&ch| {
+            self.read_pci_checked(CCSR_BASE + 8 * u64::from(ch))
+                .is_some_and(|word| word & legacy_fifo::NV_PCCSR_CHANNEL_INST_BIND == 0)
+        })
     }
 
     fn available(&self) -> bool {
@@ -25232,6 +25245,65 @@ mod tests {
         assert_eq!(eng.gpu_id, 0);
         assert!(!eng.active && eng.pci.is_null());
         assert_eq!(mock.with(|m| m.ccsr_unbinds.len()), 1);
+    }
+
+    /// A GP100 channel that still reads bound after its unbind keeps the runtime, its channels and
+    /// the UVM lifetime until a later try reads it back without the bind bit. Other chips do not
+    /// read it back.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_gp100_channel_that_reads_bound_after_its_unbind_keeps_the_runtime() {
+        use crate::rmapi_node::check_runtime_recovery;
+
+        const GPU: u32 = 47;
+        const CHANNELS: [u32; 2] = [13, 14];
+        const LAST: u64 = CCSR_BASE + 8 * CHANNELS[1] as u64;
+        const BOUND: u32 = 0x8000_0100;
+        const POINTER_ONLY: u32 = 0x0000_0100;
+        let start = |mock: &MockPraminGuard, mode: EngineArchMode, word: u32| {
+            let mut pool = LiveEnginePool::new();
+            let eng = &mut pool.engines[0];
+            eng.active = true;
+            eng.gpu_id = GPU;
+            eng.pci_generation = 1;
+            eng.pci = mock.pci();
+            eng.arch_mode = mode;
+            for ch in CHANNELS {
+                eng.record_channel(ch);
+            }
+            mock.with(|m| m.plain_regs.insert(LAST, word));
+            pool
+        };
+        let gp100 = EngineArchMode::Pascal(ChipId::Gp100);
+        // Still bound, a PRI error, and a card that does not answer.
+        for word in [BOUND, 0xbadf_1000, u32::MAX] {
+            let mock = MockPraminGuard::install();
+            let mut pool = start(&mock, gp100, word);
+            let (lifetime, _) = pool.uvm_engine(GPU).unwrap();
+
+            assert!(!pool.deactivate_gpu(GPU), "{word:#x}");
+            assert!(pool.has_retained_recovery(GPU));
+            assert!(!pool.uvm_lifetime_retired(lifetime));
+            assert_eq!(pool.engines[0].tracked_channels.as_slice(), &CHANNELS);
+            assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
+            assert_eq!(pool.engines[0].tracked_channels.as_slice(), &CHANNELS);
+
+            mock.with(|m| m.plain_regs.insert(LAST, 0));
+            assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Ok(true));
+            assert!(pool.uvm_lifetime_retired(lifetime));
+            assert!(pool.engines[0].tracked_channels.is_empty());
+        }
+        // A pointer without the bind bit is no bound channel, and the other chips stop as before.
+        for (mode, word) in [
+            (gp100, POINTER_ONLY),
+            (EngineArchMode::Pascal(ChipId::Gp104), BOUND),
+            (EngineArchMode::VoltaGv100, BOUND),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut pool = start(&mock, mode, word);
+            assert!(pool.deactivate_gpu(GPU), "{mode:?}");
+            assert!(pool.engines[0].tracked_channels.is_empty());
+        }
     }
 
     #[test]

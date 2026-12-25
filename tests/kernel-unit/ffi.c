@@ -946,22 +946,12 @@ int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
 }
 
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
-/* The BAR1 window read (`drain_bar1_wc`): reads zero, or fails with the code `fixture_bar1_read_fails` set. */
+/* A failing BAR1 window read (`fixture_bar1_read_fails`): `nv_rs_pci_bar1_wc_read64` returns the code while set. */
 static int bar1_read_rc;
 void fixture_bar1_read_fails(int rc)
 {
     bar1_read_rc = rc;
-}
-int nv_rs_pci_bar1_wc_read64(void *pci, u64 offset, u64 *value)
-{
-    (void)pci;
-    (void)offset;
-    if (bar1_read_rc)
-        return bar1_read_rc;
-    *value = 0;
-    return 0;
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
@@ -989,12 +979,69 @@ static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
+/* Every BAR0 read ('r') and write ('w') of the register fixture and every word written through the BAR1 window ('W',
+ * at its window offset), in order, since the fixture was last switched on. Past the end only the count goes on. */
+#define NV_RS_TEST_ACCESS_LOG 64u
+struct fixture_access {
+    u32 kind;
+    u64 offset;
+    u32 value;
+};
+static unsigned access_count;
+static struct fixture_access access_log[NV_RS_TEST_ACCESS_LOG];
+static void log_access(u32 kind, u64 offset, u32 value)
+{
+    if (access_count < NV_RS_TEST_ACCESS_LOG)
+        access_log[access_count] = (struct fixture_access){ kind, offset, value };
+    access_count++;
+}
+unsigned fixture_access_count(void);
+unsigned fixture_access_count(void)
+{
+    return access_count;
+}
+/* The `i`th access of the log; false past its end. */
+bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value);
+bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value)
+{
+    if (i >= access_count || i >= NV_RS_TEST_ACCESS_LOG)
+        return false;
+    *kind = access_log[i].kind;
+    *offset = access_log[i].offset;
+    *value = access_log[i].value;
+    return true;
+}
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
     tlb_inv_stuck = false;
     gsp_reg_count = 0;
+    access_count = 0;
     gsp_regs_pci = NULL;
+}
+/* A read of the register fixture's BAR1 window ('R' in the log) returns 0. Off, as any other unexpected call. */
+int nv_rs_pci_bar1_wc_read64(void *pci, u64 rel_off, u64 *value)
+{
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_bar1_wc_read64\n", stderr);
+        abort();
+    }
+    log_access('R', rel_off, 0);
+    if (bar1_read_rc)
+        return bar1_read_rc;
+    *value = 0;
+    return 0;
+}
+/* The BAR1 window of the register fixture: words are logged, not stored. Off, as any other unexpected call. */
+int nv_rs_pci_bar1_wc_write_words(void *pci, u64 rel_off, const u32 *words, u32 count)
+{
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_bar1_wc_write_words\n", stderr);
+        abort();
+    }
+    for (u32 i = 0; i < count; i++)
+        log_access('W', rel_off + 4u * i, words[i]);
+    return 0;
 }
 void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
 static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
@@ -1057,6 +1104,7 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
         return rc;
     }
     *value = *gsp_reg(offset);
+    log_access('r', offset, *value);
     return 0;
 }
 /* The VF invalidate lock (pci_adapter.c): the unit tests run one thread on a fake adapter. */
@@ -1075,6 +1123,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (gsp_regs_removed(pci))
         return -ENODEV;
     if (gsp_regs_on) {
+        log_access('w', offset, value);
+        /* The fixture's FB flush and TLB invalidate finish at once. */
         if (offset == 0x00070000u)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)

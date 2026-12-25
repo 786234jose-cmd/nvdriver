@@ -2095,6 +2095,31 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
 - **Status:** open.
 
+### SD-160: the CE scrubber's `GP_PUT` goes through the BAR0 window when USERD is not in the BAR1 window, or past Ada
+
+- **Stock:** the scrubber's channel (`CeUtils`, 580.178.04 and 620.85.02) keeps its USERD in video memory by default
+  (`_memUtilsAllocateUserD`, `NV_REG_STR_RM_INST_LOC_USERD_DEFAULT`, `mem_utils_gm107.c:1168` in 580.178.04, `:1052`
+  in 620.85.02), mapped once through BAR1 (`_memUtilsMapUserd_GM107`). Each submit (`channelFillGpFifo`,
+  `channel_utils.c:523-531` / `:519-527`) writes `GP_PUT` there with one `MEM_WR32`, flushes the write-combine buffer
+  and rings the doorbell: nothing is read, and no FB flush is written. On Hopper and later, 580.178.04 flushes video
+  memory before a BAR0 doorbell (`kbusFlushPcieForBar0Doorbell_GH100`, `channel_utils.c:537`; a stub before Hopper).
+- **nvdriver:** USERD comes from the BAR1 page-table window when it has a free page (`alloc_userd`), and on Turing,
+  Ampere and Ada `GP_PUT` is written there the stock way. Otherwise (no window, the window full, or Hopper and later)
+  `GP_PUT` goes through the BAR0 window (`NV_PRAMIN`), is read back, and an FB flush (`NV_UFLUSH_FB_FLUSH`, or the
+  chip's flush) is written and polled before the doorbell.
+- **Why:** the BAR0 window is the only CPU path to that page then. The read back and the flush are the ordering this
+  path had before it was measured; for the BAR0 window stock itself flushes video memory with a read of `NV_PRAMIN`
+  (`kbusFlushSingle_GV100`, `BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`). On Hopper and later the BAR1 write is not yet
+  tried with stock's flush before the doorbell.
+- **Stock's likely reason:** not applicable: stock always has its BAR1 mapping of USERD (or, with BAR access blocked,
+  shadow buffers it copies through GSP DMA).
+- **Suspect it when:** the kernel log says `CE scrubber USERD outside the BAR1 window` and video-memory frees
+  (`NV_ESC_RM_FREE` of a VIDHEAP allocation) cost about 15 us more than stock over Thunderbolt (five uncached reads per
+  scrub submit instead of none); or, on the BAR1 path, a scrub push that the CE never starts (a scrub timeout, the
+  scrubber retired) on a chip whose BAR1 writes reach video memory after the BAR0 doorbell.
+- **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`publish_gp_put`, `alloc_userd`, comments `stock divergence SD-160`).
+- **Status:** open.
+
 ## VBIOS BIT token admission
 
 ### SD-87 — BIT directory entries with `data_ptr == 0` are skipped

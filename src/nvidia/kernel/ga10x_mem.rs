@@ -544,6 +544,14 @@ impl Ga10xMem {
         self.test_configure_pool(floor, pages, map, ram, true);
     }
 
+    /// The BAR1 write-combined window over `[floor, int_top)` on (`Some(floor)`) or off (`None`). Switch it off before
+    /// [`Self::fini`], which would unmap it.
+    #[cfg(test)]
+    pub(crate) fn test_set_pt_window(&mut self, floor: Option<u64>) {
+        self.pt_wc = floor.is_some();
+        self.pt_wc_floor = floor.unwrap_or(0);
+    }
+
     /// A copy of the allocation bitmap. A test reads it through this, not through the buffer behind the pool's raw
     /// pointer.
     #[cfg(test)]
@@ -897,18 +905,31 @@ impl Ga10xMem {
             }
             return;
         }
-        if let Some(rel) = self.pt_wc_off(fb, (words.len() as u64) * 4) {
-            if unsafe {
-                nv_rs_pci_bar1_wc_write_words(self.regs.0, rel, words.as_ptr(), words.len() as u32)
-            } == 0
-            {
-                return;
-            }
+        if self.wc_write_words(fb, words) {
+            return;
         }
         let a = self.window(fb);
         for (i, &w) in words.iter().enumerate() {
             self.regs.wr(a + (i as u32) * 4, w);
         }
+    }
+
+    /// `words` from `fb` through the BAR1 write-combined window ([`Self::pt_window`]), then a store fence
+    /// (`nv_rs_pci_bar1_wc_write_words`): stock's `MEM_WR32` through a BAR1 mapping followed by
+    /// `osFlushCpuWriteCombineBuffer`. No read. False: `fb` is not in the window or the adapter refused the range, and
+    /// nothing was written.
+    fn wc_write_words(&self, fb: u64, words: &[u32]) -> bool {
+        let Some(rel) = self.pt_wc_off(fb, (words.len() as u64) * 4) else {
+            return false;
+        };
+        // SAFETY: `regs.0` is the live PCI adapter handle, `words` is valid for `words.len()` reads, and the adapter
+        // checks `rel` and the length against its window before it writes.
+        unsafe { nv_rs_pci_bar1_wc_write_words(self.regs.0, rel, words.as_ptr(), words.len() as u32) == 0 }
+    }
+
+    /// [`Self::wc_write_words`] of the one word `v` at `fb`.
+    pub fn wc_wr32(&self, fb: u64, v: u32) -> bool {
+        self.wc_write_words(fb, core::slice::from_ref(&v))
     }
 
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
@@ -1387,7 +1408,8 @@ impl Ga10xMem {
         self.alloc_inner(size, align, true, true, true)
     }
 
-    /// A zeroed 4 KiB page table inside [`Self::pt_window`], the highest free page; `None` when it is full.
+    /// A zeroed 4 KiB page inside [`Self::pt_window`], the highest free page; `None` when it is full. Page tables, and
+    /// the USERD page of the CE scrubber's channel, which the CPU writes `GP_PUT` to through the window.
     #[inline(never)]
     pub fn alloc_pt(&mut self) -> Option<u64> {
         if self.map.is_null() || !self.pt_wc {

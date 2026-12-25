@@ -3911,6 +3911,46 @@ pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> 
     st
 }
 
+/// The power policy controls on a board whose VBIOS names no limit, see
+/// [`try_read_prom_vbios_no_pwr_limit`]. `0x2080a618` has no policy and 0xff in each index, so
+/// NVML reports the limits as not supported. The limit controls find no policy at any index.
+/// stock divergence SD-163: stock's `0x2080a618` still lists the policies of a table without an index.
+#[inline(never)]
+pub fn pmgr_pwr_policy_without_limit(cmd: u32, params: &mut [u8]) -> NvStatus {
+    use crate::rmapi::gpu as c;
+    let size = match cmd {
+        c::CMD_PMGR_PWR_POLICY_GET_INFO => 8620,
+        c::CMD_PMGR_PWR_POLICY_GET_CONTROL => 4432,
+        c::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => 8,
+        _ => 12,
+    };
+    if params.len() < size {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    match cmd {
+        c::CMD_PMGR_PWR_POLICY_GET_INFO => {
+            zero_slice(params);
+            for off in [0x28, 0x54] {
+                put(params, off, 0x00ff_ffff);
+            }
+            for off in [0x44, 0x48, 0x4c, 0x50] {
+                put(params, off, u32::MAX);
+            }
+            for off in [0x215c, 0x2164, 0x216c, 0x2174] {
+                put(params, off, 0xff);
+            }
+            put(params, 0x217c, 0x7fff_ffff);
+            status::OK
+        }
+        c::CMD_PMGR_PWR_POLICY_GET_CONTROL => {
+            zero_slice(params);
+            put(params, 0x0c, 0xff);
+            status::OK
+        }
+        _ => status::NOT_SUPPORTED,
+    }
+}
+
 /// Architecture-aware `0x2080e61e` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`).
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
@@ -6128,6 +6168,14 @@ pub fn read_prom_vbios_pwr_limits(rd32: impl FnMut(u64) -> u32) -> Option<PwrLim
         .map(|policy| policy.limits)
 }
 
+/// The policy index of the VBIOS Power Policy Table that NVML takes, and its entry.
+struct PromPwrPolicyIndex {
+    family: u8,
+    tgp: bool,
+    /// `None` when the index or its entry lies outside the table or the PROM window.
+    entry: Option<u32>,
+}
+
 /// Reads the board power policy envelope `(min_mw, default_mw, max_mw)` from PROM VBIOS
 /// Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`, entry
 /// `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
@@ -6140,62 +6188,8 @@ pub fn read_prom_vbios_pwr_limits(rd32: impl FnMut(u64) -> u32) -> Option<PwrLim
 /// 0xff: TGP (`+0x28`), table entry 8 (`+0x2a`), then table entry 3 (`+0x47`).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
-    const PWR_POLICY_SLOT: u32 = 0x2c;
-    let (dptr, image0_end, expansion_delta) =
-        prom_bit_perf_v2_token(&mut rd32, PWR_POLICY_SLOT + 4)?;
-    let pwr_policy_raw = prom_u32(&mut rd32, dptr + PWR_POLICY_SLOT);
-
-    let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
-    if ptr.checked_add(4)? > PROM_BYTES {
-        return None;
-    }
-    let ver = prom_u8(&mut rd32, ptr);
-    // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
-    // has its own parser (`_nv013041rm`), which is not modelled here.
-    let family = ver & 0xf0;
-    // Header offsets of the policy indices in NVML's order, each with the smallest header
-    // from which stock reads it.
-    let (idx_offs, min_ent_sz): (&[(u32, u32)], u32) = match family {
-        0x30 => (&[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)], 14),
-        0x20 => (&[(0x09, 0x0b), (0x0e, 0x1f)], 22),
-        _ => return None,
-    };
-    let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
-    let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
-    let ent_cnt = u32::from(prom_u8(&mut rd32, ptr + 3));
-    if hdr_sz <= 0x0a
-        || ent_sz < min_ent_sz
-        || ent_cnt == 0
-        || ent_cnt > 32
-        || ptr.checked_add(hdr_sz)? > PROM_BYTES
-    {
-        return None;
-    }
-    // The first index that is not 0xff decides, even when its entry is unusable.
-    let mut found = None;
-    let mut nth = 0usize;
-    for &(off, min_hdr) in idx_offs {
-        if hdr_sz < min_hdr {
-            continue;
-        }
-        let idx = u32::from(prom_u8(&mut rd32, ptr + off));
-        if idx != 0xff {
-            found = Some((nth, idx));
-            break;
-        }
-        nth += 1;
-    }
-    let (nth, idx) = found?;
-    if idx >= ent_cnt {
-        return None;
-    }
-    let entry = ptr
-        .checked_add(hdr_sz)?
-        .checked_add(idx.checked_mul(ent_sz)?)?;
-    if entry.checked_add(14)? > PROM_BYTES {
-        return None;
-    }
-    let tgp = nth == 0;
+    let PromPwrPolicyIndex { family, tgp, entry } = prom_pwr_policy_index(&mut rd32)??;
+    let entry = entry?;
     let first = prom_u8(&mut rd32, entry);
     if !tgp && first & 0x10 != 0 {
         // Bit 4 is the unit (entry `+6` of the `0x2080a618` reply). NVML reports an error, not
@@ -6217,6 +6211,103 @@ pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<Vb
     };
     // Laptop GP107 and GP108 images hold 5001 W as "no limit", and stock reports it.
     (limits.is_ordered() && limits.max_mw <= 10_000_000).then_some(VbiosPwrPolicy { limits, tgp })
+}
+
+/// Whether the VBIOS names no board power limit, so that stock 580.178.04 has none to report:
+/// no Power Policy Table (`_nv000255rm` returns 0x56), a version 0x1x table (it builds no
+/// policy), or a 2.x or 3.x table with 0xff in each index that NVML reads. `None`: a read
+/// failed, or the table is not understood. That is not "no limit".
+pub fn try_read_prom_vbios_no_pwr_limit(rd32: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(rd32);
+    // This comes first: the index lookup ends with the check that the device is still there.
+    let usable = last_perf_token_is_usable(&mut rd32);
+    let no_limit = match prom_pwr_policy_index(&mut rd32) {
+        Some(None) => usable.then_some(true),
+        index => index.map(|_| false),
+    };
+    drop(rd32);
+    status.finish(no_limit)
+}
+
+/// The lookups skip a `BIT 'P'` token that is refused. When that is the last one, it may have
+/// held the table, so an earlier token does not show that there is none.
+fn last_perf_token_is_usable(rd32: &mut impl FnMut(u64) -> u32) -> bool {
+    prom_bit_scan(rd32, true).is_some_and(|header| {
+        let mut read = |at| prom_byte_opt(rd32, at);
+        header
+            .find_last_token(&mut read, PROM_BYTES as usize, PERF_V2)
+            .is_some()
+    })
+}
+
+/// Finds the policy index that NVML takes. `Some(None)`: the VBIOS names no policy. `None`: the
+/// image or the table is not usable.
+fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<PromPwrPolicyIndex>> {
+    const PWR_POLICY_SLOT: u32 = 0x2c;
+    let Some((dptr, image0_end, expansion_delta)) = prom_bit_perf_group(rd32, PWR_POLICY_SLOT + 4)?
+    else {
+        return Some(None);
+    };
+    let pwr_policy_raw = prom_u32(rd32, dptr + PWR_POLICY_SLOT);
+    if pwr_policy_raw == 0 {
+        return Some(None);
+    }
+
+    let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
+    if ptr.checked_add(4)? > PROM_BYTES {
+        return None;
+    }
+    let ver = prom_u8(rd32, ptr);
+    // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
+    // has its own parser (`_nv013041rm`), which is not modelled here.
+    let family = ver & 0xf0;
+    // Header offsets of the policy indices in NVML's order, each with the smallest header
+    // from which stock reads it.
+    let (idx_offs, min_ent_sz): (&[(u32, u32)], u32) = match family {
+        0x30 => (&[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)], 14),
+        0x20 => (&[(0x09, 0x0b), (0x0e, 0x1f)], 22),
+        0x10 => return Some(None),
+        _ => return None,
+    };
+    let hdr_sz = u32::from(prom_u8(rd32, ptr + 1));
+    let ent_sz = u32::from(prom_u8(rd32, ptr + 2));
+    let ent_cnt = u32::from(prom_u8(rd32, ptr + 3));
+    if hdr_sz <= 0x0a
+        || ent_sz < min_ent_sz
+        || ent_cnt == 0
+        || ent_cnt > 32
+        || ptr.checked_add(hdr_sz)? > PROM_BYTES
+    {
+        return None;
+    }
+    // The first index that is not 0xff decides, even when its entry is unusable.
+    let mut found = None;
+    let mut nth = 0usize;
+    for &(off, min_hdr) in idx_offs {
+        if hdr_sz < min_hdr {
+            continue;
+        }
+        let idx = u32::from(prom_u8(rd32, ptr + off));
+        if idx != 0xff {
+            found = Some((nth, idx));
+            break;
+        }
+        nth += 1;
+    }
+    let Some((nth, idx)) = found else {
+        // `_nv013040rm` refuses a header below 0x1e bytes. A table that leaves the PROM window
+        // is damaged. A device that is gone also reads 0xff, so the version must still be there.
+        let refused =
+            (family == 0x30 && hdr_sz < 0x1e) || ptr + hdr_sz + ent_cnt * ent_sz > PROM_BYTES;
+        return (!refused && prom_u8(rd32, ptr) == ver).then_some(None);
+    };
+    let entry = ptr + hdr_sz + idx * ent_sz;
+    Some(Some(PromPwrPolicyIndex {
+        family,
+        tgp: nth == 0,
+        entry: (idx < ent_cnt && entry + 14 <= PROM_BYTES).then_some(entry),
+    }))
 }
 
 /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` slot `0x28`
@@ -7039,6 +7130,89 @@ mod tests {
         assert_eq!(read(third, gp107, &[(0x26, 3)]), Some(gp107));
         assert_eq!(read(GTX_1050_TI_MAX_Q, gp107, &[(0x26, 3)]), None);
         assert_eq!(read(GTX_1050_TI_MAX_Q, gp107, &[(1, 0x26)]), Some(gp107));
+    }
+
+    /// Three VBIOS images that give no limit under stock 580.178.04: `0x2080a618`
+    /// answers OK with 0xff in each index [E]. A failed or unclear read is not "no limit".
+    #[test]
+    fn a_vbios_without_a_power_limit_is_not_a_failed_read() {
+        // GTX 1080 86.04.17.00.F8 (no index), Fermi 70.26.23.00.01 (version 0x10).
+        const NO_INDEX: &[u8] = &[
+            0x30, 0x25, 0x2e, 0x14, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0xff, 0xff, 0xff, 0xff,
+        ];
+        const VERSION_10: &[u8] = &[0x10, 0x1d, 0x06];
+        let image = |size: u8, ptr: u32, head: &[u8]| {
+            let mut prom = [0u8; 0x600];
+            bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
+            prom[0x10c..0x112].copy_from_slice(&[b'P', 2, size, 0x00, 0x00, 0x02]);
+            prom[0x22c..0x230].copy_from_slice(&ptr.to_le_bytes());
+            prom[0x300..0x300 + head.len()].copy_from_slice(head);
+            prom
+        };
+        let read = |prom: &[u8]| try_read_prom_vbios_no_pwr_limit(try_prom_reader(prom));
+        let no_index = image(0x9c, 0x300, NO_INDEX);
+        assert_eq!(read(&no_index), Some(true));
+        assert_eq!(read(&image(0x9c, 0x300, VERSION_10)), Some(true));
+        // No table: Fermi 70.26.43.00.00 has a zero pointer; a short token has none.
+        assert_eq!(read(&image(0x9c, 0, NO_INDEX)), Some(true));
+        assert_eq!(read(&image(0x2c, 0x300, NO_INDEX)), Some(true));
+        // A later full-size token that is refused (null pointer) may have held the table.
+        for mut refused in [
+            image(0x2c, 0x300, NO_INDEX),
+            image(0x9c, 0, NO_INDEX),
+            image(0x9c, 0x300, VERSION_10),
+            no_index,
+        ] {
+            bit_header_at(&mut refused, 0x100, 12, 6, 2, true);
+            refused[0x112..0x118].copy_from_slice(&[b'P', 2, 0x9c, 0x00, 0x00, 0x00]);
+            assert_eq!(read(&refused), None);
+        }
+        // A table whose last entry ends at the end of the PROM window, and one that leaves it.
+        let table = 0x25 + 0x14 * 0x2e;
+        for (start, answer) in [(PROM_BYTES - table, Some(true)), (PROM_BYTES - 0x26, None)] {
+            let mut prom = image(0x9c, start, &[]).to_vec();
+            prom.resize(PROM_BYTES as usize, 0);
+            let start = start as usize;
+            prom[start..start + NO_INDEX.len()].copy_from_slice(NO_INDEX);
+            assert_eq!(read(&prom), answer);
+        }
+
+        // An index, also one whose entry is not usable, is not "no limit".
+        for off in [0x30a, 0x30d] {
+            let mut prom = no_index;
+            prom[off] = 2;
+            assert_eq!(read(&prom), Some(false));
+            assert_eq!(read_prom_vbios_pwr_policy(prom_reader(&prom)), None);
+        }
+        // Not known: no BIT header, a pointer outside the PROM, a version 0x40 table, a header
+        // that stock refuses.
+        assert_eq!(read(&[0; 0x600]), None);
+        assert_eq!(read(&image(0x9c, u32::MAX, NO_INDEX)), None);
+        for (off, value) in [(0x300, 0x40), (0x301, 0x1d)] {
+            let mut prom = no_index;
+            prom[off] = value;
+            assert_eq!(read(&prom), None);
+        }
+        // Each read that fails makes the answer unknown, and so does a device that goes away
+        // (all ones) after any read.
+        for gone in [None, Some(u32::MAX)] {
+            for from in 0.. {
+                let (mut count, mut good) = (0, prom_reader(&no_index));
+                let answer = try_read_prom_vbios_no_pwr_limit(|addr| {
+                    count += 1;
+                    if count > from {
+                        gone
+                    } else {
+                        Some(good(addr))
+                    }
+                });
+                if count <= from {
+                    assert_eq!(answer, Some(true));
+                    break;
+                }
+                assert_eq!(answer, None, "{gone:?} from read {from}");
+            }
+        }
     }
 
     #[test]

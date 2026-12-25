@@ -5469,7 +5469,10 @@ unsafe fn read_vbios_facts(
         // the final read imports it and keeps the BAR0 value only when `_ROM` had none.
         let mut acpi_chip_sku: Option<[u8; 4]> = None;
         let mut acpi_boost_caps = None;
+        let mut acpi_no_pwr_limit = None;
         let [arch, implementation, _] = facts.arch();
+        // Maxwell and Pascal only: the GV100 governor needs a limit, and it keeps the fallback.
+        let no_pwr_limit_applies = matches!(arch, 0x110 | 0x120 | 0x130);
         // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
         let mut bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
         if perf_spec_without_bios_version {
@@ -5658,9 +5661,9 @@ unsafe fn read_vbios_facts(
                             );
                     }
                     if thermal_policy.is_some() {
-                        // Last on `acpi_cache` but for the rated clock: clear any earlier page failure
-                        // before decoding, and clear any policy-page failure afterward so subsequent
-                        // cache users stay isolated.
+                        // After the readers above on `acpi_cache`: clear any earlier page failure
+                        // before decoding, and clear any policy-page failure afterward so
+                        // subsequent cache users stay isolated.
                         acpi_cache.clear_failed_page();
                         if let Some(slot) = thermal_policy.as_deref_mut() {
                             *slot = decode_vbios_thermal_policy(|addr| {
@@ -5670,7 +5673,7 @@ unsafe fn read_vbios_facts(
                         }
                         acpi_cache.clear_failed_page();
                     }
-                    // The last read of all on this page cache, so that a failed fetch here costs no
+                    // After the older reads on this page cache, so that a failed fetch here costs no
                     // other value; and a page that failed for another reader is fetched again.
                     acpi_cache.clear_failed_page();
                     facts.vbios_clocks =
@@ -5681,6 +5684,16 @@ unsafe fn read_vbios_facts(
                             acpi_fetch,
                             rd,
                         );
+                    if no_pwr_limit_applies && vbios_pwr.is_none() {
+                        // The last read of all on this page cache, with its own failure state: it changes
+                        // neither the page nor the failure mark that a reader above sees.
+                        acpi_cache.clear_failed_page();
+                        acpi_no_pwr_limit =
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_no_pwr_limit(
+                                |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                            );
+                        acpi_cache.clear_failed_page();
+                    }
                 }
             }
             if bios.is_none() {
@@ -5726,6 +5739,11 @@ unsafe fn read_vbios_facts(
             None
         };
         facts.vbios_pwr_limits_not_tgp = vbios_pwr.is_some_and(|policy| !policy.tgp);
+        facts.vbios_no_pwr_limit = no_pwr_limit_applies
+            && vbios_pwr.is_none()
+            && acpi_no_pwr_limit.or_else(|| {
+                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_no_pwr_limit(try_rd)
+            }) == Some(true);
         (bios, vbios_pwr.map(|policy| policy.limits))
     }
 }
@@ -5760,6 +5778,29 @@ fn apply_vbios_power_limits(
         facts.clear_vbios_pwr_limits();
         clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
     }
+}
+
+/// [`read_vbios_facts`] for the legacy path. The caller holds the node lock: the facts and the
+/// per-GPU power-limit slot change together, because a power control copies the slot's limits
+/// into the facts, without the mark `vbios_pwr_limits_not_tgp`. A later step of the activation
+/// that fails does not bring the old limits back: the facts already hold what this board's VBIOS
+/// gave, and the slot must not differ from them.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn read_legacy_vbios_facts(
+    pci: *mut core::ffi::c_void,
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+    rd: impl Fn(u64) -> u32 + Copy,
+    try_rd: impl Fn(u64) -> Option<u32> + Copy,
+    thermal_device: Option<&mut Option<crate::nvdec_bringup::Storage>>,
+    thermal_policy: Option<&mut Option<crate::nvdec_bringup::Storage>>,
+) -> Option<(u32, u8)> {
+    // SAFETY: the caller holds the node lock and passes a live PCI handle.
+    let (bios, limits) = unsafe {
+        read_vbios_facts(pci, facts, rd, try_rd, false, thermal_device, thermal_policy)
+    };
+    apply_vbios_power_limits(facts, gpu_id, limits);
+    bios
 }
 
 /// Publishes the VBIOS version that an activation read (PROM, or the ACPI `_ROM` fallback) as
@@ -6273,7 +6314,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
             Some(v)
         };
         let mut inforom_seed = None;
-        let mut power_limits = None;
         if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
@@ -6285,25 +6325,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
-            // VBIOS facts (PROM then ACPI `_ROM`) via the shared reader. The legacy path
-            // updates the facts here and defers the power-limit slot publish to the
-            // node-locked block below, exactly as master's inline reads did.
-            let (vbios, vbios_power_limits) = read_vbios_facts(
+            bios = read_legacy_vbios_facts(
                 pci,
                 facts,
+                gpu_id,
                 rd,
                 try_rd,
-                false,
                 Some(&mut decoded_thermal_device),
                 Some(&mut decoded_thermal_policy),
             );
-            bios = vbios;
-            if let Some(limits) = vbios_power_limits {
-                facts.set_vbios_pwr_limits(limits);
-            } else {
-                facts.clear_vbios_pwr_limits();
-            }
-            power_limits = Some((vbios_power_limits, facts.arch(), facts.pci_device_id));
             inforom_seed = seed_legacy_inforom(facts, gpu_id, pci, try_rd);
         }
         // The read is long and must not hold the node lock: this call gives the guard back.
@@ -6368,13 +6398,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
             activate_live_fan_slot_locked(facts, gpu_id);
         }
         drop(node_guard);
-        if let Some((limits, arch, pci_device_id)) = power_limits {
-            if let Some(limits) = limits {
-                set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
-            } else {
-                clear_gpu_vbios_power_limits(gpu_id, arch, pci_device_id);
-            }
-        }
         if let Err(err) = retired_pages {
             publish_vbios_thermal_device(node_ptr, gpu_id, None);
             publish_vbios_thermal_policy(node_ptr, gpu_id, None);
@@ -16000,6 +16023,46 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     let (_, limits) = unsafe { read_vbios_facts(pci, &mut facts, |_| 0, none, true, None, None) };
     assert_eq!(limits, None);
     assert!(!facts.vbios_pwr_limits_not_tgp);
+
+    // A legacy GPU starts again and its VBIOS read fails: such limits leave the facts and the
+    // slot together, so no power control can bring them back without the mark.
+    let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1170_00a2, 0x139b_10de, 0, 0xa1);
+    // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
+    unsafe { read_legacy_vbios_facts(pci, &mut facts, gpu_id, rd, try_rd, None, None) };
+    assert!(facts.vbios_pwr_limits_not_tgp && facts.vbios_pwr_limits.is_some());
+    assert_eq!(gpu_vbios_power_limits(gpu_id), facts.vbios_pwr_limits);
+    // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
+    unsafe { read_legacy_vbios_facts(pci, &mut facts, gpu_id, |_| 0, none, None, None) };
+    assert!(!facts.vbios_pwr_limits_not_tgp && facts.vbios_pwr_limits.is_none());
+    assert_eq!(gpu_vbios_power_limits(gpu_id), None);
+
+    // All indices 0xff: a Maxwell or Pascal GPU has no limit. GV100 keeps the fallback for its
+    // governor, and so does a GPU whose VBIOS read fails, also after a read that worked.
+    prom[0x401] = 0x1e;
+    prom[0x40d] = 0xff;
+    let rd = |addr: u64| -> u32 {
+        addr.checked_sub(0x30_0000)
+            .and_then(|off| prom.get(off as usize..off as usize + 4))
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
+    let table_fails = |addr: u64| (addr & !0xff != 0x30_0400).then(|| rd(addr));
+    for (boot0, device, expected) in [
+        (0x1170_00a2, 0x139b_10de, true),
+        (0x1370_00a1, 0x1c82_10de, true),
+        (0x1400_00a1, 0x1db5_10de, false),
+        (0x1620_00a1, 0x1e30_10de, false),
+    ] {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, device, 0, 0xa1);
+        let (_, limits) =
+            // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
+            unsafe { read_vbios_facts(pci, &mut facts, rd, try_rd, false, None, None) };
+        assert_eq!((limits, facts.vbios_no_pwr_limit), (None, expected));
+        assert_eq!(facts.pwr_limits().default_mw, if device == 0x1e30_10de { 260_000 } else { 300_000 });
+        // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
+        unsafe { read_vbios_facts(pci, &mut facts, rd, table_fails, false, None, None) };
+        assert!(!facts.vbios_no_pwr_limit);
+    }
     reset_gpu_power_limit_slot(gpu_id);
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 }
@@ -16273,6 +16336,77 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
     assert_eq!(read(0x1170_00a2, 0x1000), (None, Some(2_700_000)));
     assert_eq!(read(0x1620_00a1, 0), (None, Some(2_700_000)));
     assert_eq!(read(0x1620_00a1, 0x1000), (None, None), "the clock read is the first to fetch it");
+}
+
+/// The power policy table and the voltage rail table are on the second page of the `_ROM` image,
+/// and the first fetch of that page fails. The new "no limit" read fetches it again, but only
+/// after the older readers: the rail table stays unknown, as without the new read.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_no_power_limit_read_changes_no_older_read() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
+        fn nv_rs_test_rom_acpi_fail_once(offset: u32);
+        fn nv_rs_test_rom_acpi_fail_call(call: u32);
+        fn nv_rs_test_rom_acpi_stats(calls: *mut u32, offset: *mut u32, bytes: *mut u32, pci: *mut *mut core::ffi::c_void);
+        fn nv_rs_test_rom_acpi_reset();
+    }
+    let mut rom = [0u8; 0x2000];
+    rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+    prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+    prom_token(&mut rom, 0x112, b'P', 2, 0x74, 0x300);
+    rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+    put_u32(&mut rom, 0x200, 0x8600_0000);
+    // A 3.0 policy table with each index 0xff, and a rail table without a rail.
+    put_u32(&mut rom, 0x300 + 0x2c, 0x1100);
+    rom[0x1100..0x1104].copy_from_slice(&[0x30, 0x1e, 14, 1]);
+    (rom[0x110a], rom[0x110d]) = (0xff, 0xff);
+    put_u32(&mut rom, 0x300 + 0x68, 0x1200);
+    rom[0x1200..0x1205].copy_from_slice(&[0x10, 5, 11, 0, 0]);
+    let read = |boot0: u32, fail: u32| {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1b80_10de, 0, 0xa1);
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        unsafe {
+            nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
+            nv_rs_test_rom_acpi_fail_once(fail);
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
+            nv_rs_test_rom_acpi_reset();
+        }
+        (facts.vbios_no_pwr_limit, facts.vbios_volt3x_built)
+    };
+    for (boot0, no_limit) in [(0x1170_00a2, true), (0x1340_00a1, true), (0x1400_00a1, false)] {
+        assert_eq!(read(boot0, 0), (no_limit, Some(false)), "{boot0:#x}");
+        assert_eq!(read(boot0, 0x1000), (no_limit, None), "{boot0:#x}");
+    }
+
+    // The rated clock of a Maxwell board (Virtual P-state Table 1.0, 1000 MHz) is read last but one.
+    // A fetch that fails once costs the clock or the "no limit" fact, not both.
+    put_u32(&mut rom, 0x300 + 0x38, 0x1300);
+    rom[0x1300..0x1306].copy_from_slice(&[0x10, 0x17, 5, 2, 1, 7]);
+    rom[0x1310] = 0xff;
+    rom[0x1317] = 0x0f;
+    rom[0x131c..0x131e].copy_from_slice(&2000u16.to_le_bytes());
+    let read = |fail_call: u32| {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1170_00a2, 0x139b_10de, 0, 0xa1);
+        let mut calls = 0;
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        let (bios, _) = unsafe {
+            nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
+            nv_rs_test_rom_acpi_fail_call(fail_call);
+            let read = read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
+            nv_rs_test_rom_acpi_stats(&mut calls, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            nv_rs_test_rom_acpi_reset();
+            read
+        };
+        let rated = facts.vbios_clocks.is_some_and(|clocks| clocks.base_gpc_khz == 1_000_000);
+        (calls, bios.map(|_| (rated, facts.vbios_no_pwr_limit)))
+    };
+    let (calls, all) = read(0);
+    assert_eq!(all, Some((true, true)));
+    let results: std::vec::Vec<_> = (1..=calls).filter_map(|call| read(call).1).collect();
+    assert!(!results.contains(&(false, false)));
+    assert!(results.contains(&(false, true)) && results.contains(&(true, false)));
 }
 
 /// The rated and the boost clock of a Maxwell board whose version comes from the ACPI `_ROM` image,

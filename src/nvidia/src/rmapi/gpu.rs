@@ -2834,6 +2834,9 @@ pub struct GpuFacts {
     /// The VBIOS has no total GPU power policy (its index is 0xff) and `vbios_pwr_limits` comes
     /// from the next one that NVML reads.
     pub vbios_pwr_limits_not_tgp: bool,
+    /// The VBIOS of a Maxwell or Pascal GPU was read and names no board power limit. `false`
+    /// when a read failed: [`Self::pwr_limits`] then gives the fallback limits.
+    pub vbios_no_pwr_limit: bool,
     /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` `+0x28` + DCB),
     /// used for live pre-GSP board power telemetry.
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
@@ -3202,6 +3205,7 @@ impl GpuFacts {
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
             vbios_pwr_limits_not_tgp: false,
+            vbios_no_pwr_limit: false,
             vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
@@ -14270,6 +14274,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
+            }
+            CMD_PMGR_PWR_POLICY_GET_INFO
+            | CMD_PMGR_PWR_POLICY_GET_CONTROL
+            | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT
+            | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET
+            | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
+                if gpu.vbios_no_pwr_limit =>
+            {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_without_limit(method.id, params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO => {
                 let limits = gpu.pwr_limits();

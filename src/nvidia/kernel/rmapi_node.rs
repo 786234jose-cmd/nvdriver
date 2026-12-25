@@ -5613,8 +5613,10 @@ unsafe fn read_vbios_facts(
                     } else {
                         acpi_oc
                     };
-                    let factory_oc = acpi_oc
-                        .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd));
+                    let factory_oc =
+                        nv_rs_core::rmapi::nvml_ctrl::acpi_factory_oc_or(acpi_oc, || {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd)
+                        });
                     facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_factory_oc(
                         facts.vbios_clocks,
                         factory_oc,

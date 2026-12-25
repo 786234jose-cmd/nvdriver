@@ -656,6 +656,7 @@ mod gp100_inforom_lifetime_tests {
     };
     use core::{cell::Cell, ptr};
     use nv_rs_core::gpu::gp100_inforom::Gp100InfoRom;
+    use nv_rs_core::rmapi::nvml_ctrl::{read_prom_vbios_tesla_clocks, VbiosTeslaClocks};
 
     std::thread_local! {
         static OBSERVE_NODE: core::cell::Cell<(*mut super::Node, u32)> = const { core::cell::Cell::new((core::ptr::null_mut(), 0)) };
@@ -1273,6 +1274,36 @@ mod gp100_inforom_lifetime_tests {
             let at = (address - 0x30_0000) as usize;
             rom.get(at..at + 4)
                 .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        }
+    }
+
+    /// The P40 ignores a graphics delta for P0. Its captured Tesla tables require an unused OC table.
+    #[test]
+    fn p40_graphics_delta_keeps_the_tesla_clock_fallback() {
+        for delta_khz in [-26_000i32, 0, 26_000] {
+            let mut rom = P40_ROM.prom();
+            // The image header and its PCIR, with the device id of a Tesla P40.
+            rom[..2].copy_from_slice(&[0x55, 0xaa]);
+            rom[0x18] = 0x40;
+            rom[0x40..0x44].copy_from_slice(b"PCIR");
+            rom[0x46..0x48].copy_from_slice(&0x1b38u16.to_le_bytes());
+            // Limits of the GPC2CLK domain, and BIT 'P'+0x98 with one delta for it.
+            let gpc = TeslaRom::CLOCKS + 7;
+            rom[gpc + 3..gpc + 5].copy_from_slice(&(-400i16).to_le_bytes());
+            rom[gpc + 5..gpc + 7].copy_from_slice(&2400i16.to_le_bytes());
+            let oc = 0x900;
+            rom[TeslaRom::PERF_TOKEN + 0x98..TeslaRom::PERF_TOKEN + 0x9a]
+                .copy_from_slice(&(oc as u16).to_le_bytes());
+            rom[oc..oc + 7].copy_from_slice(&[0x10, 6, 5, 1, 5, 0, 1]);
+            rom[oc + 7..oc + 11].copy_from_slice(&delta_khz.to_le_bytes());
+            let mut read = p40_reading(&rom);
+            let overlay = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(|addr| {
+                read(addr).expect("P40 fixture read")
+            });
+            assert!(overlay.is_none(), "{delta_khz}");
+            let mut tables = VbiosTeslaClocks::EMPTY;
+            read_prom_vbios_tesla_clocks(p40_reading(&rom), &mut tables);
+            assert_eq!(tables.read, delta_khz == 0, "{delta_khz}");
         }
     }
 

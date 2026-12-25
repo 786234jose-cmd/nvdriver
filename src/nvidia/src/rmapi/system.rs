@@ -11,6 +11,7 @@ use crate::rmapi::client::{
 use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
+use crate::rmapi::status;
 use crate::rmapi::util_log::UtilLog;
 use nv_rs_abi::{CardInfo, NvStatus};
 
@@ -78,6 +79,12 @@ pub struct GpuTable {
     pbl_entries: [PblEntries; MAX_GPUS],
     /// Per-GPU clock changes since the last activation (`0x20809040`).
     clock_logs: [ClockLog; MAX_GPUS],
+    /// Per-slot `bInitAttempted` / `initStatus` of the probed-GPU table (620.85.02 `gpu_mgr.c:2845-2864`):
+    /// recorded when the first open attaches (initializes) the GPU, cleared when a GPU is added to the slot
+    /// (`gpumgrRegisterGpuId`, `gpu_mgr.c:788`), and, as in stock, kept by the last close and by removal
+    /// (`gpumgrUnregisterGpuId`, `gpu_mgr.c:812-832`, leaves both fields). Indexed like `gpus`, whose slots
+    /// are taken and freed as stock's are (the first free one on add).
+    init_status: [Option<NvStatus>; MAX_GPUS],
     /// Per-GPU utilisation readings since the last activation (`0x20802096`).
     util_logs: [UtilLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
@@ -107,6 +114,7 @@ impl GpuTable {
             kernel_clients: [0; MAX_GPUS],
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
+            init_status: [None; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
@@ -142,6 +150,7 @@ impl GpuTable {
         self.kernel_clients[slot] = 0;
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
+        self.init_status[slot] = None;
         self.util_logs[slot].clear();
         Ok(position)
     }
@@ -334,9 +343,11 @@ impl GpuTable {
             .flatten()
             .filter(|gpu| gpu.attached.is_some() && gpu.card.minor_number != minor)
             .count();
-        let gpu = self.by_minor(minor).ok_or(ENOENT)?;
+        let slot = self.slot_of_minor(minor).ok_or(ENOENT)?;
+        let gpu = self.gpus[slot].as_mut().ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
-        if gpu.attached.is_none() {
+        let attach = gpu.attached.is_none();
+        if attach {
             let gp100 = gpu
                 .facts
                 .as_ref()
@@ -372,6 +383,11 @@ impl GpuTable {
             });
         }
         gpu.opens = next_opens;
+        if attach {
+            // The original's first open runs RmInitAdapter, whose state stages record their status
+            // (`gpumgrStatePreInitGpu` / `StateInitGpu` / `StateLoadGpu`, `gpu_mgr.c:2068`, `:2090`, `:2121`).
+            self.init_status[slot] = Some(status::OK);
+        }
         Ok(())
     }
     /// `gpuIsInUse` (gpu_rmapi.c) for the IN_USE bit of the GPU id info of `gpu_id`: whether a user client holds
@@ -788,6 +804,15 @@ impl SystemView for GpuTable {
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)
     }
+    /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2774-2786`): the first slot, in index order, whose
+    /// `gpuId` matches; a free slot holds `INVALID_ID` and keeps the init record of the GPU it last held.
+    fn init_status(&self, gpu_id: u32) -> Option<Option<NvStatus>> {
+        let slot = self.gpus.iter().position(|entry| match entry {
+            Some(gpu) => gpu.card.gpu_id == gpu_id,
+            None => gpu_id == INVALID_ID,
+        })?;
+        Some(self.init_status[slot])
+    }
     fn memop(&self) -> bool {
         self.props.memop
     }
@@ -1080,6 +1105,63 @@ mod tests {
         assert_eq!(table.open(0), Ok(()));
         assert_eq!(table.release(0), Some(0xb300));
         assert_eq!(table.release(0), None);
+    }
+
+    /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2765-2800`) reads the probed slot's `bInitAttempted` /
+    /// `initStatus`, which `gpumgrSetGpuInitStatus` (`:2845-2864`) sets at init, `gpumgrRegisterGpuId` (`:788`)
+    /// clears, and neither the last close nor `gpumgrUnregisterGpuId` (`:812-832`) touches: a probed GPU never
+    /// opened is INVALID_STATE, an opened one answers OK after its last close too, a removed GPU's id is
+    /// INVALID_ARGUMENT while its freed slot (id `INVALID_ID`) keeps the record, and a GPU added to that slot
+    /// starts without one.
+    #[test]
+    fn init_status_outlives_the_last_close_until_removal() {
+        use crate::rmapi::client::gpu_init_status;
+        let query = |table: &GpuTable, gpu_id: u32| {
+            let mut block = [0xa5u8; 8];
+            block[..4].copy_from_slice(&gpu_id.to_le_bytes());
+            let rc = gpu_init_status(table, &mut block);
+            (rc, u32::from_le_bytes(block[4..].try_into().unwrap()))
+        };
+        let untouched = 0xa5a5_a5a5;
+        let make = |bus, minor| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        let mut table = GpuTable::new();
+        assert_eq!(table.add(make(0xb3, 0)), Ok(0));
+        assert_eq!(table.add(make(0x1a, 1)), Ok(1));
+        // Probed, never initialized.
+        assert_eq!(query(&table, 0xb300), (status::INVALID_STATE, untouched));
+        // Initialized and attached; the other GPU stays without an attempt.
+        assert_eq!((table.open(0), table.open(0)), (Ok(()), Ok(())));
+        assert_eq!(query(&table, 0xb300), (status::OK, 0));
+        assert_eq!(query(&table, 0x1a00), (status::INVALID_STATE, untouched));
+        // The last close detaches the GPU; its init status stays.
+        assert_eq!(table.release(0), None);
+        assert_eq!(table.release(0), Some(0xb300));
+        assert_eq!(table.attached(0), None);
+        assert_eq!(query(&table, 0xb300), (status::OK, 0));
+        // A free slot exists: INVALID_ID finds one never used.
+        assert_eq!(
+            query(&table, INVALID_ID),
+            (status::INVALID_STATE, untouched)
+        );
+        // Removal: the id is gone, the freed slot (the first free one) keeps the record.
+        assert_eq!(table.remove(0xb300), Ok(()));
+        assert_eq!(query(&table, 0xb300), (status::INVALID_ARGUMENT, untouched));
+        assert_eq!(query(&table, INVALID_ID), (status::OK, 0));
+        assert_eq!(query(&table, 0x1a00), (status::INVALID_STATE, untouched));
+        // A GPU added to the freed slot starts without an attempt.
+        assert_eq!(table.add(make(0x65, 2)), Ok(1));
+        assert_eq!(query(&table, 0x6500), (status::INVALID_STATE, untouched));
+        assert_eq!(
+            query(&table, INVALID_ID),
+            (status::INVALID_STATE, untouched)
+        );
     }
 
     #[test]

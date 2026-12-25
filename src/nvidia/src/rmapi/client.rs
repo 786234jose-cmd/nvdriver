@@ -72,6 +72,26 @@ pub const CMD_GET_ACCOUNTING_PIDS: u32 = 0xb04;
 /// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO` (48 bytes).
 pub const CMD_GET_PROC_ACCOUNTING_INFO: u32 = 0x0b03;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
+/// `NV0000_CTRL_CMD_SYSTEM_GET_CLASSLIST` (132 bytes).
+pub const CMD_SYSTEM_CLASSLIST: u32 = 0x108;
+/// `NV0000_CTRL_CMD_SYSTEM_GET_PLATFORM_TYPE` (4 bytes).
+pub const CMD_PLATFORM_TYPE: u32 = 0x111;
+/// `NV0000_CTRL_CMD_SYSTEM_GPS_GET_PERF_SENSORS` (148 bytes).
+pub const CMD_GPS_PERF_SENSORS: u32 = 0x12c;
+/// `NV0000_CTRL_CMD_SYSTEM_GPS_GET_EXTENDED_PERF_SENSORS` (148 bytes).
+pub const CMD_GPS_EXTENDED_PERF_SENSORS: u32 = 0x12e;
+/// `NV0000_CTRL_CMD_SYSTEM_GPS_GET_FRM_DATA` (514 bytes).
+pub const CMD_GPS_FRM_DATA: u32 = 0x12f;
+/// `NV0000_CTRL_CMD_SYSTEM_GET_GPUS_POWER_STATUS` (65 bytes).
+pub const CMD_GPUS_POWER_STATUS: u32 = 0x134;
+/// `NV0000_CTRL_CMD_GPU_GET_INIT_STATUS` (8 bytes).
+pub const CMD_GPU_INIT_STATUS: u32 = 0x203;
+/// `NV0000_CTRL_CMD_GPU_GET_NVLINK_BW_MODE` (2 bytes).
+pub const CMD_NVLINK_BW_MODE: u32 = 0x287;
+/// `NV0000_CTRL_CMD_GSYNC_GET_ID_INFO` (12 bytes).
+pub const CMD_GSYNC_ID_INFO: u32 = 0x302;
+/// `NV0000_CTRL_CMD_SYNC_GPU_BOOST_INFO` (1 byte).
+pub const CMD_SYNC_GPU_BOOST_INFO: u32 = 0xa01;
 
 /// Client-object commands with a body in this module.
 pub const IMPLEMENTED: [u32; 22] = [
@@ -827,6 +847,25 @@ pub trait SystemView {
                 )
             })
     }
+    /// The probed-GPU slot `gpumgrGetGpuInitStatus` finds for `gpu_id` (620.85.02 `gpu_mgr.c:2774-2786`):
+    /// `None` when no slot holds it, `Some(None)` when its init was never attempted, `Some(Some(status))`
+    /// for the recorded init status. This default knows only the attached GPUs as initialized, and the id
+    /// of a free slot (`INVALID_ID`) as never attempted.
+    fn init_status(&self, gpu_id: u32) -> Option<Option<NvStatus>> {
+        if (0..MAX_GPUS)
+            .map_while(|index| self.attached(index))
+            .any(|gpu| gpu.gpu_id == gpu_id)
+        {
+            return Some(Some(status::OK));
+        }
+        let mut slots = 0;
+        let mut found = false;
+        for gpu in (0..MAX_GPUS).map_while(|index| self.probed(index)) {
+            slots += 1;
+            found |= gpu.gpu_id == gpu_id;
+        }
+        (found || (gpu_id == INVALID_ID && slots < MAX_GPUS)).then_some(None)
+    }
 }
 
 /// 0x21b `NV0000_CTRL_CMD_GPU_GET_PCI_INFO` (`_nv019632rm` -> `_nv031429rm`, 12 bytes):
@@ -1393,6 +1432,102 @@ pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
     }
     put(params, 0, 0);
     status::OK
+}
+
+/// 0xa01 `NV0000_CTRL_CMD_SYNC_GPU_BOOST_INFO` (1 byte): `bEnabled` is whether the system has a GPU boost
+/// manager (`cliresCtrlCmdSyncGpuBoostInfo_IMPL`, 620.85.02 `client_resource.c:5391-5411`). `sysCreateChildObjects`
+/// always creates one (`pGpuBoostMgr` is a dynamic child, `system.c:99`), so the answer is 1.
+pub fn sync_gpu_boost_info(params: &mut [u8]) -> NvStatus {
+    let Some(enabled) = params.first_mut() else {
+        return status::INVALID_PARAM_STRUCT;
+    };
+    *enabled = 1;
+    status::OK
+}
+
+/// 0x108 `NV0000_CTRL_CMD_SYSTEM_GET_CLASSLIST` (132 bytes): `numClasses` (+0) and `classes[32]` (+4), the
+/// external class of every resource whose only parent is the client, in the resource list's order
+/// (`classGetSystemClasses`, 620.85.02 `client_resource.c:1204-1233`). `RsResInfoInitialize` sorts that list by
+/// external class (`resource_desc.c`). The reply is built in a zeroed copy, so a 33rd class fails with
+/// INVALID_STATE before anything is written.
+pub fn system_classlist(interface: abi::Abi, params: &mut [u8]) -> NvStatus {
+    const MAX: usize = 32;
+    if params.len() < 4 + 4 * MAX {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(client) = abi::resource_in(interface, 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    let mut classes = [0u32; MAX];
+    let mut count = 0;
+    for resource in abi::tables(interface).resources {
+        if !matches!(resource.parents, [parent] if *parent == client.internal_class) {
+            continue;
+        }
+        if count == MAX {
+            return status::INVALID_STATE;
+        }
+        // Insertion sort: the slot is the first class above this one.
+        let mut slot = count;
+        while slot > 0 && classes[slot - 1] > resource.class {
+            classes[slot] = classes[slot - 1];
+            slot -= 1;
+        }
+        classes[slot] = resource.class;
+        count += 1;
+    }
+    crate::le::idx::zero(&mut params[..4 + 4 * MAX]);
+    put(params, 0, count as u32);
+    for (index, class) in classes[..count].iter().enumerate() {
+        put(params, 4 + 4 * index, *class);
+    }
+    status::OK
+}
+
+/// 0x134 `NV0000_CTRL_CMD_SYSTEM_GET_GPUS_POWER_STATUS` (65 bytes): `gpuCount` (+0), `gpuBus[32]` (+1),
+/// `gpuExternalPowerStatus[32]` (+33). `cliresCtrlCmdSystemGetGpusPowerStatus_IMPL` (620.85.02
+/// `client_resource.c:5067-5113`) clears the reply, lists the GPUs the probe found without external power
+/// (none here), then one `CONNECTED` (0) entry per attached GPU, in attach order, whose bus is not listed yet.
+pub fn gpus_power_status<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    const MAX: usize = 32;
+    if params.len() < 1 + 2 * MAX {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    crate::le::idx::zero(&mut params[..1 + 2 * MAX]);
+    let mut count = 0;
+    for gpu in (0..MAX_GPUS).map_while(|index| system.attached(index)) {
+        // gpuGetBus: the low byte of the bus number.
+        let bus = system
+            .pci_info(gpu.gpu_id)
+            .map_or(0, |(_, bus, _)| bus as u8);
+        if count < MAX && !params[1..1 + count].contains(&bus) {
+            params[1 + count] = bus;
+            count += 1;
+        }
+    }
+    params[0] = count as u8;
+    status::OK
+}
+
+/// 0x203 `NV0000_CTRL_CMD_GPU_GET_INIT_STATUS` (8 bytes): `gpuId` (+0), `status` (+4).
+/// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2765-2800`) searches the 32 probed-GPU slots for `gpuId`.
+/// A GPU whose state init was attempted answers its init status ([`SystemView::init_status`]); this driver
+/// records one when it first attaches a GPU, which initializes it (status OK), and keeps it while the GPU
+/// stays probed, after its last file closes too, as the slot keeps `bInitAttempted` (`gpu_mgr.c:2845-2864`).
+/// A probed GPU without an attempt, or `gpuId` `INVALID_ID` while a slot without one is free (a free slot
+/// holds that id), is INVALID_STATE; any other id is INVALID_ARGUMENT.
+pub fn gpu_init_status<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    match system.init_status(get(params, 0)) {
+        Some(Some(init)) => {
+            put(params, 4, init.0);
+            status::OK
+        }
+        Some(None) => status::INVALID_STATE,
+        None => status::INVALID_ARGUMENT,
+    }
 }
 
 /// `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID`.
@@ -3516,5 +3651,120 @@ pub(crate) mod tests {
         ] {
             assert!(!super::driver_version_major_supported(bad), "{bad:?}");
         }
+    }
+
+    const fn attached_gpu(gpu_id: u32, gpu_instance: u32) -> AttachedGpu {
+        AttachedGpu {
+            gpu_id,
+            gpu_instance,
+            device_instance: gpu_instance,
+            subdevice_instance: 0,
+            board_id: 0,
+            numa_id: INVALID_ID,
+            sli_status: 0,
+            flags: IdFlags {
+                ats: false,
+                in_use: false,
+                sli_linked: false,
+                mobile: false,
+                primary: false,
+                bit4: false,
+                soc: false,
+                zero_fb: false,
+                soc_display: false,
+                soc_display_igpu: false,
+            },
+        }
+    }
+    const fn probed_gpu(gpu_id: u32) -> ProbedGpu {
+        ProbedGpu {
+            gpu_id,
+            extra: 0,
+            excluded: false,
+        }
+    }
+    /// Two attached GPUs on bus 0xb3 (slots 0 and 0x10) and one on bus 0x1a; 0x6500 is probed only.
+    const THREE: Table = Table {
+        probed: &[
+            probed_gpu(0xb300),
+            probed_gpu(0x1a00),
+            probed_gpu(0xb310),
+            probed_gpu(0x6500),
+        ],
+        attached: &[
+            attached_gpu(0xb300, 0),
+            attached_gpu(0xb310, 1),
+            attached_gpu(0x1a00, 2),
+        ],
+        imex: 0,
+    };
+
+    /// `classGetSystemClasses` (620.85.02 `client_resource.c:1204`): the 580.178.04 table's 17 client-parented
+    /// classes, sorted, behind a zeroed reply.
+    #[test]
+    fn system_classlist_lists_the_client_children_sorted() {
+        let mut block = [0xa5u8; 132];
+        assert_eq!(system_classlist(abi::Abi::R580, &mut block), status::OK);
+        let expected = [
+            0x0f, 0x20, 0x60, 0x80, 0xe0, 0xf1, 0xf9, 0xfb, 0xfd, 0x30f1, 0x503b, 0x900e, 0x90cd,
+            0x90ce, 0xc639, 0xc640, 0xcb33,
+        ];
+        assert_eq!(get(&block, 0), expected.len() as u32);
+        for (index, class) in expected.iter().enumerate() {
+            assert_eq!(get(&block, 4 + 4 * index), *class, "entry {index}");
+        }
+        assert!(block[4 + 4 * expected.len()..]
+            .iter()
+            .all(|byte| *byte == 0));
+        let mut short = [0xa5u8; 131];
+        assert_eq!(
+            system_classlist(abi::Abi::R580, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    /// `cliresCtrlCmdSystemGetGpusPowerStatus_IMPL` (620.85.02 `client_resource.c:5067`): one CONNECTED entry per
+    /// attached GPU bus, in attach order, each bus once.
+    #[test]
+    fn gpus_power_status_lists_each_attached_bus_once() {
+        let mut block = [0xa5u8; 65];
+        assert_eq!(gpus_power_status(&THREE, &mut block), status::OK);
+        assert_eq!(block[0], 2);
+        assert_eq!(&block[1..3], &[0xb3, 0x1a]);
+        assert!(block[3..].iter().all(|byte| *byte == 0));
+        let mut none = [0xa5u8; 65];
+        assert_eq!(gpus_power_status(&ONE, &mut none), status::OK);
+        assert!(none.iter().all(|byte| *byte == 0));
+    }
+
+    /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2765`): attached GPUs initialized with OK, probed ones
+    /// without an attempt and the id of a free slot are INVALID_STATE, other ids INVALID_ARGUMENT, and only an
+    /// answer writes `status`.
+    #[test]
+    fn gpu_init_status_follows_the_probed_slots() {
+        for (gpu_id, expected, written) in [
+            (0xb310u32, status::OK, Some(0u32)),
+            (0x6500, status::INVALID_STATE, None),
+            (INVALID_ID, status::INVALID_STATE, None),
+            (0xa5a5_a5a5, status::INVALID_ARGUMENT, None),
+        ] {
+            let mut block = [0xa5u8; 8];
+            put(&mut block, 0, gpu_id);
+            assert_eq!(gpu_init_status(&THREE, &mut block), expected, "{gpu_id:#x}");
+            assert_eq!(
+                get(&block, 4),
+                written.unwrap_or(0xa5a5_a5a5),
+                "{gpu_id:#x}"
+            );
+        }
+    }
+
+    /// `cliresCtrlCmdSyncGpuBoostInfo_IMPL` (620.85.02 `client_resource.c:5391`): the boost manager always exists.
+    #[test]
+    fn sync_gpu_boost_info_is_enabled() {
+        let mut block = [0xa5u8; 1];
+        assert_eq!(sync_gpu_boost_info(&mut block), status::OK);
+        assert_eq!(block, [1]);
+        assert_eq!(sync_gpu_boost_info(&mut []), status::INVALID_PARAM_STRUCT);
     }
 }

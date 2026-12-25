@@ -3393,6 +3393,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),
             client::CMD_WAIT_ATTACH_NODES => client::wait_attach_nodes(system, params),
+            client::CMD_SYSTEM_CLASSLIST => client::system_classlist(abi::current(), params),
+            client::CMD_GPUS_POWER_STATUS => client::gpus_power_status(system, params),
+            client::CMD_GPU_INIT_STATUS => client::gpu_init_status(system, params),
+            client::CMD_SYNC_GPU_BOOST_INFO => client::sync_gpu_boost_info(params),
+            // CPU-RM answers that need no state, as the extended batch recorded them: PLATFORM_TYPE is DESKTOP
+            // (0; `cliresCtrlCmdSystemGetPlatformType_IMPL`, 620.85.02 `client_resource.c:1364`, no platform
+            // property is ever set), the GPS sensor queries are stubs that write nothing
+            // (`client_resource.c:6130`, `:6140`; `platform_request_handler_ctrl.c:2891`), NVLINK_BW_MODE is
+            // FULL with no scope (0/0; `gpu_mgr.c:3750-3770`, nothing sets another) and GSYNC_GET_ID_INFO finds no
+            // gsync board (INVALID_ARGUMENT; `gsync.c:562`).
+            client::CMD_PLATFORM_TYPE
+            | client::CMD_GPS_PERF_SENSORS
+            | client::CMD_GPS_EXTENDED_PERF_SENSORS
+            | client::CMD_GPS_FRM_DATA
+            | client::CMD_NVLINK_BW_MODE
+            | client::CMD_GSYNC_ID_INFO => crate::rmapi::ctrl_ext7::dispatch(request.cmd, params)
+                .unwrap_or(status::NOT_SUPPORTED),
             client::CMD_SET_INHERITED_SHARE_POLICY => {
                 let slot = self
                     .client_slot(request.client)

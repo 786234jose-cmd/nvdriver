@@ -1177,6 +1177,101 @@ fn every_unavailable_command_is_exported_and_has_no_body() {
     }
 }
 
+/// Client-object system queries stock CPU-RM answers without GPU state (620.85.02 `client_resource.c`):
+/// PLATFORM_TYPE DESKTOP, the GPS stubs leave the buffer, NVLINK_BW_MODE 0/0, no gsync board, boost enabled,
+/// INIT_STATUS of an unknown id refused, and the system class list.
+#[test]
+fn client_system_queries_answer_like_stock_cpu_rm() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let fill = 0xa5u8;
+    for (cmd, size, expected, reply) in [
+        (0x111u32, 4usize, status::OK, Some(&[0u8; 4][..])),
+        (0x12c, 148, status::OK, None),
+        (0x12e, 148, status::OK, None),
+        (0x12f, 514, status::OK, None),
+        (0x287, 2, status::OK, Some(&[0u8; 2][..])),
+        (0x302, 12, status::INVALID_ARGUMENT, None),
+        (0xa01, 1, status::OK, Some(&[1u8][..])),
+        (0x203, 8, status::INVALID_ARGUMENT, None),
+    ] {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let mut params = std::vec![fill; size];
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(word(&top, 28), expected.0, "{cmd:#x}");
+        match reply {
+            Some(reply) => assert_eq!(&params[..], reply, "{cmd:#x}"),
+            None => assert!(
+                params.iter().all(|byte| *byte == fill),
+                "{cmd:#x} untouched"
+            ),
+        }
+    }
+    let mut req = [0u8; 0x20];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&client.to_le_bytes());
+    req[8..12].copy_from_slice(&0x108u32.to_le_bytes());
+    req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&132u32.to_le_bytes());
+    let mut params = std::vec![fill; 132];
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&top, 28), 0);
+    assert_eq!(word(&params, 0), 17);
+    assert_eq!(word(&params, 4), 0x0f);
+    assert_eq!(word(&params, 4 + 16 * 4), 0xcb33);
+}
+
+/// GPU_GET_INIT_STATUS (0x203) through the control node: `gpumgrGetGpuInitStatus` (620.85.02
+/// `gpu_mgr.c:2765-2800`) answers INVALID_STATE before the first open runs the init and the init status (OK)
+/// from then on, after the last close detaches the GPU too (the probed slot keeps `bInitAttempted`).
+#[test]
+fn gpu_init_status_survives_the_last_close() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let query = |node: &mut Node| {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&0x203u32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&8u32.to_le_bytes());
+        let mut params = std::vec![0xa5u8; 8];
+        params[..4].copy_from_slice(&0xb300u32.to_le_bytes());
+        let (rc, top) = escape_call(node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        (word(&top, 28), word(&params, 4))
+    };
+    assert_eq!(query(&mut node), (status::INVALID_STATE.0, 0xa5a5_a5a5));
+    node.gpu_open(0).unwrap();
+    assert_eq!(query(&mut node), (status::OK.0, 0));
+    node.gpu_release(0);
+    assert_eq!(node.gpus.last_open_gpu(0), None);
+    assert_eq!(node.gpus.attached_instance(0), None);
+    assert_eq!(query(&mut node), (status::OK.0, 0));
+}
+
 #[test]
 fn register_fd_rules() {
     let fresh = FileRole::default();

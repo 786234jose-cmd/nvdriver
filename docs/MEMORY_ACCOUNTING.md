@@ -91,7 +91,7 @@ applies to Maxwell and Pascal boards and reserves, for boards
 
 - `min(total / 8, 512 MiB)` at the top, or the stock reserve where it was
   measured (`0x04bf_0000` at 6 GiB, from a GP106 P106-090; on a GM107
-  `0x0475_0000` at 8 GiB and `0x03cc_0000` at 4 GiB), hosting the downward internal
+  `0x0475_0000` at 8 GiB, `0x03cc_0000` at 4 GiB and `0x0365_0000` at 2 GiB), hosting the downward internal
   allocator (page tables, dummy page, runlists, GR group contexts) below a
   top guard that is capped at 48 MiB and shrinks inside the reserve when
   needed so the internal window stays at least 48 MiB wide;
@@ -118,6 +118,9 @@ CUDA total memory:
 | stock 580.178.04 | 8,515,158,016 B | 4,231,266,304 B |
 | nvdriver before | 8,053,063,680 B | 3,758,096,384 B |
 | nvdriver now | 8,515,158,016 B | 4,231,266,304 B |
+
+On a GeForce GTX 750 Ti (2 GiB), stock 580.178.04 answers `HEAP_SIZE` with 2,090,532,864 B;
+the `total / 8` rule gives 1,879,048,192 B.
 
 Small `vram_limit_mb` / `vram_limit_mb_map` clamps scale the reserved
 region proportionally inside the clamped limit; they never enlarge it.

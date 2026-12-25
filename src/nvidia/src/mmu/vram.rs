@@ -572,6 +572,11 @@ pub const STOCK_GM107_8G_RESERVED_BYTES: u64 = 0x0475_0000;
 /// (580.178.04) and on a Quadro M2000M (580.196.07, #1381) [O].
 pub const STOCK_GM107_4G_RESERVED_BYTES: u64 = 0x03cc_0000;
 
+/// The same on a 2 GiB GM107: stock 580.178.04 `HEAP_SIZE` is 2,090,532,864 B on a GeForce
+/// GTX 750 Ti [O]. The figure includes what stock keeps for the display engine; a board without
+/// one was not measured.
+pub const STOCK_GM107_2G_RESERVED_BYTES: u64 = 0x0365_0000;
+
 /// Legacy top guard: the topmost bytes below `vram_bytes` that the internal downward
 /// allocator never uses (placement/PMU/WPR surfaces).
 pub const LEGACY_TOP_GUARD_BYTES: u64 = 48 * 1024 * 1024;
@@ -589,9 +594,10 @@ pub const LEGACY_INTERNAL_WINDOW_MIN_BYTES: u64 = 48 * 1024 * 1024;
 ///
 /// Uses the stock figure where one was measured, so `total_mem` matches stock instead of losing the
 /// 512 MiB heuristic cap: a 6 GiB framebuffer ([`STOCK_GP106_6G_RESERVED_BYTES`]) and a GM107 with
-/// 8 or 4 GiB ([`STOCK_GM107_8G_RESERVED_BYTES`], [`STOCK_GM107_4G_RESERVED_BYTES`]). The rest keep
-/// `min(total / 8, 512 MiB)` until stock measurements exist for them. Stock's figure follows the
-/// chip as well as the size, so a size measured on one chip says nothing about another.
+/// 8, 4 or 2 GiB ([`STOCK_GM107_8G_RESERVED_BYTES`], [`STOCK_GM107_4G_RESERVED_BYTES`],
+/// [`STOCK_GM107_2G_RESERVED_BYTES`]). The rest keep `min(total / 8, 512 MiB)` until stock
+/// measurements exist for them. Stock's figure follows the chip as well as the size, so a size
+/// measured on one chip says nothing about another.
 #[inline]
 pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64 {
     const GIB: u64 = 1 << 30;
@@ -602,6 +608,8 @@ pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64
         STOCK_GM107_8G_RESERVED_BYTES
     } else if gm107 && vram_bytes == 4 * GIB {
         STOCK_GM107_4G_RESERVED_BYTES
+    } else if gm107 && vram_bytes == 2 * GIB {
+        STOCK_GM107_2G_RESERVED_BYTES
     } else if vram_bytes / 8 < 512 * 1024 * 1024 {
         (vram_bytes / 8) & !0xfff
     } else {
@@ -1581,7 +1589,7 @@ mod tests {
             )
         );
         for chip in [ChipId::Gm107, ChipId::Gp106] {
-            for mb in [16u64, 64, 128, 256, 512, 4096, 6144, 8192] {
+            for mb in [16u64, 64, 128, 256, 512, 2048, 4096, 6144, 8192] {
                 let limit = mb << 20;
                 let (cursor, floor, video_last) = legacy_vram_window(chip, limit);
                 assert!(video_last < floor, "{chip:?} mb={mb}");
@@ -1605,6 +1613,8 @@ mod tests {
             (8u64 << 30, 8_515_158_016u64, STOCK_GM107_8G_RESERVED_BYTES),
             // Quadro K1200 (580.178.04) and Quadro M2000M (580.196.07)
             (4u64 << 30, 4_231_266_304, STOCK_GM107_4G_RESERVED_BYTES),
+            // GeForce GTX 750 Ti (580.178.04), HEAP_SIZE 2,041,536 KiB
+            (2u64 << 30, 2_090_532_864, STOCK_GM107_2G_RESERVED_BYTES),
         ] {
             let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gm107, bytes);
             assert_eq!(floor, total_mem);
@@ -1625,16 +1635,24 @@ mod tests {
             ] {
                 assert_eq!(
                     legacy_internal_reserve_bytes(chip, bytes),
-                    512 << 20,
+                    (bytes / 8).min(512 << 20),
                     "{chip:?} {bytes:#x}"
                 );
             }
         }
         // Sizes nobody has measured on GM107 keep it too.
         assert_eq!(
-            legacy_internal_reserve_bytes(ChipId::Gm107, 2 << 30),
-            256 << 20
+            legacy_internal_reserve_bytes(ChipId::Gm107, 1 << 30),
+            128 << 20
         );
+        // A size next to 2 GiB (`vram_limit_mb`, a bad probe) is not the measured one.
+        for bytes in [(2u64 << 30) - (1 << 20), (2 << 30) + (1 << 20)] {
+            assert_eq!(
+                legacy_internal_reserve_bytes(ChipId::Gm107, bytes),
+                (bytes / 8) & !0xfff,
+                "{bytes:#x}"
+            );
+        }
         assert_eq!(
             legacy_internal_reserve_bytes(ChipId::Gm107, (8 << 30) - 0x1000),
             512 << 20
@@ -1695,6 +1713,7 @@ mod tests {
             (ChipId::Gp106, 6u64 << 30),
             (ChipId::Gm107, 8u64 << 30),
             (ChipId::Gm107, 4u64 << 30),
+            (ChipId::Gm107, 2u64 << 30),
         ] {
             let (mut cursor, floor, _) = legacy_vram_window(chip, bytes);
             // Activation: dummy page, 16 runlist pairs, golden context at the 1.5 MiB fallback size.

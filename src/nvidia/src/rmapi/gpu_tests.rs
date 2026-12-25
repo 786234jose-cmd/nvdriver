@@ -19414,6 +19414,10 @@ fn video_engine_utilisation_is_measured_or_refused() {
     // Nothing can use the video engines of these GPUs under nvdriver.
     assert_eq!(ask(&mut p40, 1), (0, 0, 166_667));
     assert_eq!(ask(&mut gm107, 2), (0, 0, 166_667));
+    // GP100 has the period that stock 580.178.04 gave on a Tesla P100 PCIe [O].
+    let mut p100 = Gp100Subdevice::new();
+    assert_eq!(ask(&mut p100, 1), (0, 0, 167_000));
+    assert_eq!(ask(&mut p100, 2), (0, 0, 167_000));
 }
 
 /// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to

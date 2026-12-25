@@ -4499,8 +4499,9 @@ pub fn perf_video_engine_sample(gpu: &crate::rmapi::gpu::GpuFacts, params: &mut 
     let (busy, period_us) = match get(params, 0) {
         1 | 2 if !gpu.is_gv100() => {
             // `channel::Table::object_alloc` creates no video engine object on these GPUs, so
-            // nothing can use the engines.
-            (Some(0), 166_667)
+            // nothing can use the engines. The period is stock's: 167 ms on a Tesla P100 PCIe [O], as in
+            // the tail of `0x2080a097` there.
+            (Some(0), if gpu.is_gp100() { 167_000 } else { 166_667 })
         }
         engine @ (1 | 2) => {
             let video = gpu.live_video_util;

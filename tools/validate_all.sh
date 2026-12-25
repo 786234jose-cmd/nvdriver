@@ -106,6 +106,8 @@ clock_gating_oracle() {
 optional_step gpu_clock_gating_gv100 clock_gating_oracle 0x23
 optional_step gpu_clock_gating_gm200 clock_gating_oracle 0x1a
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
+step generation_contributor_map python3 -B tools/generate_generation_guide.py --check
+step test_generation_contributor_map python3 -B tests/offline/test_generation_contributor_map.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step generation_readiness python3 tools/verify_generation_readiness.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py

@@ -16966,6 +16966,38 @@ fn gv100_clock_steps_match_stock() {
     }
 }
 
+/// CUDA reads its memory clock rate from `0x2080a026`. Stock 580.178.04 gave 877000 kHz on a
+/// Tesla V100 (`reports/stock-uvm-parity-suite-b3.json`) and 715000 kHz on a Tesla P100 (#631),
+/// while the HBM PLL of these boards runs half a MHz higher.
+#[test]
+fn virtual_pstate_memory_clock_of_a_stock_hbm_pll_is_the_stock_rating() {
+    for (boot0, pci, rating_khz, pll_khz) in [
+        (0x1400_00a1u32, 0x1db5_10deu32, 877_000u32, 877_500u32),
+        (0x1300_00a1, 0x15f8_10de, 715_000, 715_500),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let f = sub.facts();
+        f.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz: rating_khz,
+        });
+        f.live_mclk_khz = pll_khz;
+        f.live_mclk_observed = true;
+        let mut params = std::vec![0u8; 532];
+        params[1] = 0x04; // virtual P-state 0x400
+        params[16] = 1; // one domain
+        params[20] = 0x10; // MCLK
+        assert_eq!(
+            sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut params),
+            0
+        );
+        assert_eq!(params[28..32], rating_khz.to_le_bytes(), "boot0 {boot0:#x}");
+    }
+}
+
 /// A UVM GPU VA space is refused for a `0x90f1` space of another GPU (stock
 /// `nvGpuOpsDupAddressSpace` `NV_ERR_OTHER_DEVICE_FOUND`), so a page tree built for GPU A never
 /// becomes the PDB of GPU B's space.

@@ -3557,9 +3557,11 @@ impl GpuFacts {
         }
     }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
-    /// live sample arrives, then the larger of that rating (or the architecture default) and
-    /// the live clock. On Maxwell (`GM10x` / `GM20x`) the rating comes from P-state Table 4.0
-    /// clock domain 3 (`_nv058431rm` -> `_nv050458rm` -> `_nv050425rm`; #1251, #1314).
+    /// live sample arrives, then that rating (or the architecture default), unless the live
+    /// clock is above it in whole MHz. Stock answers the clock of the VBIOS P-state table
+    /// (`_nv050425rm`), in whole MHz: 877 MHz on a V100, whose PLL runs at 877.5 MHz. On Maxwell
+    /// (`GM10x` / `GM20x`) the rating comes from P-state Table 4.0 clock domain 3
+    /// (`_nv058431rm` -> `_nv050458rm` -> `_nv050425rm`; #1251, #1314).
     ///
     /// Kept out of line so the control handler's stack frame stays within the kernel object's
     /// 1,024-byte limit (`tools/check_kernel_module.py`).
@@ -3571,7 +3573,11 @@ impl GpuFacts {
         }
         let (_, _, default) = Self::arch_clock_defaults(self.boot0);
         let p0 = if rating != 0 { rating } else { default };
-        p0.max(self.live_mclk_khz)
+        if self.live_mclk_khz / 1000 > p0 / 1000 {
+            self.live_mclk_khz
+        } else {
+            p0
+        }
     }
 
     /// The clock-reporting scope beyond GP100: the Tesla P40 (`10de:1b38`) and the Tesla P4

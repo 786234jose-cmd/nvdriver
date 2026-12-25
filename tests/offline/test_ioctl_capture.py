@@ -148,7 +148,7 @@ static void alloc(unsigned size, uint32_t cls, uint32_t len, uint64_t ptr) {
 int main(void) {
     pthread_once(&ioctl_once, resolve_real_ioctl);
     real_ioctl = reply;
-    unsigned char params[32];
+    unsigned char params[64];
     memset(params, 0x5a, sizeof params);
     uint64_t ptr = (uintptr_t)params;
     alloc(32, 0x05, 0, ptr);
@@ -166,7 +166,7 @@ int main(void) {
             rows = [json.loads(line) for line in trace.read_text().splitlines()]
             for field, first in (("pin", "5a"), ("pout", "a5")):
                 block = first + "5a" * 23
-                self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], None, None])
+                self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], first + "5a" * 55, None])
 
     def test_nested_parameter_snapshot_requires_full_reads(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -651,6 +651,8 @@ int main(int argc, char **argv) {
         alloc[8] = 0;
         alloc[3] = 0x41;
         ioctl(123, 0xc030462bUL, alloc);
+        alloc[3] = 0xffffffffu;
+        ioctl(123, 0xc030462bUL, alloc);
         uint32_t mapping[0x2430 / 4] = { [0x242c / 4] = 0x56 };
         ioctl(124, 0x49UL, mapping);
         ioctl(124, 0x21UL, mapping);
@@ -682,11 +684,12 @@ int main(int argc, char **argv) {
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
             subprocess.run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True)
-            implicit, explicit, other, create, mapping, unreadable = map(
+            implicit, explicit, small, other, create, mapping, unreadable = map(
                 json.loads, (root / "out.jsonl").read_text().splitlines())
             self.assertEqual(implicit["pin"], "00" * 127 + "ab")
             self.assertEqual(implicit["pout"], implicit["pin"])
             self.assertEqual(explicit["pin"], "00" * 4)
+            self.assertEqual(small["pin"], "00" * 4)
             self.assertNotIn("pin", other)
             self.assertEqual(replay_diff.step_of(create)["rm_status"], 0)
             self.assertEqual(replay_diff.step_of(mapping)["rm_status"], 0x56)
@@ -943,11 +946,10 @@ int main(void) {
     munmap(guard, 2 * page);
 
     /* 6. Allocation failure sentinel (70,000 B) */
-    unsigned char *oom_buf = calloc(1, 70000U);
-    if (!oom_buf) return 10;
+    /* Keep the caller's buffer out of the malloc fault injection, including on musl. */
+    static unsigned char oom_buf[70000];
     errno = EAGAIN;
     if (send_ctrl(0x2080deadU, oom_buf, 70000U) != 0 || errno != EAGAIN) return 11;
-    free(oom_buf);
 
     /* 7. 67,396 B NVKMS ioctl */
     memset(b67, 0x44, n67);
@@ -1210,6 +1212,443 @@ int main(void) {
             self.assertEqual(score_metrics["payload_exact_matches"], 0)
             self.assertIsNone(score_metrics["payload_byte_match_rate_pct"])
 
+    def test_output_path_expansion_refuses_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "expand.c", root / "expand"
+            # The shim's helpers are static: compile them into the probe.
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "int main(void) { configure_capture(); return open_record() >= 0 ? 0 : 3; }\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+
+            def run(path: str) -> subprocess.CompletedProcess:
+                return subprocess.run([str(probe_bin)], env=dict(os.environ, NV_CAPTURE_OUT=path), capture_output=True, text=True)
+
+            fits = run(str(root / "cap-%p.jsonl"))
+            self.assertEqual(fits.returncode, 0, fits.stderr)
+            self.assertEqual(len(list(root.glob("cap-*.jsonl"))), 1)
+            # 4092 bytes + "%c" ("expand") is 4098 > 4095: refused, not opened as a prefix.
+            base = str(root) + "/"
+            over = run(base + "d" * (4092 - len(base) - 1) + "/%c")
+            self.assertEqual(over.returncode, 3)
+            self.assertIn("expands past 4095 bytes", over.stderr)
+
+    def test_rm_alloc_zero_params_size_uses_class_size(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "alloc_size.c", root / "alloc_size"
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "#include <stdio.h>\n"
+                "int main(void) {\n"
+                "    if (rm_alloc_class_param_size(0x80) != 56) return 1;\n"
+                "    if (rm_alloc_class_param_size(0x40) != 128) return 2;\n"
+                "    if (rm_alloc_class_param_size(0xc36f) != 368) return 3;\n"
+                "    if (rm_alloc_class_param_size(0x503b) != 72) return 8;\n"
+                "    if (rm_alloc_class_param_size(0xffffffffu) != 0) return 4;\n"
+                "    if (rm_alloc_class_param_size(0x900e) != 0) return 5;\n"
+                "    uvm_abi = 580;\n"
+                "    if (rm_alloc_class_param_size(0xc36f) != 368) return 6;\n"
+                "    if (rm_alloc_class_param_size(0x80) != 56) return 7;\n"
+                "    uvm_abi = 620;\n"
+                "    if (rm_alloc_class_param_size(0xc36f) != 376) return 9;\n"
+                "    if (rm_alloc_class_param_size(0x503b) != 88) return 10;\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = subprocess.run([str(probe_bin)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_child_opens_its_own_file_on_first_ioctl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "fork_fd.c", root / "fork_fd"
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "#include <fcntl.h>\n"
+                "#include <sys/file.h>\n"
+                "#include <sys/wait.h>\n"
+                "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
+                'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
+                "int main(void) {\n"
+                "    unsigned char arg[32] = {0};\n"
+                "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+                "    real_ioctl = fake_ioctl;\n"
+                "    if (ioctl(0, 0xc020462aUL, arg)) return 3;\n"
+                "    pid_t pid = fork();\n"
+                "    if (pid < 0) return 5;\n"
+                "    if (pid == 0) {\n"
+                "        _exit(ioctl(0, 0xc020462aUL, arg) ? 12 : 0);\n"
+                "    }\n"
+                "    int status = 0;\n"
+                "    if (waitpid(pid, &status, 0) != pid) return 8;\n"
+                "    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 9;\n"
+                "    char name[4096];\n"
+                "    struct stat st;\n"
+                "    snprintf(name, sizeof name, \"%s/out-%d.jsonl\", getenv(\"PROBE_DIR\"), (int)pid);\n"
+                "    if (stat(name, &st) != 0 || st.st_size == 0) return 13;\n"
+                "    snprintf(name, sizeof name, \"%s/out-%d.jsonl\", getenv(\"PROBE_DIR\"), (int)getpid());\n"
+                "    int other = open(name, O_RDWR);\n"
+                "    if (other < 0) return 10;\n"
+                "    if (flock(other, LOCK_EX | LOCK_NB) != 0) return 11;\n"
+                "    close(other);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = subprocess.run(
+                [str(probe_bin)],
+                env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out-%p.jsonl"), PROBE_DIR=str(root)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def _run_probe(self, body: str, out: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as td:
+            probe_c, probe_bin = Path(td) / "probe.c", Path(td) / "probe"
+            probe_c.write_text(f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n' + body)
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            return subprocess.run([str(probe_bin)], cwd=td, env=dict(os.environ, NV_CAPTURE_OUT=f"{td}/{out}"),
+                                  capture_output=True, text=True, timeout=30)
+
+    def test_stderr_redirect_does_not_redirect_capture(self) -> None:
+        result = self._run_probe(r"""
+int main(void) {
+    unsetenv("NV_CAPTURE_OUT");
+    if (!freopen("first", "w", stderr)) return 1;
+    configure_capture();
+    int fd = open_record();
+    if (fd < 0 || close(fd)) return 2;
+    if (!freopen("second", "w", stderr)) return 3;
+    return open_record() >= 0;
+}
+""", "unused")
+        self.assertEqual(result.returncode, 0)
+
+    def test_stderr_pipe_accepts_a_record_larger_than_its_capacity(self) -> None:
+        result = self._run_probe(r"""
+static int fake_ioctl(int fd, unsigned long req, ...) { return 0; }
+ssize_t readlink(const char *p, char *b, size_t n) { memcpy(b, "/dev/nvidiactl", 14); return 14; }
+int main(void) {
+    static unsigned char payload[67396];
+    unsigned char arg[32] = {0};
+    uint64_t ptr = (uintptr_t)payload;
+    uint32_t len = sizeof payload;
+    memcpy(arg + 16, &ptr, sizeof ptr);
+    memcpy(arg + 24, &len, sizeof len);
+    unsetenv("NV_CAPTURE_OUT");
+    if (fcntl(2, F_SETPIPE_SZ, 4096) < 0) return 1;
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = fake_ioctl;
+    for (int i = 0; i < 2; i++)
+        if (ioctl(0, 0xc020462aUL, arg) || record_incomplete) return 2;
+    return 0;
+}
+""", "unused")
+        self.assertEqual(result.returncode, 0, result.stderr[-160:])
+        self.assertEqual([len(json.loads(line)["pout"]) for line in result.stderr.splitlines()], [2 * 67396] * 2)
+
+    def test_a_partial_append_is_removed_before_the_next_record(self) -> None:
+        body = r"""
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+static int refuse_rollback;
+int ftruncate(int fd, off_t length) {
+    if (refuse_rollback) {
+        pid_t pid = fork();
+        if (!pid) {
+            pthread_once(&out_once, configure_capture);
+            _exit(capture_path[0] != 0);
+        }
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || status) _exit(15);
+        errno = EIO;
+        return -1;
+    }
+    return syscall(SYS_ftruncate, fd, length);
+}
+static int fail_ioctl(int fd, unsigned long req, ...) { errno = EPERM; return -1; }
+ssize_t readlink(const char *p, char *b, size_t n) { memcpy(b, "/dev/nvidiactl", 14); return 14; }
+int main(void) {
+    unsigned char arg[32] = {0};
+    struct rlimit old;
+    struct stat st;
+    signal(SIGXFSZ, SIG_IGN);
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = fail_ioctl;
+    if (getrlimit(RLIMIT_FSIZE, &old)) return 1;
+    if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM || stat(capture_path, &st)) return 2;
+    off_t size = st.st_size;
+    refuse_rollback = strstr(capture_path, "fail-truncate.jsonl") != NULL;
+    if (!size || setrlimit(RLIMIT_FSIZE, &(struct rlimit){size + 32, old.rlim_max})) return 3;
+    for (int i = 0; i < 2; i++) {
+        if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) return 4;
+        if (stat(capture_path, &st) || st.st_size != size + 32 * refuse_rollback) return 5;
+    }
+    if (setrlimit(RLIMIT_FSIZE, &old)) return 6;
+    if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) return 7;
+    if (refuse_rollback) {
+        for (int own = 0; own <= 2; own++) {
+            pid_t pid = fork();
+            if (!pid) {
+                if (own == 2) {
+                    char alias[64];
+                    snprintf(alias, sizeof alias, "child-%ld.jsonl", (long)getpid());
+                    if (link(getenv("NV_CAPTURE_OUT"), alias)) _exit(9);
+                }
+                if (own && setenv("NV_CAPTURE_OUT", "child-%p.jsonl", 1)) _exit(10);
+                if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) _exit(11);
+                _exit(stat(own ? capture_path : getenv("NV_CAPTURE_OUT"), &st) ||
+                      (own == 1 ? !st.st_size : st.st_size != size + 32));
+            }
+            int status;
+            if (pid < 0 || waitpid(pid, &status, 0) != pid || status) return 12 + own;
+            if (own == 1) {
+                printf("%ld\n", (long)pid);
+                snprintf(capture_path, sizeof capture_path, "child-%ld.jsonl", (long)pid);
+            }
+        }
+    }
+    FILE *f = fopen(capture_path, "r");
+    if (!f) return 8;
+    char line[2048];
+    while (fgets(line, sizeof line, f)) fputs(line, stdout);
+    return fclose(f);
+}
+"""
+        result = self._run_probe(body, "fail-truncate.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("capture write failed"), 1)
+        pid, line = result.stdout.splitlines()
+        child = json.loads(line)
+        self.assertEqual((child["tid"], child["seq"], child["rc"]), (int(pid), 0, -1))
+        result = self._run_probe(body, "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("capture write failed"), 1)
+        self.assertEqual([json.loads(line)["rc"] for line in result.stdout.splitlines()], [-1, -1])
+
+    def test_fork_during_a_stalled_record_drops_only_the_capture_fd(self) -> None:
+        result = self._run_probe(r"""
+#include <sys/wait.h>
+static int ready[2], resume[2];
+int flock(int fd, int op) {
+    if (syscall(SYS_flock, fd, op)) return -1;
+    if (write(ready[1], &fd, sizeof fd) != sizeof fd || read(resume[0], &op, 1) != 1) _exit(9);
+    return 0;
+}
+static int fake_ioctl(int fd, unsigned long req, ...) { return 0; }
+ssize_t readlink(const char *p, char *b, size_t n) { memcpy(b, "/dev/nvidiactl", 14); return 14; }
+static void *captured(void *arg) { ioctl(0, 0xc020462aUL, arg); pthread_testcancel(); return NULL; }
+int main(void) {
+    unsigned char arg[32] = {0};
+    int fd, status;
+    pthread_t writer;
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = fake_ioctl;
+    alarm(5);
+    if (pipe(ready) || pipe(resume) || pthread_create(&writer, NULL, captured, arg)) return 1;
+    if (read(ready[0], &fd, sizeof fd) != sizeof fd) return 2;
+    pid_t pid = fork();
+    if (!pid) _exit(fcntl(fd, F_GETFD) != -1 || errno != EBADF || fcntl(ready[0], F_GETFD) < 0);
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status) return 3;
+    void *result;
+    if (pthread_cancel(writer) || write(resume[1], "x", 1) != 1 || pthread_join(writer, &result)) return 4;
+    if (result != PTHREAD_CANCELED || active_fd != -1 || fcntl(fd, F_GETFD) != -1 || errno != EBADF) return 5;
+    struct stat st;
+    return stat(capture_path, &st) || !st.st_size;
+}
+""", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_record_reopen_refuses_a_replacement_or_symlink(self) -> None:
+        result = self._run_probe(r"""
+int main(void) {
+    configure_capture();
+    int fd = open_record();
+    if (fd < 0 || close(fd)) return 1;
+    if (rename(capture_path, "original")) return 2;
+    if (symlink("original", capture_path) || open_record() >= 0) return 3;
+    if (unlink(capture_path)) return 4;
+    fd = open(capture_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || close(fd)) return 5;
+    return open_record() >= 0;
+}
+""", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_metadata_failure_closes_the_record_descriptor(self) -> None:
+        result = self._run_probe(r"""
+static int observed = -1;
+int fstat(int fd, struct stat *st) { (void)st; observed = fd; errno = EACCES; return -1; }
+int main(void) {
+    configure_capture();
+    if (open_record() >= 0 || observed < 0) return 1;
+    return fcntl(observed, F_GETFD) != -1 || errno != EBADF;
+}
+""", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_process_name_cannot_expand_to_a_parent_directory(self) -> None:
+        result = self._run_probe(r"""
+#include <sys/prctl.h>
+int main(void) {
+    if (prctl(PR_SET_NAME, "..", 0, 0, 0)) return 1;
+    configure_capture();
+    return !strstr(capture_path, "/unknown/out.jsonl");
+}
+""", "%c/out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_no_capture_descriptor_survives_a_record_or_fork(self) -> None:
+        result = self._run_probe(
+            "#include <fcntl.h>\n"
+            "#include <sys/wait.h>\n"
+            "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
+            'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
+            "int main(void) {\n"
+            "    unsigned char arg[32] = {0};\n"
+            '    const char *path = getenv("NV_CAPTURE_OUT");\n'
+            "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+            "    real_ioctl = fake_ioctl;\n"
+            "    int fd = open(path, O_CREAT | O_RDWR, 0600), status = 0;\n"
+            "    if (fd < 0) return 3;\n"
+            "    close(fd);\n"
+            "    if (ioctl(0, 0xc020462aUL, arg)) return 4;\n"
+            "    /* The application can reuse the number even for the same inode. */\n"
+            "    int left_open = fcntl(fd, F_GETFD) != -1;\n"
+            "    if (left_open) close(fd);\n"
+            "    if (open(path, O_RDWR) != fd || lseek(fd, 0, SEEK_END) <= 0) return 7;\n"
+            "    pid_t pid = fork();\n"
+            "    if (pid == 0) _exit(fcntl(fd, F_GETFD) == -1 ? 5 : 0);\n"
+            "    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 6;\n"
+            "    return WEXITSTATUS(status) ? WEXITSTATUS(status) : left_open;\n"
+            "}\n", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_shared_file_gets_no_record_without_the_lock(self) -> None:
+        body = (
+            "#include <fcntl.h>\n"
+            "#include <sys/stat.h>\n"
+            "int flock(int fd, int op) { (void)fd; (void)op; errno = ENOLCK; return -1; }\n"
+            "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; errno = EPERM; return -1; }\n"
+            'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
+            "int main(void) {\n"
+            "    unsigned char arg[32] = {0};\n"
+            "    struct stat st;\n"
+            "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+            "    real_ioctl = fake_ioctl;\n"
+            "    if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) return 99;\n"
+            "    if (stat(capture_path, &st)) return 98;\n"
+            "    return st.st_size > 0;\n"
+            "}\n")
+        shared = self._run_probe(body, "out.jsonl")
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertIn("not capturing", shared.stderr)
+        self.assertEqual(self._run_probe(body, "out-%p.jsonl").returncode, 1)
+
+    def test_a_fork_does_not_wait_for_another_process_that_holds_the_file_lock(self) -> None:
+        result = self._run_probe(
+            "#include <fcntl.h>\n"
+            "#include <sys/wait.h>\n"
+            "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
+            'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
+            "static void *captured(void *arg) { ioctl(0, 0xc020462aUL, arg); return NULL; }\n"
+            "int main(void) {\n"
+            "    unsigned char arg[32] = {0};\n"
+            "    struct stat st;\n"
+            "    pthread_t thread;\n"
+            "    int status;\n"
+            "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+            "    real_ioctl = fake_ioctl;\n"
+            '    int other = open(getenv("NV_CAPTURE_OUT"), O_CREAT | O_RDWR, 0600);\n'
+            "    if (other < 0 || flock(other, LOCK_EX)) return 98;\n"
+            "    if (pthread_create(&thread, NULL, captured, arg)) return 97;\n"
+            "    usleep(200000); /* the thread waits for the file now */\n"
+            "    alarm(5);\n"
+            "    pid_t pid = fork();\n"
+            "    if (pid == 0) _exit(0);\n"
+            "    if (waitpid(pid, &status, 0) != pid || status) return 96;\n"
+            "    if (fstat(other, &st) || st.st_size) return 95; /* and it has written nothing */\n"
+            "    flock(other, LOCK_UN);\n"
+            "    pthread_join(thread, NULL);\n"
+            "    return fstat(other, &st) || !st.st_size;\n"
+            "}\n", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_file_lock_that_stays_held_costs_records_not_the_program(self) -> None:
+        result = self._run_probe(
+            "#include <fcntl.h>\n"
+            "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
+            'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
+            "int main(void) {\n"
+            "    unsigned char arg[32] = {0};\n"
+            "    struct stat st;\n"
+            "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+            "    real_ioctl = fake_ioctl;\n"
+            '    int other = open(getenv("NV_CAPTURE_OUT"), O_CREAT | O_RDWR, 0600);\n'
+            "    if (other < 0 || flock(other, LOCK_EX)) return 98;\n"
+            "    alarm(20);\n"
+            "    if (ioctl(0, 0xc020462aUL, arg)) return 97;\n"
+            "    alarm(1); /* only the first call waits */\n"
+            "    for (int i = 0; i < 100; i++)\n"
+            "        if (ioctl(0, 0xc020462aUL, arg)) return 96;\n"
+            "    if (fstat(other, &st) || st.st_size) return 95;\n"
+            "    flock(other, LOCK_UN);\n"
+            "    if (ioctl(0, 0xc020462aUL, arg)) return 94;\n"
+            "    return fstat(other, &st) || !st.st_size;\n"
+            "}\n", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("not capturing"), 1)
+
+    def test_settings_of_the_parent_do_not_outlive_a_changed_environment(self) -> None:
+        result = self._run_probe(
+            "#include <sys/wait.h>\n"
+            "int main(void) {\n"
+            '    int status = 0;\n'
+            '    setenv("NV_CAPTURE_UVM_ABI", "620", 1);\n'
+            "    pthread_once(&out_once, configure_capture);\n"
+            "    if (!capture_path[0] || !per_process || uvm_abi != 620) return 3;\n"
+            "    pid_t pid = fork();\n"
+            "    if (pid == 0) {\n"
+            '        setenv("NV_CAPTURE_OUT", "/dev/null", 1);\n'
+            '        unsetenv("NV_CAPTURE_UVM_ABI");\n'
+            "        pthread_once(&out_once, configure_capture);\n"
+            '        _exit(strcmp(capture_path, "/dev/null") || per_process || uvm_abi);\n'
+            "    }\n"
+            "    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 6;\n"
+            "    return WEXITSTATUS(status);\n"
+            "}\n", "out-%p.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_capture_stream_is_close_on_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "cloexec.c", root / "cloexec"
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "#include <fcntl.h>\n"
+                "int main(void) {\n"
+                "    configure_capture();\n"
+                "    int fd = open_record();\n"
+                "    if (fd < 0) return 3;\n"
+                "    int flags = fcntl(fd, F_GETFD);\n"
+                "    return (flags >= 0 && (flags & FD_CLOEXEC)) ? 0 : 4;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = subprocess.run(
+                [str(probe_bin)],
+                env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out.jsonl")),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
         expected = (ROOT / "captures" / "golden" / "controls.tsv").read_text()
@@ -1281,6 +1720,23 @@ int main(void) {
             self.assertIn(f"cmd={first_cmd}", mismatches[0])
             self.assertIn(f"expected count={orig_count}", mismatches[0])
             self.assertIn(f"actual count={orig_count + 1}", mismatches[0])
+
+
+class RmAllocParamSizeTests(unittest.TestCase):
+    def test_the_table_is_the_620_class_sizes_with_580_for_the_rest(self):
+        row = re.compile(r"class: 0x([0-9a-f]+),\s*internal_class: 0x[0-9a-f]+,\s*parameter_size: (\d+),")
+
+        def sizes(path):
+            found = {int(c, 16): int(n) for c, n in row.findall((ROOT / path).read_text())}
+            self.assertGreater(len(found), 200, path)
+            return found
+
+        r580 = sizes("src/nvidia/src/resources.rs")
+        want = r580 | sizes("src/nvidia/src/profile/v620_85_02/tables.rs")
+        text = (ROOT / "tools/ioctl_capture/rm_alloc_param_sizes.h").read_text()
+        rows = [(int(c, 16), int(n), int(o)) for c, n, o in re.findall(r"\{ 0x([0-9a-f]+)u, (\d+)u, (\d+)u \}", text)]
+        # sorted, for the binary search
+        self.assertEqual(rows, sorted((c, n, r580[c] if r580.get(c, n) != n else 0) for c, n in want.items() if n))
 
 
 if __name__ == "__main__":

@@ -1031,7 +1031,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
             fake_sudo = root / "fake-sudo"
             # Model sudo's environment filtering without gaining privileges.
@@ -1074,7 +1074,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
             fake_sudo = root / "fake-sudo"
             fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')

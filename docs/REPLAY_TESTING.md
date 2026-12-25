@@ -116,9 +116,11 @@ legacy entries are not matched exactly as stored.
 ## Protect raw captures
 
 Raw JSONL files contain unmasked RM payloads and machine-specific identifiers,
-including the GPU UUID.  `capture_stock.sh run` now applies `umask 077` and
-creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
-`0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT`
+including the GPU UUID.  `capture_stock.sh run` applies `umask 077`, tightens
+existing files to `0600` and starts each artifact on a fresh inode after
+preflight. A rollback on an old descriptor cannot truncate the new capture.
+Stop previous writers before reusing a name: concurrent launches can still
+open each other's paths or overwrite the verdict.  `NV_CAPTURE_ROOT`
 lets one invocation use a private artifact root.  The preload library is
 always compiled into a unique mode-`0700` run directory under this checkout's
 trusted `captures/.build` tree and removed after the capture; it is never built
@@ -131,9 +133,30 @@ captures.
 
 For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
 set `umask 077` **before** either workload starts, then direct both
-recordings into that directory.  The shim creates or appends to the output
-file under the active umask, so the raw payload is protected from creation
-onward.
+recordings into that directory. The shim creates new files with mode `0600`
+subject to the umask. Protect existing files before appending.
+
+For direct use of the shim, `NV_CAPTURE_OUT=/private/dir/%p-%c.jsonl`
+expands `%p` to the process ID and `%c` to the process name. Use a private
+directory and keep `%c` in the filename. A forked child reads its own
+settings on its first captured call. The shim opens and closes the regular
+file for each record, refuses final symlinks and checks device and inode
+on reopen. Avoid replacing or rotating files during capture. A shared
+path needs `flock`; lock failures can drop records. If an append fails, the
+shim rolls back its own bytes under the exclusive lock when the size still
+matches. If a partial write cannot be undone or close fails, that process
+stops appending. A child forked during the write or after such a failure
+can resume only with a `%p` path that opens a different file, even if the
+parent later finishes the write successfully. Earlier children and other
+processes can still append after a damaged record. Stop all writers and
+validate every JSONL record before
+reusing a shared capture. With
+`NV_CAPTURE_OUT` unset or set to `/dev/stderr`, the shim skips writes after
+stderr changes device or inode and never truncates stderr. A forked child
+drops the active descriptor without waiting for the parent's record write.
+Keep reading piped stderr: writes can block until the reader drains the
+pipe. Thread cancellation is deferred while the shim owns the descriptor.
+`capture_stock.sh run` requires a literal path and refuses `%` in `NV_CAPTURE_ROOT`.
 
 Run this preparation block before any driver swap, whichever capture workflow
 you choose.  It validates the private directory, compiles the shim, validates
@@ -431,7 +454,9 @@ allow a zero declaration when the release table specifies 24 bytes and all
 at offsets 16–23 from comparison. Keep raw snapshots private. When replacing
 the defaults, preserve both event masks or protect reports, standard output
 and collected logs. The score command can print stock address bytes even
-without a JSON report.
+without a JSON report. That holds for every class and control, with the default
+masks too: a difference is reported with the raw bytes of both sides, so treat
+score output and reports as private as the raw snapshots.
 A null pointer is accepted only
 when the candidate's repository-owned resource policy marks the class optional
 and the request declares `paramsSize=0`; a required class with a null pointer
@@ -725,7 +750,9 @@ The comparison does not validate GPU execution or memory contents.
 
 Set `NV_CAPTURE_UVM_ABI=580` or `NV_CAPTURE_UVM_ABI=620` on each
 `capture_stock.sh run` invocation to match the client ABI for that recording.
-Leaving it unset keeps the generic capture behavior. When the stock trace
+Leaving it unset keeps the generic capture behavior, and an allocation that
+declares `paramsSize=0` is then captured only up to the smaller of the class's
+R580 and R620 sizes. When the stock trace
 includes `rm_status`, a missing status in an aligned successful candidate
 call counts as a divergence. An absent field does not establish RM success.
 

@@ -310,6 +310,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     matched_steps = 0
     status_matches = 0
     not_supported_fallbacks = 0
+    gold_has_payload = any("pout" in s for s in gold)
     payload_checked_steps = 0
     payload_exact_matches = 0
     payload_bytes_compared = 0
@@ -350,14 +351,16 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
                             "compared_bytes": 0,
                         })
                         continue
-                    if _both_ok(gs, cs) and gs.get("pout") and not cs.get("pout"):
+                    # a stock recording of an older shim has no output for size-0 allocations: say so, not "all equal"
+                    lens = [len(s.get("pout") or "") // 2 for s in (gs, cs)]
+                    if _both_ok(gs, cs) and bool(lens[0]) != bool(lens[1]) and (lens[0] or gold_has_payload):
                         payload_checked_steps += 1
-                        issue = f"{name}: {label}: missing candidate payload"
+                        issue = f"{name}: {label}: missing {'candidate' if lens[0] else 'stock'} payload"
                         payload_issues.append(issue)
                         payload_mismatches.append({
                             "issue": issue,
-                            "first_diff": {"offset": 0, "stock_len": len(gs["pout"]) // 2, "ours_len": 0},
-                            "differing_bytes": len(gs["pout"]) // 2,
+                            "first_diff": {"offset": 0, "stock_len": lens[0], "ours_len": lens[1]},
+                            "differing_bytes": max(lens),
                             "compared_bytes": 0,
                         })
                         continue

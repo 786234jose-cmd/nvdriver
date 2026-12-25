@@ -33,6 +33,7 @@ case "$configured_root" in
 esac
 BUILD_ROOT=$repo_root/captures/.build
 SHIM_DIR=
+fresh=
 
 secure_capture_file() { # restrict an existing capture artifact without changing its contents
     if [ -L "$1" ]; then
@@ -40,13 +41,18 @@ secure_capture_file() { # restrict an existing capture artifact without changing
         exit 2
     fi
     [ -e "$1" ] || return 0
+    [ -f "$1" ] || { echo "not a regular capture file '$1'" >&2; exit 2; }
     chmod 600 "$1" || { echo "cannot secure capture file '$1'" >&2; exit 2; }
 }
 
-private_capture_file() { # create/truncate one capture artifact and restrict its mode
-    secure_capture_file "$1"
-    : > "$1" || { echo "cannot create capture file '$1'" >&2; exit 2; }
-    secure_capture_file "$1"
+private_capture_file() {
+    # A previous writer may still truncate its open file to roll back a partial record.
+    fresh=$(mktemp "${1%/*}/.capture.XXXXXX") || exit 2
+    if ! mv -fT -- "$fresh" "$1"; then
+        rm -f -- "$fresh"
+        exit 2
+    fi
+    fresh=
 }
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
@@ -107,6 +113,10 @@ run)
         ""|580|620) ;;
         *) echo "NV_CAPTURE_UVM_ABI must be 580 or 620 when supplied" >&2; exit 2 ;;
     esac
+    case "$CAPTURE_ROOT" in
+    *%*) # the shim expands %p/%c in NV_CAPTURE_OUT; this script counts the literal file
+        echo "NV_CAPTURE_ROOT must not contain '%': $CAPTURE_ROOT"; exit 2 ;;
+    esac
     mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
     SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {
         echo "could not create a private preload build directory" >&2
@@ -115,6 +125,10 @@ run)
     cleanup_build() {
         if [ -n "$SHIM_DIR" ]; then
             rm -rf "$SHIM_DIR"
+        fi
+        # private_capture_file() was interrupted before its rename
+        if [ -n "$fresh" ]; then
+            rm -f -- "$fresh"
         fi
     }
     trap cleanup_build 0

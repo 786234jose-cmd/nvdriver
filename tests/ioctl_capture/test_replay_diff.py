@@ -150,6 +150,12 @@ class ReplayDiffTests(unittest.TestCase):
         self.assertEqual(metrics_m["payload_exact_matches"], 1)
         self.assertEqual(metrics_m["payload_step_match_rate_pct"], 50.0)
 
+        # Nor may bytes that only the candidate has pass as compared; a golden without any payload stays comparable.
+        issues_s, metrics_s = rd.analyze_workload("old stock", [g, c_missing], [g, g], diff_payload=True)
+        self.assertEqual([i.split(": ")[-1] for i in issues_s], ["missing stock payload"])
+        self.assertEqual(metrics_s["payload_step_match_rate_pct"], 50.0)
+        self.assertEqual(rd.analyze_workload("no payloads", [c_missing], [g], diff_payload=True)[0], [])
+
         # 0x2080a097 slot 4: percentage at +72..+76 is volatile, domain ID at +68..+72 is strict.
         masks = rd.load_field_masks(ROOT / "tools/ioctl_capture/field_masks.json")
         buf1 = bytearray(520)

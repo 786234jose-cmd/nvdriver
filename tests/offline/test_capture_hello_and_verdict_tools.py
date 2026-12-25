@@ -144,7 +144,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # Run inside a temporary copy layout so repo captures/ stays clean.
             tmp_root = Path(td)
             (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 (tmp_root / "tools/ioctl_capture" / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
@@ -155,14 +155,17 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
                 artifact.write_text("old private data\n")
                 artifact.chmod(0o644)
-            ok = subprocess.run(
-                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
-                env=capture_env(),
-                capture_output=True,
-                text=True,
-            )
+            # A previous writer can still roll back a short write on its open descriptor.
+            with (tmp_root / "captures/sub/ok_case.jsonl").open("r+b") as previous:
+                ok = subprocess.run(
+                    ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                    env=capture_env(),
+                    capture_output=True,
+                    text=True,
+                )
+                previous.truncate(8)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-            self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
+            self.assertEqual((tmp_root / "captures/sub/ok_case.jsonl").read_bytes(), b"")
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
             self.assertEqual(
                 (tmp_root / "captures/sub/ok_case.verdict").read_text(),
@@ -218,7 +221,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             space_checkout = tmp_root / "checkout with space"
             space_tools = space_checkout / "tools/ioctl_capture"
             space_tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 (space_tools / name).write_text(
                     (tmp_root / "tools/ioctl_capture" / name).read_text()
                 )
@@ -366,6 +369,21 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 status_preserved.stdout + status_preserved.stderr,
             )
             self.assertIn("could not persist the capture verdict", status_preserved.stderr)
+
+            # A signal between mktemp and the rename must not leave the temporary file behind.
+            interrupt_bin = tmp_root / "interrupt-bin"
+            interrupt_bin.mkdir()
+            fake_mv = interrupt_bin / "mv"
+            fake_mv.write_text("#!/bin/sh\nkill -TERM $PPID\n")
+            fake_mv.chmod(0o755)
+            interrupted = subprocess.run(
+                ["sh", tmp_script, "run", "sub/interrupted", "--", "true"],
+                env=capture_env(PATH=f"{interrupt_bin}:{os.environ['PATH']}"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(interrupted.returncode, 143, interrupted.stdout + interrupted.stderr)
+            self.assertEqual(list((tmp_root / "captures").rglob(".capture.*")), [])
 
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(

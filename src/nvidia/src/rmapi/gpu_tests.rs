@@ -34266,6 +34266,62 @@ fn rm_instance_id_reports_the_load_time_id() {
     }
 }
 
+/// 0x603 `NV0000_CTRL_CMD_NVD_GET_TIMESTAMP` on the client object (`cliresCtrlCmdNvdGetTimestamp_IMPL`, 620.85.02
+/// `client_resource.c:4121-4165`): the clock id is checked first, then the engine's CPU clock of that id is the
+/// timestamp. An unknown id (0xa5 from the control sweep) is INVALID_ARGUMENT and reads no clock.
+#[test]
+fn nvd_timestamp_reads_the_cpu_clock_of_the_id() {
+    use super::channel_tests::RecordingEngine;
+
+    let mut node = Box::new(Node::new());
+    let who = caller(0, false, 0);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut engine = RecordingEngine::default();
+    let mut ask = |engine: &mut RecordingEngine, id: u8| {
+        let mut params = [0xa5u8; 16];
+        params[8] = id;
+        let result = capability_control(
+            &mut node,
+            engine,
+            &call,
+            [client, client],
+            0x603,
+            &mut params,
+            &mut [],
+        );
+        (result, params)
+    };
+    for (id, clock, time) in [
+        (0, 1, 1_766_580_000_123_456u64),
+        (1, 1, 1_766_580_000_123_999),
+        (2, 2, 0x0123_4567_89ab),
+        (3, 3, 5_000_000_001),
+    ] {
+        engine.clocks = [(clock, time)].into();
+        let (result, params) = ask(&mut engine, id);
+        assert_eq!(result, 0, "id {id}");
+        assert_eq!(params[..8], time.to_le_bytes(), "id {id}");
+        assert_eq!(params[8..], [id, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
+        assert!(engine.clocks.is_empty());
+    }
+    for id in [4, 0x10, 0xa5, 0xff] {
+        let (result, params) = ask(&mut engine, id);
+        assert_eq!(result, 0x1f, "id {id:#x}");
+        let mut kept = [0xa5u8; 16];
+        kept[8] = id;
+        assert_eq!(params, kept, "id {id:#x}");
+    }
+    // The engine has no such clock (the kernel's adapter has no TSC off x86, SD-201).
+    let (result, params) = ask(&mut engine, 2);
+    assert_eq!(result, 0x56);
+    assert_eq!(params[..8], [0xa5; 8]);
+}
+
 #[test]
 fn v100_partition_count_and_mask_are_fbpa_not_fbp() {
     use super::node::ATTACH_REGISTERS;

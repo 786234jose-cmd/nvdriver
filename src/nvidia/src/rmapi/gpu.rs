@@ -14011,6 +14011,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         match cmd {
             memory::CMD_ADDR_SPACE_TYPE => self.address_space_type(client, params),
             0x275 => self.gpu_uuid_from_gpu_id(params),
+            crate::rmapi::client::CMD_NVD_GET_TIMESTAMP => {
+                crate::rmapi::client::nvd_timestamp(params, |clock| self.engine.cpu_clock(clock))
+            }
             _ => status::NOT_SUPPORTED,
         }
     }

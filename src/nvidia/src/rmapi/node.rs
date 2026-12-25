@@ -5380,6 +5380,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if request.object == request.client
             && request.cmd != memory::CMD_ADDR_SPACE_TYPE
             && request.cmd != 0x275
+            // NVD_GET_TIMESTAMP reads the engine's CPU clocks
+            && request.cmd != client::CMD_NVD_GET_TIMESTAMP
         {
             if matches!(
                 request.cmd,

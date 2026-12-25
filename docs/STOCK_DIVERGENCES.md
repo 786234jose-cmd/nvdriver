@@ -1417,6 +1417,23 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`0x2080_0401`), `src/nvidia/src/rmapi/ctrl_ext7.rs` (`CMD_SUBDEV_0401`).
 - **Status:** open.
 
+### SD-201: NVD_GET_TIMESTAMP has no TSC off x86
+
+- **Stock:** `cliresCtrlCmdNvdGetTimestamp_IMPL` (620.85.02 `client_resource.c:4121-4165`, 580.178.04
+  `client_resource.c:3528`, `0x603`) answers clock id TSC (2) with `portUtilExReadTimestampCounter`, which reads the
+  architecture's counter on x86 (`rdtsc`), aarch64 (`cntvct_el0`), ppc64le and riscv64 (`util_gcc_clang.h:154-205`);
+  only a build without one answers `NOT_SUPPORTED`.
+- **nvdriver:** reads the clock through `Engine::cpu_clock`, whose kernel adapter (`nv_rs_os_cpu_clock`,
+  `ga10x_adapter.c`) has a TSC only under `CONFIG_X86` (`rdtsc_ordered`). On another architecture clock id 2 answers
+  `NOT_SUPPORTED` and leaves the buffer. Ids 0, 1 and 3 are the same as stock on every architecture.
+- **Why:** the adapter is shared with the time correlation (`0x20800406`, clock 2), whose stock counterpart was only
+  checked on x86; adding a counter there changes that control too.
+- **Stock's likely reason:** not applicable (stock has a counter on each architecture it builds for).
+- **Suspect it when:** a tool on an aarch64 host gets `0x56` from `0x603` with `cpuClkId` 2.
+- **Code:** `src/nvidia/src/rmapi/client.rs` (`nvd_timestamp`, comment `stock divergence SD-201`),
+  `kernel-open/nvidia/ga10x_adapter.c` (`nv_rs_os_cpu_clock`).
+- **Status:** open.
+
 ## System sleep and teardown
 
 ### SD-39: system sleep waits at most 12 s for calls inside the driver, then refuses

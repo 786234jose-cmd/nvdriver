@@ -191,13 +191,15 @@ pub fn with_channels_disabled<E: Engine + ?Sized>(
     staying: impl Iterator<Item = u32>,
     op: impl FnOnce(&mut E) -> NvStatus,
 ) -> (NvStatus, NvStatus) {
-    let disabled = channels.fold(status::OK, |failure, channel| {
-        group_status(engine.disable(gpu, channel), failure)
-    });
+    let mut disabled = status::OK;
+    for channel in channels {
+        disabled = group_status(engine.disable(gpu, channel), disabled);
+    }
     let stopped = group_status(op(engine), disabled);
-    let enabled = staying.fold(status::OK, |failure, channel| {
-        group_status(engine.enable(gpu, channel), failure)
-    });
+    let mut enabled = status::OK;
+    for channel in staying {
+        enabled = group_status(engine.enable(gpu, channel), enabled);
+    }
     (stopped, enabled)
 }
 /// `kfifoGetNumRunqueues` of a GV100: one fault method buffer each per group.
@@ -5940,10 +5942,14 @@ impl<A: RmAlloc> Table<A> {
     ) {
         let mut prev: Option<u32> = None;
         for _ in 0..limit {
-            let next = self
-                .members(client, group)
-                .filter(|ch| prev.is_none_or(|p| ch.cid > p))
-                .min_by_key(|ch| ch.cid);
+            let mut next: Option<&Channel> = None;
+            for member in self.members(client, group) {
+                if prev.is_none_or(|p| member.cid > p)
+                    && next.is_none_or(|best| member.cid < best.cid)
+                {
+                    next = Some(member);
+                }
+            }
             let Some(member) = next else {
                 break;
             };

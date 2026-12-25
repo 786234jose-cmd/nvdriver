@@ -6112,12 +6112,20 @@ pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<Vb
         return None;
     }
     // The first index that is not 0xff decides, even when its entry is unusable.
-    let (nth, idx) = idx_offs
-        .iter()
-        .filter(|&&(_, min_hdr)| hdr_sz >= min_hdr)
-        .map(|&(off, _)| u32::from(prom_u8(&mut rd32, ptr + off)))
-        .enumerate()
-        .find(|&(_, idx)| idx != 0xff)?;
+    let mut found = None;
+    let mut nth = 0usize;
+    for &(off, min_hdr) in idx_offs {
+        if hdr_sz < min_hdr {
+            continue;
+        }
+        let idx = u32::from(prom_u8(&mut rd32, ptr + off));
+        if idx != 0xff {
+            found = Some((nth, idx));
+            break;
+        }
+        nth += 1;
+    }
+    let (nth, idx) = found?;
     if idx >= ent_cnt {
         return None;
     }

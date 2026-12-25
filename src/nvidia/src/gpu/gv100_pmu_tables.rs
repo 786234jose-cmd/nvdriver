@@ -775,11 +775,12 @@ pub const GV100_FAN_COOLER_SET_ROW_BYTES: usize = 0x50;
 /// Size of one class-0x17 SET row.
 pub const GV100_FAN_POLICY_SET_ROW_BYTES: usize = 0x70;
 
-const FAN_SET_HEADER_BYTES: usize = 0x10;
+/// Size of the header of a fan group, SET or status.
+pub const GV100_FAN_HEADER_BYTES: usize = 0x10;
 
 /// Size of the class-0x17 E32 super-surface image.
 pub const GV100_FAN_POLICY_GROUP_BYTES: usize =
-    FAN_SET_HEADER_BYTES + u32::BITS as usize * GV100_FAN_POLICY_SET_ROW_BYTES;
+    GV100_FAN_HEADER_BYTES + u32::BITS as usize * GV100_FAN_POLICY_SET_ROW_BYTES;
 
 /// Class 0x16 group (`_nv027043rm` `0x4631c0..0x4631ee`).
 pub const GV100_FAN_COOLER_GROUP: Group = Group {
@@ -794,6 +795,45 @@ pub const GV100_FAN_POLICY_GROUP: Group = Group {
     surface: 0x11060,
     region: GV100_FAN_POLICY_GROUP_BYTES as u32,
 };
+
+/// Status area of class 0x16 (`_nv027043rm` `0x463260..0x463286`, PMU `0x6269`).
+pub const GV100_FAN_COOLER_STATUS_GROUP: Group = Group {
+    class: 0x16,
+    surface: 0x12280,
+    region: 0x610,
+};
+
+/// Size of one class-0x16 status row, also what stock asks for as scratch memory.
+pub const GV100_FAN_COOLER_STATUS_ROW_BYTES: usize = 0x30;
+
+/// What the PMU reports about one type-2 cooler. Duties are UFXP16.16, 0x10000 is 100 %.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100FanCoolerStatus {
+    pub rpm: u32,
+    pub pwm_current: u32,
+    pub pwm_requested: u32,
+    pub max_fan: bool,
+    pub pwm_actual: u32,
+    pub rpm_target: u32,
+    pub rpm_last: u32,
+}
+
+impl Gv100FanCoolerStatus {
+    /// Reads a status row at the offsets of `_nv027021rm` (`0x464d94`), `_nv027022rm`
+    /// (`0x465aee`) and `_nv013269rm` (`0x46619e`). The PMU (`0x17b40`, `0x628c`) copies the
+    /// type of the SET row, always 2 here, to `+0`. A row without it was not written.
+    pub fn from_row(row: &[u8; GV100_FAN_COOLER_STATUS_ROW_BYTES]) -> Option<Self> {
+        (row[0] == 2).then(|| Self {
+            rpm: le::idx::u32(row, 0x0c),
+            pwm_current: le::idx::u32(row, 0x10),
+            pwm_requested: le::idx::u32(row, 0x14),
+            max_fan: row[0x18] != 0,
+            pwm_actual: le::idx::u32(row, 0x1c),
+            rpm_target: le::idx::u32(row, 0x20),
+            rpm_last: le::idx::u32(row, 0x24),
+        })
+    }
+}
 
 /// The registers behind the cooler rows as read at open. Answers the row encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -827,18 +867,35 @@ impl RegisterIo for Gv100FanCoolerWords {
 /// Proof that a sink took every write of the group. Only [`stage_fan_group`] makes one, so code
 /// that sends a fan SET must ask for it and keep it with the surface that sink wrote to.
 #[must_use]
-pub struct Gv100StagedFanGroup(Group);
+pub struct Gv100StagedFanGroup {
+    group: Group,
+    mask: u32,
+}
 
 impl Gv100StagedFanGroup {
     pub fn group(&self) -> Group {
-        self.0
+        self.group
+    }
+
+    /// The slots that have an object.
+    pub fn mask(&self) -> u32 {
+        self.mask
     }
 
     /// Size of one row, which stock asks for as scratch memory with the SET
     /// (`_nv027043rm` `0x4631d4`, `_nv012207rm` `0x941d40`).
     pub fn row_bytes(&self) -> usize {
-        (self.0.region as usize - FAN_SET_HEADER_BYTES) / u32::BITS as usize
+        (self.group.region as usize - GV100_FAN_HEADER_BYTES) / u32::BITS as usize
     }
+}
+
+/// The E32 header of a fan group with objects in the slots of `mask`. The status request
+/// has the same (`_nv017939rm` `0x942da0`, `_nv017941rm` `0x940eb0`).
+pub fn gv100_fan_group_header(class: u8, mask: u32) -> [u8; GV100_FAN_HEADER_BYTES] {
+    let mut header = [0; GV100_FAN_HEADER_BYTES];
+    let span = e32_slot_span(mask) as u8;
+    super::pmu_pmgr::write_boardobjgrp_e32_header(&mut header, class, span, mask);
+    header
 }
 
 fn is_fan_cooler(row: &[u8]) -> bool {
@@ -875,15 +932,13 @@ fn stage_fan_group<const ROW: usize>(
         if (mask >> slot) & 1 != 0 {
             encode(slot as u8, &mut row)?;
         }
-        let at = FAN_SET_HEADER_BYTES + slot as usize * ROW;
+        let at = GV100_FAN_HEADER_BYTES + slot as usize * ROW;
         sink(group.surface + at as u32, &row)?;
     }
-    let mut header = [0; FAN_SET_HEADER_BYTES];
-    let span = e32_slot_span(mask) as u8;
-    super::pmu_pmgr::write_boardobjgrp_e32_header(&mut header, group.class, span, mask);
+    let mut header = gv100_fan_group_header(group.class, mask);
     header[0x0c] = header_byte;
     sink(group.surface, &header)?;
-    Some(Gv100StagedFanGroup(group))
+    Some(Gv100StagedFanGroup { group, mask })
 }
 
 /// Header mode for an image of the ROM-derived policies.

@@ -1800,11 +1800,12 @@ a new entry starts at SD-26.
 - **nvdriver:** when the session ends while the display module has the GPU open, which is what a suspend does, each
   waiter with a kernel callback gets it: with status 0 if its value was reached, else with `NV_ERR_OPERATING_SYSTEM`,
   and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
-  1,000 waits were pending) gets nothing: its fence ends by its own timeout and is not released. A value that is reached
-  while the session ends, or only through a waiter in the other of the two tables, can count as not reached. So can one
-  in the fast table that cannot be read at that moment, because the DMA mapping of its page on another GPU is being
-  removed. In the other table the waiters of such a slot stay for the normal poll, and a fence whose value is not reached
-  then either ends by its own timeout. When a GPU is removed, `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
+  1,000 waits were pending) stays: the normal poll completes it if its value is reached, else its fence ends by its own
+  timeout and is not released. A value that is reached while the session ends, or only through a waiter in the other of
+  the two tables, can count as not reached. So can one in the fast table that cannot be read at that moment, because the
+  DMA mapping of its page on another GPU is being removed. In the other table the waiters of such a slot stay for the
+  normal poll, and a fence whose value is not reached then either ends by its own timeout. When a GPU is removed,
+  `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
 - **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
   compositor for its whole timeout.
 - **Stock's likely reason:** guess: its channels come back after a suspend and go on with their work.

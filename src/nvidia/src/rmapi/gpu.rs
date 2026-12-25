@@ -7591,6 +7591,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     _ => Ok(false),
                 };
                 busy |= reached.is_err();
+                if reached == Ok(true)
+                    && let Some(w) = &mut self.semsurf_waiters[at]
+                {
+                    // done: the normal poll must not do it again if the value is lowered
+                    w.new_val = 0;
+                }
                 let thresholds = rec.filter(|rec| rec.monitored_fence);
                 monitored = monitored.or(thresholds);
                 if ended && !busy && w.callback_fn != 0 && room() {

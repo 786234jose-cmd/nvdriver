@@ -11998,8 +11998,9 @@ fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
 }
 
 /// The same for the waiters with a kernel callback that RM holds (those the fast table did not take), when the GSP-RM
-/// session of `gpu` has ended. One the full ring has no slot for (more than 1,000 waits were pending) gets nothing: its
-/// fence ends by its own timeout, but the reference that the waiter has on the fence is not released.
+/// session of `gpu` has ended. One the full ring has no slot for (more than 1,000 waits were pending) stays for the
+/// normal poll. If its value is not reached, its fence ends by its own timeout, but the reference that the waiter has
+/// on the fence is not released.
 #[inline(never)]
 pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
     let ring = &crate::ga10x_events::SEMSURF_KCB;

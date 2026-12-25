@@ -13383,6 +13383,14 @@ fn check_semsurf_busy_retry(monitored: bool) {
             assert!(!monitored || now == thresholds, "{now:?}");
         }
 
+        // The advances 6 to 7 and 8 to 9 have no callback and stay. The poll does not perform them again.
+        let lowered = node.classes.write_semsurf_value(&rec, 0, 6, os);
+        assert_eq!(lowered, Ok(()));
+        let mut fired = [FiredSemWaiter::default(); 4];
+        node.classes
+            .poll_semsurf_waiters(Some(ended), os, &mut fired);
+        assert_eq!(node.classes.read_semsurf_value(&rec, 0, os), Ok(6));
+
         // A slot that cannot be read, or not written for an advance: what depends on it stays for the normal poll.
         for (wait_val, new_val) in [(20, 0), (7, 20), (6, 0)] {
             register(node, os, (rec.id, 1, ended, wait_val, new_val, true));

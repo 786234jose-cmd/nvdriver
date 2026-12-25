@@ -935,17 +935,6 @@ UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
-/* A BAR1 window whose word at window offset `o` reads `0x5 << 60 | o / 8`: a test of the block read sees the offset,
- * the count and the order of the words it gets. */
-int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
-{
-    (void)pci;
-    for (u32 i = 0; i < count; i++)
-        vals[i] = 0x5000000000000000ULL | (rel_off / 8 + i);
-    return 0;
-}
-
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
 /* A failing BAR1 window read (`fixture_bar1_read_fails`): `nv_rs_pci_bar1_wc_read64` returns the code while set. */
 static int bar1_read_rc;
@@ -954,11 +943,7 @@ void fixture_bar1_read_fails(int rc)
     bar1_read_rc = rc;
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64_batch, void *, u64, const u64 *, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_zero64_batch, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
@@ -1011,36 +996,125 @@ bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value)
     *value = access_log[i].value;
     return true;
 }
+/*
+ * The register fixture's BAR1 window holds what is written to it while `fixture_bar1_store(true)` (zeroed when switched
+ * on; off again with the register window). Off, it stores nothing and reads 0. Each call is one entry of the log, as it
+ * is one sequence of bus transactions ending in a fence: 'R' a 64-bit read (offset, low word read), 'B' a block read (offset, word count), 'Q' one 64-bit store (offset, low word), 'Z' zeroed
+ * 64-bit entries (offset, count), 'F' a 32-bit fill (offset, word count), 'P' video memory PTEs (offset, count); a
+ * write of words logs each word ('W', offset, word).
+ */
+#define NV_RS_TEST_BAR1_STORE (1u << 20)
+static bool bar1_store_on;
+static uint8_t bar1_store[NV_RS_TEST_BAR1_STORE];
+void fixture_bar1_store(bool on);
+void fixture_bar1_store(bool on)
+{
+    bar1_store_on = on;
+    if (on)
+        memset(bar1_store, 0, sizeof bar1_store);
+}
+static void bar1_check(const char *name, void *pci, u64 rel_off, u64 bytes)
+{
+    if (pci || !gsp_regs_on || (bar1_store_on && (rel_off > NV_RS_TEST_BAR1_STORE || bytes > NV_RS_TEST_BAR1_STORE - rel_off))) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+}
+static void bar1_put(u64 rel_off, const void *src, u64 bytes)
+{
+    if (bar1_store_on)
+        memcpy(bar1_store + rel_off, src, bytes);
+}
+static void bar1_get(u64 rel_off, void *dst, u64 bytes)
+{
+    if (bar1_store_on)
+        memcpy(dst, bar1_store + rel_off, bytes);
+    else
+        memset(dst, 0, bytes);
+}
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
     tlb_inv_stuck = false;
     gsp_reg_count = 0;
     access_count = 0;
+    if (!on)
+        bar1_store_on = false;
     gsp_regs_pci = NULL;
 }
-/* A read of the register fixture's BAR1 window ('R' in the log) returns 0. Off, as any other unexpected call. */
 int nv_rs_pci_bar1_wc_read64(void *pci, u64 rel_off, u64 *value)
 {
-    if (pci || !gsp_regs_on) {
-        fputs("unexpected kernel call: nv_rs_pci_bar1_wc_read64\n", stderr);
-        abort();
-    }
-    log_access('R', rel_off, 0);
     if (bar1_read_rc)
         return bar1_read_rc;
-    *value = 0;
+    bar1_check("nv_rs_pci_bar1_wc_read64", pci, rel_off, 8);
+    bar1_get(rel_off, value, 8);
+    log_access('R', rel_off, (u32)*value);
     return 0;
 }
-/* The BAR1 window of the register fixture: words are logged, not stored. Off, as any other unexpected call. */
 int nv_rs_pci_bar1_wc_write_words(void *pci, u64 rel_off, const u32 *words, u32 count)
 {
-    if (pci || !gsp_regs_on) {
-        fputs("unexpected kernel call: nv_rs_pci_bar1_wc_write_words\n", stderr);
-        abort();
-    }
+    bar1_check("nv_rs_pci_bar1_wc_write_words", pci, rel_off, 4ull * count);
+    bar1_put(rel_off, words, 4ull * count);
     for (u32 i = 0; i < count; i++)
         log_access('W', rel_off + 4u * i, words[i]);
+    return 0;
+}
+/* Off the store, a window whose word at window offset `o` reads `0x5 << 60 | o / 8`: a test of the block read sees the
+ * offset, the count and the order of the words it gets. */
+int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
+{
+    if (!bar1_store_on) {
+        (void)pci;
+        for (u32 i = 0; i < count; i++)
+            vals[i] = 0x5000000000000000ULL | (rel_off / 8 + i);
+        return 0;
+    }
+    bar1_check("nv_rs_pci_bar1_wc_read_block", pci, rel_off, 8ull * count);
+    bar1_get(rel_off, vals, 8ull * count);
+    log_access('B', rel_off, count);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64(void *pci, u64 rel_off, u64 value)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write64", pci, rel_off, 8);
+    bar1_put(rel_off, &value, 8);
+    log_access('Q', rel_off, (u32)value);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64_batch(void *pci, u64 rel_off, const u64 *vals, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write64_batch", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++) {
+        bar1_put(rel_off + 8ull * i, &vals[i], 8);
+        log_access('Q', rel_off + 8ull * i, (u32)vals[i]);
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_zero64_batch(void *pci, u64 rel_off, u32 count)
+{
+    static const u64 zero;
+    bar1_check("nv_rs_pci_bar1_wc_zero64_batch", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++)
+        bar1_put(rel_off + 8ull * i, &zero, 8);
+    log_access('Z', rel_off, count);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_fill32(void *pci, u64 rel_off, u32 value, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_fill32", pci, rel_off, 4ull * count);
+    for (u32 i = 0; i < count; i++)
+        bar1_put(rel_off + 4ull * i, &value, 4);
+    log_access('F', rel_off, count);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u64 step_bytes, u64 flags, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write_vram_ptes", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++) {
+        u64 pte = ((phys_start + (u64)i * step_bytes) >> 4) | flags;
+        bar1_put(rel_off + 8ull * i, &pte, 8);
+    }
+    log_access('P', rel_off, count);
     return 0;
 }
 void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }

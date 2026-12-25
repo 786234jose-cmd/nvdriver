@@ -2368,6 +2368,11 @@ void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
 #endif
 }
+/*
+ * One 64-bit word of the BAR1 WC window. On a 64-bit kernel one 8-byte read: each read is an uncached round trip to
+ * the GPU (about 3 us over Thunderbolt), and the word does not tear, as the page-table stores through this window do
+ * not (`nv_rs_pci_write_pte64`). The 32-bit and host fixture builds read the two halves, low first.
+ */
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
 {
     if (!p || !value || (rel_off & 7)) return -EINVAL;
@@ -2375,9 +2380,13 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
     if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
     {
         char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+        *value = readq(src);
+#else
         u32 lo = readl(src);
         u32 hi = readl(src + 4);
         *value = (u64)lo | ((u64)hi << 32);
+#endif
     }
     return 0;
 }

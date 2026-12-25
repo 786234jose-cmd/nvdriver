@@ -3862,7 +3862,8 @@ impl Pd0Slots {
     }
 
     /// The low and high words of `slot` in the table `pd0`; on a miss it reads up to `ahead` slots from `slot`
-    /// (`ahead` counts `slot` itself; the walk will visit them).
+    /// (`ahead` counts `slot` itself; the walk will visit them). Stock's walker reads none: it keeps each entry's
+    /// state in CPU memory (stock divergence SD-149).
     fn get(&mut self, mem: &Ga10xMem, pd0: u64, slot: u64, ahead: u64) -> (u64, u64) {
         if self.pd0 != pd0 || slot < self.first || slot >= self.first + self.n {
             let n = ahead.clamp(1, Self::SLOTS).min(256 - slot);
@@ -4079,6 +4080,38 @@ fn evict_sysmem_l2(mut read: impl FnMut(u32) -> u32) -> bool {
         }
     }
     true
+}
+
+/// The kernel-unit fixture's ordered log of bus accesses (`tests/kernel-unit/ffi.c`), for the tests that read it.
+#[cfg(test)]
+pub(crate) mod fixture_log {
+    unsafe extern "C" {
+        fn fixture_access_count() -> u32;
+        fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
+        fn fixture_bar1_store(on: bool);
+    }
+
+    /// The fixture's accesses since its register window was last switched on: (kind, offset, value), kind `r`/`w` for
+    /// BAR0, upper case for a call through the BAR1 window, at its window offset (the kinds are listed in the fixture).
+    pub(crate) fn accesses() -> std::vec::Vec<(u8, u64, u32)> {
+        // SAFETY: a read of the fixture's access count; the kernel-unit tests run on one thread.
+        let n = unsafe { fixture_access_count() };
+        (0..n)
+            .map(|i| {
+                let (mut kind, mut offset, mut value) = (0u32, 0u64, 0u32);
+                // SAFETY: `i` is below the count and the out-pointers are live locals.
+                assert!(unsafe { fixture_access(i, &mut kind, &mut offset, &mut value) }, "access {i} logged");
+                (kind as u8, offset, value)
+            })
+            .collect()
+    }
+
+    /// The fixture's BAR1 window keeps what is written to it (`on`: from zero) or not; it stops when the register window
+    /// is switched off.
+    pub(crate) fn bar1_store(on: bool) {
+        // SAFETY: a fixture switch; the kernel-unit tests run on one thread.
+        unsafe { fixture_bar1_store(on) };
+    }
 }
 
 #[cfg(test)]
@@ -5327,6 +5360,90 @@ mod tests {
         assert!(!unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
         // SAFETY: as above.
         unsafe { fixture_gsp_regs(false) };
+    }
+
+    /// `body` on an MMU v2 space whose tables are in video memory behind the BAR1 window, as on an Ampere card: a
+    /// 256 KiB area at 16 MiB (`floor`), all of it in the window, which the fixture backs with memory and logs.
+    fn with_v2_vram_space(body: impl FnOnce(&mut Ga10xMem, u64, u64)) {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                // SAFETY: a fixture switch without arguments.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        fixture_log::bar1_store(true);
+        let _off = Off;
+        let floor = 0x0100_0000u64;
+        let mut map = [0u64; 1];
+        // SAFETY: an all-zero Ga10xMem is valid: no area, MMU v2, tables in video memory, `LegacyUflush`, and the
+        // fixture's null register handle.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.test_set_pool(floor, 64, map.as_mut_ptr());
+        mem.test_set_pt_window(Some(floor));
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+        body(&mut mem, root, floor);
+        mem.test_set_pt_window(None);
+        assert!(mem.free_tracked_vas_pages(root));
+    }
+
+    #[test]
+    fn a_sparse_free_of_the_vulkan_cts_shape_makes_these_bus_accesses_v2() {
+        with_v2_vram_space(|mem, root, floor| {
+            // `dEQP-VK.memory.allocation.basic.*`: 64 KiB sparse ranges placed top-down, 8 KiB of video memory mapped
+            // into one and unmapped again, then the range freed (`pre_free_virtual_sparse`).
+            let (a, b, pa) = (0xdf_ffff_0000u64, 0xdf_fffe_0000u64, 0x2000_0000u64);
+            mem.sparsify_range(root, a, 0x1_0000).unwrap();
+            mem.sparsify_range(root, b, 0x1_0000).unwrap();
+            mem.map4k_range_vram_flags_tracked(root, a, pa, 2, 6, false, false).unwrap();
+            mem.unmap4k_range_opt(root, a, 2, true).unwrap();
+            mem.flush_pt_writes().unwrap();
+            let pd0 = mem.find_pd0(root, a).unwrap();
+            let slot = pd0 + ((a >> 21) & 0xff) * 16;
+            let (low, high) = (mem.rd64(slot), mem.rd64(slot + 8));
+            let big = mem.pde_target(low).expect("a Big-PT");
+            let small = mem.pde_target(high).expect("a Small-PT");
+            let block = (a >> 16) & 0x1f;
+            let first = mem.rd64(floor) as u32;
+            // SAFETY: a fixture switch without arguments; it clears the log.
+            unsafe { fixture_gsp_regs(true) };
+
+            mem.unsparsify_range(root, a, 0x1_0000).unwrap();
+            mem.flush_pt_writes().unwrap();
+            mem.tlb_invalidate(root).unwrap();
+            mem.retire_detached_tables(root, true);
+
+            let (r, q, f) = (b'R', b'Q', b'F');
+            let invalidate = u64::from(fw::VF_MMU_INVALIDATE);
+            assert_eq!(
+                fixture_log::accesses(),
+                [
+                    // the slot's two words, each one read through the window (one round trip on a 64-bit kernel)
+                    (r, slot - floor, low as u32),
+                    (r, slot + 8 - floor, high as u32),
+                    // the range's 64 KiB entry and its sixteen 4 KiB entries written invalid, nothing read back
+                    (q, big + block * 8 - floor, 0),
+                    (f, small + block * 16 * 8 - floor, 32),
+                    // stock `kbusFlushSingle_GV100`: one read through the window the writes went through
+                    (r, 0, first),
+                    // stock `kgmmuInvalidateTlb_GM107`: wait for none pending, PDB, upper PDB, trigger, wait
+                    (b'r', invalidate, 0),
+                    (b'w', invalidate - 0x10, ((root >> 12) as u32) << 4),
+                    (b'w', invalidate - 0xc, 0),
+                    (b'w', invalidate, 0x8000_0001),
+                    (b'r', invalidate, 1),
+                ]
+            );
+            for va in [a, a + 0x1000, a + 0x2000, a + 0xf000] {
+                assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x} freed");
+            }
+            // the other range stays sparse: its 64 KiB entry (under which its 4 KiB entries are invalid)
+            assert_eq!(mem.rd64(big + (block - 1) * 8), SPARSE_PTE, "the other range stays sparse");
+            assert_eq!(mem.probe4k(root, b).1, 0);
+        });
     }
 
     #[test]

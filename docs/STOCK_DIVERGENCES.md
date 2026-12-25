@@ -454,6 +454,30 @@ a new entry starts at SD-26.
   (`sync_dma_vas`, `pre_unmap_memory_dma`, `ga10x_unmap_root`, the sparse reservation and its free).
 - **Status:** open.
 
+### SD-149: GA10x MMU v2 walks read the PD0 entries they need back from video memory
+- **Stock:** the CPU-RM's walker reads no page-table entry from the GPU (580.178.04 and 620.85.02,
+  `libraries/mmu/mmu_walk*.c`): what each entry holds and which sub-level tables exist is in CPU memory (SD-108). A
+  sparse free (`_gvaspaceInternalFree` -> `mmuWalkUnmap`, `mmuWalkReleaseEntries`) writes the range's entries, flushes
+  once (`kbusFlushSingle_GV100`: one `MEM_RD32` through a CPU mapping of video memory) and invalidates the TLB once
+  (`kgmmuInvalidateTlb_GM107`: a read of `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` for one pending, three writes, the
+  poll). Three uncached reads in all.
+- **nvdriver:** keeps the address of the PD0 table of recently walked 512 MiB regions (`pd0_cache`) but nothing below.
+  A walk reads each 2 MiB slot it visits (the PD0 entry's two words; with the slot's 64 KiB entry where a range's end
+  cuts a 64 KiB page) through the BAR1 window, once per call: a free of a 64 KiB sparse range into which video memory
+  was mapped (the Vulkan CTS `memory.allocation` shape) reads 2 words, then flushes and invalidates as stock does. Five
+  uncached reads in all; each read of a word through the window is one 8-byte read on a 64-bit kernel
+  (`nv_rs_pci_bar1_wc_read64`). Maps, unmaps and sparse reservations read the slots they visit the same way.
+- **Why:** a CPU copy of the entries would have to be kept right by every place that writes a client v2 table, and one
+  that is missed writes through a stale table address (SD-108's reason).
+- **Stock's likely reason:** its walker needs the per-entry state anyway, to count entries and free tables.
+- **Suspect it when:** page-table operations cost more than stock's by a few uncached reads each on a link where those
+  are slow (Thunderbolt: about 3 µs a read), or an entry written by something other than `Ga10xMem` is acted on.
+- **Code:** `Pd0Slots::get`, `unsparsify_range`, `unmap4k_range_seen`, `sparsify_range`, `prepare_small_pt_seen` in
+  `src/nvidia/kernel/ga10x_mem.rs`; the free's bus accesses are pinned by
+  `a_sparse_free_of_the_vulkan_cts_shape_makes_these_bus_accesses_v2` and
+  `sparse_virtual_free_flushes_and_invalidates_once` (`gsp_route.rs`).
+- **Status:** open.
+
 ### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
 - **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
   (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`: `GENERIC_MEMORY_COMPRESSIBLE`

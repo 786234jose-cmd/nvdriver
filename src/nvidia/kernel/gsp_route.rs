@@ -24458,6 +24458,130 @@ mod tests {
         });
     }
 
+    /// The free of a sparse range in the shape of the Vulkan CTS `memory.allocation` cases (64 KiB, top-down, 8 KiB of
+    /// video memory mapped and unmapped again) with the tables in video memory behind the BAR1 window: the page-table
+    /// writes, one flush and one TLB invalidate (stock `_gvaspaceInternalFree`), and the RM free's unmap of the range
+    /// after it (`unmap_range_for_space`) takes the receipt and touches nothing.
+    #[test]
+    fn sparse_virtual_free_flushes_and_invalidates_once() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                // SAFETY: a fixture switch without arguments.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+        let kinds = || -> std::vec::Vec<(u8, u64)> {
+            crate::ga10x_mem::fixture_log::accesses().into_iter().map(|(k, o, _)| (k, o)).collect()
+        };
+
+        let gpu = 0x7777_00f6u32;
+        let owner = 0x1736_0002u64;
+        let client = 0xc136_0002u32;
+        let dev_h = 0x0080_0002u32;
+        let vas_h = 0x90f1_0002u32;
+        let mem_h = 0x50a0_0002u32;
+        let space_id = 0x737u64;
+        let (a, b, pa, len) = (0xdf_ffff_0000u64, 0xdf_fffe_0000u64, 0x2000_0000u64, 0x1_0000u64);
+        let floor = 0x0100_0000u64;
+        let mut map = [0u64; 1];
+
+        // SAFETY: a fixture switch without arguments; torn down by `_reset`.
+        unsafe { fixture_gsp_regs(true) };
+        crate::ga10x_mem::fixture_log::bar1_store(true);
+        let _reset = RegsReset;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu");
+                // Ampere: tables in video memory, all of the area in the BAR1 window, `NV_UFLUSH` chip.
+                g.mem.zero_fb = false;
+                g.mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
+                g.mem.test_set_pool(floor, 64, map.as_mut_ptr());
+                g.mem.test_set_pt_window(Some(floor));
+                let root = g.mem.alloc(0x1000, 0x1000).expect("alloc test root pd3");
+                g.mem.test_register_vas_pages(root, &[root]).expect("register test root");
+                g.mem.sparsify_range(root, a, len).expect("sparsify a");
+                g.mem.sparsify_range(root, b, len).expect("sparsify b");
+                g.mem
+                    .map4k_range_vram_flags_tracked(root, a, pa, 2, 6, false, false)
+                    .expect("map");
+                g.mem.unmap4k_range_opt(root, a, 2, true).expect("unmap");
+                objs::seed_test_vas(g, 0, client, dev_h, vas_h, root, space_id);
+
+                let mut node = Node::default();
+                node.classes
+                    .memory
+                    .insert(nv_rs_core::rmapi::memory::Object {
+                        client,
+                        handle: mem_h,
+                        gpu,
+                        size: len,
+                        backing: nv_rs_core::rmapi::memory::Backing::Virtual {
+                            space: vas_h,
+                            range: Some(nv_rs_core::rmapi::memory::Extent {
+                                base: a,
+                                last: a + len - 1,
+                            }),
+                            pte_kind: 0,
+                            page_size: 0x1000,
+                            sparse: true,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .expect("insert sparse virtual object");
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner,
+                    client,
+                    parent: 0,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+
+                // SAFETY: a fixture switch without arguments; it clears the log.
+                unsafe { fixture_gsp_regs(true) };
+                assert_eq!(pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner), None);
+                let invalidate = u64::from(fw::VF_MMU_INVALIDATE);
+                let got = kinds();
+                // the slot's two words, the range's 64 KiB entry and its 4 KiB entries, the flush read, the invalidate
+                let want: [u8; 10] = *b"RRQFRrwwwr";
+                assert_eq!(got.iter().map(|&(k, _)| k).collect::<std::vec::Vec<_>>(), want, "{got:x?}");
+                assert_eq!(got[4], (b'R', 0), "one flush, through the window");
+                assert_eq!(got.iter().filter(|&&a| a == (b'w', invalidate)).count(), 1, "one TLB invalidate");
+                assert_eq!(g.mem.probe4k(root, a).1, 0, "freed");
+
+                // the RM free's unmap of the range: the receipt, nothing on the bus
+                // SAFETY: a fixture switch without arguments; it clears the log.
+                unsafe { fixture_gsp_regs(true) };
+                let mut engines = crate::rmapi_engine::LiveEnginePool::new();
+                assert_eq!(
+                    nv_rs_core::rmapi::channel::Engine::unmap_space_checked(
+                        &mut engines,
+                        gpu,
+                        root,
+                        space_id,
+                        a,
+                        len,
+                        false
+                    ),
+                    nv_rs_core::rmapi::status::OK
+                );
+                assert_eq!(kinds(), [], "nothing done twice");
+
+                g.mem.test_set_pt_window(None);
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+                forget_gpu(gpu, None);
+            });
+        });
+    }
+
     #[test]
     fn clock_offset_controls_pre_copy_back_gsp_rm_replies() {
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;

@@ -130,17 +130,31 @@ impl Drop for VersionLockGuard {
     }
 }
 
+/// The command of an `NV_ESC_RM_CONTROL` (`0x2a`) whose header holds one.
+#[inline(always)]
+fn rm_control_cmd(escape: u32, top: &[u8]) -> Option<u32> {
+    if escape != 0x2a || top.len() < 12 {
+        return None;
+    }
+    Some(u32::from_le_bytes([top[8], top[9], top[10], top[11]]))
+}
+
 #[inline(always)]
 fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
-    if escape != 0x2a || top.len() < 12 {
-        return false;
-    }
-    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
     matches!(
-        cmd,
-        nv_rs_core::rmapi::client::CMD_BUILD_VERSION
-            | nv_rs_core::rmapi::client::CMD_BUILD_VERSION_V2
+        rm_control_cmd(escape, top),
+        Some(
+            nv_rs_core::rmapi::client::CMD_BUILD_VERSION
+                | nv_rs_core::rmapi::client::CMD_BUILD_VERSION_V2
+        )
     )
+}
+
+/// A control that reads `GLOBAL_VERSION_STORE` with the issuing file's negotiated version, so it runs under the
+/// version lock like every other reader of the store.
+#[inline(always)]
+fn serves_negotiated_version_escape(escape: u32, top: &[u8]) -> bool {
+    rm_control_cmd(escape, top).is_some_and(nv_rs_core::rmapi::client::serves_negotiated_version)
 }
 
 pub(crate) mod kernel_alloc {
@@ -13181,7 +13195,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             }
         }
         let mut pending = UserWrites::default();
-        let _ver_guard = if is_build_version_escape(escape, top) {
+        let _ver_guard = if serves_negotiated_version_escape(escape, top) {
             Some(VersionLockGuard::acquire())
         } else {
             None
@@ -13530,7 +13544,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             control_node,
         };
         let mut pending = UserWrites::default();
-        let _ver_guard = if is_build_version_escape(escape, top) {
+        let _ver_guard = if serves_negotiated_version_escape(escape, top) {
             Some(VersionLockGuard::acquire())
         } else {
             None

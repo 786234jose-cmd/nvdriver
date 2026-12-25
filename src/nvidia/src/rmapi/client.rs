@@ -1604,6 +1604,62 @@ pub fn build_version_v2_with_version(
     status::OK
 }
 
+/// `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` (16 bytes).
+pub const CMD_VGPU_GET_VGPU_VERSION: u32 = 0x137;
+
+/// Client-object controls whose reply depends on the release the caller is served: the issuing file's negotiated
+/// version, else the driver's ([`VersionStore::copy_effective`]). The control node loads the negotiated version only
+/// for these, and the kernel adapter takes the version lock around them.
+pub const fn serves_negotiated_version(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        CMD_BUILD_VERSION | CMD_BUILD_VERSION_V2 | CMD_VGPU_GET_VGPU_VERSION
+    )
+}
+
+/// The host's supported vGPU range of each release whose source was read: `GRIDSW_VERSION_EXTERNAL(major, minor)`
+/// (major in bits 31:16, minor in 15:0) of `NV_VGPU_MIN/MAX_SUPPORTED_GRIDSW_VERSION_EXTERNAL_*`
+/// (580.178.04 `src/nvidia/inc/kernel/vgpu/vgpu_version.h:106-121`: 0x12.1 to 0x1a.1; 620.85.02 `vgpu_version.h:108-123`:
+/// 0x1a.1 to 0x1f.1).
+const VGPU_VERSION_RANGES: [(&[u8], u32, u32); 2] = [
+    (b"580.178.04", 0x0012_0001, 0x001a_0001),
+    (b"620.85.02", 0x001a_0001, 0x001f_0001),
+];
+
+/// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` (16 bytes): `host_min_supported_version` (+0),
+/// `host_max_supported_version` (+4), `user_min_supported_version` (+8), `user_max_supported_version` (+12).
+/// `cliresCtrlCmdVgpuGetVgpuVersion_IMPL` (620.85.02 `client_resource.c:5509-5528`, 580.178.04 `client_resource.c:4918-4937`)
+/// writes the release's host range and the user range of `KernelVgpuMgr` (`kvgpumgrGetHostVgpuVersion`,
+/// `kernel_vgpu_mgr.c:1992-2003`, 580.178.04 `:1950`), which `kvgpumgrConstruct_IMPL` (`kernel_vgpu_mgr.c:80-85`) sets to the
+/// host range.
+/// Only `NV0000_CTRL_CMD_VGPU_SET_VGPU_VERSION` (0x138) and the registry overrides of a vGPU host or guest
+/// (`vgpuInitRegistryOverWrite`, `objvgpu.c:226-253`, called from `gpu.c:530-533`) change it; nvdriver has neither, so
+/// both ranges are the host's. The range is that of the release the caller is served (the version `0x101` reports:
+/// the negotiated one, else the driver's); a release whose range was not read is refused as before
+/// (stock divergence SD-244).
+pub fn vgpu_version(
+    params: &mut [u8],
+    store: &VersionStore,
+    negotiated: Option<&[u8]>,
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mut ver = [0u8; 64];
+    let len = store.copy_effective(&mut ver, negotiated);
+    let Some(&(_, min, max)) = VGPU_VERSION_RANGES
+        .iter()
+        .find(|(release, _, _)| crate::le::idx::eq(release, &ver[..len]))
+    else {
+        return status::NOT_SUPPORTED;
+    };
+    put(params, 0, min);
+    put(params, 4, max);
+    put(params, 8, min);
+    put(params, 12, max);
+    status::OK
+}
+
 /// A buffer the caller named inside its parameter block and that the adapter must write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UserWrite {
@@ -3220,6 +3276,53 @@ pub(crate) mod tests {
             // Control byte 0x01 at index 20 (past active_ver NUL at 10) must be sanitized to '?'.
             assert_eq!(dec.version_string[20], b'?');
         }
+    }
+
+    /// `cliresCtrlCmdVgpuGetVgpuVersion_IMPL` (620.85.02 `client_resource.c:5509-5528`, 580.178.04
+    /// `client_resource.c:4918-4937`): the host range of the release and the user range, which is the host range until
+    /// SET_VGPU_VERSION. The caller's 0xa5 input is overwritten. The release is the one the caller is served: the
+    /// negotiated version, else the driver's; one whose range was not read stays NOT_SUPPORTED (SD-244).
+    #[test]
+    fn vgpu_version_is_the_served_release_host_range() {
+        let words = |p: &[u8; 16]| [get(p, 0), get(p, 4), get(p, 8), get(p, 12)];
+        let store = VersionStore::new();
+        store.set_strict_check(false);
+        let r580 = [0x0012_0001, 0x001a_0001, 0x0012_0001, 0x001a_0001];
+        let r620 = [0x001a_0001, 0x001f_0001, 0x001a_0001, 0x001f_0001];
+        let cases: [(&[u8], Option<&[u8]>, Option<[u32; 4]>); 6] = [
+            (b"580.178.04", None, Some(r580)),
+            (b"620.85.02", None, Some(r620)),
+            (b"580.178.04", Some(b"620.85.02\0\xa5"), Some(r620)),
+            (b"620.85.02", Some(b"580.178.04"), Some(r580)),
+            (b"620.73.04", None, None),
+            (b"580.178.04", Some(b"615.71.09"), None),
+        ];
+        for (configured, negotiated, want) in cases {
+            store.set_override(configured);
+            let mut p = [0xa5u8; 16];
+            let st = vgpu_version(&mut p, &store, negotiated);
+            match want {
+                Some(want) => {
+                    assert_eq!(st, status::OK, "{negotiated:?}");
+                    assert_eq!(words(&p), want, "{negotiated:?}");
+                }
+                None => {
+                    assert_eq!(st, status::NOT_SUPPORTED, "{negotiated:?}");
+                    assert_eq!(p, [0xa5; 16]);
+                }
+            }
+        }
+        // The prefix of a known release is not that release.
+        store.set_override(b"620.85.0");
+        assert_eq!(
+            vgpu_version(&mut [0u8; 16], &store, None),
+            status::NOT_SUPPORTED
+        );
+        store.set_override(DRIVER_VERSION);
+        assert_eq!(
+            vgpu_version(&mut [0u8; 15], &store, None),
+            status::INVALID_PARAM_STRUCT
+        );
     }
 
     #[test]

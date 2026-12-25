@@ -3280,6 +3280,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_BUILD_VERSION_V2 => {
                 client::build_version_v2_with_version(params, version_store, negotiated_version)
             }
+            client::CMD_VGPU_GET_VGPU_VERSION => {
+                client::vgpu_version(params, version_store, negotiated_version)
+            }
             client::CMD_SYSTEM_CPU_INFO => client::system_cpu_info(system, params),
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),

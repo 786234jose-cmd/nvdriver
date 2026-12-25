@@ -6969,7 +6969,7 @@ int main(void) {{
         # Mutation 19: optional guard binding (`if cond { Some(VersionLockGuard::acquire()) } else { None }`)
         # as used in production ioctl dispatch must still be tracked as held across a following probe.
         prod_opt_anchor = (
-            "let _ver_guard = if is_build_version_escape(escape, top) {\n"
+            "let _ver_guard = if serves_negotiated_version_escape(escape, top) {\n"
             "            Some(VersionLockGuard::acquire())\n"
             "        } else {\n"
             "            None\n"

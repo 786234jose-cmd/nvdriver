@@ -17517,6 +17517,56 @@ fn shared_dir_node(gpus: u32, gsp: bool) -> Box<Node> {
     node
 }
 
+/// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` on the client object: the host range of the release the node serves,
+/// twice (`cliresCtrlCmdVgpuGetVgpuVersion_IMPL`, 620.85.02 `client_resource.c:5509-5528`), over the 0xa5 input of the
+/// control sweep; a release whose range was not read stays NOT_SUPPORTED (SD-244).
+#[test]
+fn vgpu_version_reports_the_host_range_of_the_served_release() {
+    for (release, reply) in [
+        (&b"580.178.04"[..], Some([0x0012_0001u32, 0x001a_0001])),
+        (b"620.85.02", Some([0x001a_0001, 0x001f_0001])),
+        (b"621.73.03", None),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.configure_version_for_test(false, false, release);
+        let who = caller(0, false, 0);
+        let client = root(&mut node, &who);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 16];
+        let result = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, client],
+            0x137,
+            &mut params,
+            &mut [],
+        );
+        match reply {
+            Some([min, max]) => {
+                assert_eq!(result, 0);
+                assert_eq!(
+                    [
+                        word(&params, 0),
+                        word(&params, 4),
+                        word(&params, 8),
+                        word(&params, 12)
+                    ],
+                    [min, max, min, max]
+                );
+            }
+            None => {
+                assert_eq!(result, 0x56);
+                assert!(params.iter().all(|b| *b == 0xa5));
+            }
+        }
+    }
+}
+
 /// A new user (`file`) allocates a device on `device`, a `0x70` DMA handle and 64 KiB of video memory, then
 /// maps 4 KiB of it with `NV_ESC_RM_MAP_MEMORY_DMA`: `DMA_OFFSET_FIXED` at `fixed` or dynamic. Returns (status, VA).
 fn shared_dir_map(node: &mut Node, file: u64, device: u32, fixed: Option<u64>) -> (u32, u64) {

@@ -5350,9 +5350,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         writes: &mut UserWrites,
     ) -> NvStatus {
         let mut neg_buf = [0u8; 64];
-        let neg_slice = if request.cmd == client::CMD_BUILD_VERSION
-            || request.cmd == client::CMD_BUILD_VERSION_V2
-        {
+        let neg_slice = if client::serves_negotiated_version(request.cmd) {
             // Select the negotiated version from `file_owner` (the physical issuing file)
             // rather than `caller.owner` (which may be a registered control file) or
             // `request.client`'s owner, while preserving `Server::control_with_version`'s
@@ -8268,6 +8266,71 @@ mod version_negotiation_tests {
         let mut writes = UserWrites::default();
         assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
         assert_eq!(word(&top, 28), status::INVALID_CLIENT.0);
+    }
+
+    /// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` answers with the range of the release the issuing file
+    /// negotiated, the one 0x13e reports, not that of the fallback; a negotiated release whose range was not read is
+    /// NOT_SUPPORTED with the buffer kept even when the fallback's range is known (SD-244).
+    #[test]
+    fn vgpu_version_0x137_follows_the_issuing_file_negotiated_version() {
+        let r580 = [0x0012_0001u32, 0x001a_0001];
+        let r620 = [0x001a_0001u32, 0x001f_0001];
+        let cases: [(&[u8], &[u8], Option<[u32; 2]>); 3] = [
+            (b"580.178.04", b"620.85.02", Some(r620)),
+            (b"620.85.02", b"580.178.04", Some(r580)),
+            (b"580.178.04", b"620.73.04", None),
+        ];
+        for (fallback, negotiated, want) in cases {
+            let mut node: ControlNode<0, 0> = ControlNode::new();
+            node.configure_version_for_test(false, false, fallback);
+            let owner = 0x3101u64;
+            let client = 0xc137_0001u32;
+            let (rc, _) = run_version_ioctl(&mut node, owner, true, 0, negotiated);
+            assert_eq!(rc, 0);
+            alloc_root(&mut node, owner, client);
+            assert_eq!(
+                read_cstr(&query_build_version_v2(&mut node, owner, client)[..256]),
+                negotiated
+            );
+
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, client::CMD_VGPU_GET_VGPU_VERSION);
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            set_word(&mut top, 24, 16);
+            let mut params = [0xa5u8; 16];
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut writes = UserWrites::default();
+            assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
+            match want {
+                Some([min, max]) => {
+                    assert_eq!(word(&top, 28), status::OK.0, "{fallback:?} {negotiated:?}");
+                    assert_eq!(
+                        [
+                            word(&params, 0),
+                            word(&params, 4),
+                            word(&params, 8),
+                            word(&params, 12)
+                        ],
+                        [min, max, min, max],
+                        "{fallback:?} {negotiated:?}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        word(&top, 28),
+                        status::NOT_SUPPORTED.0,
+                        "{fallback:?} {negotiated:?}"
+                    );
+                    assert_eq!(params, [0xa5; 16]);
+                }
+            }
+        }
     }
 
     #[test]

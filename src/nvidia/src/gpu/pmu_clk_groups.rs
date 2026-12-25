@@ -300,6 +300,11 @@ impl<'a> ClkTables<'a> {
         Some(())
     }
 
+    /// The program that the VBIOS names for the GPC domain.
+    pub fn gpc_program(&self) -> usize {
+        usize::from(self.vf_programs[0])
+    }
+
     fn vf_program_ids(&self) -> Option<[u8; VF_PROGRAM_COUNT]> {
         let mut ids = [0; VF_PROGRAM_COUNT];
         let mut seen = 0u32;
@@ -587,4 +592,4 @@ fn hardware_id_mask(ids: impl Iterator<Item = u8>) -> u16 {
 
 #[cfg(test)]
 #[path = "pmu_clk_groups_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -78,7 +78,11 @@ use nv_rs_core::{
 };
 // #136 power path: only built outside the EDU guest, like the code that uses it.
 #[cfg(not(nv_rs_edu_guest))]
-use nv_rs_core::gpu::{fan_cooler, gv100_pmu_tables, rom, rom_bit, RuntimeVariant};
+use nv_rs_core::gpu::{
+    fan_cooler,
+    gv100_pmu_tables::{self, card_rail::CardRail},
+    rom, rom_bit, RuntimeVariant,
+};
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -5407,6 +5411,23 @@ fn runtime_hbm_teardown(
     }
 }
 
+/// Logs the speed fuse of this die and what its own VBIOS curve asks for at 1290 and 1530 MHz (stage 24).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn log_card_rail(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
+    let mut card = CardRail::BLANK;
+    let known = field!(io, pmu_vbios).as_ref().and_then(|cap| {
+        card.read(&cap.tables()?, |register| {
+            io.registers.read32(register).ok()
+        })
+    });
+    if known.is_some() {
+        let [base, highest] = [172, 204].map(|ndiv| card.curve_uv(ndiv).unwrap_or(0));
+        // SAFETY: the logger consumes only scalar values.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 24, card.speed.into(), base, highest) };
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn publish_vbios_limits_and_vf(
@@ -5429,6 +5450,7 @@ fn publish_vbios_limits_and_vf(
         .unwrap_or((None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
     *field!(io, input_limit_logged) = false;
+    log_card_rail(io, pwr_gpu_id);
     for input in input_limits.iter().filter(|input| input.limit_mw != 0) {
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(pwr_gpu_id, 22, u32::from(input.channel), input.limit_mw, 0) };
@@ -6428,6 +6450,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // Stage 22 (channel, mW): the VBIOS limits one power input. Stage 23 (channel, its mW,
 // total mW): the first reading of this session above such a limit, in a tick that gets the
 // total from the PMU. When the CPU reads the total from an INA3221, no input is checked.
+// Stage 24 (speed fuse, uV for 1290 MHz, uV for 1530 MHz): what the V/F curve of the card's own VBIOS asks for, at
+// its worst temperature up to 81 C and without a margin. 0 uV: above 1050 mV. No line: tables not understood.
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no

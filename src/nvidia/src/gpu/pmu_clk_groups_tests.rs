@@ -4,8 +4,8 @@ use crate::le::idx::{u16, u32};
 use std::{vec, vec::Vec};
 
 const C: usize = 0x20;
-const DOMAIN: usize = 0x40;
-const PROG: usize = 0xc0;
+pub const DOMAIN: usize = 0x40;
+pub const PROG: usize = 0xc0;
 const NAFLL: usize = 0x340;
 const ADC: usize = 0x400;
 const FC: usize = 0x440;
@@ -19,7 +19,7 @@ const CAL: [(u8, i8, i8); ADC_COUNT] = [
     (8, 8, -8),
 ];
 
-fn rom() -> Vec<u8> {
+pub fn rom() -> Vec<u8> {
     let mut rom = vec![0; FC + 7 + 42 * 12];
     rom[..18].copy_from_slice(b"\xff\xb8BIT\0\0\x01\x0c\x06\x01\x56C\x02\x1c\0\x20\0");
     for (i, offset) in [DOMAIN, PROG, NAFLL, ADC, FC].into_iter().enumerate() {

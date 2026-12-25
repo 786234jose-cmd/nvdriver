@@ -93,6 +93,8 @@ pub struct ClkProgMasterRatio<'a> {
     /// Source selector from flags[6:4] (PLL, ONE_SRC, NAFLL = 0, 1, 2).
     pub source: u8,
     pub max_mhz: u16,
+    /// The VFE equation of the program's V/F curve (first byte of its first V/F record).
+    pub vf_equation: Option<u8>,
     slaves: &'a [u8],
     slave_size: usize,
 }
@@ -163,6 +165,7 @@ pub fn parse_clk_prog_master_ratio(
     Some(ClkProgMasterRatio {
         source,
         max_mhz: crate::le::idx::u16(table, record + 1),
+        vf_equation: (vfs != 0).then(|| table[first_slave + slave_bytes]),
         slaves: &table[first_slave..first_slave + slave_bytes],
         slave_size,
     })
@@ -3492,6 +3495,9 @@ pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
     }
     found
 }
+
+#[path = "gv100_card_rail.rs"]
+pub mod card_rail;
 
 #[cfg(test)]
 #[path = "gv100_pmu_tables_tests.rs"]

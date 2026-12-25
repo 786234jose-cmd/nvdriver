@@ -167,6 +167,16 @@ a new entry starts at SD-26.
 
 ## GSP-RM events and RC
 
+### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
+
+- **Stock**: The kernel side's KernelWatchdog sets up the RC watchdog (`kwdtWatchdogInit_IMPL`, 620.85.02 `src/nvidia/src/kernel/gpu/gr/kernel_watchdog.c:648-1424`): a channel and a notifier on the GPU, which the watchdog callback (`kernel_watchdog_callback.c`) checks each interval to find a GPU that has stopped making progress. Then it sets `WATCHDOG_FLAGS_INITIALIZED`. `NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO` (`0x20802209`, `subdeviceCtrlCmdRcGetWatchdogInfo_IMPL`, `kernel_watchdog_ctrl.c:30-75`) reports INITIALIZED (4), DISABLED (1), PAUSED (8), and RUNNING (2) while it is initialized, not disabled or paused and the GPU is at full power. The RM control sweep on a GA102 with the watchdog disabled got 5 (INITIALIZED | DISABLED).
+- **nvdriver**: Keeps the enable, disable and soft-disable request counts and the DISABLED flag (`kernel_rc::change_state`, controls `0x2080220a`–`0x2080220c`, `0x20802210`), but sets up no watchdog channel and never sets the initialized flag. `0x20802209` reports DISABLED or nothing: 1 where stock reports 5, and 0 where stock reports 6 (INITIALIZED | RUNNING).
+- **Why**: Reporting INITIALIZED or RUNNING would claim a hang detector that does not exist. The watchdog channel is a GR/CE channel with its own pushbuffer, notifier and timer callback, and nvdriver has none of them.
+- **Stock's likely reason**: Stock's watchdog detects a GPU that stopped making progress when no channel reports an error (the watchdog's RC). Guess: it predates GSP-RM's own hang detection and is kept for display and older chips.
+- **Suspect it when**: A tool reads `0x20802209` and treats a missing INITIALIZED bit as a fault, or a GPU hang that stock would have reported through the watchdog's RC goes unreported.
+- **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_WATCHDOG_INFO`, comment `stock divergence SD-196`); `src/nvidia/src/rmapi/providers/kernel_rc.rs`.
+- **Status**: Open.
+
 ### SD-32 — A busy error notifier holds the GPU's later RC records
 
 - **Stock**: 580.178.04 / 615.71.09 `_kgspRpcRCTriggered` (`src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c`) handles an `RC_TRIGGERED` when the message arrives: the channel lookup, the error notifier (CPU-RM writes it from 615.71.09, `krcErrorSetNotifier`), the client notifications and `gpuNotifySubDeviceEvent` run in one go, in message order. There is no "busy" outcome: the write goes to memory CPU-RM has mapped.

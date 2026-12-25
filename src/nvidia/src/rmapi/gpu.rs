@@ -15802,17 +15802,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_PCIE_GPU_ATOMICS => bif::supported_gpu_atomics(&gpu.props.atomics, params),
-            // `_nv058615rm` (`NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO`, 4 bytes):
-            // KernelRc +0x148 bit 0 -> out bit 2 (ENABLED), bit 1 -> out bit 0 (DISABLED).
+            // `_nv058615rm` (`NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO`, 4 bytes; `subdeviceCtrlCmdRcGetWatchdogInfo_IMPL`,
+            // 620.85.02 `kernel_watchdog_ctrl.c:30-75`): KernelRc +0x148 bit 0 (initialized) -> INITIALIZED (4), bit 1
+            // -> DISABLED (1), RUNNING (2) when initialized and not disabled. nvdriver runs no watchdog channel and
+            // never sets bit 0, so it reports neither INITIALIZED nor RUNNING (stock divergence SD-196).
             CMD_RC_GET_WATCHDOG_INFO => {
-                let flags = gpu.props.watchdog.flags;
-                let mut out = 0u32;
-                if (flags & 1) != 0 {
-                    out |= 4;
-                }
-                if (flags & 2) != 0 {
-                    out |= 1;
-                }
+                let out =
+                    crate::gpu::rc_recovery::rc_watchdog_status(gpu.props.watchdog.flags, true);
                 put(params, 0, out);
                 status::OK
             }

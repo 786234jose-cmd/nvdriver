@@ -2529,6 +2529,60 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     );
 }
 
+/// `NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO` (`0x20802209`): stock reports INITIALIZED (4) once its CPU-RM has set up
+/// the RC watchdog channel (`kwdtWatchdogInit_IMPL`, 620.85.02 `kernel_watchdog.c:1424`), so its answer on a GA102
+/// with the watchdog disabled was 5. nvdriver runs no watchdog channel: the reply carries only the DISABLED bit of
+/// the requests (stock divergence SD-196), never INITIALIZED or RUNNING.
+#[test]
+fn watchdog_info_reports_the_requests_and_never_an_initialized_watchdog() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        let ptr: u64 = if params.is_empty() { 0 } else { 0x1000 };
+        req[16..24].copy_from_slice(&ptr.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let info = |node: &mut Node| {
+        let mut wd = std::vec![0xa5u8; 4];
+        assert_eq!(ctrl(node, CMD_RC_GET_WATCHDOG_INFO, &mut wd), 0);
+        word(&wd, 0)
+    };
+    assert_eq!(info(&mut node), 0);
+    // a soft disable request, as a modeset client makes: DISABLED alone, where stock says INITIALIZED | DISABLED
+    assert_eq!(
+        ctrl(&mut node, CMD_RC_SOFT_DISABLE_WATCHDOG, &mut Vec::new()),
+        0
+    );
+    assert_eq!(info(&mut node), 1);
+    // released and enabled: not disabled, and still neither initialized nor running
+    assert_eq!(
+        ctrl(&mut node, CMD_RC_RELEASE_WATCHDOG_REQUESTS, &mut Vec::new()),
+        0
+    );
+    assert_eq!(ctrl(&mut node, CMD_RC_ENABLE_WATCHDOG, &mut Vec::new()), 0);
+    assert_eq!(info(&mut node), 0);
+}
+
 #[test]
 fn hardware_fuse_sha1_uuid_matches_gv100_b3_silicon() {
     // Exact fuses recorded from physical Tesla V100 0000:b3:00.0 (target/trace/b3-bar0.txt)

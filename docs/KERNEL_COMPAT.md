@@ -46,6 +46,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `drm_driver.date` (field removed) | **6.14** | `nvidia-drm/nvidia_rs_drm.c` |
 | `<linux/aperture.h>` vs `<drm/drm_aperture.h>` (`aperture_remove_conflicting_pci_devices`) | **6.2** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_LINUX_APERTURE_H` / `NV_RS_HAVE_DRM_APERTURE_H`) |
 | `drm_client_setup` (`<drm/clients/drm_client_setup.h>` / `<drm/drm_client_setup.h>` vs `drm_fbdev_ttm_setup` / `drm_fbdev_generic_setup`) | **6.12 / 6.13** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H`, etc.) |
+| `<drm/drm_fb_helper.h>` → `<drm/clients/drm_fbdev_helper.h>` (`struct drm_fb_helper`, same name) | **7.4** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_CLIENTS_FBDEV_HELPER_H` from `kernel-open/compat_probes.mk`) |
 | `drm_mode_config_funcs.fb_create` & `drm_helper_mode_fill_fb_struct` `info` parameter | **6.17** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO`) |
 | `drm_gem_object_funcs.vmap` `struct iosys_map` / `<linux/iosys-map.h>` | **5.18** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_IOSYS_MAP` / `NV_RS_HAVE_LINUX_IOSYS_MAP_H`) |
 | `struct drm_atomic_state` → `struct drm_atomic_commit` in the plane / CRTC atomic helper callbacks | definition in `drm_atomic.h` (seen in **7.3**) | `nvidia-drm/nvidia_rs_drm.c` ×5 (via `NV_RS_HAVE_DRM_ATOMIC_COMMIT` from `kernel-open/compat_probes.mk`) |

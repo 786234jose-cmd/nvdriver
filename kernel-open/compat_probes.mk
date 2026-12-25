@@ -124,6 +124,9 @@ endif
 ifeq ($(shell test -f $(srctree)/include/drm/drm_client_setup.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_CLIENT_SETUP_H
 endif
+ifeq ($(shell test -f $(srctree)/include/drm/clients/drm_fbdev_helper.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CLIENTS_FBDEV_HELPER_H
+endif
 ifeq ($(shell test -f $(srctree)/include/drm/drm_fbdev_ttm.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_FBDEV_TTM_H
 endif

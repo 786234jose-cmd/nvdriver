@@ -81,7 +81,11 @@
 #endif
 
 #ifdef NV_RS_HAVE_DRM_FBDEV_TTM_H
+#ifdef NV_RS_HAVE_DRM_CLIENTS_FBDEV_HELPER_H
+#include <drm/clients/drm_fbdev_helper.h>
+#else
 #include <drm/drm_fb_helper.h>
+#endif
 #include <drm/drm_fbdev_ttm.h>
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 #include <drm/drm_fbdev_generic.h>

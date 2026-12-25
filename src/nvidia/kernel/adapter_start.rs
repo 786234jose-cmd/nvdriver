@@ -3279,7 +3279,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     drop(guard);
 
     #[cfg(nv_rs_edu_guest)]
-    let _ = (vram_bytes, userd_eligible, main_ctx_size);
+    let _ = (vram_bytes, userd_eligible, main_ctx_size, gm107_netlist_booted);
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {

@@ -616,6 +616,9 @@ struct Persist {
     /// the PMU took this session's groups; cleared again by `cleanup` and by a PMU halt.
     #[cfg(not(nv_rs_edu_guest))]
     status_shape: Option<(u32, u16)>,
+    /// Every built request since the first group got a complete and regular reply (`pmu_send_built`).
+    #[cfg(not(nv_rs_edu_guest))]
+    replies_clean: bool,
     /// When the next power read may be sent after a failed one.
     #[cfg(not(nv_rs_edu_guest))]
     power_pacing: pmu_volt::PowerReadPacing,
@@ -685,6 +688,7 @@ impl Persist {
                 (&raw mut (*place).nvdec_pending).write(false);
                 (&raw mut (*place).volt_pacing).write(pmu_volt::VoltAskPacing::new());
                 (&raw mut (*place).status_shape).write(None);
+                (&raw mut (*place).replies_clean).write(false);
                 (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
                 (&raw mut (*place).input_power_mw).write([0; 4]);
@@ -5200,6 +5204,7 @@ fn runtime_startup_pmu_volt_and_pmgr(
     if runtime_result.is_ok() && (unsafe { nv_rs_v100_pmu_power() } || !has_ina3221) {
         power = runtime_pmu_power_upload_groups(io);
     }
+    log_card_rail(io, power.is_some());
     // stock divergence SD-135: the fan close stages its groups from the image again.
     if field!(io, fan).is_none() {
         drop(field!(io, pmu_vbios).take());
@@ -5555,14 +5560,27 @@ fn runtime_hbm_teardown(
     }
 }
 
-/// Logs the speed fuse of this die and what its own VBIOS curve asks for at 1290 and 1530 MHz (stage 24).
+/// Logs the speed fuse of this die and what its own VBIOS curve asks for at 1290 and 1530 MHz (stage 24). With
+/// `ask` the PMU, which has the VFE variables, is asked for the fuse, but only if its reply to each group was complete
+/// and regular (stock divergence SD-28). Otherwise the curve uses the VBIOS default.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn log_card_rail(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
+fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) {
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let mut card = CardRail::BLANK;
     let known = field!(io, pmu_vbios).as_ref().and_then(|cap| {
-        card.read(&cap.tables()?, |register| {
-            io.registers.read32(register).ok()
+        let vb = cap.tables()?;
+        let answered = ask && *field!(io, replies_clean) && pmu_ask_vfe_vars(io, gpu_id, &vb);
+        card.read(&vb, |index| {
+            let at = gv100_pmu_tables::vfe_var_status_at(index).filter(|_| answered)?;
+            let mut row = [0u8; gv100_pmu_tables::VFE_VAR_STATUS_ROW];
+            let at = io.surface_at(at, row.len()).ok()?;
+            io.bar2_read_bytes(at, &mut row).ok()?;
+            let fuse = gv100_pmu_tables::VfeFuse::from_row(&row)?;
+            // SAFETY: the logger consumes only scalar values.
+            unsafe { nv_rs_pmu_power_log(gpu_id, 25, fuse.raw, fuse.value, fuse.version) };
+            Some(fuse.value)
         })
     });
     if known.is_some() {
@@ -5594,7 +5612,6 @@ fn publish_vbios_limits_and_vf(
         .unwrap_or((None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
     *field!(io, input_limit_logged) = false;
-    log_card_rail(io, pwr_gpu_id);
     for input in input_limits.iter().filter(|input| input.limit_mw != 0) {
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(pwr_gpu_id, 22, u32::from(input.channel), input.limit_mw, 0) };
@@ -6665,6 +6682,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // total from the PMU. When the CPU reads the total from an INA3221, no input is checked.
 // Stage 24 (speed fuse, uV for 1290 MHz, uV for 1530 MHz): what the V/F curve of the card's own VBIOS asks for, at
 // its worst temperature up to 81 C and without a margin. 0 uV: above 1050 mV. No line: tables not understood.
+// Stage 25 (fuse bits, scaled value, version with bit 8 for a wrong one): the speed fuse as the PMU read it. No line:
+// the PMU was not asked or gave no answer, and stage 24 uses the VBIOS default.
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -6782,7 +6801,7 @@ fn pmu_write_group(
     support: Option<gv100_pmu_tables::PmgrSensorSupport>,
     index: usize,
 ) -> Result<(), u32> {
-    let g = gv100_pmu_tables::GROUPS.get(index).ok_or(1u32)?;
+    let g = gv100_pmu_tables::command_group(index).ok_or(1u32)?;
     let at = io
         .surface_at(g.surface, g.region as usize)
         .map_err(|_| 2u32)?;
@@ -6802,6 +6821,27 @@ fn pmu_write_group(
         return Err(5);
     }
     Ok(())
+}
+
+/// Asks the PMU for the state of the VFE variables it was given, once (stage 4, its number is the class, 0x19).
+/// Stock sends its VFE load first (stock divergence SD-211).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_ask_vfe_vars(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    vb: &gv100_pmu_tables::Vbios<'_>,
+) -> bool {
+    const CMD: usize = gv100_pmu_tables::VFE_VAR_STATUS_CMD;
+    let saved = (*field!(io, budget)).take();
+    let answered = pmu_write_group(io, vb, None, CMD).is_ok() && {
+        let (st, cpuctl) = pmu_send_built(io, CMD);
+        // SAFETY: the logger consumes only scalar values.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 4, 0x19, st, cpuctl) };
+        !pmu_handle_halted_cpuctl(io, gpu_id, cpuctl) && st == 0
+    };
+    *field!(io, budget) = saved;
+    answered
 }
 
 /// Writes the PWR_DEVICE copy-out region before a power read.
@@ -6860,9 +6900,14 @@ fn pmu_send_built(io: &mut PmuIo<'_, '_>, cmd: usize) -> (u32, u32) {
     let mut status = pmu_request_status(outcome.status);
     // stock divergence SD-28: after a short or irregular reply the zero status in the request can be
     // our own, and nothing shows that the PMU wrote the record.
-    if cmd == gv100_pmu_tables::COPY_OUT_CMD && status == 0 && !outcome.has_clean_caller_reply() {
+    let clean = outcome.has_clean_caller_reply();
+    let is_group = cmd < gv100_pmu_tables::GROUPS.len();
+    if !is_group && status == 0 && !clean {
         status = 0x8000_0000;
     }
+    // A group still counts as accepted, as in stock. Only the speed fuse needs more (SD-211).
+    let all_clean = field!(io, replies_clean);
+    *all_clean = clean && (cmd == 0 || *all_clean);
     (status, cpuctl)
 }
 

@@ -16,6 +16,9 @@ FUNCTIONS = [
     "pmu_status_record",
     "pmu_power_record",
     "runtime_pmu_power_poll_status",
+    "log_card_rail",
+    "pmu_write_group",
+    "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
     "pmu_power_read_blocked",
     "pmu_power_read",
@@ -210,6 +213,18 @@ def extract_production(bringup_path: Path) -> str:
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
         "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "power }"
     )
+
+    # The made-up voltage curve of the core's tests, and the clock tables under it.
+    clocks, curve = ((bringup_path.parent.parent / f"src/gpu/{name}_tests.rs").read_text(encoding="utf-8")
+                     for name in ("pmu_clk_groups", "gv100_card_rail"))
+    clocks = clocks[clocks.index("const C: usize"):clocks.index("const CAL:")] + clocks[clocks.index("pub fn rom("):]
+    setters = "".join(
+        f"pub fn {t}(b: &mut [u8], at: usize, v: {t}) {{ b[at..][..{n}].copy_from_slice(&v.to_le_bytes()) }} "
+        for t, n in (("u16", 2), ("u32", 4)))
+    clocks = clocks[:clocks.index("\n}", clocks.index("pub fn rom(")) + 2]
+    chunks.append(f"mod clocks {{ mod set {{ {setters} }}\n{clocks} }}")
+    curve = curve[curve.index("const VFE:"):curve.index("/// The curve with `speed`")].replace("fn rom(", "pub fn rom(")
+    chunks.append("mod curve_rom { use super::clocks;\n" + curve + "}")
 
     # Reuse the core's BAR2 model to exercise real map/release/claim state.
     bar2 = (bringup_path.parent.parent / "src/gpu/pmu_bar2_tests.rs").read_text(encoding="utf-8")

@@ -505,10 +505,11 @@ fn writes_stay_inside_each_region() {
 }
 
 /// Stock's twelve recorded requests (the nine SETs and three PWR_DEVICE copy-outs) have
-/// these non-zero bytes and lengths, nothing else. [O]
+/// these non-zero bytes and lengths, nothing else. [O] The last row, the status request for the VFE
+/// variables, is from `_nv060328rm` and not recorded. [A]
 #[test]
 fn requests_match_the_recorded_stock_requests() {
-    let stock: [(usize, u8, u8, u8); 10] = [
+    let stock: [(usize, u8, u8, u8); 11] = [
         (0x434, 0x13, 0x1c, 0),
         (0x124, 0x13, 0x1b, 0),
         (0x1f4, 0x13, 0x19, 0),
@@ -519,6 +520,7 @@ fn requests_match_the_recorded_stock_requests() {
         (0x164, 0x18, 0x28, 0),
         (0x1f4, 0x18, 0x29, 0),
         (0x74, 0x18, 0x28, 1),
+        (0x44, 0x13, 0x19, 1),
     ];
     for (cmd, &(len, unit, class, copy_out)) in stock.iter().enumerate() {
         assert_eq!(request_len(cmd), Some(len), "cmd {cmd}");
@@ -534,7 +536,52 @@ fn requests_match_the_recorded_stock_requests() {
             assert_eq!(request_byte(cmd, i), want, "cmd {cmd} byte {i:#x}");
         }
     }
-    assert_eq!(request_len(COPY_OUT_CMD + 1), None);
+    assert_eq!(request_len(VFE_VAR_STATUS_CMD + 1), None);
+}
+
+/// The PMU gets the mask of the SET back, and answers in one row for each variable.
+#[test]
+fn vfe_variable_status_asks_for_the_variables_that_were_set() {
+    let set = GROUPS.iter().position(|g| g.class == 0x19).unwrap();
+    assert_eq!(command_group(set), Some(GROUPS[set]));
+    assert_eq!(command_group(COPY_OUT_CMD), None);
+    let group = command_group(VFE_VAR_STATUS_CMD).unwrap();
+    let mut asked = 0;
+    for seed in 1..=400 {
+        let rom = random_rom(seed);
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).expect("token found");
+        let header = |cmd: usize| {
+            let mut bytes = [0u8; 0x30];
+            let mut end = 0;
+            emit(&vb, cmd, &mut |at, byte| {
+                end = end.max(at);
+                if let Some(slot) = bytes.get_mut(at as usize) {
+                    *slot = byte;
+                }
+            })?;
+            Some((bytes, end))
+        };
+        let (status, end) = header(VFE_VAR_STATUS_CMD).unwrap_or(([0; 0x30], 0));
+        assert!(end < 0x28);
+        if let Some((given, _)) = header(set) {
+            assert_eq!(status[..3], [0x02, 0xff, 0x19]);
+            assert_eq!(status[..0x28], given[..0x28]);
+            asked += usize::from(status[4] != 0);
+        }
+    }
+    assert!(asked > 0);
+
+    assert_eq!(vfe_var_status_at(0), Some(group.surface + 0x30));
+    assert_eq!(vfe_var_status_at(254), Some(group.surface + 0x2fd0));
+    assert_eq!(vfe_var_status_at(255), None);
+    let mut row = [0u8; VFE_VAR_STATUS_ROW];
+    row[0x10..0x14].copy_from_slice(&1949u32.to_le_bytes());
+    row[0x18..0x1e].copy_from_slice(&[0x34, 2, 0, 0, 3, 1]);
+    // Not a fuse row, or not written at all.
+    assert_eq!(VfeFuse::from_row(&row), None);
+    row[0] = 7;
+    let fuse = VfeFuse::from_row(&row).unwrap();
+    assert_eq!((fuse.raw, fuse.value, fuse.version), (0x234, 1949, 0x103));
 }
 
 /// Stock's copy-out region on the reference card has exactly nine non-zero bytes. [O]

@@ -9,8 +9,7 @@
 //! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534), with one fitted fuse value for each
 //! card. Anything else in the tables gives `None`.
 
-use super::{fuse, parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
-use crate::gpu::bar0_poll::is_pri_fault_word;
+use super::{parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
 use crate::gpu::gv100_p0_boost::TEMP_HOT_ENTER_C;
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV};
@@ -39,10 +38,10 @@ impl CardRail {
         speed: 0,
     };
 
-    /// Reads the curve of one card. `read` reads a BAR0 register. `None`: do not use `self`. In place, because
-    /// the kernel object can't copy more than 64 bytes without `memcpy`.
+    /// Reads the curve of one card. `fuse` gives the PMU's value of a fuse variable. `None`: do not use `self`.
+    /// In place, because the kernel object can't copy more than 64 bytes without `memcpy`.
     #[inline(never)]
-    pub fn read(&mut self, vb: &Vbios<'_>, read: impl FnMut(u32) -> Option<u32>) -> Option<()> {
+    pub fn read(&mut self, vb: &Vbios<'_>, fuse: impl FnMut(usize) -> Option<u32>) -> Option<()> {
         let (bit, base, expansion) = (vb.directory.offset as u32, vb.base, vb.expansion);
         let program = ClkTables::parse(vb.rom, bit, base, expansion)?.gpc_program();
         let program = parse_clk_prog_master_ratio(vb.rom, bit, base, expansion, program)?;
@@ -50,7 +49,7 @@ impl CardRail {
         let mut curve = Curve {
             vb,
             vfe: vfe(vb)?,
-            read,
+            fuse,
             speed: None,
             temp_c: 0,
             uv: 0,
@@ -107,7 +106,7 @@ fn scale(float: u32, value: i128, shift: i32) -> i64 {
 struct Curve<'v, 'a, F> {
     vb: &'v Vbios<'a>,
     vfe: Vfe,
-    read: F,
+    fuse: F,
     /// The fuse variable that the curve uses, and its value.
     speed: Option<(usize, i64)>,
     temp_c: i64,
@@ -116,7 +115,7 @@ struct Curve<'v, 'a, F> {
     work: u32,
 }
 
-impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
+impl<F: FnMut(usize) -> Option<u32>> Curve<'_, '_, F> {
     fn float(&self, at: usize) -> Option<i64> {
         Some(scale(self.vb.u32(at)?, i128::from(ONE), 0))
     }
@@ -148,15 +147,8 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
         Some(())
     }
 
-    fn fuse_field(&mut self, id: u8) -> Option<u32> {
-        let (bits, register) = fuse(id)?;
-        let (high, low) = (bits >> 8, bits & 0xff);
-        let word = (self.read)(register).filter(|&word| !is_pri_fault_word(word))?;
-        Some((word >> low) & (u32::MAX >> (31 - (high - low))))
-    }
-
-    /// The die's speed fuse. The VBIOS default, which is the slow end of the range, replaces it when the fuse
-    /// version is another one or the fuse can't be read or is blank.
+    /// The die's speed fuse, in the PMU's whole numbers. The CPU can't read it (`0x214a8` answers with a bus
+    /// error). Without the PMU's value it is the VBIOS default, which is the slow end of the range.
     fn fuse_value(&mut self, index: usize, at: usize) -> Option<i64> {
         if let Some((known, value)) = self.speed {
             return (known == index).then_some(value);
@@ -165,17 +157,15 @@ impl<F: FnMut(u32) -> Option<u32>> Curve<'_, '_, F> {
         if self.vb.b(at + 12)? != 0 || self.vb.u32(at + 21)? != 0 {
             return None;
         }
-        let version = self.fuse_field(self.vb.b(at + 10)?);
-        let fused = self
-            .fuse_field(self.vb.b(at + 9)?)
-            .filter(|&raw| raw != 0 && raw != 0xfff);
-        let raw = match fused {
-            Some(raw) if version == Some(u32::from(self.vb.b(at + 11)?)) => raw,
-            _ => self.vb.u32(at + 13)?,
+        let value = match (self.fuse)(index).filter(|&value| value != 0) {
+            Some(value) => i64::from(value),
+            // The scale has 12 fraction bits.
+            None => {
+                let default = i64::from(self.vb.u32(at + 13)? & 0xffff);
+                (default * i64::from(self.vb.u32(at + 17)? & 0xff_ffff)) >> 12
+            }
         };
-        // The scale has 12 fraction bits.
-        let value = (i64::from(raw & 0xffff) * i64::from(self.vb.u32(at + 17)? & 0xff_ffff)) << 4;
-        let value = self.within(at + 1, value)?;
+        let value = self.within(at + 1, value * ONE)?;
         self.speed = Some((index, value));
         Some(value)
     }

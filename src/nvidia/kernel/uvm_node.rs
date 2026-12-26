@@ -8487,8 +8487,17 @@ pub extern "C" fn nv_rs_uvm_file_template() -> *const UvmFile {
 /// # Safety
 /// `file` is an exclusive copy of `nv_rs_uvm_file_template()`; caller holds
 /// `nv_rs_rmapi_node_lock()` so the process's negotiated RM version can be latched once.
+/// `caller_version` is the caller's mapped `libcuda.so.<ver>` version read from its mm before the
+/// lock was taken (`nv_rs_rmapi_detect_caller_lib_version`), valid for `caller_version_len` bytes,
+/// or null/zero when none was found: a 610.43.03 libcuda can open this file before (or without)
+/// its `0x101` probe, so without it the file would latch the 580 fallback and a 610 process
+/// would get the proprietary UVM (no `UVM_PAGEABLE_MEM_ACCESS`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
+pub unsafe extern "C" fn nv_rs_uvm_file_init(
+    file: *mut UvmFile,
+    caller_version: *const u8,
+    caller_version_len: usize,
+) -> i32 {
     unsafe {
         if !valid(file) {
             return EINVAL;
@@ -8502,7 +8511,13 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         };
         #[cfg(nv_rs_edu_guest)]
         let pid = 0u32;
-        let negotiated_major = crate::rmapi_node::negotiated_major_for_pid(pid);
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (caller_version, caller_version_len);
+        let negotiated_major = crate::rmapi_node::negotiated_major_for_pid(
+            pid,
+            caller_version,
+            caller_version_len,
+        );
         // R595+ (595.112.07) and R615+ both use the shortened UVM_FREE (16 B)
         // and UVM_UNREGISTER_CHANNEL (12 B) layouts.
         if negotiated_major.is_some_and(|m| m >= 590) {
@@ -8512,6 +8527,22 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         // 610.43.02 (uvm_types.h); see ioctl::init_flags_mask_for_rm_major.
         (*file).latch_init_flags_mask(negotiated_major);
         0
+    }
+}
+
+/// Whether `file` expects the open module's UVM and pageable access (`INIT_FLAGS_MASK_R610`):
+/// the diagnostic the C open path prints under `runtime_engines` to show what the process's
+/// release latched.
+///
+/// # Safety
+/// `file` was initialized by `nv_rs_uvm_file_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_open_module(file: *const UvmFile) -> bool {
+    unsafe {
+        if file.is_null() {
+            return false;
+        }
+        (*file).open_module()
     }
 }
 
@@ -13284,7 +13315,7 @@ mod tests {
         // template also has; the copy is what the C driver hands to `nv_rs_uvm_file_init`.
         unsafe {
             ptr::copy_nonoverlapping(nv_rs_uvm_file_template(), f, 1);
-            assert_eq!(nv_rs_uvm_file_init(f), 0);
+            assert_eq!(nv_rs_uvm_file_init(f, ptr::null(), 0), 0);
         }
         FreeUvmFile(f)
     }

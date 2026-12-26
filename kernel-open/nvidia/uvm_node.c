@@ -71,7 +71,9 @@ extern size_t nv_rs_uvm_file_size(void);
 extern void nv_rs_uvm_set_module_config(u32 bits);
 extern size_t nv_rs_uvm_file_align(void);
 extern const void *nv_rs_uvm_file_template(void);
-extern int nv_rs_uvm_file_init(void *file);
+extern int nv_rs_uvm_file_init(void *file, const char *caller_version, size_t len);
+extern bool nv_rs_uvm_file_open_module(const void *file);
+extern size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_route_size(const void *file, u32 command, size_t *size);
@@ -2766,6 +2768,8 @@ static void nv_rs_uvm_hmm_pass(void)
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle;
+    char caller_ver[32];
+    size_t caller_ver_len;
     int err;
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
@@ -2793,8 +2797,12 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     handle->mapping->host = inode;
     handle->mapping->a_ops = inode->i_mapping->a_ops;
     memcpy(handle->state, nv_rs_uvm_file_template(), nv_rs_uvm_file_size());
+    /* The caller's mapped libcuda.so.<ver> read before nv_rs_rmapi_node_lock (the mmap_read_lock inside
+     * must not nest in it), so a 610.43.03 libcuda that opens this file before (or without) its 0x101
+     * probe latches the open-module UVM it expects instead of the 580 booted fallback. */
+    caller_ver_len = nv_rs_rmapi_detect_caller_lib_version(caller_ver, sizeof(caller_ver));
     nv_rs_rmapi_node_lock();
-    err = nv_rs_uvm_file_init(handle->state);
+    err = nv_rs_uvm_file_init(handle->state, caller_ver_len ? caller_ver : NULL, caller_ver_len);
     nv_rs_rmapi_node_unlock();
     if (err) {
         kfree(handle->mapping);
@@ -2802,6 +2810,10 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         kfree(handle);
         return err;
     }
+    if (nv_rs_runtime_engines())
+        pr_info("nvidia_rs: UVM open caller_libcuda=%s open_module=%d\n",
+                caller_ver_len ? caller_ver : "-",
+                nv_rs_uvm_file_open_module(handle->state) ? 1 : 0);
     file->f_mapping = handle->mapping;
     mutex_lock(&nv_rs_uvm_lock);
     list_add(&handle->link, &nv_rs_uvm_handles);

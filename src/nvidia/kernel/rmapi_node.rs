@@ -16460,9 +16460,22 @@ fn current_build_major() -> Option<u32> {
 
 /// Returns the current process's unambiguous RM major version for UVM open.
 ///
+/// The process's own record comes first: an explicit `0xd2` negotiation or the `0x101`/`0x13e`
+/// hint ([`nv_rs_rmapi_hint_caller_version`]). A 610.43.03 libcuda can open `/dev/nvidia-uvm`
+/// before that probe (or without one), so when no record for `pid` exists the caller's
+/// mapped `libcuda.so.<ver>` version (`caller_version`, read from the calling mm before this lock
+/// was taken) names its release when the UVM file's acceptance lets it
+/// (`Node::caller_lib_version_major`: `driver_version=auto`, strict off, supported caller major).
+/// Otherwise the booted fallback (`current_build_major`) applies.
+///
 /// # Safety
-/// Caller holds `nv_rs_rmapi_node_lock()`.
-pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
+/// Caller holds `nv_rs_rmapi_node_lock()`, and `caller_version` is valid for
+/// `caller_version_len` bytes when `caller_version_len != 0`.
+pub(crate) unsafe fn negotiated_major_for_pid(
+    pid: u32,
+    caller_version: *const u8,
+    caller_version_len: usize,
+) -> Option<u32> {
     #[cfg(not(nv_rs_edu_guest))]
     {
         if pid == 0 {
@@ -16473,12 +16486,22 @@ pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
             if node.is_null() {
                 return None;
             }
-            (&*node).negotiated_major_for_pid(pid, current_build_major())
+            let caller_major =
+                if !caller_version.is_null() && caller_version_len != 0 && caller_version_len <= 63
+                {
+                    let version = slice::from_raw_parts(caller_version, caller_version_len);
+                    (&*node).caller_lib_version_major(version)
+                } else {
+                    None
+                };
+            // The node's own selector decides a conflicting record (`None`, above any fallback), then the
+            // caller's mapped release, then the booted fallback.
+            (&*node).negotiated_major_for_pid(pid, caller_major.or_else(current_build_major))
         }
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = pid;
+        let _ = (pid, caller_version, caller_version_len);
         None
     }
 }
@@ -18675,6 +18698,30 @@ mod version_lock_tests {
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
         assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
         assert_eq!(get_version_vec(), b"620.85.02");
+    }
+
+    #[test]
+    fn uvm_open_reads_the_callers_610_libcuda_when_no_negotiation_arrived() {
+        // A 610.43.03 libcuda can open /dev/nvidia-uvm before its 0x101 probe (or without one):
+        // with driver_version=auto and strict off, the UVM file open must take 610 from the
+        // caller's mapped libcuda.so.<ver> instead of the booted fallback.
+        let _guard = VersionTestGuard::enter();
+        let _node = test_rmapi_node();
+        set_version_bytes(b"auto");
+        assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
+        assert!(!nv_rs_core::rmapi::client::global_version_store().is_strict_check());
+        let ver = b"610.43.03";
+        let other = b"595.44.02";
+        unsafe {
+            nv_rs_rmapi_node_lock();
+            let caller = negotiated_major_for_pid(4242, ver.as_ptr(), ver.len());
+            let unsupported = negotiated_major_for_pid(4242, other.as_ptr(), other.len());
+            let fallback = negotiated_major_for_pid(4242, ptr::null(), 0);
+            nv_rs_rmapi_node_unlock();
+            assert_eq!(caller, Some(610));
+            assert_eq!(unsupported, fallback);
+            assert_ne!(fallback, Some(610));
+        }
     }
 
     #[test]

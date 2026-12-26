@@ -2092,7 +2092,16 @@ static size_t nv_rs_uvm_file_size(void) { return sizeof(g_uvm_file_template); }
 static size_t nv_rs_uvm_file_align(void) { return 8; }
 static const void *nv_rs_uvm_file_template(void) { assert(!g_rmapi_lock); return g_uvm_file_template; }
 static int g_file_init_rc;
-static int nv_rs_uvm_file_init(void *state) { assert(g_rmapi_lock && state); return g_file_init_rc; }
+static int nv_rs_uvm_file_init(void *state, const char *caller_version, size_t len) {
+    (void)caller_version; (void)len;
+    assert(g_rmapi_lock && state);
+    return g_file_init_rc;
+}
+static bool nv_rs_uvm_file_open_module(const void *state) { (void)state; return false; }
+static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap) {
+    (void)out; (void)out_cap;
+    return 0;
+}
 static void nv_rs_uvm_file_release(void *state) {
     assert(g_rmapi_lock && nv_rs_uvm_lock.locked && state);
     for (int i = 0; i < 32; ++i)

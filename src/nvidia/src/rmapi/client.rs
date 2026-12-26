@@ -586,6 +586,21 @@ pub fn driver_version_major_supported(version: &[u8]) -> bool {
         || v.starts_with(b"621.")
 }
 
+/// Whether `version` names a userspace release a non-negotiating caller may hint at (a mapped
+/// `libcuda.so.<ver>` in `driver_version=auto`, strict off): [`driver_version_major_supported`] plus
+/// 610. The module serves no 610 interface of its own, but it serves 610.43.03 userspace layouts
+/// (`r620_translate`'s R610 sizes; `INIT_FLAGS_MASK_R610` from 610.43.02), and a 610 libcuda on
+/// the 580 GSP-RM path can open `/dev/nvidia-uvm` before (or without) a `0x101` probe, so its
+/// own release is the only thing that names the open-module UVM it expects.
+pub fn caller_hint_major_supported(version: &[u8]) -> bool {
+    let end = version
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(version.len());
+    let v = &version[..end];
+    driver_version_major_supported(v) || v == b"610" || v.starts_with(b"610.")
+}
+
 /// Sets an optional runtime override for the reported driver version string (e.g.
 /// `driver_version=580.196.07` for hosts running newer 580.x userspace). Pass an empty
 /// slice to revert to the default `580.178.04`.
@@ -3650,6 +3665,13 @@ pub(crate) mod tests {
             b"1620.1",
         ] {
             assert!(!super::driver_version_major_supported(bad), "{bad:?}");
+        }
+        // A caller hint also accepts 610 (R610 layouts via r620_translate), not other majors.
+        for ok in [&b"610"[..], b"610.43.03"] {
+            assert!(super::caller_hint_major_supported(ok), "{ok:?}");
+        }
+        for bad in [&b"595.44.02"[..], b"570.124.06", b"619.0", b"610x"] {
+            assert!(!super::caller_hint_major_supported(bad), "{bad:?}");
         }
     }
 

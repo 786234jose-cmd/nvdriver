@@ -12479,8 +12479,10 @@ static size_t nv_rs_rmapi_parse_libcuda_version(const char *name, size_t len,
 /* Detect the mapped libcuda.so.<ver> release of the calling process before
  * taking nv_rs_rmapi_lock (so mmap_read_lock never nests inside it). Returns 0
  * when no libcuda.so.<ver> mapping exists or when two different releases are
- * mapped in the same process (#1592). */
-static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
+ * mapped in the same process (#1592). Also exported for the UVM open path
+ * (uvm_node.c), which calls it before nv_rs_rmapi_node_lock for the same
+ * reason: a 610.43.03 libcuda can open /dev/nvidia-uvm before (or without) its 0x101 probe. */
+size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
 {
     struct mm_struct *mm = current->mm;
     struct vm_area_struct *vma;

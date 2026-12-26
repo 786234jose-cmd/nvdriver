@@ -1006,7 +1006,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !store.is_auto_mode() || store.is_strict_check() {
             return 0;
         }
-        if !client::driver_version_major_supported(version) {
+        if !client::caller_hint_major_supported(version) {
             return 0;
         }
         let mut cur_buf = [0u8; 64];
@@ -1024,6 +1024,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             -12 // ENOMEM
         }
+    }
+
+    /// The major of a caller's mapped userspace release for a UVM file open:
+    /// [`Self::hint_caller_build_version`]'s acceptance and auto/permissive gate, without storing a
+    /// record. A 610.43.03 libcuda can open `/dev/nvidia-uvm` before (or without) its
+    /// `0x101`/`0x13e` build-version probe, so the UVM file may have no `negotiated_versions`
+    /// entry yet and would
+    /// otherwise latch the 580 booted fallback (proprietary UVM, no pageable access) although
+    /// stock 610 userspace expects the open module's UVM (`INIT_FLAGS_MASK_R610`).
+    pub fn caller_lib_version_major(&self, version: &[u8]) -> Option<u32> {
+        if version.is_empty() || version.len() > 63 {
+            return None;
+        }
+        let store = self.version_store();
+        if !store.is_auto_mode() || store.is_strict_check() {
+            return None;
+        }
+        if !client::caller_hint_major_supported(version) {
+            return None;
+        }
+        parse_version_major(version)
     }
 
     /// The cache key of a request the cache may answer or keep: the command is cacheable
@@ -8339,6 +8360,70 @@ mod version_negotiation_tests {
             0
         );
         assert_eq!(strict.negotiated_major(0x9602), Some(580));
+    }
+
+    #[test]
+    fn caller_libcuda_610_is_accepted_for_the_hint_and_the_uvm_open() {
+        // A 610.43.03 libcuda maps libcuda.so.610.43.03; it never sends 0xd2 and opens
+        // /dev/nvidia-uvm before (or without) its 0x101 probe, so both the probe hint and the UVM
+        // file open must read 610 from the mapped file name, under the same auto/permissive gate.
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        assert_eq!(node.caller_lib_version_major(b"610.43.03"), Some(610));
+        assert_eq!(node.caller_lib_version_major(b"610"), Some(610));
+        for other in [&b"595.44.02"[..], b"570.124.06", b"619.0", b"", b"610x.1"] {
+            assert_eq!(
+                node.caller_lib_version_major(other),
+                None,
+                "{other:?} must not name a caller version"
+            );
+        }
+        // The 0x101/0x13e probe hint records 610 like 580/620 do, without making the process an
+        // R620-layout caller (610 is below 620: its controls are 580/610 sizes).
+        assert_eq!(
+            node.hint_caller_build_version(0x9701, 6101, b"610.43.03"),
+            0
+        );
+        assert_eq!(node.negotiated_major(0x9701), Some(610));
+        assert!(!node.userspace_from_r620_for(0x9701, 0x9701));
+        node.close(0x9701);
+
+        // Pinned driver_version and strict_version_check=1 ignore the caller release.
+        let mut pinned: ControlNode<0, 0> = ControlNode::new();
+        pinned.configure_version_for_test(false, false, b"580.178.04");
+        assert_eq!(pinned.caller_lib_version_major(b"610.43.03"), None);
+        assert_eq!(
+            pinned.hint_caller_build_version(0x9702, 6102, b"610.43.03"),
+            0
+        );
+        assert_eq!(pinned.negotiated_major(0x9702), Some(580));
+        let mut strict: ControlNode<0, 0> = ControlNode::new();
+        strict.configure_version_for_test(true, true, b"580.178.04");
+        assert_eq!(strict.caller_lib_version_major(b"610.43.03"), None);
+        assert_eq!(
+            strict.hint_caller_build_version(0x9703, 6103, b"610.43.03"),
+            0
+        );
+        assert_eq!(strict.negotiated_major(0x9703), Some(580));
+
+        // Conflicting explicit records stay unresolved even with a caller-mapped fallback.
+        let (explicit_580_fd, explicit_620_fd) = (0x9704u64, 0x9705u64);
+        let (pid_580, pid_620) = (6104u32, 6104u32);
+        let mut req580 = [0u8; 72];
+        req580[8..18].copy_from_slice(b"580.178.04");
+        assert_eq!(
+            node.check_version_str_for_pid(explicit_580_fd, pid_580, &mut req580),
+            0
+        );
+        let mut req620 = [0u8; 72];
+        req620[8..17].copy_from_slice(b"620.73.04");
+        assert_eq!(
+            node.check_version_str_for_pid(explicit_620_fd, pid_620, &mut req620),
+            0
+        );
+        assert_eq!(node.negotiated_major_for_pid(pid_580, Some(610)), None);
+        node.close(explicit_580_fd);
+        node.close(explicit_620_fd);
     }
 
     fn ga102_gpu() -> system::Gpu {

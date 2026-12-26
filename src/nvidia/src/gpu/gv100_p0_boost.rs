@@ -1785,6 +1785,7 @@ mod tests {
 
     struct MockGv100 {
         regs: BTreeMap<u32, u32>,
+        fail_read: Option<u32>,
     }
 
     impl MockGv100 {
@@ -1801,12 +1802,18 @@ mod tests {
                 regs.insert(base + NAFLL_OFF_DEBUG2, 0x0000_4a20);
                 regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, 0x3020_04ac);
             }
-            Self { regs }
+            Self {
+                regs,
+                fail_read: None,
+            }
         }
     }
 
     impl RegisterIo for MockGv100 {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.fail_read == Some(offset) {
+                return Err(NvStatus(0x40));
+            }
             Ok(*self.regs.get(&offset).unwrap_or(&0))
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -3928,6 +3935,35 @@ mod tests {
         assert_eq!(gpu.1, 1);
     }
 
+    /// One clock that is not locked, or whose control or request word reads as a bus error: the boost names it and
+    /// writes nothing.
+    #[test]
+    fn an_unlocked_or_unreadable_clock_stops_the_boost_before_any_write() {
+        for base in NAFLLS {
+            for (offset, word) in [
+                (NAFLL_OFF_CTRL, Some(0)),
+                (NAFLL_OFF_CTRL, Some(0xbad0_0000 | NAFLL_LOCKED_MASK)),
+                (NAFLL_OFF_SW_FREQ_REQ, Some(0xbad0_0001)),
+                (NAFLL_OFF_CTRL, None),
+                (NAFLL_OFF_SW_FREQ_REQ, None),
+            ] {
+                let mut gpu = MockGv100::new(BOOT0_GV100);
+                if let Some(word) = word {
+                    gpu.regs.insert(base + offset, word);
+                } else {
+                    gpu.fail_read = Some(base + offset);
+                }
+                let before = gpu.regs.clone();
+                let mut gpu = Written(gpu, Vec::new(), 0);
+                assert_eq!(locked_ndivs(&mut gpu), Err(base), "{base:#x} + {offset:#x}");
+                let status = boost_gv100_p0(&mut gpu, 172, |_| {});
+                assert_eq!(status, P0BoostStatus::NafllNotReady(base));
+                assert!(gpu.1.is_empty(), "{base:#x} + {offset:#x}: {:x?}", gpu.1);
+                assert_eq!(gpu.0.regs, before);
+            }
+        }
+    }
+
     /// The writes so far, and a register that refuses them.
     struct Written(MockGv100, Vec<u32>, u32);
     impl RegisterIo for Written {
@@ -3945,9 +3981,10 @@ mod tests {
 
     #[test]
     fn a_thermal_step_takes_the_fabric_down_before_the_gpc_and_up_after_it() {
-        let full = [163, 154, 159, 172];
+        // From here down to 160 takes more than one round of the ramp.
+        let full = [184, 180, 188, 204];
         let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
-        let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {}) else {
+        let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 204, |_| {}) else {
             panic!("expected boost");
         };
         assert_eq!(requested(&mut gpu.0), full);

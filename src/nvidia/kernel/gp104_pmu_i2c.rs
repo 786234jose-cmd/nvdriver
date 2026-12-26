@@ -72,6 +72,15 @@ const INIT_TIMEOUT_POLLS: u32 = 100_000;
 
 struct Bus<'a>(&'a mut LockedGpuRegisters);
 
+fn refresh_pramin_window(
+    guard: &mut LockedGpuRegisters,
+    win: &mut pramin::Window,
+) -> Result<(), ()> {
+    const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
+    let raw_win = guard.read(NV_PBUS_BAR0_WINDOW).map_err(|_| ())?;
+    win.observe_window(raw_win).map_err(|_| ())
+}
+
 impl pramin::Registers for Bus<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.0.read(offset).map_err(|_| NvStatus(0xffff))
@@ -1311,6 +1320,9 @@ impl Session {
                 return None;
             }
         }
+        // Refresh cached 0x1700 PRAMIN window from hardware after acquiring the register lock
+        // in case another owner moved the window between polls.
+        refresh_pramin_window(&mut guard, &mut inner.pramin).ok()?;
         let SessionInner {
             layout,
             transport,
@@ -1397,6 +1409,29 @@ impl Session {
                     guard.set_gp104_pmu_i2c_recovery(rec);
                 }
             }
+        }
+        // Refresh cached 0x1700 PRAMIN window from hardware after reacquiring the register lock
+        // in case another owner moved the window since the last poll (skip when a prior PRAMIN
+        // restore is still pending so `stop` proceeds to its final recovery retry).
+        if !self.inner_mut().pramin.recovery_required()
+            && refresh_pramin_window(&mut guard, &mut self.inner_mut().pramin).is_err()
+        {
+            let inner = self.inner_mut();
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            let sec2 = inner.sec2_state.take();
+            if sec2.is_some() {
+                rec.set_sec2_state(sec2.as_ref());
+                rec.sec2_root = inner.layout.sec2_page(1);
+            }
+            if inner.wpr_loaded {
+                rec.set_wpr_obligation(true);
+            }
+            rec.set_pmu_unresolved(rec.pmu_unresolved() || inner.pmu_started);
+            if rec.pramin_restore().is_none() {
+                rec.set_pramin_restore(inner.pramin.pending_restore());
+            }
+            guard.set_gp104_pmu_i2c_recovery(rec);
+            return Err(-5);
         }
         let (wpr_loaded, pmu_unresolved, sec2_root, fuse_word) = {
             let SessionInner {
@@ -2431,6 +2466,7 @@ mod tests {
             fn fixture_gp104_set_wpr_words(i0: u32, i1: u32, i2: u32, i3: u32);
             fn fixture_gp104_reset_counters();
             fn fixture_gp104_carve_writes_count() -> u32;
+            fn fixture_gp104_pramin_writes_count() -> u32;
             fn fixture_gp104_unmaps_count() -> u32;
             fn fixture_gp104_mmu_pdb_lo_value() -> u32;
             fn fixture_gp104_mmu_pdb_hi_value() -> u32;
@@ -4075,6 +4111,170 @@ mod tests {
                     fixture_gp104_set_fail_devinit(false);
                     assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
                 }
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                assert_eq!(fixture_module_pins(), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn poll_and_stop_refresh_pramin_window_from_live_hardware() {
+            struct InitMockIo;
+            impl pmu_fbq::Io for InitMockIo {
+                type Timeout = u64;
+                fn read32(&mut self, _register: u32) -> Result<u32, NvStatus> {
+                    Ok(0)
+                }
+                fn write32(&mut self, _register: u32, _value: u32) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn surface_read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), NvStatus> {
+                    nv_rs_core::le::idx::zero(bytes);
+                    if offset == pmu_fbq::MSGQ_OFFSET && bytes.len() >= pmu_fbq::INIT_MESSAGE_BYTES
+                    {
+                        bytes[0] = pmu_fbq::UNIT_INIT;
+                        nv_rs_core::le::idx::put_u16(bytes, 0x20, 0x0100);
+                        nv_rs_core::le::idx::put_u16(bytes, 0x22, 0x0400);
+                    }
+                    Ok(())
+                }
+                fn surface_write(&mut self, _offset: u32, _bytes: &[u8]) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn bus_flush(&mut self) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+                    Ok(0)
+                }
+                fn timeout_check(
+                    &mut self,
+                    _timeout: &mut Self::Timeout,
+                    _line: u32,
+                ) -> Result<NvStatus, NvStatus> {
+                    Ok(NvStatus::OK)
+                }
+                fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+                    Ok(false)
+                }
+                fn init_done(&mut self) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
+                    Ok(Some(false))
+                }
+            }
+            let make_ready_transport = || {
+                let mut t = pmu_fbq::Transport::for_pascal();
+                let mut mock_io = InitMockIo;
+                assert_eq!(t.receive_init(&mut mock_io), Ok(NvStatus::OK));
+                assert!(t.is_ready());
+                t
+            };
+
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x0, 0x570, true);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+
+                let layout =
+                    CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
+                let mut session = make_session_for_test(layout, None, false, None);
+                session.inner_mut().transport = make_ready_transport();
+                session.inner_mut().pmu_started = true;
+                // Cache old PRAMIN base `0x0001_0000`, then simulate another owner moving
+                // `0x1700` to `0x0002_0000`: `poll_power_mw` must refresh and restore `0x0002_0000`.
+                assert_eq!(
+                    session.inner_mut().pramin.observe_window(0x0001_0000),
+                    Ok(())
+                );
+                fixture_gp104_set_pramin_window(0x0002_0000, false, 0);
+                fixture_gp104_reset_counters();
+                let cfg = VbiosIna3221 {
+                    port: 1,
+                    addr_7bit: 0x40,
+                    shunts_fxp8_8: [0x0500, 0, 0],
+                };
+                let _ = session.poll_power_mw(&lease, cfg);
+                assert!(fixture_gp104_pramin_writes_count() >= 2);
+                assert!(fixture_gp104_carve_writes_count() > 0);
+                assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0002_0000);
+
+                // Non-VID window (`bits 25:24 != 0`) must fail closed without touching `0x1700`.
+                session.inner_mut().transport = make_ready_transport();
+                fixture_gp104_set_pramin_window(0x0100_0005, false, 0);
+                fixture_gp104_reset_counters();
+                assert_eq!(session.poll_power_mw(&lease, cfg), None);
+                assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);
+
+                // Valid VID window on `stop`: refreshes `0x1700`, touches FBQ, restores `0x0003_0000`.
+                session.inner_mut().transport = make_ready_transport();
+                fixture_gp104_set_pramin_window(0x0003_0000, false, 0);
+                fixture_gp104_reset_counters();
+                assert_eq!(session.stop(&lease, None), Err(-5));
+                assert!(fixture_gp104_pramin_writes_count() >= 2);
+                assert!(fixture_gp104_carve_writes_count() > 0);
+                assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0003_0000);
+                let rec = lease.gp104_pmu_i2c_recovery();
+                assert!(rec.pmu_unresolved() && !rec.wpr_unresolved() && !rec.has_sec2_state());
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+
+                // Non-VID window on `stop`: fails closed (`Err(-5)`), zero writes, preserves obligations.
+                let mut sec2_state = gp106_sec2_run::State::new();
+                sec2_state.submitted = true;
+                sec2_state.resources.running = true;
+                let mut session_non_vid =
+                    make_session_for_test(layout, Some(sec2_state), true, None);
+                session_non_vid.inner_mut().pmu_started = true;
+                fixture_gp104_set_pramin_window(0x0100_0005, false, 0);
+                fixture_gp104_reset_counters();
+                assert_eq!(session_non_vid.stop(&lease, None), Err(-5));
+                assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);
+                let rec = lease.gp104_pmu_i2c_recovery();
+                assert!(rec.has_sec2_state() && rec.sec2_root == layout.sec2_page(1));
+                assert!(
+                    rec.wpr_unresolved() && rec.pmu_unresolved() && rec.pramin_restore().is_none()
+                );
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+
                 lease.release_gp104_recovery_if_clean();
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);

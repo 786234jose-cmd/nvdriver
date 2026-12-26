@@ -1,0 +1,161 @@
+"""Offline fixture tests for the native Arch archive builder; never load a module."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+ABI = "7.3.6-arch1-2"
+TAG = "v0.4.0"
+ASSET = f"nvdriver-{TAG}-arch-linux-x86_64.tar.zst"
+
+
+@unittest.skipUnless(shutil.which("zstd") and shutil.which("tar"), "needs zstd and tar")
+class ArchArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        script = "packaging/arch/build-release.sh"
+        (self.root / script).parent.mkdir(parents=True)
+        shutil.copy2(ROOT / script, self.root / script)
+        self.script = self.root / script
+        shutil.copy2(ROOT / "dkms.conf", self.root / "dkms.conf")
+        self.modules = re.findall(
+            r'^BUILT_MODULE_NAME\[\d+\]="([^"]+)"$', (self.root / "dkms.conf").read_text(), re.M
+        )
+        shutil.copytree(ROOT / "licenses", self.root / "licenses")
+        for name in ("LICENSE", "NOTICE.txt"):
+            (self.root / name).write_text(name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.output = self.root / "output"
+        self.log = self.root / "make.log"
+        self.env = os.environ.copy()
+        self.env.update(
+            PATH=f"{self.bin}{os.pathsep}{self.env['PATH']}",
+            FIXTURE_ABI=ABI,
+            FIXTURE_MODULES=" ".join(self.modules),
+            FIXTURE_LOG=str(self.log),
+        )
+        self.tool("uname", 'echo x86_64')
+        self.tool(
+            "pacman",
+            'case "$1:$2" in\n'
+            '  -Q:linux-headers) echo "linux-headers 7.3.6.arch1-2";;\n'
+            '  -Q:linux) echo "linux ${WRONG_KERNEL:-7.3.6.arch1-2}";;\n'
+            '  -Qlq:linux-headers) echo "/usr/lib/modules/$FIXTURE_ABI/build/";;\n'
+            '  *) exit 1;;\n'
+            'esac',
+        )
+        self.tool(
+            "make",
+            'case "${*: -1}" in\n'
+            '  kernelrelease) echo "$FIXTURE_ABI";;\n'
+            '  clean) echo clean >> "$FIXTURE_LOG";;\n'
+            '  modules) echo modules >> "$FIXTURE_LOG"; mkdir -p kernel-open;\n'
+            '    for m in $FIXTURE_MODULES nvidia nvidia_uvm; do printf "%s" "$m" > "kernel-open/$m.ko"; done;;\n'
+            '  *) exit 1;;\n'
+            'esac',
+        )
+        self.tool(
+            "modinfo",
+            '[[ "$1:$2" == "-F:vermagic" ]] || exit 1\n'
+            '[[ "$3" != "${BAD_MODULE:-}" ]] || { echo wrong; exit 0; }\n'
+            'echo "$FIXTURE_ABI SMP"',
+        )
+
+    def tool(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body + "\n")
+        path.chmod(0o755)
+
+    def run_builder(self, **env):
+        return subprocess.run(
+            ["bash", str(self.script), TAG, str(self.output)],
+            env={**self.env, **env},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_native_archive_and_checksum(self):
+        result = self.run_builder()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), ["clean", "modules"])
+        checksum = subprocess.run(
+            ["sha256sum", "-c", ASSET + ".sha256"], cwd=self.output, capture_output=True
+        )
+        self.assertEqual(checksum.returncode, 0, checksum.stderr)
+        listing = subprocess.check_output(
+            ["tar", "--zstd", "-tf", str(self.output / ASSET)], text=True
+        ).splitlines()
+        prefix = f"usr/lib/modules/{ABI}/extramodules/"
+        self.assertEqual(
+            {line for line in listing if line.endswith(".ko.zst")},
+            {prefix + mod + ".ko.zst" for mod in self.modules},
+        )
+        metadata = subprocess.check_output(
+            ["tar", "--zstd", "-xOf", str(self.output / ASSET), "kernel-release.txt"],
+            text=True,
+        )
+        self.assertEqual(metadata, f"linux_package_version=7.3.6.arch1-2\nkernel_release={ABI}\n")
+        self.assertIn("LICENSE", listing)
+        self.assertIn("NOTICE.txt", listing)
+        for license_file in sorted((ROOT / "licenses").glob("*.txt")):
+            self.assertIn(f"licenses/{license_file.name}", listing)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), [ASSET, ASSET + ".sha256"])
+
+    def test_mismatched_packages_fail_before_build(self):
+        result = self.run_builder(WRONG_KERNEL="7.3.6.arch1-3")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.log.exists())
+
+    def test_mismatched_vermagic_leaves_no_archive(self):
+        result = self.run_builder(BAD_MODULE=f"kernel-open/{self.modules[0]}.ko")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Wrong kernel ABI", result.stderr)
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_unexpected_stock_name_fails_closed(self):
+        with (self.root / "dkms.conf").open("a") as file:
+            file.write('\nBUILT_MODULE_NAME[9]="nvidia"\n')
+        result = self.run_builder()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unexpected native-module inventory", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_relative_output_directory_uses_caller_cwd(self):
+        caller_dir = self.root / "caller"
+        caller_dir.mkdir()
+        result = subprocess.run(
+            ["bash", str(self.script), TAG, "artifacts"],
+            cwd=caller_dir,
+            env=self.env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            sorted(p.name for p in (caller_dir / "artifacts").iterdir()),
+            [ASSET, ASSET + ".sha256"],
+        )
+        self.assertFalse((self.root / "artifacts").exists())
+
+    def test_existing_archive_is_preserved(self):
+        self.output.mkdir()
+        existing = self.output / ASSET
+        existing.write_bytes(b"existing")
+        result = self.run_builder()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(existing.read_bytes(), b"existing")
+        self.assertFalse(self.log.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

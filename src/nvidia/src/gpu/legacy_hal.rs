@@ -2129,7 +2129,8 @@ pub mod pre_gsp_boot {
         Ok(())
     }
 
-    fn start_falcon(
+    /// `nvkm_falcon_v1_start`: a Falcon that has the alias register is started through it.
+    pub(in crate::gpu) fn start_falcon(
         io: &mut impl crate::gpu::registers::RegisterIo,
         base: u32,
     ) -> Result<(), Gm107FecsError> {
@@ -2164,7 +2165,7 @@ pub mod pre_gsp_boot {
     }
 
     /// Pushes a FECS method once mailbox 0 is confirmed clear for its answer.
-    fn push_fecs_method(
+    pub(in crate::gpu) fn push_fecs_method(
         io: &mut impl crate::gpu::registers::RegisterIo,
         method: u32,
         data: u32,
@@ -2174,6 +2175,20 @@ pub mod pre_gsp_boot {
             .map_err(Gm107FecsError::Register)?;
         io.write32(NV_PGRAPH_PRI_FECS_METHOD_PUSH, method)
             .map_err(Gm107FecsError::Register)
+    }
+
+    /// Starts GPCCS, then FECS, once both are loaded (MIT nouveau `gf100_gr_init_ctxctl_ext`).
+    /// FECS mailbox 0 turns odd when they are ready.
+    pub(in crate::gpu) fn start_loaded_gpccs_fecs(
+        io: &mut impl crate::gpu::registers::RegisterIo,
+    ) -> Result<(), Gm107FecsError> {
+        clear_fecs_mailbox(io)?;
+        io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
+            .map_err(Gm107FecsError::Register)?;
+        io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0)
+            .map_err(Gm107FecsError::Register)?;
+        start_falcon(io, GPCCS_FALCON_BASE)?;
+        start_falcon(io, FECS_FALCON_BASE)
     }
 
     fn query_fecs_mailbox(
@@ -2479,14 +2494,7 @@ pub mod pre_gsp_boot {
                 images.gpccs_imem,
             )?;
 
-            clear_fecs_mailbox(io)?;
-            io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
-                .map_err(Gm107FecsError::Register)?;
-            io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0)
-                .map_err(Gm107FecsError::Register)?;
-
-            start_falcon(io, GPCCS_FALCON_BASE)?;
-            start_falcon(io, FECS_FALCON_BASE)?;
+            start_loaded_gpccs_fecs(io)?;
 
             let mut waited = 0u32;
             loop {

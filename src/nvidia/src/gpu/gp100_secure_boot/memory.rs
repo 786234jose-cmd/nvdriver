@@ -214,11 +214,27 @@ fn store<R: RegisterIo>(
     })
 }
 
-fn store_zeros<R: RegisterIo>(io: &mut R, address: u64, bytes: u64) -> Result<(), Error> {
+/// Reads `output.len()` bytes of video memory, whole words. Every word is data here, also one that
+/// looks like a fault word.
+#[inline(never)]
+pub fn fetch<R: RegisterIo>(io: &mut R, address: u64, output: &mut [u8]) -> Result<(), Error> {
+    windowed(io, |io, window| {
+        let mut at = address;
+        for word in output.as_chunks_mut::<4>().0 {
+            let register = PRAMIN + (at & 0xffff) as u32;
+            window.set_base(&mut Bus(&mut *io), at & !0xffff)?;
+            idx::put_u32(word, 0, io.read32(register)?);
+            at += 4;
+        }
+        Ok(())
+    })
+}
+
+pub fn store_zeros<R: RegisterIo>(io: &mut R, address: u64, bytes: u64) -> Result<(), Error> {
     store(io, address, (0..bytes / 4).map(|_| 0))
 }
 
-fn store_image<R: RegisterIo>(io: &mut R, address: u64, image: &[u8]) -> Result<(), Error> {
+pub fn store_image<R: RegisterIo>(io: &mut R, address: u64, image: &[u8]) -> Result<(), Error> {
     let (words, rest) = image.as_chunks::<4>();
     if words.is_empty() || !rest.is_empty() {
         return Err(Error::Firmware);

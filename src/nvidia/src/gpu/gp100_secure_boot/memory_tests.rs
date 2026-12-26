@@ -138,6 +138,18 @@ fn everything_a_start_needs_is_written_in_its_order() {
 }
 
 #[test]
+fn memory_is_read_across_a_border_of_the_window() {
+    let mut card = Card::new();
+    let address = Layout::new(VRAM, &[]).unwrap().surface() + 0xfffc;
+    card.put(address, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let mut bytes = [0; 8];
+    assert_eq!(fetch(&mut card, address, &mut bytes), Ok(()));
+    assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(card.stores.is_empty());
+    card.assert_registers_restored();
+}
+
+#[test]
 fn a_word_that_is_not_kept_is_an_error() {
     let layout = Layout::new(VRAM, &[]).unwrap();
     // Next to a border of the 64 KiB window, and the surface's own address.

@@ -27,6 +27,8 @@ FUNCTIONS = [
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
+    "take_messages",
+    "runtime_take_messages",
     "pmu_stage_volt_group",
     "pmu_encode_rpc_status",
     "pmu_finish_rpc_status",
@@ -93,7 +95,7 @@ FUNCTIONS = [
 
 def on_host_io(body: str) -> str:
     """Give code of the runtime tick the PmuIo of the host fixture, which owns its registers."""
-    parts = r"PmuIo \{\s*registers: &mut \*regs,\s*parts: unsafe \{ &mut \*parts_ptr \},\s*\}"
+    parts = r"PmuIo \{\s*registers: &mut \*regs,\s*(?://.*\s*)*parts: unsafe \{ &mut \*parts_ptr \},\s*\}"
     body = re.sub(parts, "&mut *io", body)
     owners = "retry_startup_volt|runtime_pmu_volt_ensure_for_ndiv|retry_pending_idle_volt_drop"
     body = re.sub(rf"((?:{owners})\(\s*)regs,", r"\1&mut *io,", body)

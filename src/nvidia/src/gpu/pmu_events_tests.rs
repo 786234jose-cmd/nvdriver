@@ -24,6 +24,32 @@ fn table_is_sorted_and_unique() {
     assert!(!is_reply(&reply));
 }
 
+/// The numbers of a run with limit messages every tick: only the first of a pair is to be logged.
+#[test]
+fn tally_reports_a_pair_once_and_counts_every_event() {
+    let event = |unit: u8, kind: u8| {
+        let mut message = [0u8; 0x40];
+        (message[5], message[6]) = (unit, kind);
+        message
+    };
+    let mut tally = Tally::new();
+    assert_eq!((tally.total(), tally.pairs().count()), (0, 0));
+    // Unit 0 type 0 is a pair like any other, not an empty place.
+    assert!(tally.count(&event(0, 0)));
+    assert!(tally.count(&event(0x13, 1)));
+    assert_eq!((0..522).filter(|_| tally.count(&event(0x13, 0))).count(), 1);
+    assert!(!tally.count(&event(0x13, 1)) && !tally.count(&event(0, 0)));
+    let seen: Vec<_> = tally.pairs().collect();
+    assert_eq!(seen, [(0, 0, 2), (0x13, 1, 2), (0x13, 0, 522)]);
+    // A full table still counts the total, and the pairs it has.
+    for unit in 0x20..0x20 + 13 {
+        assert!(tally.count(&event(unit, 0)));
+    }
+    assert!(!tally.count(&event(0x40, 0)) && !tally.count(&event(0x13, 0)));
+    assert_eq!((tally.total(), tally.pairs().count()), (526 + 15, 16));
+    assert_eq!(tally.pairs().nth(2), Some((0x13, 0, 523)));
+}
+
 /// Kind K of the service oracle: _nv052457rm executed for 432 pairs.
 #[test]
 #[ignore = "needs NV_RS_PMU_SERVICE_ORACLE"]

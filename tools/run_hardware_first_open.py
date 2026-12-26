@@ -982,7 +982,8 @@ PMU_NOTES.update({0x504d0200 + index: f"after_start_{name}"
 PMU_NOTES.update({0x504d0300 + index: f"after_pmu_unload_{name}"
                   for index, name in enumerate(PMU_AFTER_UNLOAD)})
 PMU_LISTS = {0x504d0060: "events", 0x504d0061: "event_lengths_and_numbers",
-             0x504d0063: "dumps_asked_for", 0x504d00d0: "diagnostics"}
+             0x504d0063: "dumps_asked_for", 0x504d0068: "event_counts",
+             0x504d00d0: "diagnostics"}
 PMU_STAGES = {0x00090000: "completed", 0xffff0002: "refused before the ACR load",
               0xffff0003: "not run: a lower level did not complete or the ACR load failed",
               0xffff0004: "failed after the ACR load; the teardown and the ACR unload ran"}

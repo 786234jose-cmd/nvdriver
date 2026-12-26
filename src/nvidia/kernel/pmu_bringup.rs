@@ -340,6 +340,9 @@ const NOTE_EVENT_LENGTH: u32 = 0x504d_0061;
 const NOTE_EVENTS: u32 = 0x504d_0062;
 /// The halt interrupt, an external error dump or a state dump was asked for.
 const NOTE_DUMP: u32 = 0x504d_0063;
+/// Per pair in the order of their first event: unit in bits 31:24, type in 23:16, events in 15:0
+/// (0xffff: that many or more).
+const NOTE_EVENT_COUNT: u32 = 0x504d_0068;
 /// OBJSEC2 Unload: status, or 0x8000_0000 with a provider status.
 const NOTE_SEC2_UNLOAD: u32 = 0x504d_0070;
 /// The Graphics level's result: 0, or the negative errno as a word.
@@ -585,7 +588,7 @@ struct Persist {
     /// The kernel-side state word (PMU+b08 object, +80).
     kernel_state: u32,
     load_attempted: bool,
-    events: u32,
+    events: pmu_events::Tally,
     service: u32,
     /// Defer class Unload mappings until teardown confirms the PMU stop.
     reset_pending: bool,
@@ -673,7 +676,11 @@ impl Persist {
             (&raw mut (*place).second_va).write(None);
             (&raw mut (*place).kernel_state).write(pmu_irq_service::STATE_NONE);
             (&raw mut (*place).load_attempted).write(false);
-            (&raw mut (*place).events).write(0);
+            // `Tally::new()`, which is all zero, by words: as one write it becomes a `memset` call.
+            let events = (&raw mut (*place).events).cast::<u32>();
+            for word in 0..size_of::<pmu_events::Tally>() / 4 {
+                events.add(word).write(black_box(0));
+            }
             (&raw mut (*place).service).write(0);
             (&raw mut (*place).reset_pending).write(false);
             (&raw mut (*place).deferred).write(0);
@@ -1495,14 +1502,17 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     fn event_time(&mut self) -> Result<u32, NvStatus> {
         Ok(0)
     }
-    /// Every event is logged and dropped, as the original drops a pair it
+    /// Every event is counted and dropped, as the original drops a pair it
     /// has no function for. The functions it does have belong to engines
-    /// that do not exist on this path.
+    /// that do not exist on this path. The first event of each pair is logged.
     fn event(
         &mut self,
         handler: Option<&'static pmu_events::Handler>,
         message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
     ) -> Result<NvStatus, NvStatus> {
+        if !field!(self, events).count(message) {
+            return Ok(NvStatus::OK);
+        }
         let detach = (message[5], message[6]) == pmu_events::DETACHED;
         self.parts.notes.note(
             NOTE_EVENT,
@@ -1517,7 +1527,6 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             u32::from(u16::from_le_bytes([message[0xa], message[0xb]]))
                 | u32::from(u16::from_le_bytes([message[0xc], message[0xd]])) << 16,
         );
-        *field!(self, events) += 1;
         Ok(NvStatus::OK)
     }
     fn state_dump(&mut self, kind: u32) -> Result<(), NvStatus> {
@@ -3139,6 +3148,16 @@ fn run_runtime_engines(
                                     #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, p0_state.tick_budget());
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    {
+                                        let mut pio = PmuIo {
+                                            registers: &mut *regs,
+                                            // SAFETY: `parts_ptr` stays valid for the whole hold, and no other
+                                            // borrow of the parts is live at the start of a tick.
+                                            parts: unsafe { &mut *parts_ptr },
+                                        };
+                                        runtime_take_messages(&mut pio, this_gpu_id);
+                                    }
                                     let (gpc_lock, cur_lock_epoch) =
                                         crate::rmapi_node::gpu_locked_gpc_clocks(this_gpu_id);
                                     let lock_changed =
@@ -6208,22 +6227,38 @@ fn fecs_discover(io: &mut PmuIo<'_, '_>, loaded: &gr_bringup::Loaded<'_>) -> boo
     }
 }
 
-/// One more service pass, so that an event the PMU sent on its own account
-/// is consumed and logged before the teardown.
+/// One service pass without a wait: takes what the PMU sent on its own account and any late reply.
+/// Does nothing before INIT and after a transport failure.
 #[inline(never)]
-fn drain(io: &mut PmuIo<'_, '_>) {
+fn take_messages(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
     if *field!(io, kernel_state) != pmu_irq_service::STATE_INIT_DONE
         || field!(io, transport).has_failed()
+        || !pmu_fbq::Io::interrupt_pass(io)?
     {
-        return;
+        return Ok(());
     }
     let mut scratch = [0u8; 0x18];
-    if pmu_fbq::Io::interrupt_pass(io) == Ok(true) {
-        let gate = io.service_gate();
-        let transport = field!(io, transport);
-        let _ = pmu_irq_service::service(io, transport, &gate, &mut scratch);
+    let gate = io.service_gate();
+    let transport = field!(io, transport);
+    pmu_irq_service::service(io, transport, &gate, &mut scratch).map(drop)
+}
+
+/// `take_messages` at the start of a tick. The PMU's queue holds 15 messages; when it is full, the PMU
+/// waits for room and answers nothing. A tick that sends no request would leave it to fill up. A halt
+/// that shows here ends the transport, as it does after a request.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_take_messages(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
+    if take_messages(io).is_err() {
+        pmu_handle_if_halted(io, gpu_id);
     }
-    io.parts.notes.note(NOTE_EVENTS, *field!(io, events));
+}
+
+/// One more service pass, so that an event the PMU sent on its own account
+/// is consumed and counted before the teardown.
+fn drain(io: &mut PmuIo<'_, '_>) {
+    let _ = take_messages(io);
+    io.parts.notes.note(NOTE_EVENTS, field!(io, events).total());
 }
 
 /// OBJSEC2 Unload `_nv055940rm` (core `falcon_ls_start`).
@@ -6301,7 +6336,14 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
             | u32::from(unloaded.fallback) << 3
             | provider << 16,
     );
-    io.parts.notes.note(NOTE_EVENTS, *field!(io, events));
+    let events = field!(io, events);
+    io.parts.notes.note(NOTE_EVENTS, events.total());
+    for (unit, kind, count) in events.pairs() {
+        io.parts.notes.note(
+            NOTE_EVENT_COUNT,
+            u32::from(unit) << 24 | u32::from(kind) << 16 | count.min(0xffff),
+        );
+    }
     unloaded
 }
 

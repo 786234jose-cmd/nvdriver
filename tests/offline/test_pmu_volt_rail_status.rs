@@ -56,7 +56,7 @@ struct State {
     fan: RefCell<Option<FanSession>>,
     therm_loaded: RefCell<bool>,
     kernel_state: RefCell<u32>,
-    events: RefCell<u32>,
+    events: RefCell<pmu_events::Tally>,
     deferred: RefCell<u32>,
     reset_pending: RefCell<bool>,
 }
@@ -599,6 +599,7 @@ enum Mode {
 
 const NOTE_PMU_UNLOAD: u32 = 0;
 const NOTE_EVENTS: u32 = 0;
+const NOTE_EVENT_COUNT: u32 = 0;
 const NOTE_P0_RESTORE_INCOMPLETE: u32 = 0;
 const NOTE_PMU_VOLT_RESTORE_INCOMPLETE: u32 = 0;
 
@@ -735,6 +736,9 @@ fn custom_msg(
 }
 
 impl<'a, 'b> PmuIo<'a, 'b> {
+    fn service_gate(&mut self) -> irq::Gate {
+        irq::Gate::running(*self.state.kernel_state.borrow())
+    }
     fn started(state: &'a State, rpc: &'b RefCell<[u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]>) -> Self {
         Self::started_with_command_bytes(state, rpc, 0x0400)
     }
@@ -1201,8 +1205,9 @@ impl Io for PmuIo<'_, '_> {
     fn event(
         &mut self,
         _: Option<&'static pmu_events::Handler>,
-        _: &[u8; MESSAGE_ELEMENT as usize],
+        message: &[u8; MESSAGE_ELEMENT as usize],
     ) -> Result<NvStatus, NvStatus> {
+        self.state.events.borrow_mut().count(message);
         Ok(NvStatus::OK)
     }
 }
@@ -2873,6 +2878,8 @@ fn loaded_restore_holds_its_target_until_live_set_retires() {
 }
 fn runtime_case(uv: u32, run: impl FnOnce(&mut PmuIo<'_, '_>)) {
     let state = State::default();
+    // The runtime starts after the PMU's INIT message. Before it, a tick takes no messages.
+    state.kernel_state.replace(irq::STATE_INIT_DONE);
     let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
     let mut io = PmuIo::started_with_command_bytes(&state, &rpc, 0x0600);
     reset_logs();
@@ -3547,6 +3554,54 @@ fn a_tick_without_a_power_reading_takes_the_clock_to_the_floor() {
         }
         assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= 74), "{:?}", io.registers.gpc_writes);
     });
+}
+
+/// Fills the message queue with limit messages, as the PMU does while it holds a power limit.
+fn enqueue_limit_messages(io: &mut PmuIo<'_, '_>) {
+    for _ in 1..ELEMENTS {
+        let number = io.number;
+        io.number += 1;
+        io.enqueue_raw(&custom_msg(0x13, 24, 20, 0x13, 0, 0, 0, number));
+    }
+}
+
+/// A tick without a request takes the messages all the same. Otherwise the queue fills up, and the PMU waits for room.
+#[test]
+fn a_tick_that_asks_nothing_empties_the_message_queue() {
+    runtime_case(800_000, |io| {
+        let mut run = started(io, 750_000);
+        *io.state.status_shape.borrow_mut() = None;
+        seconds(io, &mut run, 1);
+        let (asked, before) = (io.posts.len(), io.state.events.borrow().total());
+        for ticks in 1..=3 {
+            enqueue_limit_messages(io);
+            assert_eq!(tick_once(io, &mut run), 0);
+            assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
+            assert_eq!(io.state.events.borrow().total() - before, ticks * (ELEMENTS - 1));
+        }
+        assert_eq!(io.posts.len(), asked);
+        assert!(!io.state.transport.borrow().has_failed());
+    });
+}
+
+/// The pass that fails on a halted PMU ends the transport in the same tick. A failed pass alone does not.
+#[test]
+fn a_tick_that_asks_nothing_finds_a_halted_pmu() {
+    for (cpuctl, failed) in [(0, false), (0x10, true)] {
+        runtime_case(800_000, |io| {
+            let mut run = started(io, 750_000);
+            *io.state.status_shape.borrow_mut() = None;
+            seconds(io, &mut run, 1);
+            enqueue_limit_messages(io);
+            io.next_ack_error = Some(pmu_fbq::INVALID_STATE);
+            io.registers.cpuctl.set(cpuctl);
+            tick_once(io, &mut run);
+            assert_eq!(io.state.transport.borrow().has_failed(), failed);
+            let passes = io.interrupt_passes;
+            tick_once(io, &mut run);
+            assert_eq!(io.interrupt_passes > passes, !failed);
+        });
+    }
 }
 
 #[test]

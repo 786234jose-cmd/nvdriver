@@ -138,6 +138,57 @@ impl Statistics {
     }
 }
 
+/// How many events of each unit and type came, for the log. The PMU can send dozens a second.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tally {
+    total: u32,
+    pairs: [(u8, u8, u32); Self::PAIRS],
+}
+
+impl Tally {
+    /// More than one session has shown. Events of further pairs count in the total only.
+    const PAIRS: usize = 16;
+
+    pub const fn new() -> Self {
+        Self {
+            total: 0,
+            pairs: [(0, 0, 0); Self::PAIRS],
+        }
+    }
+
+    /// Counts one event message. True for the first one of its pair.
+    pub fn count(&mut self, message: &[u8]) -> bool {
+        self.total = self.total.saturating_add(1);
+        let (unit, kind) = (message[5], message[6]);
+        for pair in &mut self.pairs {
+            if pair.2 == 0 {
+                *pair = (unit, kind, 1);
+                return true;
+            }
+            if (pair.0, pair.1) == (unit, kind) {
+                pair.2 = pair.2.saturating_add(1);
+                return false;
+            }
+        }
+        false
+    }
+
+    pub const fn total(&self) -> u32 {
+        self.total
+    }
+
+    /// Unit, type and number of events, in the order of the first event.
+    pub fn pairs(&self) -> impl Iterator<Item = (u8, u8, u32)> + '_ {
+        self.pairs.iter().copied().take_while(|pair| pair.2 != 0)
+    }
+}
+
+impl Default for Tally {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What _nv052457rm returns: the function's status, or for a pair without a
 /// function byte 2 of the message.  The caller ignores it.
 pub fn result(handler: Option<&Handler>, status: NvStatus, message: &[u8]) -> u32 {

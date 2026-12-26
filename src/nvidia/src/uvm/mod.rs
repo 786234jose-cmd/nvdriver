@@ -29,6 +29,7 @@ pub mod hmm_faults;
 pub mod interface_abi;
 pub mod interface_dispatch;
 pub mod ioctl;
+pub mod kepler_ce;
 pub mod kepler_host;
 pub mod lock_order;
 pub mod managed;

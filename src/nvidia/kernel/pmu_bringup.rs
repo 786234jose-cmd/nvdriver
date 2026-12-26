@@ -70,7 +70,7 @@ use nv_rs_core::{
         firmware_unpack::{self, Workspace},
         gr_fecs_start as fecs, gr_level, intr_table, level_guard, nvdec_hs_inputs as constructed,
         nvdec_hs_run as flcn, pmgr_i2c, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service, pmu_level,
-        pmu_ls_start, pmu_pmgr, pmu_surface_size, pmu_unload, pmu_volt,
+        pmu_ls_start, pmu_pmgr, pmu_sample_rings, pmu_surface_size, pmu_unload, pmu_volt,
         registers::RegisterIo,
         wpr_blob,
     },
@@ -455,7 +455,7 @@ const REGION: (u32, u32) = (1, 0);
 /// The second surface of the PMU (`_nv052618rm`) and the buffer of PMU
 /// InitLocked, both system memory.
 const SECOND_BYTES: u64 = 0x1_f5b0;
-const BUFFER_BYTES: u64 = 0x19d0;
+const BUFFER_BYTES: u64 = pmu_sample_rings::BUFFER_BYTES as u64;
 /// Page levels of the PMU address space alive at once: the root, three
 /// directories and the page tables `pmu_bar2` keeps.
 const LEVELS: usize = 4 + pmu_bar2::TABLES;
@@ -6747,6 +6747,7 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // its worst temperature up to 81 C and without a margin. 0 uV: above 1050 mV. No line: tables not understood.
 // Stage 25 (fuse bits, scaled value, version with bit 8 for a wrong one): the speed fuse as the PMU read it. No line:
 // the PMU was not asked or gave no answer, and stage 24 uses the VBIOS default.
+// Stage 26 (status, DMEM address of the write positions): the PMU's sample rings.
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -7183,7 +7184,26 @@ fn pmu_upload_groups_sequence(
         }
         k += 1;
     }
+    pmu_open_sample_rings(io, gpu_id);
     Some((mask, count, k))
+}
+
+/// Gives the PMU its sample rings, as `_nv052316rm` does at this point. The original goes on when
+/// this fails. PMGR LOAD must not be sent then: the rings are closed, or unknown after a timeout.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_open_sample_rings(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
+    let Some(va) = *field!(io, buffer_va) else {
+        return;
+    };
+    let mut rpc = pmu_sample_rings::request(va);
+    let result = {
+        let transport = field!(io, transport);
+        transport.execute(io, &mut rpc)
+    };
+    let st = pmu_finish_rpc_status(io, gpu_id, result);
+    // SAFETY: the logger consumes only scalar values.
+    unsafe { nv_rs_pmu_power_log(gpu_id, 26, st, pmu_sample_rings::write_positions(&rpc), 0) };
 }
 
 /// Uploads the VFE/PMGR board-object groups before `RM_PMU_UNIT_VOLT` startup (`VFE -> PMGR -> VOLT`).

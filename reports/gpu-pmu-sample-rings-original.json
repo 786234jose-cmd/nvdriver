@@ -1,0 +1,9 @@
+{
+  "original_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "chip_hal": "0x23",
+  "rm_hal": 2,
+  "function": "_nv052316rm(gpu, pmu) after the traced Load",
+  "buffer_va": "0x5000000",
+  "request": "src/nvidia/src/gpu/pmu_sample_rings_vectors.txt",
+  "failure_is_returned_to_the_caller": false
+}

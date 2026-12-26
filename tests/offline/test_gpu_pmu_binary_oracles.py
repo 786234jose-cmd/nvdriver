@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the 7 GPU PMU binary oracle scripts and exec() slice contracts."""
+"""Offline tests for the 8 GPU PMU binary oracle scripts and exec() slice contracts."""
 from __future__ import annotations
 
 import ast
@@ -19,6 +19,7 @@ ALL_PMU_FILES = (
     "tools/check_gpu_pmu_fbq_binary.py",
     "tools/check_gpu_pmu_level_binary.py",
     "tools/check_gpu_pmu_ls_start_binary.py",
+    "tools/check_gpu_pmu_sample_rings_binary.py",
     "tools/check_gpu_pmu_service_binary.py",
     "tools/check_gpu_pmu_unbind_binary.py",
     "tools/check_gpu_pmu_vaspace_binary.py",

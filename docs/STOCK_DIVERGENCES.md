@@ -294,6 +294,28 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_ask_vfe_vars`, `log_card_rail`), comment `stock divergence
   SD-211`. **Status:** open.
 
+### SD-213: the PMU gets its sample rings on GV100, but nothing fills or reads them
+
+- **Stock:** RM tells the PMU once per start where its two sample rings are (unit 0x04, function 0, `_nv052316rm`).
+  The power policies write to ring 0 after PMGR LOAD. The performance monitor writes to ring 1. RM sets it up with
+  unit 0x11, function 0 (`_nv052381rm`), right after that command, and sends function 2 (`_nv052383rm`) later from
+  another place: in recorded starts it was the next command on two Quadro GV100 and came much later on a Tesla V100.
+  RM reads the rings only when a client asks for samples (`_nv052317rm`, `_nv052318rm`).
+- **nvdriver:** sends the same command, but only after the PMU has accepted all board-object groups for its power
+  readings. Without those groups, after a refused one, or when the PMU refuses the command, the rings stay closed.
+  When the answer does not come in time, their state is unknown: the PMU may still open them. Until it answers there
+  are no power readings either, as after any other request without an answer (SD-211). The driver sends neither PMGR
+  LOAD nor the commands of unit 0x11, so both rings stay empty, and no control reads them.
+- **Why:** without the groups the PMU has no power policy that could write. No control of this driver
+  takes a value from the rings.
+- **Stock's likely reason:** guess: the rings give clients a history of samples without a request to the PMU for each.
+- **Suspect it when:** a client gets no history of GPU load or power samples. Or the PMU halts at `0x2a03c` of its
+  code after PMGR LOAD: then the rings were not open. Stage 26 of the power log has the status and the answer. A start
+  without a stage 26 did not send the command.
+- **Code:** `src/nvidia/src/gpu/pmu_sample_rings.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`pmu_open_sample_rings`),
+  comment `stock divergence SD-213`.
+- **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING

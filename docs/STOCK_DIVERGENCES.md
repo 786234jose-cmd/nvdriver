@@ -205,12 +205,12 @@ a new entry starts at SD-26.
 
 ### SD-210: a GV100's P-state and VPSTATE groups use what three boards showed for two header bytes and an unusable row
 
-- **Stock**: 580.178.04 `nv-kernel.o_binary`. `_nv050917rm` fills header `+0xd` of the P-state group (PERF class 0x1c) with the row of the level kept at `group+0x1a4` (0x87f589, 0x87f5d8), or `0xff`, and `+0xe` with a size read from the voltage object (0x87f55b..0x87f579). `_nv013055rm` goes to the next row, without an object, for a VPSTATE row whose P-state byte is 0 (P15) or above `0x0f` (0x27ed11, 0x27ed1d).
-- **nvdriver**: Sends the row of the lowest valid P-state in `+0xd` and 1 in `+0xe`. Such a VPSTATE row stays in the group's mask, with level 0.
-- **Why**: The level at `group+0x1a4` and the voltage object are live RM state that the encoder does not have. The values are those of stock's own SETs on two Quadro GV100 and one Tesla V100 PCIe. No GV100 ROM with such a row is known.
+- **Stock**: 580.178.04 `nv-kernel.o_binary`. `_nv050917rm` fills header `+0xd` of the P-state group (PERF class 0x1c) with the row of the level kept at `group+0x1a4` (0x87f589, 0x87f5d8), or `0xff`, and `+0xe` with a size read from the voltage object (0x87f55b..0x87f579). `_nv013055rm` goes to the next row, without an object, for a VPSTATE row whose P-state byte is 0 (P15) or above `0x0f` (0x27ed11, 0x27ed1d). For the board match of VFE equation 4, `_nv037435rm` applies every BIT `i` token of version 0 to 2 from first to last: each replaces the build (0x262d29), and one of version 0 or 1 (0x262e1c) or of `0x40` bytes or less (0x263489, 0x2631c0) clears the names. One of version 2 with more than `0x8a` bytes brings its chip name from `+0x7f` (0x263318), not from `+0x30`.
+- **nvdriver**: Sends the row of the lowest valid P-state in `+0xd` and 1 in `+0xe`. Such a VPSTATE row stays in the group's mask, with level 0. The board match takes the last such `i` token, as stock does, but always reads the chip name at `+0x30`.
+- **Why**: The level at `group+0x1a4` and the voltage object are live RM state that the encoder does not have. The values are those of stock's own SETs on two Quadro GV100 and one Tesla V100 PCIe. No GV100 ROM with such a row is known, and the `i` token of all three boards has `0x60` bytes.
 - **Stock's likely reason**: Guess: the PMU is told the level the board is at when the group is sent.
-- **Suspect it when**: The PMU answers the SET of class 0x1c or 0x1b with an error, or picks a wrong P-state, on a board whose ROM has other P-states than those three, or that is not in its lowest one when stock loads.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pstate`, `vpstate`).
+- **Suspect it when**: The PMU answers the SET of class 0x1c or 0x1b with an error, or picks a wrong P-state, on a board whose ROM has other P-states than those three, or that is not in its lowest one when stock loads. VFE equation 4 differs from stock's on a board with a longer `i` token.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pstate`, `vpstate`, `drops_vfe_equation_4_offsets`).
 - **Status**: Open. Both groups are byte-identical to stock's on the three boards.
 
 ### SD-107 — GV100 VF status copy requires clean command retirement

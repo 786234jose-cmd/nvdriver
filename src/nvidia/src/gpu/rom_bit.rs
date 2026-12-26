@@ -1,5 +1,6 @@
 //! BIT discovery `_nv000892rm` and header checksum `_nv000890rm`.
 use super::rom_validate::SafetyError;
+use core::ops::RangeInclusive;
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitLocation {
@@ -786,6 +787,18 @@ impl BitDirHeader {
         token: (BitTokenId, u8),
         min_size: usize,
     ) -> Option<(usize, usize)> {
+        self.find_token_of(read, rom_len, (token.0, token.1..=token.1), min_size)
+            .map(|(_, at, size)| (at, size))
+    }
+
+    /// `find_token` over a range of versions. Also returns the version found.
+    pub(crate) fn find_token_of(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        token: (BitTokenId, RangeInclusive<u8>),
+        min_size: usize,
+    ) -> Option<(u8, usize, usize)> {
         self.select_token(read, rom_len, token, min_size, false)
     }
 
@@ -796,17 +809,18 @@ impl BitDirHeader {
         rom_len: usize,
         token: (BitTokenId, u8),
     ) -> Option<(usize, usize)> {
-        self.select_token(read, rom_len, token, 0, true)
+        self.select_token(read, rom_len, (token.0, token.1..=token.1), 0, true)
+            .map(|(_, at, size)| (at, size))
     }
 
     fn select_token(
         self,
         read: &mut impl FnMut(usize) -> Option<u8>,
         rom_len: usize,
-        (id, version): (BitTokenId, u8),
+        (id, versions): (BitTokenId, RangeInclusive<u8>),
         min_size: usize,
         stop_at_match: bool,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(u8, usize, usize)> {
         if self.token_size < 6 {
             return None;
         }
@@ -822,7 +836,8 @@ impl BitDirHeader {
             .rev()
             .find_map(|i| {
                 let entry = dir + i * self.token_size;
-                if read(entry)? != id as u8 || read(entry + 1)? != version {
+                let version = read(entry + 1)?;
+                if read(entry)? != id as u8 || !versions.contains(&version) {
                     return None;
                 }
                 let payload = (|| {
@@ -832,7 +847,8 @@ impl BitDirHeader {
                     }
                     let ptr = read_bit_token_pointer_with(read, entry, self.token_size)? as usize;
                     // Stock divergence SD-87 (null pointers) and SD-86 (declared extent).
-                    (ptr != 0 && ptr < rom_len && size <= rom_len - ptr).then_some((ptr, size))
+                    (ptr != 0 && ptr < rom_len && size <= rom_len - ptr)
+                        .then_some((version, ptr, size))
                 })();
                 if stop_at_match || payload.is_some() {
                     Some(payload)

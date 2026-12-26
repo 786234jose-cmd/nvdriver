@@ -218,17 +218,20 @@ impl<'a> Vbios<'a> {
 
     /// Whether stock drops the offsets of VFE equation 4 on this board: chip "893", board
     /// "G500", SKU "0200" with a VBIOS build below `0x0174_93e3` (`_nv060129rm` with the one
-    /// row at `.data+0x5f890`). All four come from the BIT 'i' v2 token, whose names stock
-    /// reads only when it is longer than 0x40 bytes (`_nv037435rm` 0x263489).
+    /// row at `.data+0x5f890`). All four come from the last BIT 'i' token of version 0 to 2: stock
+    /// (`_nv037435rm`) applies each in turn. Each replaces the build (0x262d29), and one that is
+    /// not version 2 (0x262e1c) or has 0x40 bytes or less (0x263489, 0x2631c0) clears the names.
+    /// Stock divergence SD-210: in one of more than 0x8a bytes stock reads the chip name at +0x7f
+    /// (0x263318).
     fn drops_vfe_equation_4_offsets(&self) -> bool {
         const BUILD: usize = 7;
         const CHIP: usize = 0x30;
         const BOARD: usize = 0x34;
-        let Some((at, _)) = self.directory.find_token(
+        let Some((2, at, 0x41..)) = self.directory.find_token_of(
             &mut |at| self.rom.get(at).copied(),
             self.rom.len(),
-            (BitTokenId::InternalUse, 2),
-            0x41,
+            (BitTokenId::InternalUse, 0..=2),
+            0,
         ) else {
             return false;
         };

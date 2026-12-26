@@ -339,6 +339,18 @@ pub fn issue_mmu_replay(
     pdb_phys: Option<u64>,
     replay: ReplayType,
 ) -> Result<(), NvStatus> {
+    issue_mmu_invalidate(io, pdb_phys, replay)?;
+    fb_flush(io)
+}
+
+/// Steps 1-4 of [`issue_mmu_replay`]: the invalidate with `replay`, done once the global ACK was seen. A cancel has
+/// taken effect then: stock's cancel ends when the invalidate completed (`kgmmuFaultCancelIssueInvalidate_GP100` ->
+/// `kgmmuCommitTlbInvalidate`, open-gpu-kernel-modules 580.178.04), whatever the FB flush after it returns.
+fn issue_mmu_invalidate(
+    io: &mut impl RegisterIo,
+    pdb_phys: Option<u64>,
+    replay: ReplayType,
+) -> Result<(), NvStatus> {
     // 1. Wait for MMU invalidate FIFO space (`0x100c80 & 0x00ff_0000 != 0`).
     let mut fifo_ready = false;
     for _ in 0..10_000 {
@@ -382,7 +394,11 @@ pub fn issue_mmu_replay(
     if !acked {
         return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
+    Ok(())
+}
 
+/// Step 5 of [`issue_mmu_replay`].
+fn fb_flush(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     // 5. FB flush (`0x70000 = 1`, poll `& 3 == 0`).
     io.write32(FB_FLUSH_REG, 1)?;
     let mut flushed = false;
@@ -576,6 +592,16 @@ enum RingModel {
     Gp100,
 }
 
+/// [`ReplayableFaultRing::acked_cancel`]: a cancel the MMU acknowledged whose FB flush failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AckedCancel {
+    /// The identities, after the ready ones, that waited for it then.
+    covered: u8,
+    /// The first identity it cancelled (`pending_first_cancelled`) was not in the queue then (a full queue held it
+    /// only there), so only resync can hand it on.
+    first_unqueued: bool,
+}
+
 /// Stateful replayable fault buffer ring consumer: GV100's ring after `enable`, Pascal's after
 /// `enable_gp100`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,6 +628,10 @@ pub struct ReplayableFaultRing {
     pub pending_cancel_global: bool,
     pub pending_cancel_count: u32,
     pub pending_first_cancelled: Option<CoalescedFault>,
+    /// The owed cancel was acknowledged (it took effect) and only the FB flush after it failed. Those identities are
+    /// handed to RC recovery even when the ring is given back before the flush is retried ([`Self::resync`]);
+    /// identities queued later were not covered by it.
+    acked_cancel: Option<AckedCancel>,
     /// Retained hardware `GET(1)` write when a checked BAR0 `write_get` fails after ring
     /// slots were already consumed (`VALID` cleared); retried before the next pass finishes
     /// so fetched fatal/serviceable entries are never dropped.
@@ -649,6 +679,7 @@ impl ReplayableFaultRing {
             pending_cancel_global: false,
             pending_cancel_count: 0,
             pending_first_cancelled: None,
+            acked_cancel: None,
             pending_get_sync: false,
             needs_resync: false,
             hw_get: 0,
@@ -687,6 +718,7 @@ impl ReplayableFaultRing {
         self.pending_cancel_global = false;
         self.pending_cancel_count = 0;
         self.pending_first_cancelled = None;
+        self.acked_cancel = None;
         self.cancelled_head = 0;
         self.cancelled_len = 0;
         self.cancelled_ready_len = 0;
@@ -852,7 +884,16 @@ impl ReplayableFaultRing {
         let mut cancelled = 0u32;
         let mut first_cancelled = None;
         if self.pending_cancel_global {
-            issue_mmu_replay(io, None, ReplayType::CancelGlobal)?;
+            issue_mmu_invalidate(io, None, ReplayType::CancelGlobal)?;
+            let queued = usize::from(self.cancelled_len);
+            self.acked_cancel = Some(AckedCancel {
+                covered: self.cancelled_len - self.cancelled_ready_len,
+                first_unqueued: self
+                    .pending_first_cancelled
+                    .is_some_and(|f| !self.contains_cancelled(&f, queued)),
+            });
+            fb_flush(io)?;
+            self.acked_cancel = None;
             cancelled = self.pending_cancel_count;
             let fallback_first = self.pending_first_cancelled.take();
             self.pending_cancel_global = false;
@@ -1064,7 +1105,9 @@ impl ReplayableFaultRing {
     /// and cancelled with the faults of this ownership if it is still fatal. The identities that waited for the
     /// abandoned cancel are dropped, not handed to RC recovery: RC is told only of a cancel the hardware completed
     /// (it then skips its own MMU cancel), and an access still fatal reaches it again through that later cancel.
-    /// Identities whose cancel completed before the hand-over stay queued for RC recovery.
+    /// Identities whose cancel completed before the hand-over stay queued for RC recovery, and so do those of a cancel
+    /// the MMU acknowledged whose FB flush failed ([`Self::acked_cancel`]): it took effect, so the accesses it removed
+    /// fault no more and only RC can report them; identities queued after it are dropped as above.
     pub fn resync(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         if !self.enabled || self.max_entries == 0 {
             self.needs_resync = false;
@@ -1079,10 +1122,25 @@ impl ReplayableFaultRing {
         self.hw_get = get;
         self.cached_put = put;
         if self.pending_cancel_global {
-            self.pending_first_cancelled = None;
+            // an acknowledged cancel took effect: what waited for it then goes to RC recovery, as a completed cancel's
+            // identities do; the rest is dropped
+            let fallback_first = self.pending_first_cancelled.take();
+            let acked = self.acked_cancel.take();
+            if let Some(a) = acked {
+                let waiting = self.cancelled_len - self.cancelled_ready_len;
+                self.cancelled_ready_len += a.covered.min(waiting);
+            }
+            self.cancelled_len = self.cancelled_ready_len;
+            // the identity a full queue held only here, as `flush_pending_replays` delivers it: not one the queue held
+            // at the acknowledgement, which may have gone to RC recovery since (the fallback itself is delivered only
+            // by a flush that completed, which clears it)
+            if let Some(first) = fallback_first.filter(|_| {
+                acked.is_some_and(|a| a.first_unqueued) && self.cancelled_ready_len == 0
+            }) {
+                self.requeue_ready_cancelled(first);
+            }
             self.pending_cancel_global = false;
             self.pending_cancel_count = 0;
-            self.cancelled_len = self.cancelled_ready_len;
             self.record_pending_replay_pdb(None, true);
             self.pending_replay_start = true;
         }
@@ -3126,6 +3184,104 @@ mod tests {
             s.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
             Some((0x20_0000, 0x8000_0000))
         );
+    }
+
+    /// A cancel the MMU acknowledged took effect even though the FB flush after it failed: at the give-back its
+    /// identities go to RC recovery (the accesses it removed fault no more, nothing else would report them), and it is
+    /// not issued again. An identity queued after the acknowledgement was not covered by it and is dropped.
+    #[test]
+    fn an_acknowledged_cancel_whose_flush_failed_hands_rc_its_identities() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 16, false).unwrap();
+        buf[0] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        buf[1] = make_pkt(0x20_0000, 0x8000_0000, 1, 0, true);
+        gpu.inner.put = 2;
+        gpu.inner.fb_flush = 1; // acknowledged, then the flush never drains
+        let mut scratch = [CoalescedFault::empty(); 16];
+        assert!(ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .is_err());
+        assert_eq!(cancels(&gpu), 1);
+        assert!(ring_state.pending_cancel_global);
+        assert!(!ring_state.has_ready_cancelled());
+
+        // a later fatal fault whose cancel does not reach the MMU
+        gpu.inner.fb_flush = 0;
+        gpu.inner.inv_status = 0x0000_8000;
+        let at = ring_state.cached_get as usize;
+        buf[at] = make_pkt(0x30_0000, 0x9000_0000, 1, 0, true);
+        gpu.inner.put = ring_state.cached_get + 1;
+        assert!(ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .is_err());
+        gpu.inner.inv_status = 0x0020_8001;
+
+        gpu.inner.writes.clear();
+        assert_eq!(ring_state.hand_over(&mut gpu), Ok(()));
+        ring_state.resync(&mut gpu).unwrap();
+        assert_eq!(
+            cancels(&gpu),
+            0,
+            "not issued again after the ownership changed"
+        );
+        assert!(!ring_state.pending_cancel_global);
+        let mut handed = Vec::new();
+        while let Some(s) = ring_state.take_ready_cancelled(true) {
+            let f = s.first_cancelled.unwrap();
+            handed.push((f.inst_ptr, f.page_va));
+        }
+        assert_eq!(handed, [(0x10_0000, 0x7000_0000), (0x20_0000, 0x8000_0000)]);
+        assert_eq!(ring_state.free_cancel_slots(), MAX_QUEUED_CANCELLED_FAULTS);
+    }
+
+    /// An identity the queue held when the cancel was acknowledged, and that RC recovery got while the FB flush after
+    /// it was failing, is not handed on a second time at the give-back: only an identity no queue slot held then is
+    /// restored there.
+    #[test]
+    fn a_delivered_identity_is_not_restored_after_an_acknowledged_cancel() {
+        let mut gpu = FlakyCursorGpu::new();
+        let mut buf = [[0u32; 8]; 16];
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 16, false).unwrap();
+        buf[0] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        buf[1] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        gpu.inner.put = 2;
+        let mut scratch = [CoalescedFault::empty(); 1];
+        // the first packet is cancelled and its identity kept ready, not delivered
+        ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut RejectAll,
+                false,
+            )
+            .unwrap();
+        assert!(ring_state.has_ready_cancelled());
+
+        // the second has the same identity: the queue holds it already; its cancel is acknowledged, the flush fails,
+        // and the ready identity goes to RC recovery
+        gpu.inner.fb_flush = 1;
+        let s = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .unwrap();
+        assert_eq!(
+            s.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x7000_0000))
+        );
+        assert!(ring_state.pending_cancel_global);
+        gpu.inner.fb_flush = 0;
+
+        assert_eq!(ring_state.hand_over(&mut gpu), Ok(()));
+        ring_state.resync(&mut gpu).unwrap();
+        assert!(!ring_state.pending_cancel_global);
+        assert!(
+            ring_state.take_ready_cancelled(true).is_none(),
+            "delivered once already"
+        );
+        assert_eq!(ring_state.free_cancel_slots(), MAX_QUEUED_CANCELLED_FAULTS);
     }
 
     /// The hand-over issues a replay still owed, and only that: the cancel owed with it waits for the give-back.

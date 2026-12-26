@@ -73,6 +73,7 @@ All live hardware workloads below were verified side-by-side against stock NVIDI
 
 ## Head-to-Head Performance Benchmark (GV100 Tesla V100-SXM2-32GB)
 
+Both `nvdriver` columns had XBAR, SYS and NVD fixed at 1380, 1410 and 1350 MHz. Since then they follow the GPC clock.
 Measured on the exact same physical Tesla V100-SXM2-32GB (`0000:b3:00.0`) inside identical disposable VFIO VMs using [tools/perf_bench.py](../tools/perf_bench.py):
 
 | Benchmark | Proprietary `580.178.04` (`877.5 MHz` HBM2) | `nvdriver` P0 (`877.5 MHz` HBM2, stock default) | **`nvdriver` Opt-in Tuned** (`1425 MHz` GPC + `1380 MHz` XBAR + `1410 MHz` SYS + **`1107 MHz` HBM2**, `v100_hbm_ndiv=82`) | `nvdriver` Tuned vs. Proprietary |

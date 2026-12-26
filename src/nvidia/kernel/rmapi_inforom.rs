@@ -126,6 +126,7 @@ fn copy_gp100_inforom(
         obd_valid,
         een_valid,
         een_on,
+        checksums_ok,
         versions,
         version_count,
     } = source;
@@ -146,6 +147,7 @@ fn copy_gp100_inforom(
     destination.obd_valid = core::hint::black_box(*obd_valid);
     destination.een_valid = core::hint::black_box(*een_valid);
     destination.een_on = *een_on;
+    destination.checksums_ok = *checksums_ok;
     index = 0;
     while index < MAX_OBJECTS {
         let ObjectVersion {
@@ -329,6 +331,7 @@ pub(super) unsafe fn activate_gp100_inforom(
         copy_gp100_inforom(ir, private);
     } else if ir.een_on.is_none() {
         (ir.een_valid, ir.een_on) = (private.een_valid, private.een_on);
+        ir.checksums_ok = private.checksums_ok;
     }
     facts.gp100_inforom = Some(&*ir);
     true

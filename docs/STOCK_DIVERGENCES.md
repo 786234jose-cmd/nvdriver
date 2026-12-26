@@ -4021,3 +4021,19 @@ a new entry starts at SD-26.
 - **Suspect it when:** a program on a Pascal GPU gets another clip rectangle limit than with stock.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`pascal_gr_info`, comment `stock divergence SD-209`).
 - **Status:** open.
+
+### SD-207: the InfoROM checksum validation is decided when the InfoROM is read, and some layouts stay unknown
+
+- **Stock:** `0x208f1105` (`_nv022589rm`, `_nv037399rm`, `_nv013769rm`) reads the flash at each call. It answers 2 when
+  every file that the `ROM` object lists exists and every file has good block checksums and the size in its header, 3
+  when not, and 1 when the flash cannot be read. Without a mounted file system the control is refused (0x56).
+- **nvdriver:** on Pascal and GV100 it walks the files once, when an activation reads the InfoROM. Later damage is not
+  seen until the InfoROM is read again (on Pascal, after the GPU is removed). It answers 3 only when a second walk
+  agrees. It answers 0x56 for a failed read (stock: 1), for two current blocks that hold the same part, and for other
+  layouts that the walk does not decide (`checksums` names them). Other chips keep 0x56.
+- **Why:** the read takes many PROM accesses, and an unsure answer must not say that a card is sound or broken.
+- **Stock's likely reason:** Guess: the control is a diagnostic, so it reads the flash as it is at that time.
+- **Suspect it when:** `nvidia-smi --query-gpu=inforom.checksum_validation` shows `N/A` where stock shows a value.
+- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`checksums`), `src/nvidia/src/rmapi/gpu.rs`
+  (`subdevice_control_tail`, comment `stock divergence SD-207`).
+- **Status:** open.

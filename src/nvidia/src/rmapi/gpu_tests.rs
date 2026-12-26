@@ -18930,9 +18930,13 @@ impl Gp100Subdevice {
 
     /// Runs one subdevice control; returns its RM status.
     fn control(&mut self, cmd: u32, params: &mut Vec<u8>) -> u32 {
+        self.control_on(self.subdevice, cmd, params)
+    }
+
+    fn control_on(&mut self, object: u32, cmd: u32, params: &mut Vec<u8>) -> u32 {
         let mut request = [0u8; 0x20];
         request[0..4].copy_from_slice(&self.client.to_le_bytes());
-        request[4..8].copy_from_slice(&self.subdevice.to_le_bytes());
+        request[4..8].copy_from_slice(&object.to_le_bytes());
         request[8..12].copy_from_slice(&cmd.to_le_bytes());
         request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
         request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
@@ -39839,5 +39843,40 @@ fn fabric_probe_info_writes_only_the_state() {
         let mut expected = std::vec![0xa5u8; size];
         expected[0] = 0;
         assert_eq!(params, expected, "{abi:?} {size}");
+    }
+}
+
+/// `0x208f1105` on the diag object: stock's two answers (`_nv022589rm`, run offline: result 2 or 3, second word 0)
+/// where the InfoROM read decided on Pascal or GV100, and the fixed refusal everywhere else.
+#[test]
+fn inforom_checksum_validation_answers_only_what_the_read_decided() {
+    let leak = |checksums_ok| {
+        let mut ir = *gp100_test_inforom();
+        ir.checksums_ok = checksums_ok;
+        &*Box::leak(Box::new(ir))
+    };
+    // A Tesla P4, a V100, a GM107 and a GA102.
+    for (boot0, pci, read) in [
+        (0x1340_00a1, 0x1bb3_10de, true),
+        (0x1400_00a1, 0x1db5_10de, true),
+        (0x1170_00a2, 0x1380_10de, false),
+        (0x1720_00a1, 0x2204_10de, false),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let parent = sub.subdevice;
+        let (rc, diag) = alloc(&mut sub.node, &sub.who, parent, CLASS_SUBDEVICE_DIAG, &[]);
+        assert_eq!(rc, 0, "{pci:#x}");
+        for (ok, result) in [(Some(true), 2), (Some(false), 3), (None, 0)] {
+            sub.facts().gp100_inforom = Some(leak(ok));
+            let mut params = std::vec![0xaau8; 8];
+            let rc = sub.control_on(diag, 0x208f_1105, &mut params);
+            let want = match ok {
+                Some(_) if read => (0, std::vec![result, 0, 0, 0, 0, 0, 0, 0]),
+                _ => (0x56, std::vec![0xaa; 8]),
+            };
+            assert_eq!((rc, params), want, "{pci:#x} {ok:?}");
+            let short = sub.control_on(diag, 0x208f_1105, &mut std::vec![0; 4]);
+            assert_ne!(short, 0, "{pci:#x} {ok:?}");
+        }
     }
 }

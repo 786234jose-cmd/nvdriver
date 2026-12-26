@@ -407,8 +407,10 @@ pub fn ltc_cbc_clear_method<I: RegisterIo + ?Sized>(
 
 /// Offline execution entry point for `kepler_ltc::zbc_clear_color`: applies only
 /// the `ops[..used]` prefix (never the fixed-array filler tail). Encoder `None`
-/// (unreadable `ctrl`, `index >= 16`, `count > 4`, or short `colors`) maps to
-/// `Err(ExecError::Register(NvStatus::INVALID_ARGUMENT))` with zero MMIO.
+/// maps to `Err(ExecError::BusLost)` when `ctrl` is not a readable BAR0 word
+/// (`!readable_u32(ctrl)`, e.g. `0xffff_ffff` or `0xbad*`), and otherwise to
+/// `Err(ExecError::Register(NvStatus::INVALID_ARGUMENT))` (`index >= 16`,
+/// `count > 4`, or short `colors`). Both error paths issue zero MMIO writes.
 pub fn ltc_zbc_clear_color_method<I: RegisterIo + ?Sized>(
     io: &mut I,
     ctrl: u32,
@@ -510,6 +512,9 @@ pub fn ltc_clear_mode_method<I: RegisterIo + ?Sized>(
     let cmd =
         kepler_ltc::ltc_clear_write(mode).ok_or(ExecError::Register(NvStatus::INVALID_ARGUMENT))?;
     apply_one_mmio_op(io, &cmd)?;
+    if lts_count == 0 {
+        return Ok(0);
+    }
     let mut last_status = 0u32;
     for c in 0..ltc_count {
         for s in 0..lts_count {
@@ -1059,6 +1064,14 @@ mod tests {
         );
         assert!(bad_color.events.is_empty());
 
+        // Unreadable ctrl is reported as BusLost, distinct from an invalid argument.
+        let mut lost_color = MockIo::default();
+        assert_eq!(
+            ltc_zbc_clear_color_method(&mut lost_color, 0xbad0_0000, 3, 0, &[]),
+            Err(ExecError::BusLost)
+        );
+        assert!(lost_color.events.is_empty());
+
         let mut depth_io = MockIo::default();
         assert_eq!(
             ltc_zbc_clear_depth_method(&mut depth_io, 0x2000_0007, 0xf, 0xcafe_babe),
@@ -1146,6 +1159,11 @@ mod tests {
         );
         assert_eq!(NvStatus::INVALID_ARGUMENT.0, 0x1f);
         assert!(bad.events.is_empty());
+
+        // lts_count == 0: the mode write still happens once and no polls run.
+        let mut empty = MockIo::default();
+        assert_eq!(ltc_clear_mode_method(&mut empty, 1, 3, 0), Ok(0));
+        assert_eq!(empty.events, vec![IoEvent::Write(0x17_e8c8, 2)]);
 
         // Mode 1 (mask 2), ltc_count=2, lts_count=2:
         // c=0,s=0 times out (10_000 busy reads of 2) -> inner s loop breaks

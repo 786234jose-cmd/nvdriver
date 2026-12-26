@@ -2929,18 +2929,20 @@ a new entry starts at SD-26.
   there either. The ROMs of two Quadro GV100 and a Tesla V100 PCIe have no such row. nvdriver may learn of a failed read
   only after 4 s, and the cap of the last reading says nothing about the next load. So a board with input limits then
   gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is idle and if the PMU never gave a
-  reading. The start-up may still raise the clock after a failed reading; the first tick lowers it. An idle clock above
-  555 MHz (`idle_pstate_gpc_khz`) stays until the board wakes. A board whose PMU is not asked, because the driver does
-  not understand its tables, keeps its clock, also when the PMU halts. The clock reason is SW Power Cap. Until the
-  failure is known, the last cap stays. No read is sent while any request that timed out has no answer, also one for the
-  voltage or the fan: that counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but
-  only once all of them are answered; then the cap rises in the usual steps. A PMU that stays silent, is known to have
-  halted or refused the power tables gets no request, and the cap stays until the runtime starts again. A halt that no
-  earlier request has shown is seen after one power request. A board without input limits has no cap at the default
-  limit without a reading, as before, but its readings can come back too. After a start that missed its voltage raise, a
-  tick has one deadline for all PMU waits (SD-47). A read that no longer fits is skipped and is not a failed one: the
-  cap stays, and the next tick reads. On a board with input limits a failure from before still counts: then the cap is
-  the lowest one, also in a tick that skips its read.
+  reading. A start that got no reading, including when the PMU is already dead or not ready before its power tables are
+  due, does not raise the clock and seeds the governor at that floor. An idle clock set higher (`idle_pstate_gpc_khz` or
+  a clock lock) follows at the next one-second step, in which the governor for idle clocks works. A board whose PMU is
+  not asked, because the driver does not understand its tables, keeps its clock, also when the PMU halts. The clock
+  reason is SW Power Cap. An idle GPU has none, also if the cap lowers its clock. Until the failure is known, the last
+  cap stays. No read is sent while any request that timed out has no answer, also one for the voltage or the fan: that
+  counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are
+  answered; then the cap rises in the usual steps. A PMU that stays silent, is known to have halted or refused the power
+  tables gets no request, and the cap stays until the runtime starts again. A halt that no earlier request has shown is
+  seen after one power request, or at the next try if none may be sent. A board without input limits has no cap at the
+  default limit without a reading, as before, but its readings can come back too. After a start that missed its voltage
+  raise, a tick has one deadline for all PMU waits (SD-47). A read that no longer fits is skipped and is not a failed
+  one: the cap stays, and the next tick reads. On a board with input limits a failure from before still counts: then the
+  cap is the lowest one, also in a tick that skips its read.
 - **A late reply that is irregular**, with a wrong frame number or a bad checksum, still ends the wait for a power
   request that timed out, as in stock, where any matched reply does (`_nv052433rm` `0xa07689`). Only the voltage SET,
   the VF status and the group SETs of the thermal unit and the fan refuse it (SD-36, SD-107, SD-142). Such a reply is no
@@ -2965,13 +2967,13 @@ a new entry starts at SD-26.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
   power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input. Or the clock
   stays at 555 MHz under load and `nvidia-smi` shows no power: stage 8 has the status of the failed read, or stage 4 if
-  the start-up sent it. 0x63 means that it was not sent, because an earlier request has no answer, and 0x80000000
-  that the reply was short or irregular. If the driver could not read a row of a good reply, stage 8 has the status of
-  that.
+  the start-up sent it. 0x63 means that it was not sent, because an earlier request has no answer, and 0x80000000 that
+  the reply was short, or that an irregular or rejected frame came during the call. If the driver could not read a row
+  of a good reply, stage 8 has the status of that.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
   `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
   (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`,
-  `pmu_power_read_blocked`, `pmu_power_record`), comments `stock divergence SD-186`.
+  `pmu_power_read_blocked`, `pmu_power_record`, `startup_gpc_within_power_cap`), comments `stock divergence SD-186`.
 - **Status:** open. Card runs on two Quadro GV100 and a Tesla V100 PCIe on 2026-12-24: from 3 s after the start of a
   load no reading was more than 0.4 W above a limit. No load came near the limit of input 0 or the Tesla's input limits.
   On 2026-12-25 a test build held back one reply for 10 s on the two Quadros under load: the clock stayed at the lowest

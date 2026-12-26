@@ -2421,7 +2421,7 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
         pwr_policy_input_limits(&vb)
             .into_iter()
-            .filter(|input| input.limit_mw != 0)
+            .filter(PwrInputLimit::is_set)
             .map(|input| (input.channel, input.limit_mw))
             .collect::<Vec<_>>()
     };

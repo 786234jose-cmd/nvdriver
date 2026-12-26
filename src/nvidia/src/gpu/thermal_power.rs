@@ -752,6 +752,11 @@ impl PowerCapGovernor {
         self.late_raise = !self.lowered && self.closed_loop_cap >= boot_ndiv;
     }
 
+    /// `idle_ndiv` within [`Self::ceiling`]. An idle clock at or below the floor stays as it is.
+    pub fn power_capped_idle_ndiv(&self, limit_mw: u32, idle_ndiv: u16) -> u16 {
+        idle_ndiv.min(self.ceiling(limit_mw).max(self.floor_ndiv))
+    }
+
     /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
     /// clamp) so releasing that clamp resumes ramping by at most one governor up-step from the
     /// applied NDIV.
@@ -1546,6 +1551,24 @@ mod tests {
         );
         gov.follow_late_raise(148);
         assert_eq!(gov.tick(250_000, 172, Some(100_000)), 154);
+    }
+
+    #[test]
+    fn an_idle_clock_stays_within_the_cap_but_not_below_the_floor() {
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        for (cap, idle) in [
+            (172, [18, 74, 100, 172]),
+            (100, [18, 74, 100, 100]),
+            (74, [18, 74, 74, 74]),
+            (40, [18, 74, 74, 74]),
+        ] {
+            gov.clamp_closed_loop_cap(cap);
+            assert_eq!(gov.ceiling(250_000), cap);
+            let clamped = [18, 74, 100, 172].map(|n| gov.power_capped_idle_ndiv(250_000, n));
+            assert_eq!(clamped, idle);
+            // Without a power limit there is no cap.
+            assert_eq!(gov.power_capped_idle_ndiv(0, 172), 172);
+        }
     }
 
     #[test]

@@ -2642,6 +2642,12 @@ pub struct PwrInputLimit {
     pub limit_mw: u32,
 }
 
+impl PwrInputLimit {
+    pub const fn is_set(&self) -> bool {
+        self.limit_mw != 0
+    }
+}
+
 /// [V] The GV100 ROMs have two of these limits. A fifth one is left out.
 pub type PwrInputLimits = [PwrInputLimit; 4];
 

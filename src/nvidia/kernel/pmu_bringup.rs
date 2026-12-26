@@ -3099,16 +3099,18 @@ fn run_runtime_engines(
                                         runtime_result,
                                     );
                                 // Gate the initial boost above `boot_volt_cap` on the verified
-                                // live voltage meeting `req_gpc`'s full V/F requirement, matching
+                                // live voltage meeting `start_gpc`'s full V/F requirement, matching
                                 // the slow retune path so a lower voltage override cannot admit
                                 // an unsupported high NDIV at startup.
+                                let start_gpc =
+                                    startup_gpc_within_power_cap(io, ina3221_loc.is_some(), req_gpc);
                                 let startup_volt_supports_req =
-                                    rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc);
+                                    rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc);
                                 let mut p0_boost_khz = None;
                                 let gpc_step = runtime_startup_p0_boost(
                                     io.registers,
                                     // 0 writes no clock: a failed fan start ends in the teardown.
-                                    if runtime_result.is_ok() { req_gpc } else { 0 },
+                                    if runtime_result.is_ok() { start_gpc } else { 0 },
                                     startup_volt_supports_req,
                                     boot_volt_cap,
                                     &mut p0_state,
@@ -3933,8 +3935,13 @@ fn run_runtime_engines(
                                         unsafe { nv_rs_idle_pstate_gpc_khz() },
                                         vf_active,
                                     );
-                                    let idle_ndiv =
-                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
+                                    // The parameter or a clock lock may ask for more than the cap
+                                    // allows (SD-186). A cap that falls between two of these
+                                    // one-second steps counts from the next one.
+                                    let idle_ndiv = tick_aux.power_cap_gov.power_capped_idle_ndiv(
+                                        effective_pl_mw,
+                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active),
+                                    );
                                     let wake_cap = active_safety_ndiv_cap(
                                         tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                         p0_state.restore.as_ref(),
@@ -4586,8 +4593,8 @@ fn run_runtime_engines(
                                                 power_not_asked = pmu_power_read_has_no_time(&mut pio);
                                                 let reading =
                                                     if power_not_asked { None } else { pmu_power_read(&mut pio) };
-                                                inputs_unwatched = ina3221_loc.is_none()
-                                                    && pmu_inputs_unwatched(&mut pio);
+                                                inputs_unwatched =
+                                                    board_inputs_unwatched(&mut pio, ina3221_loc.is_some());
                                                 let Some(mw) = reading else {
                                                     // Nor is a read that the deadline of the tick cut short, until
                                                     // the next one (SD-47).
@@ -4641,7 +4648,8 @@ fn run_runtime_engines(
                                                 st.cur_gpc_ndiv
                                                     <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
                                             });
-                                        // An idle clock is not a limited one.
+                                        // An idle GPU has no reason, also if the cap lowers its
+                                        // clock (SD-186).
                                         let reasons = if clock_active {
                                             tick_aux.power_cap_gov
                                                 .clock_reasons(new_gpc, power_cap, thermal_cap)
@@ -5150,6 +5158,8 @@ fn runtime_init_tick_aux(
         applied_gpc_ndiv,
         pending_volt_drop_uv: None,
     });
+    // Seed the floor after startup's first power read if no sensor watches input limits (SD-186).
+    seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);
     // In place: a local of this size would be moved with a `memcpy` call, which the module gate refuses.
     (aux.prev_ecc_sbe, aux.prev_ecc_dbe, _) = poll_and_publish_ecc(io.registers, 0, &mut aux.known_subp_dbe);
 }
@@ -5652,7 +5662,7 @@ fn publish_vbios_limits_and_vf(
         .unwrap_or((None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
     *field!(io, input_limit_logged) = false;
-    for input in input_limits.iter().filter(|input| input.limit_mw != 0) {
+    for input in input_limits.iter().filter(|input| input.is_set()) {
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(pwr_gpu_id, 22, u32::from(input.channel), input.limit_mw, 0) };
     }
@@ -7004,7 +7014,7 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
 #[inline(never)]
 fn pmu_power_record(io: &mut PmuIo<'_, '_>, mask: u32) -> Result<(u32, u32), NvStatus> {
     let limits = *field!(io, input_limits);
-    for (i, input) in limits.iter().enumerate().filter(|(_, input)| input.limit_mw != 0) {
+    for (i, input) in limits.iter().enumerate().filter(|(_, input)| input.is_set()) {
         let asked = gv100_pmu_tables::e32_contains(mask, input.channel);
         let mw = if asked { pmu_status_record(io, input.channel)?.0 } else { 0 };
         field!(io, input_power_mw)[i] = mw;
@@ -7035,12 +7045,13 @@ fn pmu_power_read_blocked(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
 /// session's groups.
 ///
 /// A read is sent only once the PMU has answered every request that timed out (`pmu_power_read_blocked`).
-/// So a PMU that is silent or known to have halted, or a failed transport, gets nothing more. A halt
-/// that nobody has seen yet is seen after one read. A read that is not sent has failed like any
-/// other. One that only the deadline of the tick cut short (`RuntimeP0State::tick_budget`: less than
-/// the time of one PMU command was left) has not, on a board without input limits. After either the next one waits (`PowerReadPacing`). The
-/// first failure of a series is logged (stage 8: status, CPUCTL). What the clock does meanwhile:
-/// stock divergence SD-186.
+/// So a PMU that is silent or known to have halted, or a failed transport, gets nothing more. A
+/// halt that nobody has seen yet is seen after one read, or at the next try if none may be sent. A
+/// read that is not sent has failed like any other. One that only the deadline of the tick cut
+/// short (`RuntimeP0State::tick_budget`: less than the time of one PMU command was left) has not,
+/// on a board without input limits. After either the next one waits (`PowerReadPacing`). The first
+/// failure of a series is logged (stage 8: status, CPUCTL). What the clock does meanwhile: stock
+/// divergence SD-186.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
@@ -7050,8 +7061,12 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     }
     let retry = field!(io, power_pacing).has_failed() && !field!(io, power_pacing).is_cut();
     let blocked = pmu_power_read_blocked(io);
-    if retry && blocked.is_some() {
-        // Not recorded: the wait does not grow, and the first due tick after the late reply reads.
+    if let (true, Some((_, cpuctl))) = (retry, blocked) {
+        // Not recorded: the wait does not grow, and the first due tick after the late reply reads. But
+        // the PMU can have halted since the last try.
+        // SAFETY: the locked GPU registers provide the live PCI token.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        pmu_handle_halted_cpuctl(io, gpu_id, cpuctl);
         return None;
     }
     let full_ns = crate::clock::LinuxClock.monotonic_ns() + (TICK_PMU_US - 100_000) * 1000;
@@ -7075,7 +7090,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         && io.budget_spent()
         && st == pmu_fbq::TIMEOUT.0
         && cpuctl & 0x10 == 0
-        && field!(io, input_limits)[0].limit_mw == 0;
+        && !pmu_has_input_limits(io);
     if cut {
         field!(io, power_pacing).record_cut(now_ns);
     } else {
@@ -7097,11 +7112,44 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     record.map(|(mw, _)| mw)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_has_input_limits(io: &mut PmuIo<'_, '_>) -> bool {
+    // The limits fill the array from its front.
+    field!(io, input_limits)[0].is_set()
+}
+
 /// Whether nothing watches the input limits of this board (stock divergence SD-186).
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
-    // The limits fill the array from its front.
-    field!(io, power_pacing).is_unwatched() && field!(io, input_limits)[0].limit_mw != 0
+    field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io)
+}
+
+/// Whether no sensor watches this board's input limits (stock divergence SD-186).
+#[cfg(not(nv_rs_edu_guest))]
+fn board_inputs_unwatched(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool) -> bool {
+    !cpu_reads_power && pmu_inputs_unwatched(io)
+}
+
+/// The GPC clock for the start: `req_gpc`, or the floor of the power cap if the start got no reading on a board with
+/// input limits (stock divergence SD-186). From there the ticks raise it.
+#[cfg(not(nv_rs_edu_guest))]
+fn startup_gpc_within_power_cap(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool, req_gpc: u16) -> u16 {
+    if board_inputs_unwatched(io, cpu_reads_power) {
+        req_gpc.min(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
+    } else {
+        req_gpc
+    }
+}
+
+/// Seeds the governor at its floor if startup got no reading on an input-limited board (SD-186).
+#[cfg(not(nv_rs_edu_guest))]
+fn seed_power_cap_gov(
+    io: &mut PmuIo<'_, '_>, cpu_reads_power: bool,
+    gov: &mut nv_rs_core::gpu::thermal_power::PowerCapGovernor, applied: u16,
+) {
+    if board_inputs_unwatched(io, cpu_reads_power) {
+        gov.tick_without_reading(applied);
+    }
 }
 
 /// The limit on the total for this tick: `limit_mw`, or less so that no power input stays above its
@@ -7115,7 +7163,7 @@ fn pmu_check_input_limits(io: &mut PmuIo<'_, '_>, mut limit_mw: u32, total_mw: u
     let inputs = *field!(io, input_limits);
     let power_mw = *field!(io, input_power_mw);
     for (input, mw) in inputs.into_iter().zip(power_mw) {
-        if input.limit_mw != 0 {
+        if input.is_set() {
             limit_mw = nv_rs_core::gpu::thermal_power::PowerCapGovernor::limit_with_input(
                 limit_mw,
                 total_mw,
@@ -7155,9 +7203,7 @@ fn pmu_upload_groups_sequence(
     };
     // Use the initialized GV100 HAL sensor capabilities for the active
     // transport (stock divergence SD-54).
-    let transport = field!(io, transport);
-    let support = (transport.is_ready() && !transport.has_failed())
-        .then_some(gv100_pmu_tables::PmgrSensorSupport::GV100);
+    let support = Some(gv100_pmu_tables::PmgrSensorSupport::GV100);
     if let Err(bad_group) = gv100_pmu_tables::validate_groups(vb, support) {
         log(3, bad_group, 4, 0);
         log(7, 0, 0, 0);
@@ -7166,6 +7212,10 @@ fn pmu_upload_groups_sequence(
     log(2, mask, u32::from(count), 0);
     // The PMU is asked from here on: until a reading succeeds, nothing watches the input limits.
     field!(io, power_pacing).ask();
+    if !field!(io, transport).is_ready() || field!(io, transport).has_failed() {
+        log(7, 0, 0, 0);
+        return None;
+    }
     let sets = gv100_pmu_tables::GROUPS.len() as u32;
     let mut k = 0u32;
     while k < sets {
@@ -7252,7 +7302,7 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
     let target = k.saturating_add(3);
-    for input in field!(io, input_limits).iter().filter(|input| input.limit_mw != 0) {
+    for input in field!(io, input_limits).iter().filter(|input| input.is_set()) {
         if !gv100_pmu_tables::e32_contains(mask, input.channel) {
             log(22, u32::from(input.channel), input.limit_mw, 1);
         }

@@ -987,10 +987,12 @@ def check_nvml_clocks_pstate_util(nv, st):
     else:
         missing.append("pstate")
     u = NvmlUtil()
-    nv.call("nvmlDeviceGetUtilizationRates", nv.h, ctypes.byref(u))
-    if u.gpu > 100 or u.memory > 100:
-        raise RuntimeError(f"utilization out of range gpu={u.gpu} mem={u.memory}")
-    parts.append(f"util gpu={u.gpu}% mem={u.memory}%")
+    if nv.opt("nvmlDeviceGetUtilizationRates", nv.h, ctypes.byref(u)):
+        if u.gpu > 100 or u.memory > 100:
+            raise RuntimeError(f"utilization out of range gpu={u.gpu} mem={u.memory}")
+        parts.append(f"util gpu={u.gpu}% mem={u.memory}%")
+    else:
+        missing.append("utilization")
     fan = nv.uint("nvmlDeviceGetFanSpeed", required=False)
     # nvmlDeviceGetFanSpeed is relative to the noise target and may exceed 100%.
     if fan == 0xFFFFFFFF:  # NVML_VALUE_NOT_AVAILABLE in an unsigned int

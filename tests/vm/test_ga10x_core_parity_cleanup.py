@@ -404,7 +404,8 @@ def unsupported_rows_cases():
                           (m.check_nvml_memory, ("nvmlDeviceGetBAR1MemoryInfo",), "bar1"),
                           (m.check_nvml_memory, ("nvmlDeviceGetMemoryInfo_v2",), "memory_v2"),
                           (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetMaxClockInfo",), "max_graphics_clock"),
-                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetPerformanceState",), "pstate")):
+                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetPerformanceState",), "pstate"),
+                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetUtilizationRates",), "utilization")):
         nv = Nv(off)
         try:
             fn(nv, {})

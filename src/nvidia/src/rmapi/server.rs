@@ -32,6 +32,12 @@ pub const CLIENT_BUCKET_COUNT: u32 = 0x400;
 /// Generated resource handles: RsClient+0xa0 (start) and +0xa4 (count).
 pub const RESOURCE_HANDLE_BASE: u32 = 0xcaf0_0000;
 pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
+
+/// The handle for one value of a client's generator.
+const fn picked_handle(generator: u32) -> u32 {
+    RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT
+}
+
 /// Range a caller may not choose handles from: RsClient+0xa8..=+0xb0, set by the RmClient
 /// constructor `_nv054356rm` through `_nv019566rm(client, 0xc9f00000, 0x80000)`.
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
@@ -2258,7 +2264,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let mut generator = client.generator;
         let mut first = None;
         let result = loop {
-            let handle = RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT;
+            let handle = picked_handle(generator);
             generator = generator.wrapping_add(1);
             if !self.object_exists(client.handle, handle) {
                 break Ok(handle);
@@ -2273,6 +2279,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             entry.generator = generator;
         }
         result
+    }
+
+    /// Gives `handle`, which [`Self::alloc`] picked for a failed request of `client`, to the client's next request.
+    /// Not when a number was used since then: that one may name a live object.
+    pub fn take_back_handle(&mut self, client: u32, handle: u32) {
+        if let Some(entry) = self
+            .client_slot(client)
+            .and_then(|slot| self.clients[slot].as_mut())
+        {
+            let last = entry.generator.wrapping_sub(1);
+            if picked_handle(last) == handle {
+                entry.generator = last;
+            }
+        }
     }
 
     /// `NV_ESC_RM_ALLOC` after the dispatcher. `pointer_nonnull` says whether the caller
@@ -2452,7 +2472,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             let mut tries = 0;
             let found = loop {
-                let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
+                let candidate = picked_handle(generator.get());
                 generator.set(generator.get().wrapping_add(1));
                 let used = candidate == handle
                     || list[..used_count].iter().any(|&(ph, _, _)| ph == candidate)

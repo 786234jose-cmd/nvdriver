@@ -514,13 +514,38 @@ a new entry starts at SD-26.
   that waits for a frame, or a free that waits for room in the ring, fails its wait and leaves the channel up, as stock.
   A zero or a copy that is itself waited for stops the channel. The CPU then zeroes what was pending, and the channel is
   made anew.
-- **Why:** the waits hold the RM API node's lock. The queue is at most one zero of the video memory, 0.4 s on an RTX
-  4090.
+- **Why:** the waits hold the RM API node's lock, all but the one of SD-278. The queue is at most one zero of the video
+  memory, 0.4 s on an RTX 4090.
 - **Stock's likely reason:** Guess: one limit for all waits on a GPU, without a scrubber in mind.
 - **Suspect it when:** klog has "CE scrubber timeout/error, retiring" or "CE copy timeout/error, retiring", and
   allocations are slow or fail for a while after that, on a GPU or a link that needs more than 2 s for the queue.
 - **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`SCRUB_TIMEOUT_US`, comment `stock divergence SD-255`).
 - **Status:** open.
+
+### SD-278: an allocation of video memory waits for scrubs without the RM API node's lock
+
+- **Stock:** `vidmemConstruct_IMPL` gets the frames before it takes the GPU lock (620.73.04 `video_mem.c:712-721`), and
+  PMA waits there for the scrubber (`scrubCheckAndWaitForSize`, `phys_mem_allocator.c:1065`). The API lock is held for
+  writing all that time: class 0x40 asks for the read lock (`resource_list.h:576`), but `apiLockMask` has only
+  `RS_API_CTRL` (`system.c:423`), so `serverAllocResourceLookupLockFlags` takes the write lock (`alloc_free.c:1723`).
+- **nvdriver:** on a GPU with GSP-RM, `NV_ESC_RM_ALLOC` of class 0x40 waits up to 1 ms under the lock, or 50 us when
+  somebody wants it. After that others get the lock. When the scrub has ended the request runs again with its original
+  arguments. A handle that the driver picks is the same one, unless another thread of the program was given one
+  meanwhile. If another program has taken the memory, the request waits again. A run that starts 2 s or more after the
+  first wait began waits under the lock, so that the request cannot lose for ever. Each wait ends after 2 s and then
+  fails the request as before (SD-255), so in the worst case the request returns after about 6 s. These still wait under
+  the lock: requests through `NV_ESC_RM_VID_HEAP_CONTROL`, memory that the driver allocates for itself (managed memory,
+  display, context buffers), a free that needs room in the scrub ring, and every request with `gtt_evict=1`, which may
+  move memory of another program each time it runs.
+- **Why:** a program that frees and allocates 4 GiB waits about 70 ms for the zeroes on an RTX 4090. Every RM call of
+  every other program, the compositor's too, waited with it.
+- **Stock's likely reason:** guess: the read lock that the class asks for was meant for this, but it is off by default.
+- **Suspect it when:** two programs ask for the last free memory, and the one that asked first gets `NV_ERR_NO_MEMORY`,
+  or with `gtt=1` system memory, which is slower and comes without an error; or an allocation takes more than 2 s.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`with_unlocked_scrub_wait`, comment `stock divergence SD-278`),
+  `src/nvidia/src/rmapi/gpu.rs` (`ScrubWait`, `grant_video`).
+- **Status:** open. Measured on an RTX 4090, 6 driver loads per build: beside a program that allocates and frees 4 GiB in
+  a loop, `GPU_GET_ID` waits 0.08 ms at most (96 ms before, stock 131 ms).
 
 ### SD-79: a DMA segment that is not made of whole pages below 2^64 is refused
 - **Stock:** `nv_load_dma_map_scatterlist` (580.178.04 `nv-dma.c:298-324`) reads one address per page from every DMA

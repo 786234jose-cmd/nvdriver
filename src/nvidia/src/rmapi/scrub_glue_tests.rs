@@ -361,6 +361,39 @@ fn timeout_leaves_the_span_to_the_running_ce() {
     assert_eq!(engine.rearms, 0);
 }
 
+/// A request that may not wait names the scrub it needs and changes nothing. Sent again, it gets the frame that it
+/// would have waited for.
+#[test]
+fn a_request_that_may_not_wait_leaves_everything_as_it_was() {
+    let waited = {
+        let (mut table, mut engine) = armed();
+        free_frame(&mut table, &mut engine);
+        grant(&mut table, &mut engine).unwrap()
+    };
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    let mut block = video_block();
+    let mut ask = |table: &mut memory::Table, engine: &mut Scripted, wait: &mut gpu::ScrubWait| {
+        let geom = memory::PageGeometry::V2_DEFAULT;
+        gpu::grant_video(table, engine, 7, &mut block, &region(), false, geom, wait)
+            .map_err(|st| (st, block == video_block()))
+    };
+    let mut wait = gpu::ScrubWait::Outside;
+    assert_eq!(
+        ask(&mut table, &mut engine, &mut wait),
+        Err((status::INSUFFICIENT_RESOURCES, true))
+    );
+    assert_eq!(wait, gpu::ScrubWait::Owed { gpu: 7, seq: 1 });
+    assert_eq!((table.scrub_pending(7), engine.rearms), (1, 0));
+    assert!(engine.waits.is_empty() && engine.zeros.is_empty());
+    assert!(engine.active && !table.video_held(7));
+
+    engine.sem = 1;
+    wait = gpu::ScrubWait::Outside;
+    assert_eq!(ask(&mut table, &mut engine, &mut wait), Ok(waited));
+    assert_eq!(wait, gpu::ScrubWait::Outside, "it found the frame clean");
+}
+
 /// After a real fault, recovery CPU-zeros at most `RECOVERY_ZERO_BYTES` per call
 /// and holds the gpu until the rest is done. Each later call zeros the next part.
 /// Every pending byte is zeroed exactly once before the first grant.

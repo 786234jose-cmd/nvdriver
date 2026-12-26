@@ -434,7 +434,12 @@ fn keep_rpc_spinning(now: u64, start: u64) -> bool {
 /// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 1 ms
 /// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
 /// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
-pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
+pub(crate) fn poll_sleep(us: u64, cond: impl FnMut() -> bool) -> bool {
+    poll_pausing(us, cond, || sleep_us(20))
+}
+
+/// [`poll_sleep`] with `pause` in place of its sleep.
+pub(crate) fn poll_pausing(us: u64, mut cond: impl FnMut() -> bool, mut pause: impl FnMut()) -> bool {
     let start = now_ns();
     let end = start + us * 1000;
     loop {
@@ -453,7 +458,7 @@ pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
                 }
             }
         } else {
-            sleep_us(20);
+            pause();
         }
     }
 }

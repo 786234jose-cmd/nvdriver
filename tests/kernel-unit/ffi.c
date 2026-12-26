@@ -1279,7 +1279,10 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
-bool nv_rs_rmapi_gtt_evict_enabled(void) { return false; }
+static _Thread_local bool gtt_evict;
+void fixture_gtt_evict(bool on);
+void fixture_gtt_evict(bool on) { gtt_evict = on; }
+bool nv_rs_rmapi_gtt_evict_enabled(void) { return gtt_evict; }
 bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
 bool nv_rs_uvm_trylock(void) { return true; }
 void nv_rs_uvm_unlock(void) {}

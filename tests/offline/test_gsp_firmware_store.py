@@ -812,9 +812,9 @@ class FirmwareStoreTests(unittest.TestCase):
         dropin.write_text(source)
         return dropin
 
-    def initramfs_result(self):
+    def initramfs_result(self, files_declaration="FILES=(/unrelated)"):
         return subprocess.run(
-            ["bash", "-c", 'FILES=(/unrelated); source "$1"; status=$?; '
+            ["bash", "-c", files_declaration + '; source "$1"; status=$?; '
              'printf "%s\\n" "${FILES[@]}"; exit "$status"',
              "bash", str(self.initramfs_dropin())],
             env=dict(os.environ, KERNELVERSION="none"), capture_output=True, text=True, timeout=10,
@@ -827,6 +827,18 @@ class FirmwareStoreTests(unittest.TestCase):
 
     def test_initramfs_preserves_entries_without_private_store(self):
         self.assertEqual(self.initramfs_files(), ["/unrelated"])
+
+    def test_initramfs_preserves_exported_indexed_files(self):
+        image = str(self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"image"))
+        (self.dest / STORE_LOCK).touch(mode=0o600)
+        for declaration, expected in (
+            ('declare -ax FILES=(/unrelated "/another file")', ["/unrelated", "/another file"]),
+            ('FILES="/unrelated /another"', ["/unrelated", "/another"]),
+        ):
+            with self.subTest(declaration=declaration):
+                result = self.initramfs_result(declaration)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected + [image])
 
     def test_initramfs_accepts_trusted_empty_store_after_first_install_stops(self):
         source = self.archive("580.178.04")

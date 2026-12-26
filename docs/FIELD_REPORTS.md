@@ -19,6 +19,20 @@ as an example of how to record an installation and its observed results.
   commands, and attachments for hostnames, user names, local paths, GPU
   UUIDs, serials, and network addresses before posting.
 
+### Collecting host details
+
+Run the read-only field-report helper to generate a redacted Markdown or JSON
+summary (never opens `/dev/nvidia*`, never runs `nvidia-smi`, CUDA, or `sudo`).
+It includes GPU PCI IDs, kernel flags, `libcuda` versions, loaded `nvidia_rs`
+parameters, read-only `dkms status -m nvdriver` and `/usr/src/nvdriver-*`
+presence (flagging possible mixed DKMS and `install.sh` installs), and an
+optional filtered `dmesg` excerpt:
+
+```sh
+python3 tools/collect_field_report.py
+python3 tools/collect_field_report.py --include-dmesg --json
+```
+
 ### Benchmark results
 
 Use the [driver benchmark guide](DRIVER_BENCHMARK.md) to record a benchmark

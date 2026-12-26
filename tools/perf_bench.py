@@ -97,7 +97,7 @@ def _bench_gemm(torch, dev, dtype, warmup: int, iters: int) -> float:
     return (2.0 * m * m * m) / dt / 1e12
 
 
-def _bench_launch_and_graph(torch, dev) -> tuple[float, float]:
+def _bench_launch_and_graph(torch, dev, graph_breakdown=False) -> dict:
     # 4. Eager small-kernel launch latency (2000 tiny ops)
     tiny = torch.ones(1024, dtype=torch.float32, device=dev)
     for _ in range(100):
@@ -109,21 +109,29 @@ def _bench_launch_and_graph(torch, dev) -> tuple[float, float]:
     torch.cuda.synchronize()
     launch_us = (time.perf_counter() - t0) / 2000.0 * 1e6
 
-    # 5. CUDA Graph replay latency (50 ops per graph)
-    g = torch.cuda.CUDAGraph()
-    torch.cuda.synchronize()
-    with torch.cuda.graph(g):
-        for _ in range(50):
-            tiny.add_(1.0)
-    for _ in range(10):
-        g.replay()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(200):
-        g.replay()
-    torch.cuda.synchronize()
-    graph_replay_us = (time.perf_counter() - t0) / 200.0 * 1e6
-    return launch_us, graph_replay_us
+    results = {"eager_launch_us": round(launch_us, 2)}
+    for ops in ((50, 1) if graph_breakdown else (50,)):
+        key = f"cuda_graph_{ops}ops" if ops != 1 else "cuda_graph_1op"
+        g = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(g):
+            for _ in range(ops):
+                tiny.add_(1.0)
+        for _ in range(10):
+            g.replay()
+        torch.cuda.synchronize()
+        iters = 200
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            g.replay()
+        submitted = time.perf_counter() if graph_breakdown else None
+        torch.cuda.synchronize()
+        results[key + "_us"] = round((time.perf_counter() - t0) * 1e6 / iters, 2)
+        if submitted is not None:
+            results[key + "_submit_us"] = round((submitted - t0) * 1e6 / iters, 2)
+            seconds = cuda_event_bench(g.replay, warmup=0, iters=iters)
+            results[key + "_event_us"] = round(seconds * 1e6, 2)
+    return results
 
 
 def _bench_membound_ln_gelu(torch, dev) -> float:
@@ -151,7 +159,7 @@ def _bench_transformer_fwdbwd(torch, dev) -> float:
     return cuda_event_bench(step, warmup=5, iters=20)
 
 
-def bench_pytorch() -> dict:
+def bench_pytorch(graph_breakdown=False) -> dict:
     import torch
 
     dev = torch.device("cuda:0")
@@ -160,7 +168,7 @@ def bench_pytorch() -> dict:
     triad_gbps = _bench_stream_triad(torch, dev)
     fp16_tflops = _bench_gemm(torch, dev, torch.float16, warmup=10, iters=30)
     fp32_tflops = _bench_gemm(torch, dev, torch.float32, warmup=5, iters=20)
-    launch_us, graph_replay_us = _bench_launch_and_graph(torch, dev)
+    launch_metrics = _bench_launch_and_graph(torch, dev, graph_breakdown)
     dt_memop = _bench_membound_ln_gelu(torch, dev)
     dt_tx = _bench_transformer_fwdbwd(torch, dev)
     torch.cuda.empty_cache()
@@ -169,8 +177,7 @@ def bench_pytorch() -> dict:
         "stream_triad_gbps": round(triad_gbps, 2),
         "fp16_gemm_tflops": round(fp16_tflops, 2),
         "fp32_gemm_tflops": round(fp32_tflops, 2),
-        "eager_launch_us": round(launch_us, 2),
-        "cuda_graph_50ops_us": round(graph_replay_us, 2),
+        **launch_metrics,
         "membound_ln_gelu_ms": round(dt_memop * 1000.0, 3),
         "transformer_fwdbwd_ms": round(dt_tx * 1000.0, 3),
     }
@@ -224,6 +231,8 @@ def bench_llama_cpp() -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--graph-breakdown", action="store_true",
+                        help="compare host submission, synchronized wall and CUDA event times for 1- and 50-op graphs")
     parser.add_argument("--queued-transfers", action="store_true",
                         help="also time pinned copies queued on a private CUDA stream")
     parser.add_argument("--transfer-evidence", action="store_true",
@@ -242,7 +251,7 @@ def main(argv=None) -> int:
         del _init
         res.update(device_name=name, torch_version=torch.__version__)
         res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers, include_evidence=args.transfer_evidence))
-        res.update(bench_pytorch())
+        res.update(bench_pytorch(graph_breakdown=args.graph_breakdown))
         res.update(bench_llama_cpp())
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({**res, "passed": False, "error": str(exc)}))

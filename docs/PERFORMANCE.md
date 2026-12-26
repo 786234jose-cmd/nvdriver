@@ -24,6 +24,18 @@ Measured on identical physical Tesla V100-SXM2 hardware inside disposable VFIO V
 
 *Defaults on `master` keep `v100_hbm_ndiv=0` (`877.5 MHz`) and cap automatic open-loop GPC boost at `1290 MHz` (`v100_p0_gpc_ndiv=511`, `#1676`) for all-bin stability; opt into higher clocks manually (`v100_hbm_ndiv=82`, `v100_p0_gpc_ndiv=190/204`) or let [`nvdriver-tune`](AUTO_TUNE.md) calibrate each card automatically with a live `/dev/kmsg` fault ratchet.*
 
+### Investigating the V100 tg128 gap
+
+The default rates above imply about 233 µs extra per generated token. To check
+the [Round 3 graph submission finding](../reports/perf-optimization-log.md),
+use `python3 tools/perf_bench.py --graph-breakdown` on both drivers under matched conditions.
+For `cuda_graph_1op` and `cuda_graph_50ops`, `_submit_us` measures host time
+through the last replay call (including any backpressure), `_us` includes the
+final synchronization, and `_event_us` times a separate batch on the CUDA stream.
+Each value is a mean over 200 replays. Stream time can include idle gaps.
+Compare the one-op times first, then `(50-op − 1-op) / 49` for incremental cost.
+These PyTorch graphs do not measure how many replays llama.cpp uses per token.
+
 ## Bare-Metal Multi-GPU Tesla V100 Scaling & Production Runs (8× SXM2-32GB & 4× SXM2-16GB)
 
 | Workload | Measured on `nvidia_rs.ko` |

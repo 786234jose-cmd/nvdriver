@@ -161,6 +161,27 @@ class TestLlamaAndPerfBench(unittest.TestCase):
             self.assertEqual(mod.main(["--queued-transfers", "--transfer-evidence"]), 0)
             copy.assert_called_once_with(include_queued=True, include_evidence=True)
 
+    def test_graph_breakdown_separates_submit_wall_and_event_times(self):
+        mod, torch = self.perf_tool()
+        torch.cuda.Event.return_value.elapsed_time.side_effect = [16, 4]
+        with (
+            mock.patch.dict(sys.modules, {"torch": torch}),
+            mock.patch.object(mod.time, "perf_counter",
+                              side_effect=[0, .014, 1, 1.012, 1.018, 2, 2.003, 2.005]),
+        ):
+            result = mod._bench_launch_and_graph(torch, "cuda:0", graph_breakdown=True)
+        self.assertEqual(result, {
+            "eager_launch_us": 7,
+            "cuda_graph_50ops_submit_us": 60,
+            "cuda_graph_50ops_us": 90,
+            "cuda_graph_50ops_event_us": 80,
+            "cuda_graph_1op_submit_us": 15,
+            "cuda_graph_1op_us": 25,
+            "cuda_graph_1op_event_us": 20,
+        })
+        self.assertEqual(torch.ones.return_value.add_.call_count, 2100 + 50 + 1)
+        self.assertEqual(torch.cuda.CUDAGraph.return_value.replay.call_count, 2 * (10 + 200 + 200))
+
     def test_perf_bench_rejects_unusable_cuda_event_times(self):
         mod, torch = self.perf_tool()
         with mock.patch.dict(sys.modules, {"torch": torch}):

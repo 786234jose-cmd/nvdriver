@@ -4629,6 +4629,25 @@ fn run_runtime_engines(
                                         } else {
                                             0
                                         };
+                                        // The clock of the interval that ends now.
+                                        let live_gpc = if clock_active {
+                                            p0_state.restore
+                                                .as_ref()
+                                                .map_or(tick_aux.applied_gpc_ndiv, |st| st.cur_gpc_ndiv)
+                                        } else {
+                                            u16::MAX
+                                        };
+                                        crate::rmapi_node::add_live_power_cap_time(
+                                            this_gpu_id,
+                                            tick_aux.power_cap_gov.count_capped_ns(
+                                                crate::clock::LinuxClock.monotonic_ns(),
+                                                live_gpc,
+                                                power_cap,
+                                                reasons,
+                                                hw_power_mw.is_some(),
+                                                vbios_vf.map_or(0, |vf| vf.rated_gpc_mhz),
+                                            ),
+                                        );
                                         crate::rmapi_node::set_live_clock_state(
                                             this_gpu_id,
                                             is_p8_low_power,
@@ -5079,6 +5098,8 @@ fn runtime_init_tick_aux(
     let live_mclk_khz = hbm_session.current_khz;
     let last_req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token(), vbios_vf);
     let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
+    // Stock's sum is 0 after GPU init (stock divergence SD-136); ours starts with the governor.
+    crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
         slow_tick_div: 0,
         wake_pending: false,

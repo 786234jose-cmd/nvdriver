@@ -2677,6 +2677,9 @@ pub struct Gv100VbiosVfProfile {
     pub boost_gpc_mhz: u32,
     /// Base GPC clock in MHz from VBIOS `VPSTATE` (`base` entry) or P0 nominal.
     pub base_gpc_mhz: u32,
+    /// Rated TDP GPC clock in MHz (`VPSTATE` entry of header byte `+6`), stock's reference point of
+    /// the power capping time (stock divergence SD-136); 0 if the VBIOS does not give it.
+    pub rated_gpc_mhz: u32,
     /// Minimum P-state GPC clock floor in MHz from VBIOS `PSTATE` (e.g. `135 MHz` P8 floor).
     pub min_gpc_mhz: u32,
     /// Factory boost GPC NAFLL NDIV (`boost_gpc_mhz * 2 / 15`), clamped to
@@ -2695,6 +2698,7 @@ pub struct Gv100VbiosVfProfile {
 pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
     let mut boost_gpc_mhz = 0u32;
     let mut base_gpc_mhz = 0u32;
+    let mut rated_gpc_mhz = 0u32;
     if let Some(t) = vb.table(0x38) {
         let (hs, es, n, ss, sn) = (
             usize::from(vb.b(t + 1)?),
@@ -2722,6 +2726,7 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
                 .or_else(|| read_vp_gpc(rated_idx))
                 .unwrap_or(0);
             base_gpc_mhz = read_vp_gpc(base_idx).unwrap_or(0);
+            rated_gpc_mhz = read_vp_gpc(rated_idx).unwrap_or(0);
         }
     }
 
@@ -2802,6 +2807,7 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
     Some(Gv100VbiosVfProfile {
         boost_gpc_mhz,
         base_gpc_mhz,
+        rated_gpc_mhz,
         min_gpc_mhz,
         boost_gpc_ndiv,
         volt_min_uv,

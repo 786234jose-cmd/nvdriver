@@ -4709,10 +4709,18 @@ pub fn perf_current_clocks_throttle_reasons(points: Option<u32>, params: &mut [u
 }
 
 /// 0x2080a081 `_nv058499rm` (`NV2080_CTRL_CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS`,
-/// 1872 bytes): the active reasons (`GpuFacts::clock_reasons`) and GV100 counters (all 0: stock
-/// divergence SD-136).
+/// 1872 bytes): the active reasons (`GpuFacts::clock_reasons`) and, of the times, only that of the
+/// power policy (stock divergence SD-136). Stock puts PTIMER in ns at `+0x10` and the time of
+/// policy `i` at `+0x68 + 0x38 * i` (`_nv015023rm`, `_nv015037rm`); NVML 580.178.04 gives policy 0's
+/// as field 74, which `nvidia-smi` shows as SW Power Capping. Stock's times from `+0x1c` on are
+/// not per reason but per reference point, for any cause (`_nv050860rm`): they stay 0.
 #[inline(never)]
-pub fn perf_clocks_throttle_reasons_counters(active: u32, params: &mut [u8]) -> NvStatus {
+pub fn perf_clocks_throttle_reasons_counters(
+    active: u32,
+    power_cap_ns: u64,
+    now_ns: u64,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 1872 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -4723,8 +4731,10 @@ pub fn perf_clocks_throttle_reasons_counters(active: u32, params: &mut [u8]) -> 
     put(params, 0x04, 0x3f);
     put(params, 0x08, 0x20);
     put(params, 0x0c, mask);
-    put(params, 0x10, 0x1000_0000); // non-zero timestamp_lo
-    put(params, 0x14, 0x0000_0001); // timestamp_hi
+    for (offset, ns) in [(0x10, now_ns), (0x68, power_cap_ns)] {
+        put(params, offset, ns as u32);
+        put(params, offset + 4, (ns >> 32) as u32);
+    }
     put(params, 0x4c, active);
     status::OK
 }

@@ -10692,6 +10692,36 @@ fn clock_event_reasons_are_those_of_the_runtime_worker() {
     }
 }
 
+/// The reply of `0x2080a081` has the power capping time in ns, as a `u64`, for policy 0 (power) at
+/// `+0x68`, where NVML 580.178.04 reads it (`0xda2d0`). The other policies have no time. Stock's
+/// times from `+0x1c` on are the time below each reference point, not one for each reason, so they
+/// stay 0.
+#[test]
+fn clock_event_counters_have_the_power_capping_time() {
+    let ns: u64 = 0x0000_0012_3456_789a;
+    let mut params = std::vec![0u8; 1872];
+    params[0xc] = 0x3f;
+    let (st, reply) = subdevice_control_with(
+        0x1400_00a1,
+        0x1db5,
+        |facts| facts.power_cap_time_ns = ns,
+        CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS,
+        params,
+    );
+    assert_eq!(st, 0);
+    let time = |at: usize| u64::from(word(&reply, at)) | u64::from(word(&reply, at + 4)) << 32;
+    for bit in 0..6 {
+        assert_eq!(time(0x1c + 8 * bit), 0, "reference point {bit}");
+    }
+    for policy in 0..7 {
+        assert_eq!(
+            time(0x68 + 0x38 * policy),
+            if policy == 0 { ns } else { 0 },
+            "policy {policy}"
+        );
+    }
+}
+
 /// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation
 /// parsed, in stock `_nv057676rm`'s layout. The expected bytes are the stock Tesla P40
 /// capture of 580.196.11 (spamferkel, PR #1771 comment 7834856768), rendered there as the

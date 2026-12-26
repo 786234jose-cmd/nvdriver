@@ -926,6 +926,11 @@ static LIVE_CLOCK_STATE_GPU_IDS: [nv_rs_core::gpu::telemetry_validity::GpuSlotKe
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_CLOCK_STATE_VALUES: [core::sync::atomic::AtomicU32; 32] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 32];
+/// Time for which the power limit held the GPC clock below the rated clock, in ns, since the
+/// runtime worker started, by the slot of `LIVE_CLOCK_STATE_GPU_IDS`.
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_POWER_CAP_NS: [core::sync::atomic::AtomicU64; 32] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 32];
 /// In `LIVE_CLOCK_STATE_VALUES`, next to the `CLOCK_REASON_*` bits: the P8 low-power state.
 #[cfg(not(nv_rs_edu_guest))]
 const LIVE_CLOCK_STATE_LOW_POWER: u32 = 1 << 31;
@@ -1269,6 +1274,31 @@ pub(crate) fn set_live_clock_state(gpu_id: u32, low_power: bool, reasons: u32) {
     }
 }
 
+/// Adds to the power capping time of the GPU. [`set_live_clock_state`], which the worker calls
+/// next, publishes it.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn add_live_power_cap_time(gpu_id: u32, ns: u64) {
+    if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_or_claim_gpu_slot(
+        &LIVE_CLOCK_STATE_GPU_IDS,
+        gpu_id,
+    ) {
+        LIVE_POWER_CAP_NS[index].fetch_add(ns, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Starts the power capping time of the GPU at 0, for a new runtime worker and at GPU removal.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn reset_live_power_cap_time(gpu_id: u32) {
+    use core::sync::atomic::Ordering;
+    if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_or_claim_gpu_slot(
+        &LIVE_CLOCK_STATE_GPU_IDS,
+        gpu_id,
+    ) {
+        LIVE_POWER_CAP_NS[index].store(0, Ordering::Release);
+        LIVE_CLOCK_STATE_DIRTY.store(true, Ordering::Release);
+    }
+}
+
 /// Applies any nonblocking runtime-worker clock state updates into `node.gpus` while the
 /// caller already holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1286,6 +1316,7 @@ fn sync_live_clock_state(node: &mut Node) {
             let state = LIVE_CLOCK_STATE_VALUES[index].load(Ordering::Acquire);
             f.live_pstate_low_power = state & LIVE_CLOCK_STATE_LOW_POWER != 0;
             f.clock_reasons = state & !LIVE_CLOCK_STATE_LOW_POWER;
+            f.power_cap_time_ns = LIVE_POWER_CAP_NS[index].load(Ordering::Acquire);
         }
     }
 }
@@ -1300,6 +1331,28 @@ fn live_pstate_low_power_for(gpu_id: u32) -> Option<bool> {
     )?;
     let state = LIVE_CLOCK_STATE_VALUES[index].load(Ordering::Acquire);
     Some(state & LIVE_CLOCK_STATE_LOW_POWER != 0)
+}
+
+/// A new runtime worker starts the power capping time at 0, also in the facts that had the old sum.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn live_power_cap_time_starts_again_with_a_new_worker() {
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x6c, 0x1db5, 0x1400_00a1);
+    let published = || {
+        // SAFETY: the test owns the node.
+        unsafe {
+            sync_live_clock_state(&mut *test_node.node);
+            (*test_node.node).gpus.facts(gpu_id).unwrap().power_cap_time_ns
+        }
+    };
+    reset_live_power_cap_time(gpu_id);
+    add_live_power_cap_time(gpu_id, 200);
+    set_live_clock_state(gpu_id, false, 0);
+    assert_eq!(published(), 200);
+    reset_live_power_cap_time(gpu_id);
+    assert_eq!(published(), 0);
 }
 
 /// The runtime worker's clock state reaches the facts of its GPU, and ends with the worker.
@@ -11733,6 +11786,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
+            reset_live_power_cap_time(gpu_id);
             set_live_clock_state(gpu_id, false, 0);
             // Revoke user/kernel dynamic BAR1 mappings while GSP-RM is still live so
             // `DynamicBar1Hw::teardown_and_free` can re-sparsify and return all PT pages.

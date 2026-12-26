@@ -3220,6 +3220,9 @@ pub struct GpuFacts {
     /// Why the runtime worker holds the GPC clock below its target
     /// (`thermal_power::CLOCK_REASON_*`); 0 without a worker.
     pub clock_reasons: u32,
+    /// Time for which the power limit held the GPC clock below the rated clock, in ns, since the
+    /// runtime worker started.
+    pub power_cap_time_ns: u64,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
@@ -3617,6 +3620,7 @@ impl GpuFacts {
             live_mclk_observed: false,
             live_pstate_low_power: false,
             clock_reasons: 0,
+            power_cap_time_ns: 0,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             power_limit_request_mw: 0,
@@ -16095,6 +16099,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
                     gpu.clock_reasons,
+                    gpu.power_cap_time_ns,
+                    // Stock's time of this reply is PTIMER; 0 without one.
+                    self.engine.read_ptimer_checked(entry.gpu_id).unwrap_or(0),
                     params,
                 )
             }

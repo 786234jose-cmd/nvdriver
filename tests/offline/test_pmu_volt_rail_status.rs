@@ -512,6 +512,7 @@ mod rmapi_node {
         ASKED.get().activity
     }
     pub fn set_live_clock_state(_: u32, _: bool, _: u32) {}
+    pub fn add_live_power_cap_time(_: u32, _: u64) {}
     pub fn update_live_telemetry(
         _: u32,
         _: u32,

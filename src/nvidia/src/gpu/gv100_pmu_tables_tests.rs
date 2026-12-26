@@ -2704,6 +2704,20 @@ fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
     assert_eq!(prof_pcie.volt_max_uv, 950_000);
 }
 
+/// The rated clock is the entry that header byte `+6` names, not the base entry (byte `+8`). An
+/// index outside the table leaves it unknown.
+#[test]
+fn extract_vbios_vf_profile_reads_the_rated_clock_from_header_byte_6() {
+    let mut rom = vf_profile_rom(1380, 1230, 650_000, 950_000);
+    for (index, rated) in [(0, 1230), (1, 1380), (2, 0), (0xff, 0)] {
+        rom[0x306] = index;
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        let profile = extract_vbios_vf_profile(&vb).expect("vf profile");
+        assert_eq!(profile.rated_gpc_mhz, rated, "index {index}");
+        assert_eq!(profile.base_gpc_mhz, 1230, "index {index}");
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VoltDevSpec {
     dev_type: u8,

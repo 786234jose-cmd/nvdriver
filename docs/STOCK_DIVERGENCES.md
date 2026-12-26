@@ -3465,22 +3465,37 @@ a new entry starts at SD-26.
   `rmapi/system.rs` (`GpuTable::attached`).
 - **Status:** open.
 
-### SD-136: the clock event reasons come from nvdriver's own clock governor, without times
+### SD-136: the clock event reasons and the power capping time come from nvdriver's own clock governor
 - **Stock:** `0x2080a081` (`_nv058499rm`) asks a policy object of `Perf` (`+0x881b0`). The reply has the active reasons
-  at `+0x4c`, and times from `+0x1c` on. Which limit sets a reason, and when, was not established. A recording of a
-  Tesla P100 with no compute job has bit 0 (SW Power Cap) set; one of a Tesla V100 up to 206 W has no reason.
+  at `+0x4c` and times in ns. Which limit sets a reason, and when, was not established. A recording of a Tesla P100
+  with no compute job has bit 0 (SW Power Cap) set; one of a Tesla V100 up to 206 W has no reason. On a GV100 the CPU
+  driver makes the times, not the PMU (`_nv015023rm`: the stored sum, plus now while it runs). `_nv015037rm` starts
+  the time of a policy for reference point k when the limit of the policy is below that point, and stops it when it
+  is not. The reference time at `+0x10` is PTIMER (`_nv059579rm`), and the sums are 0 after GPU init. Policy 0
+  (power) follows the perf limits `0xb3`/`0xb4` (`_nv015035rm`); its time for point 2, the VBIOS rated TDP clock
+  (vpstate `0x11`, `VPSTATE` header byte `+6`), is at `+0x68`. The times from `+0x1c + 8 * k` are the total time below
+  reference point k from any cause (`_nv050860rm`), not a time for each reason.
 - **nvdriver:** on GV100 bit 0 is set while `PowerCapGovernor` holds the GPC clock below its target, from the first
   power reading above the limit until the cap is at the target again. After a thermal step it is also set while the
   power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor it is set while
   the limit is low enough to lower the clock, and without a reading for the input limits (SD-186). Bit 1 (SW Thermal
-  Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. The times stay 0.
+  Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. Of the times, only
+  `+0x68` counts, from 0 at the start of the runtime worker. It counts the time between two ticks of the worker (5 Hz)
+  if at the first only the power held the clock, from a power reading, with a cap below the rated clock, and at the
+  second the clock was still not above that cap. So the reason can be active while the time does not move. The number
+  misses some of the time for which the power holds the clock below the rated clock: a thermal step, a missing reading
+  and an idle GPU add nothing (stock's time is inferred to run on at idle while the limit stays set), one interval adds
+  at most 1 s, and the interval that is open when the worker stops is lost. With no rated clock in the VBIOS nothing
+  counts. The sum moves in steps and `+0x10` does not, so a rate over a short window can pass 100 %. `+0x10` is PTIMER,
+  or 0 if it cannot be read. The times from `+0x1c` stay 0.
   Other chips without GSP-RM have no governor here, and always show no reason.
 - **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** `nvidia-smi -q -d PERFORMANCE` shows other clock event reasons than stock under the same load, or
-  `nvidia-smi dmon -s v` shows 0 for power and thermal violations while a reason is active.
-- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`PowerCapGovernor::clock_reasons`), `src/nvidia/kernel/pmu_bringup.rs`
-  (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
+  `nvidia-smi dmon -s v` shows 0 for thermal violations while that reason is active, or the SW Power Capping time
+  differs from stock's under the same load.
+- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`PowerCapGovernor::clock_reasons`, `count_capped_ns`),
+  `src/nvidia/kernel/pmu_bringup.rs` (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
 - **Status:** open.
 
 ### SD-179: a GPC or TPC fuse word that cannot be read gives no answer

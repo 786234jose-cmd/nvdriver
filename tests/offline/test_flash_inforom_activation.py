@@ -19,9 +19,9 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", functions[0].split(f"{name}(", 1)[1], flags=re.S)
         return re.findall(
             r"\b((?:populate_live_inforom|refresh_flash_inforom|seed_legacy_inforom|read_legacy_inforom"
-            r"|activate_tesla_clocks|activate_gp100_inforom|run_without_node_lock"
+            r"|activate_tesla_clocks|activate_gp100_inforom|run_without_node_lock|refresh_ecc_enabled"
             r"|apply_live_inforom_retired_pages|apply_gv100_retired_pages|engines\.activate|read_gv100_ecc_units)(?=\()"
-            r"|classes\.memory\.retired_pages\(|f\.ecc_enabled(?= =)|facts\.video(?= =)"
+            r"|classes\.memory\.retired_pages\(|(?:f|facts)\.ecc_enabled(?= =)|facts\.video(?= =)|rd\(0x9a_050c\)"
             r"|(?:if [^{}]* \{ )?f\.gv100_ecc_units = [^;]*; \}?|refresh_ecc_modes\([^;]*;)",
             " ".join(code.split()),
         )
@@ -33,7 +33,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         )
         self.assertEqual(
             self.calls("apply_gv100_retired_pages"),
-            ["populate_live_inforom", "f.ecc_enabled", "apply_live_inforom_retired_pages"],
+            ["populate_live_inforom", "refresh_ecc_enabled", "apply_live_inforom_retired_pages"],
         )
 
     def test_gv100_reads_the_flash_and_the_ecc_units_after_it(self):
@@ -52,6 +52,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
                 "seed_legacy_inforom",
                 "read_legacy_inforom",
                 "refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);",
+                "refresh_ecc_enabled",
                 "populate_live_inforom",
                 "apply_live_inforom_retired_pages",
             ],

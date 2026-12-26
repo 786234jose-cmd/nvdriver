@@ -3953,6 +3953,13 @@ impl GpuFacts {
             _ => None,
         }
     }
+    /// Updates `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot 22).
+    /// A PRI-fault word leaves the previously known state unchanged.
+    pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
+        if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
+            self.ecc_enabled = (ecc_ctl & 1) != 0;
+        }
+    }
     /// Whether the ECC units are on: `None` where `0x2080012f` answers NOT_SUPPORTED.
     fn ecc_units_enabled(&self) -> Option<bool> {
         let physical = self.is_physical();

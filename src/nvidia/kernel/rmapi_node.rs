@@ -4691,6 +4691,15 @@ unsafe fn apply_live_inforom_retired_pages(
     excluded
 }
 
+/// Refreshes `facts.ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a_050c`, same register as
+/// attach slot 22). A failed PCI read or a PRI-fault word keeps the previously known state.
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_ecc_enabled(facts: &mut GpuFacts, pci: *mut core::ffi::c_void) {
+    if let Ok(ecc_ctl) = crate::rmapi_engine::pci_read32_checked(pci, 0x9a_050c) {
+        facts.update_ecc_enabled(ecc_ctl);
+    }
+}
+
 /// Gives the retired pages of a GV100 to the client heap, before `LiveEnginePool::activate` takes
 /// them for its own window. Stock reserves them while it builds its heap (`_nv043851rm`, `4d07b8`).
 ///
@@ -4709,12 +4718,7 @@ unsafe fn apply_gv100_retired_pages(
         populate_live_inforom(gpu_id, pci, &mut f.props);
         // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
         // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
-        if let Ok(ecc_ctl) = crate::rmapi_engine::pci_read32_checked(pci, 0x9a_050c)
-            && (ecc_ctl >> 20) != 0xbad
-            && ecc_ctl != u32::MAX
-        {
-            f.ecc_enabled = (ecc_ctl & 1) != 0;
-        }
+        refresh_ecc_enabled(f, pci);
         let ecc_enabled = f.ecc_enabled;
         apply_live_inforom_retired_pages(node, gpu_id, ecc_enabled, pci, true)
     }
@@ -4946,9 +4950,9 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         replace_gpu();
         let empty = &images.last().unwrap().1;
         let empty_then_unread = [apply(empty), apply(&images[0].1)];
-        let first_of_two = [apply(&prom), apply(&other_page)];
         fixture_mmio_fail_read(0x9a_050c);
-        apply(&prom);
+        let first_of_two = [apply(&prom), apply(&other_page)];
+        let failed_ecc_read = (*test_node.node).classes.memory.retired_pages().to_vec();
         assert!((*test_node.node).gpus.facts_mut(gpu_id).unwrap().ecc_enabled);
         fixture_mmio_fail_read(0x30_0000);
         let failed_later = apply(&prom);
@@ -4969,6 +4973,7 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
             assert_eq!(result, &[*expected, page, page], "{name}");
         }
         assert_eq!(ecc_off, [(gpu_id, 0x2345_6000)]);
+        assert_eq!(failed_ecc_read, [(gpu_id, 0x1234_5000)]);
         assert_eq!(empty_then_unread, [(0, None, [false; 2]); 2]);
         assert_eq!((first_of_two, failed_later), ([page; 2], page));
         assert_eq!((failed_first, flat_only), (not_read, 0x56));
@@ -4988,6 +4993,7 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
         fn fixture_mmio_fail_read(offset: u64);
+        fn fixture_mmio_set(offset: u64, value: u32);
         fn fixture_prom_set(bytes: *const u8, size: usize);
     }
     const P40: u32 = 0x132;
@@ -5039,6 +5045,59 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
         ];
         fixture_mmio_fail_read(0x30_1600);
         let failed_read = apply(P40, true, &prom);
+        // A failed or PRI-fault read of 0x9a_050c keeps the known ECC state on Pascal and Maxwell,
+        // and keeps the ECC-on retired page when the first nonempty list is installed.
+        let mut legacy_ecc_checks = std::vec::Vec::new();
+        for chip in [P40, 0x120u32] {
+            let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1b38, chip << 20 | 0xa1);
+            let node = &mut *test_node.node;
+            fixture_mmio_disable();
+            fixture_mmio_enable();
+            fixture_mmio_fail_read(0x9a_050c);
+            refresh_ecc_enabled(node.gpus.facts_mut(gpu_id).unwrap(), pci);
+            let init_fail = node.gpus.facts(gpu_id).unwrap().ecc_enabled;
+            fixture_mmio_disable();
+            fixture_mmio_enable();
+            fixture_mmio_set(0x9a_050c, 0xbadf_0001);
+            refresh_ecc_enabled(node.gpus.facts_mut(gpu_id).unwrap(), pci);
+            let init_pri = node.gpus.facts(gpu_id).unwrap().ecc_enabled;
+            fixture_mmio_set(0x9a_050c, 1);
+            refresh_ecc_enabled(node.gpus.facts_mut(gpu_id).unwrap(), pci);
+            let read_one = node.gpus.facts(gpu_id).unwrap().ecc_enabled;
+            fixture_mmio_set(0x9a_050c, u32::MAX);
+            refresh_ecc_enabled(node.gpus.facts_mut(gpu_id).unwrap(), pci);
+            let kept_ff = node.gpus.facts(gpu_id).unwrap().ecc_enabled;
+            fixture_mmio_set(0x9a_050c, 0xbad0_0000);
+            refresh_ecc_enabled(node.gpus.facts_mut(gpu_id).unwrap(), pci);
+            let kept_bad = node.gpus.facts(gpu_id).unwrap().ecc_enabled;
+            refresh_ecc_enabled(node.gpus.facts_mut(gpu_id).unwrap(), ptr::null_mut());
+            let kept_null = node.gpus.facts(gpu_id).unwrap().ecc_enabled;
+            fixture_mmio_fail_read(0x9a_050c);
+            refresh_ecc_enabled(node.gpus.facts_mut(gpu_id).unwrap(), pci);
+            let kept_fail = node.gpus.facts(gpu_id).unwrap().ecc_enabled;
+            let retired_after_fail = if chip == P40 {
+                fixture_prom_set(prom.as_ptr(), prom.len());
+                let facts = node.gpus.facts_mut(gpu_id).unwrap();
+                let (ecc, flash_list) = (facts.ecc_enabled, facts.has_flash_page_list());
+                populate_live_inforom(gpu_id, pci, &mut facts.props);
+                assert_eq!(apply_live_inforom_retired_pages(node, gpu_id, ecc, pci, flash_list), Ok(()));
+                node.classes.memory.retired_pages().to_vec()
+            } else {
+                std::vec::Vec::new()
+            };
+            fixture_mmio_disable();
+            fixture_mmio_enable();
+            fixture_mmio_set(0x9a_050c, 0);
+            refresh_ecc_enabled(node.gpus.facts_mut(gpu_id).unwrap(), pci);
+            let read_zero = node.gpus.facts(gpu_id).unwrap().ecc_enabled;
+            assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5d, 0), 0);
+            legacy_ecc_checks.push((
+                chip,
+                gpu_id,
+                [init_fail, init_pri, read_one, kept_ff, kept_bad, kept_null, kept_fail, read_zero],
+                retired_after_fail,
+            ));
+        }
         fixture_prom_set(ptr::null(), 0);
         fixture_mmio_disable();
         fixture_pci_close(pci);
@@ -5054,6 +5113,11 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
             assert_eq!(result, (status, [false; 3]), "{name}");
         }
         assert_eq!(failed_read, (0x56, [false; 3]));
+        for (chip, gpu_id, states, retired) in legacy_ecc_checks {
+            assert_eq!(states, [false, false, true, true, true, true, true, false], "{chip:#x}");
+            let expected = if chip == P40 { std::vec![(gpu_id, 0x27a4_dd000)] } else { std::vec![] };
+            assert_eq!(retired, expected, "{chip:#x}");
+        }
     }
 }
 
@@ -7798,11 +7862,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
             refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
-            // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
-            let ecc_ctl = rd(0x9a_050c);
-            if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
-                facts.ecc_enabled = (ecc_ctl & 1) != 0;
-            }
+            // for both Maxwell and Pascal so UVM and the retired-page selector see the live ECC state.
+            refresh_ecc_enabled(facts, pci);
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &try_rd);
             let gen_id = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);

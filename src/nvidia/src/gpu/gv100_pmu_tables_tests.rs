@@ -2818,6 +2818,39 @@ fn parse_volt(rom: &[u8]) -> Option<VbiosVoltConfig> {
     parse_volt_config(&Vbios::new(rom, 0, rom.len() as u32, 0)?)
 }
 
+/// The row of all three GV100 ROMs at hand, and rows too short for the later fields.
+#[test]
+fn volt_rail_equations_follow_the_stock_parser() {
+    let read = |version: u8, stride: u8, row: &[u8]| {
+        let dev = [0x10, 4, 24, 1];
+        let hdr = [version, 5, stride, 1, 0];
+        let mut rom = volt_rom(0x74, hdr, &[800_000], dev, &[VoltDevSpec::DEFAULT], true);
+        rom[0x109..0x109 + row.len()].copy_from_slice(row);
+        let boot = parse_volt(&rom).map(|config| config.boot_uv);
+        assert_eq!(boot, Some(800_000));
+        volt_rail_equations(&Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap())
+    };
+    let full = VoltRailEquations {
+        reliability: 0,
+        alt_reliability: 0xffff,
+        over_voltage: 2,
+        minimum: 3,
+        margin: 0xffff,
+        leakage: 0,
+        dynamic: 1,
+    };
+    let row = [0, 0xff, 2, 0, 1, 3, 0xff, 1];
+    assert_eq!(read(0x10, 12, &row), Some(full));
+    let short = VoltRailEquations {
+        minimum: 0xffff,
+        leakage: 0xff,
+        dynamic: 0xff,
+        ..full
+    };
+    assert_eq!(read(0x10, 7, &row[..3]), Some(short));
+    assert_eq!(read(0x20, 17, &row), None);
+}
+
 #[test]
 fn parse_volt_config_decodes_v1_v2_hal_slopes_stride_and_extended_rom() {
     // Real GV100 v1.x SINGLE_RAIL shape (`10 05 0c 01 00` / `10 04 18 08`, 1 PWM + 7 disabled).

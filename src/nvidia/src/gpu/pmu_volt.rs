@@ -1386,26 +1386,58 @@ pub fn write_volt_rail_status_grp_hdr(buf: &mut [u8; VOLT_RAIL_STATUS_HDR_BYTES]
     write_volt_e32_grp_hdr(buf, CLASS_VOLT_RAIL, obj_mask);
 }
 
+/// The equations a `VOLT_RAIL` row names: VFE equations (PERF class 0x1a) for the rail's limits and
+/// power equations (PMGR class 0x26) for its power. The PMU works the limits out when PERF LOAD runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoltRailEquations {
+    pub reliability: u16,
+    pub alt_reliability: u16,
+    pub over_voltage: u16,
+    /// PMU `0x2577b` stops the PMU on a rail without one, in the first workload search after PMGR LOAD.
+    pub minimum: u16,
+    pub margin: u16,
+    pub leakage: u8,
+    pub dynamic: u8,
+}
+
+impl VoltRailEquations {
+    /// No limits: for a board whose ROM names none that this driver can read.
+    pub const NONE: Self = Self {
+        reliability: 0xffff,
+        alt_reliability: 0xffff,
+        over_voltage: 0xffff,
+        minimum: 0xffff,
+        margin: 0xffff,
+        leakage: 0,
+        dynamic: 0xff,
+    };
+}
+
 /// Serializes GV100 `RM_PMU_VOLT_VOLT_RAIL_BOARDOBJ_SET` (`0x50` bytes,
 /// `_nv018080rm` + `_nv060754rm` + `_nv060752rm` `pmuDataInit`, cross-checked
 /// byte-for-byte against GV100 PMU ucode `0x25b92`) for rail 0 (`LOGIC`).
-pub fn write_volt_rail_logic_entry(buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES], boot_uv: u32) {
+pub fn write_volt_rail_logic_entry(
+    buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES],
+    boot_uv: u32,
+    equations: &VoltRailEquations,
+) {
     le::idx::zero(buf);
     buf[0x00] = 0x02; // super.type = VOLT_RAIL (0x02 accepted by PMU 0x25c82)
-                      // Five u16 VFE equation indices (+0x06..+0x0f): INVALID (0xffff).
+                      // Five u16 VFE equation indices (+0x06..+0x0f), 0xffff = none.
                       // PMU ucode 0x25ba0..0x25c16 halts if any of these is > 0xff and != 0xffff.
-    le::set::u16(buf, 0x06, 0xffff); // relLimitVfeEquIdx
-    le::set::u16(buf, 0x08, 0xffff); // altRelLimitVfeEquIdx
-    le::set::u16(buf, 0x0a, 0xffff); // ovLimitVfeEquIdx
-    le::set::u16(buf, 0x0c, 0xffff); // vminLimitVfeEquIdx
-    le::set::u16(buf, 0x0e, 0xffff); // voltMarginLimitVfeEquIdx
-    buf[0x10] = 0x00; // leakagePwrEquIdx = 0 ([obj + 0x09])
+    le::set::u16(buf, 0x06, equations.reliability);
+    le::set::u16(buf, 0x08, equations.alt_reliability);
+    le::set::u16(buf, 0x0a, equations.over_voltage);
+    le::set::u16(buf, 0x0c, equations.minimum);
+    le::set::u16(buf, 0x0e, equations.margin);
+    buf[0x10] = equations.leakage; // [obj + 0x09]
     buf[0x11] = 0x00; // voltDevIdxDefault = 0 ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
     buf[0x12] = 0xff; // voltDevIdxIpcVmin = INVALID ([obj + 0x0c])
-    buf[0x13] = 0xff; // dynamicPwrEquIdx = 0xff sentinel ([obj + 0x0a])
-                      // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
-                      // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
-                      // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.
+    buf[0x13] = equations.dynamic; // [obj + 0x0a], 0xff = none
+
+    // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
+    // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
+    // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.
     le::set::u32(buf, 0x18, 0x0000_0001); // voltDevMask = bit 0
     le::set::u32(buf, 0x38, boot_uv); // bootVoltageuV
     buf[0x3c] = 0x01; // voltDomain = LOGIC
@@ -2492,7 +2524,7 @@ mod tests {
 
         // VOLT_RAIL_3X: _nv060754rm + _nv060752rm (PMU 0x25b92 / 0x25c82).
         let mut rail = [0u8; VOLT_RAIL_ENTRY_BYTES];
-        write_volt_rail_logic_entry(&mut rail, 718_750);
+        write_volt_rail_logic_entry(&mut rail, 718_750, &VoltRailEquations::NONE);
         assert_eq!(rail[0x00], 0x02);
         for off in [0x06usize, 0x08, 0x0a, 0x0c, 0x0e, 0x4c] {
             assert_eq!(le::u16(&rail, off), 0xffff);
@@ -2507,6 +2539,29 @@ mod tests {
         assert_eq!(le::u32(&rail, 0x38), 718_750);
         assert_eq!(rail[0x3c], 0x01);
         assert_eq!(rail[0x3d], 0x00);
+
+        // Stock's own SET on two Quadro GV100 and a Tesla V100 PCIe.
+        let equations = VoltRailEquations {
+            reliability: 0,
+            alt_reliability: 0xffff,
+            over_voltage: 2,
+            minimum: 3,
+            margin: 0xffff,
+            leakage: 0,
+            dynamic: 1,
+        };
+        write_volt_rail_logic_entry(&mut rail, 718_750, &equations);
+        assert_eq!(
+            rail[0x06..0x14],
+            [0, 0, 0xff, 0xff, 2, 0, 3, 0, 0xff, 0xff, 0, 0, 0xff, 1]
+        );
+        // The three boards name leakage equation 0, which is also what an unwritten byte holds.
+        let leaky = VoltRailEquations {
+            leakage: 4,
+            ..equations
+        };
+        write_volt_rail_logic_entry(&mut rail, 718_750, &leaky);
+        assert_eq!(rail[0x10], 4);
 
         // VOLT_POLICY_SINGLE_RAIL: _nv060723rm + _nv060721rm (PMU 0x25f37).
         let mut pol = [0u8; VOLT_POLICY_ENTRY_BYTES];

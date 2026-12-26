@@ -94,6 +94,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`pmu_acquire_voltage_authority`, `read_vid0_pwm_pair`, `pmu_read_vid_pwm`, `runtime_pmu_volt_load`, comment `stock divergence SD-47`).
 - **Status**: Open. The guard covers the same transport session and the load path. A replacement transport cannot know about an unretired SET of the one before it; that remains open.
 
+### SD-214 — GV100 voltage rail equations come only from a version 1 VBIOS table
+
+- **Stock**: 580.178.04 `_nv000277rm` (0x2a91d7..0x2a91e8) chooses the parser of the `VOLT_RAIL` table by the high half of its version byte: 1 `_nv000915rm`, 2 `_nv000916rm`, 3 the function at 0x2a5db0; any other version is an error. The rail's equations come from that parser.
+- **nvdriver**: Reads the equations from version 1 only. For versions 2 and 3, and when the table cannot be read, the row it sends to the PMU names none for the five limits (0xffff) and the dynamic power (0xff), and equation 0 for the leakage. The group itself is still sent, because its other values do not come from this table.
+- **Why**: Versions 2 and 3 have other fields. The three boards at hand (two Quadro GV100, one Tesla V100 PCIe) have version 1, so a second parser could not be checked against what stock sends.
+- **Stock's likely reason**: Guess: one driver serves boards with each table version.
+- **Suspect it when**: On a GV100 whose rail table has version 2 or 3, the PMU halts at 0x257ae of its code after PMGR LOAD: it stops at a rail without a minimum voltage equation. This driver does not send that LOAD today, so nothing is seen yet.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`volt_rail_equations`, comment `stock divergence SD-214`), `src/nvidia/src/gpu/pmu_volt.rs` (`VoltRailEquations::NONE`).
+- **Status**: Open.
+
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
 - **Stock**: The 580.178.04 `nv-kernel.o_binary` builds the I²C host group in `_nv060134rm` and `_nv015177rm` selects eligible slots for PMU upload. The SET callbacks `_nv015175rm` and `_nv015176rm` use configured OBJI2C routing, speed flags and registry overrides. `_nv000252rm` dispatches PWR_DEVICE table layouts v1, v2 and v3. The v2 parser `_nv013043rm` accepts additional row descriptors and sensor classes, including translated I²C types `0x30` and `0x4c`. `_nv051512rm` checks the effective PMU subclass capability. `_nv059375rm` resolves the INA3221 selector through the configured GPIO domains, including event `0x800` and dynamically installed routes.

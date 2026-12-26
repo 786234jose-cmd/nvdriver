@@ -8658,7 +8658,12 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     let mut rail_hdr = [0u8; pmu_volt::VOLT_RAIL_HDR_BYTES];
     pmu_volt::write_volt_rail_grp_hdr(&mut rail_hdr, 0x01, 0x01);
     let mut rail_ent = [0u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES];
-    pmu_volt::write_volt_rail_logic_entry(&mut rail_ent, hw_boot_uv);
+    let equations = field!(io, pmu_vbios)
+        .as_ref()
+        .and_then(PmuVbios::tables)
+        .and_then(|vb| gv100_pmu_tables::volt_rail_equations(&vb))
+        .unwrap_or(pmu_volt::VoltRailEquations::NONE);
+    pmu_volt::write_volt_rail_logic_entry(&mut rail_ent, hw_boot_uv, &equations);
     if !pmu_stage_volt_group(
         io,
         pmu_volt::SS_OFF_VOLT_RAIL_SET,

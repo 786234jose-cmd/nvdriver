@@ -32,6 +32,13 @@ class HbmFailedFanStartTests(unittest.TestCase):
             test_args=("--test-threads=1",),
         )
 
+    def test_the_published_state_ends_also_when_the_runtime_did_not_start(self):
+        runtime = item(BRINGUP_RS.read_text(encoding="utf-8"), "fn run_runtime_engines(")
+        start = runtime.index("if ce_ready {")
+        indent = runtime[runtime.rindex("\n", 0, start):start]
+        after = runtime[runtime.index(indent + "}", start):]
+        self.assertIn(indent + "crate::rmapi_node::end_live_state(", after)
+
 
 if __name__ == "__main__":
     unittest.main()

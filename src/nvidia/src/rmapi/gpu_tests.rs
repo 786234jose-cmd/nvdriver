@@ -10359,6 +10359,32 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
         status::NOT_SUPPORTED
     );
     assert_eq!(nvml_ctrl::thermal_channel_status(42, &mut tchs), status::OK);
+    // The memory channel through the dispatch. A GV100 reports its own reading, and without one
+    // the channel leaves the reply's mask. A GP100 has no such channel, and a chip without a decoded
+    // VBIOS table reports the GPU temperature there. Neither looks at the GV100's reading.
+    const GV100: (u32, u32) = (0x1400_00a1, 0x1db4_10de);
+    const GP100: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1b80_10de);
+    for ((boot0, pci), reading, memory) in [
+        (GV100, None, None),
+        (GV100, Some(48), Some(48)),
+        (GV100, Some(40), Some(40)),
+        (GP100, Some(48), None),
+        (GP104, Some(48), Some(42)),
+    ] {
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
+        gpu.facts().temp_celsius = 42;
+        gpu.facts().hbm_celsius = reading;
+        let mut reply = std::vec![0u8; 1832];
+        reply[4..8].copy_from_slice(&0x1000_0001u32.to_le_bytes());
+        assert_eq!(gpu.control(0x2080_853b, &mut reply), 0);
+        let channel = |at: usize| (word(&reply, at), word(&reply, at + 4) >> 8);
+        let mask = 1 | u32::from(memory.is_some()) << 28;
+        assert_eq!(word(&reply, 4), mask, "{boot0:#x}");
+        assert_eq!(channel(0x28), (1, 42), "{boot0:#x}");
+        let expected = memory.map_or((0, 0), |celsius| (1, celsius));
+        assert_eq!(channel(0x648), expected, "{boot0:#x}");
+    }
 
     // 3. thermal_system_execute_v2 leaves temp-read opcode unexecuted when temp_celsius == 0,
     //    and succeeds once a valid live reading arrives.

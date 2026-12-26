@@ -3532,6 +3532,7 @@ fn run_runtime_engines(
                                             video: pmu_pmgr::peek_video_idle_counters(regs),
                                         });
                                         tick_aux.last_hw_util = u;
+                                        runtime_hbm_temperature(regs);
                                         (sample, u)
                                     } else {
                                         (None, tick_aux.last_hw_util)
@@ -5033,12 +5034,11 @@ fn run_runtime_engines(
                                     );
                                 }
                                 runtime_hbm_teardown(io.registers, &mut tick_aux.hbm_session);
+                                // SAFETY: the locked GPU registers provide the live PCI token.
                                 #[cfg(not(nv_rs_edu_guest))]
-                                crate::rmapi_node::set_live_clock_state(
-                                    unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) },
-                                    false,
-                                    0,
-                                );
+                                crate::rmapi_node::end_live_state(unsafe {
+                                    nv_rs_pci_gpu_id(io.registers.pci_token())
+                                });
                                 #[cfg(not(nv_rs_edu_guest))]
                                 teardown_idle_pcie_gen(
                                     io.registers,
@@ -5091,6 +5091,18 @@ struct TickAux {
     pending_volt_drop_uv: Option<u32>,
 }
 
+/// Reads and publishes the temperature of the HBM2. stock divergence SD-230: from the CPU.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) {
+    use nv_rs_core::gpu::hbm_temperature as hbm;
+    // SAFETY: a busy wait of a few microseconds in process context.
+    let celsius = hbm::hottest_stack(regs, || unsafe { nv_rs_os_busy_us(hbm::READ_PAUSE_US) });
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+    crate::rmapi_node::set_live_hbm_celsius(gpu_id, celsius);
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_init_tick_aux(
@@ -5119,6 +5131,7 @@ fn runtime_init_tick_aux(
             true,
         );
     }
+    runtime_hbm_temperature(io.registers);
     let init_gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let default_pl_mw =
         crate::rmapi_node::gpu_default_power_limit_mw(init_gpu_id, [0x140, 0, 0], xve_id);

@@ -534,6 +534,9 @@ fn nv_rs_idle_pcie_gen() -> bool {
     false
 }
 
+// These registers have no memory sensors; `gpu/hbm_temperature.rs` tests the reading.
+fn runtime_hbm_temperature(_: &mut Reg) {}
+
 fn step_idle_pcie_speed(
     _: &mut Reg,
     _: nv_rs_core::gpu::pcie_bif::PcieSpeed,

@@ -3030,6 +3030,25 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_power_upload_groups`; `runtime_pmu_pmgr_init`, which
   would send LOAD, has no caller). **Status:** open.
 
+### SD-230: the CPU reads the memory temperature of a GV100, not the PMU
+
+- **Stock:** 580.178.04 gives the PMU a thermal device for the HBM2. The PMU asks each of the four stacks through a
+  port in its first enabled memory partition and reports the hottest one (PMU `0x8b65`, `0x8c61`, `0x8623`: `0x11` to
+  `0x903c9c`, then up to four times `0xf` to `0x903cb4`, `8` to `0x903cb8` and a read of `0x903cbc`, until bit 31 is
+  clear). It holds a PMU mutex (`0x24`, waits up to 50 ms for it) and does the accesses in a critical section. A stack
+  that does not answer halts the PMU (`0x86f3`, `0x8baf`). A stack without an enabled partition counts as 0 C. In the
+  first 300 ms after its start the PMU can report 0 C without asking (`0x8641`, `0x8737`).
+- **nvdriver:** the runtime worker does the same accesses once a second, takes no mutex and can be interrupted between
+  them. When a stack does not answer there is no reading until the next second. A stack without an enabled partition is
+  left out. Without a reading the reply of `0x2080853b` leaves the memory channel out of its mask, and NVML reports the
+  temperature as not supported.
+- **Why:** nvdriver sends the PMU only the GPU's own thermal device, so nothing in the PMU uses the port.
+- **Stock's likely reason:** guess: the PMU's thermal and fan policies can use the value too.
+- **Suspect it when:** the memory temperature jumps or disappears after the PMU has been given a thermal device for the
+  HBM2 (class `0x10` to `0x13`): then both would use the port, and the worker's reading has to go.
+- **Code:** `src/nvidia/src/gpu/hbm_temperature.rs`, `runtime_hbm_temperature` in
+  `src/nvidia/kernel/pmu_bringup.rs`. **Status:** open.
+
 ### SD-155: a power limit is refused on a GPU without a power governor
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
   outside the board's range gets 0x1f.
@@ -4024,8 +4043,9 @@ a new entry starts at SD-26.
   providers, and channels with a faulted offset register are excluded from the returned `objMask` rather than
   returning an unadjusted or fabricated GPU die temperature.
 - **Why:** the legacy RM path currently samples only the local GPU die temperature and BAR0 SW thermal offset
-  registers, not I2C/PMU or HBM2 thermal sensors; failing closed prevents reporting the GPU die temperature under
-  a board/memory sensor identity or as an unadjusted hotspot reading.
+  registers, not I2C/PMU or HBM2 thermal sensors (a GV100, which uses no decoded table, reads its HBM2: SD-230);
+  failing closed prevents reporting the GPU die temperature under a board/memory sensor identity or as an unadjusted
+  hotspot reading.
 - **Stock's likely reason:** stock has live PMU/I2C/HBM2 thermal device drivers for every channel in the VBIOS table.
 - **Suspect it when:** `nvidia-smi -q -d TEMPERATURE` reports `N/A` for a board, memory, or secondary thermal
   channel that stock reports on a board with I2C/HBM2 sensors, or omits the hotspot channel after a BAR0 PRI fault.

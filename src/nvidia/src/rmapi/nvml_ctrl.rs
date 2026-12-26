@@ -4666,6 +4666,27 @@ pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvS
     )
 }
 
+/// 0x2080853b on a GV100: the memory channel (28 of [`thermal_channel_info`]) reports
+/// `memory_celsius`. Without that reading it is not in the mask of the reply. NVML looks only there,
+/// and would show 0 C otherwise.
+#[inline(never)]
+pub fn thermal_channel_status_gv100(
+    temp_celsius: i32,
+    memory_celsius: Option<u8>,
+    params: &mut [u8],
+) -> NvStatus {
+    const MEMORY: usize = 28;
+    let absent = u32::from(memory_celsius.is_none()) << MEMORY;
+    let above_gpu = memory_celsius.map_or(0, |memory| i32::from(memory) - temp_celsius);
+    thermal_channel_status_inner(
+        temp_celsius,
+        false,
+        |mask| mask & !absent,
+        |channel| if channel == MEMORY { above_gpu << 8 } else { 0 },
+        params,
+    )
+}
+
 /// 0x2080853b for an attached GPU, supplying decoded VBIOS channel/device tables and live
 /// BAR0 `0x204a0`/`0x206f8` `offsetSw` when captured.
 #[inline(never)]

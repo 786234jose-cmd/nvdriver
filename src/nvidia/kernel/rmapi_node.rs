@@ -919,6 +919,8 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     }
 }
 
+/// The GPUs whose worker published a state. A slot is free again after the GPU's removal
+/// ([`release_live_state`]).
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_CLOCK_STATE_GPU_IDS: [nv_rs_core::gpu::telemetry_validity::GpuSlotKey; 32] =
     [const { nv_rs_core::gpu::telemetry_validity::GpuSlotKey::empty() }; 32];
@@ -931,6 +933,10 @@ static LIVE_CLOCK_STATE_VALUES: [core::sync::atomic::AtomicU32; 32] =
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_POWER_CAP_NS: [core::sync::atomic::AtomicU64; 32] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 32];
+/// The temperature of the HBM2 plus one, 0 without a reading, by the slot of `LIVE_CLOCK_STATE_GPU_IDS`.
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_HBM_CELSIUS: [core::sync::atomic::AtomicU32; 32] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
 /// In `LIVE_CLOCK_STATE_VALUES`, next to the `CLOCK_REASON_*` bits: the P8 low-power state.
 #[cfg(not(nv_rs_edu_guest))]
 const LIVE_CLOCK_STATE_LOW_POWER: u32 = 1 << 31;
@@ -1257,21 +1263,62 @@ pub(crate) mod live_fan {
     }
 }
 
+/// Runs `store` with the slot of the GPU, and lets the next request apply what it stored
+/// ([`sync_live_clock_state`]). Nothing waits for the node lock, and nothing is lost while it is held.
+#[cfg(not(nv_rs_edu_guest))]
+fn publish_live_state(gpu_id: u32, store: impl FnOnce(usize)) {
+    if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_or_claim_gpu_slot(
+        &LIVE_CLOCK_STATE_GPU_IDS,
+        gpu_id,
+    ) {
+        store(index);
+        LIVE_CLOCK_STATE_DIRTY.store(true, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Publishes the reading of `hbm_temperature::hottest_stack`, also when it is that there is none.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn set_live_hbm_celsius(gpu_id: u32, celsius: Option<u8>) {
+    let word = celsius.map_or(0, |celsius| u32::from(celsius) + 1);
+    publish_live_state(gpu_id, |index| {
+        LIVE_HBM_CELSIUS[index].store(word, core::sync::atomic::Ordering::Release)
+    });
+}
+
+/// Nothing refreshes the state of this GPU any more: its runtime ended or did not start.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn end_live_state(gpu_id: u32) {
+    set_live_clock_state(gpu_id, false, 0);
+    set_live_hbm_celsius(gpu_id, None);
+}
+
+/// Frees the slot of a removed GPU for another one, its values first. The caller holds the node
+/// lock and has joined the GPU's runtime worker, so nothing publishes for this GPU any more.
+#[cfg(not(nv_rs_edu_guest))]
+fn release_live_state(gpu_id: u32) {
+    use core::sync::atomic::Ordering;
+    if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_gpu_slot(
+        &LIVE_CLOCK_STATE_GPU_IDS,
+        gpu_id,
+    ) {
+        LIVE_CLOCK_STATE_VALUES[index].store(0, Ordering::Release);
+        LIVE_POWER_CAP_NS[index].store(0, Ordering::Release);
+        LIVE_HBM_CELSIUS[index].store(0, Ordering::Release);
+        LIVE_CLOCK_STATE_GPU_IDS[index].clear();
+    }
+}
+
 /// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state, and
 /// why the worker holds the GPC clock below its target (`thermal_power::CLOCK_REASON_*`), without
 /// blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the runtime
 /// worker to service a GR reset).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn set_live_clock_state(gpu_id: u32, low_power: bool, reasons: u32) {
-    use core::sync::atomic::Ordering;
-    if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_or_claim_gpu_slot(
-        &LIVE_CLOCK_STATE_GPU_IDS,
-        gpu_id,
-    ) {
-        let low_power = if low_power { LIVE_CLOCK_STATE_LOW_POWER } else { 0 };
-        LIVE_CLOCK_STATE_VALUES[index].store(low_power | reasons, Ordering::Release);
-        LIVE_CLOCK_STATE_DIRTY.store(true, Ordering::Release);
-    }
+    let low_power = if low_power { LIVE_CLOCK_STATE_LOW_POWER } else { 0 };
+    publish_live_state(gpu_id, |index| {
+        LIVE_CLOCK_STATE_VALUES[index]
+            .store(low_power | reasons, core::sync::atomic::Ordering::Release)
+    });
 }
 
 /// Adds to the power capping time of the GPU. [`set_live_clock_state`], which the worker calls
@@ -1286,17 +1333,12 @@ pub(crate) fn add_live_power_cap_time(gpu_id: u32, ns: u64) {
     }
 }
 
-/// Starts the power capping time of the GPU at 0, for a new runtime worker and at GPU removal.
+/// Starts the power capping time of the GPU at 0, for a new runtime worker.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reset_live_power_cap_time(gpu_id: u32) {
-    use core::sync::atomic::Ordering;
-    if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_or_claim_gpu_slot(
-        &LIVE_CLOCK_STATE_GPU_IDS,
-        gpu_id,
-    ) {
-        LIVE_POWER_CAP_NS[index].store(0, Ordering::Release);
-        LIVE_CLOCK_STATE_DIRTY.store(true, Ordering::Release);
-    }
+    publish_live_state(gpu_id, |index| {
+        LIVE_POWER_CAP_NS[index].store(0, core::sync::atomic::Ordering::Release)
+    });
 }
 
 /// Applies any nonblocking runtime-worker clock state updates into `node.gpus` while the
@@ -1317,6 +1359,8 @@ fn sync_live_clock_state(node: &mut Node) {
             f.live_pstate_low_power = state & LIVE_CLOCK_STATE_LOW_POWER != 0;
             f.clock_reasons = state & !LIVE_CLOCK_STATE_LOW_POWER;
             f.power_cap_time_ns = LIVE_POWER_CAP_NS[index].load(Ordering::Acquire);
+            let hbm = LIVE_HBM_CELSIUS[index].load(Ordering::Acquire);
+            f.hbm_celsius = hbm.checked_sub(1).map(|celsius| celsius as u8);
         }
     }
 }
@@ -1377,6 +1421,67 @@ fn live_clock_state_carries_the_reasons_next_to_the_low_power_state() {
             (*test_node.node).gpus.facts(gpu_id).unwrap()
         };
         assert_eq!((facts.live_pstate_low_power, facts.clock_reasons), (low_power, reasons));
+    }
+}
+
+/// The next request sees the last reading of the memory's temperature, also when that is `None`.
+/// The reading ends with the worker.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn no_request_sees_an_old_memory_temperature() {
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let [a, b] = [0x6d, 0x6e].map(|bus| add_test_gpu(test_node.node, bus, 0x1db5, 0x1400_00a1));
+    let seen = || {
+        // SAFETY: the test owns the node.
+        let node = unsafe { &mut *test_node.node };
+        sync_live_clock_state(node);
+        [a, b].map(|gpu_id| node.gpus.facts(gpu_id).unwrap().hbm_celsius)
+    };
+    assert_eq!(seen(), [None, None]);
+    set_live_hbm_celsius(a, Some(64));
+    set_live_hbm_celsius(b, Some(0));
+    assert_eq!(seen(), [Some(64), Some(0)]);
+    set_live_clock_state(a, true, 0);
+    assert_eq!(seen(), [Some(64), Some(0)]);
+    set_live_hbm_celsius(a, None);
+    assert_eq!(seen(), [None, Some(0)]);
+    set_live_hbm_celsius(a, Some(64));
+    end_live_state(a);
+    assert_eq!(seen(), [None, Some(0)]);
+    end_live_state(b);
+}
+
+/// The table serves any number of GPUs, one after the other, and none sees a value of the one before.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_removed_gpu_gives_its_live_state_slot_back() {
+    use nv_rs_core::gpu::thermal_power::CLOCK_REASON_SW_POWER_CAP;
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let seen = |gpu_id| {
+        // SAFETY: the test owns the node.
+        let node = unsafe { &mut *test_node.node };
+        sync_live_clock_state(node);
+        let f = node.gpus.facts(gpu_id).unwrap();
+        (f.live_pstate_low_power, f.clock_reasons, f.power_cap_time_ns, f.hbm_celsius)
+    };
+    // One more GPU than slots. The first has the ID 0, which is a valid one.
+    for bus in 0..=LIVE_CLOCK_STATE_GPU_IDS.len() as u8 {
+        let gpu_id = add_test_gpu(test_node.node, bus, 0x1db5, 0x1400_00a1);
+        // Claims the slot and shows what is in it.
+        publish_live_state(gpu_id, |_| ());
+        assert_eq!(seen(gpu_id), (false, 0, 0, None));
+        add_live_power_cap_time(gpu_id, 200);
+        set_live_clock_state(gpu_id, true, CLOCK_REASON_SW_POWER_CAP);
+        set_live_hbm_celsius(gpu_id, Some(64));
+        assert_eq!(seen(gpu_id), (true, CLOCK_REASON_SW_POWER_CAP, 200, Some(64)));
+        // SAFETY: the test owns the node, and no worker runs.
+        unsafe {
+            assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, bus, 0), 0);
+            inforom::nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
+        }
+        assert_eq!(live_pstate_low_power_for(gpu_id), None);
     }
 }
 
@@ -11858,8 +11963,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
-            reset_live_power_cap_time(gpu_id);
-            set_live_clock_state(gpu_id, false, 0);
             // Revoke user/kernel dynamic BAR1 mappings while GSP-RM is still live so
             // `DynamicBar1Hw::teardown_and_free` can re-sparsify and return all PT pages.
             (*node)
@@ -13121,14 +13224,6 @@ fn inforom_ecc_v41_slot_exhaustion_and_reclaim_on_gpu_remove() {
         let rc = unsafe { nv_rs_rmapi_gpu_remove(raw, 0, (gpu_id >> 8) as u8, 0) };
         assert_eq!(rc, 0);
     }
-    // `nv_rs_rmapi_gpu_remove` calls `set_live_clock_state(gpu_id, false, 0)`, which claims
-    // 32 permanent slots in `LIVE_CLOCK_STATE_GPU_IDS`; release those test slots so later
-    // host unit tests (`live_clock_state_carries_the_reasons_next_to_the_low_power_state`)
-    // still have capacity.
-    for key in &LIVE_CLOCK_STATE_GPU_IDS {
-        key.clear();
-    }
-    LIVE_CLOCK_STATE_DIRTY.store(false, core::sync::atomic::Ordering::Release);
 }
 
 /// The activation's VBIOS publication (`publish_bios_version`) against a reader under the node
